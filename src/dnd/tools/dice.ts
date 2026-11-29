@@ -17,8 +17,10 @@ computeSaveStateMods,concentratingSpellNames,defaultStateRounds,effectiveMaxHp,e
 import { resolveEffectDef } from '../custom-effects.ts';
 import { buildFormulaContext,evalIntFormula } from '../formula.ts';
 import { ABILITY_NAMES,type Ability,type Skill,SKILLS,parseAbility,parseSkill,proficiencyBonus,skillLabel } from '../rules.ts';
+import { gridOf } from '../grid.ts';
+import { SIZE_NAMES, actorDistanceFeet, effectiveSizeOf, effectiveSpanOf, parseCreatureSize } from '../size.ts';
 import {
-attackRangeNote,canReact,cellOf,combatReachabilityHint,distanceFeet,weaponReach
+adjustAnchorOnResize,attackRangeNote,canReact,cellOf,combatReachabilityHint,weaponReach
 } from '../battlefield.ts';
 import {
 assertReactionAuthorized,eligibleReactors,eligibleSpellReactors,holdNotice,hostileSpellcasterHints,
@@ -432,7 +434,8 @@ export function registerDiceTools(kit: ToolKit): void {
           const weapon = weaponName === undefined || (ch.kind !== 'pc' && (ch.weapons?.length ?? 0) === 0) ? undefined : findWeapon(ch, weaponName);
           const from = cellOf(c, ch), to = cellOf(c, target);
           if (movement !== undefined && weapon !== undefined && weaponReach(weapon, true) === undefined) throw new Error('借机攻击必须使用近战武器');
-          if ((movement !== undefined || weapon !== undefined) && from !== undefined && to !== undefined && from.room === to.room && distanceFeet(from, to) > (weapon === undefined ? 5 : weaponReach(weapon, movement !== undefined) ?? Infinity)) {
+          const maxReach = weapon === undefined ? Math.max(5, ch.reach ?? 5) : (weaponReach(weapon, movement !== undefined) ?? Infinity);
+          if ((movement !== undefined || weapon !== undefined) && from !== undefined && to !== undefined && from.room === to.room && actorDistanceFeet(from, ch, to, target, gridOf(c.battlemaps?.[from.room])) > maxReach) {
             throw new Error('反应近战攻击够不到目标；借机必须在移动触发处结算，不是走完后隔空攻击');
           }
           const counter = state.counterAttacks?.find((r) => r.by === ch.name && r.target === target.name);
@@ -495,7 +498,7 @@ export function registerDiceTools(kit: ToolKit): void {
         const fromCell = cellOf(c, ch);
         const toCell = cellOf(c, target);
         const distanceFt = fromCell !== undefined && toCell !== undefined && fromCell.room === toCell.room
-          ? distanceFeet(fromCell, toCell)
+          ? actorDistanceFeet(fromCell, ch, toCell, target, gridOf(c.battlemaps?.[fromCell.room]))
           : undefined;
         const damageType = str(args.damage_type);
         const explicitDefense = parseDefense(args.defense);
@@ -875,6 +878,7 @@ export function registerDiceTools(kit: ToolKit): void {
             name: { type: 'string' }, damage: { type: 'integer' }, heal: { type: 'integer' }, temp_hp: { type: 'integer' },
             damage_type: { type: 'string' }, defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'] },
             add_conditions: { type: 'array', items: { type: 'string' } }, remove_conditions: { type: 'array', items: { type: 'string' } },
+            override_size: { type: 'string' }, override_footprint: { type: 'integer' }, size_delta: { type: 'integer' },
             drop_concentration: { type: 'boolean' }, rounds: { type: 'integer' },
           }, required: ['name'], additionalProperties: false,
         },
@@ -894,8 +898,11 @@ export function registerDiceTools(kit: ToolKit): void {
       drop_concentration: { type: 'boolean', description: 'Drop active concentration of the target creature(s), clearing their concentrated buffs/debuffs and battlefield zones.' },
       concentration: { type: 'boolean', description: 'Bind add_conditions to `caster`\'s concentration.' },
       rounds: { type: 'integer', description: 'Duration in rounds for add_conditions.' },
-      add_conditions: { type: 'array', items: { type: 'string' }, description: 'e.g. ["中毒", "倒地"]' },
+      add_conditions: { type: 'array', items: { type: 'string' }, description: 'e.g. ["中毒", "倒地", "变形术", "变巨术"]' },
       remove_conditions: { type: 'array', items: { type: 'string' } },
+      override_size: { type: 'string', description: 'Dynamic size override attached to add_conditions (e.g. "huge"/"巨型" when casting Polymorph into T-Rex; reverts automatically when condition/concentration ends).' },
+      override_footprint: { type: 'integer', description: 'Optional custom square footprint width (1-8) paired with override_size.' },
+      size_delta: { type: 'integer', description: 'Optional relative size step shift attached to add_conditions (e.g. +1 or -1; 变巨术/缩小术 already apply ±1 automatically).' },
       save_dc: { type: 'integer', minimum: 1, description: 'Original DC for a directly applied ongoing effect with repeated saves. Prefer dnd_check with spell_name if the effect has an initial save.' },
       wake_by: { type: 'string', description: 'Creature spending its action to wake target from an effect such as Hypnotic Pattern. Use with target, optional wake_effect, and declared_by.' },
       wake_effect: { type: 'string', description: 'Effect to wake the target from, if multiple effects qualify.' },
@@ -1084,8 +1091,18 @@ export function registerDiceTools(kit: ToolKit): void {
           }
         }
       }
+      const prevSpans = c.initiative !== undefined
+        ? new Map(c.characters.map((x) => [x.name, effectiveSpanOf(x)]))
+        : undefined;
       for (const { ch, values } of resolved) {
         const details: string[] = [];
+        const rawOverrideSize = str(values.override_size);
+        const overrideSize = rawOverrideSize !== undefined ? parseCreatureSize(rawOverrideSize) : undefined;
+        if (rawOverrideSize !== undefined && overrideSize === undefined) {
+          throw new Error(`未知 override_size「${rawOverrideSize}」；可用 tiny/small/medium/large/huge/gargantuan（微型/小型/中型/大型/巨型/超巨型）`);
+        }
+        const overrideFootprint = int(values.override_footprint);
+        const sizeDelta = int(values.size_delta);
         const damage = int(values.damage) ?? damageRoll?.total;
         let healing = int(values.heal) ?? healRoll?.total;
         const temp = int(values.temp_hp);
@@ -1184,6 +1201,9 @@ export function registerDiceTools(kit: ToolKit): void {
             ...(casterCh !== undefined ? { source: casterCh.name } : {}),
             ...(autoConc ? { concentration: true, replaceConcentration: false } : {}),
             ...(effRounds !== undefined ? { roundsLeft: effRounds } : {}),
+            ...(overrideSize !== undefined ? { overrideSize } : {}),
+            ...(overrideFootprint !== undefined ? { overrideFootprint } : {}),
+            ...(sizeDelta !== undefined && sizeDelta !== 0 ? { sizeDelta } : {}),
             ongoing,
             roller: service.roller,
             globalEffects,
@@ -1226,6 +1246,19 @@ export function registerDiceTools(kit: ToolKit): void {
         if (details.length === 0) details.push(ch.kind === 'monster' ? `${ch.name} 状态已更新` : `${ch.name} HP ${ch.hp}/${ch.maxHp}`);
         details.push(`状态：${ch.conditions.join('、') || '无'}`);
         lines.push(details.join('；'));
+      }
+      if (prevSpans !== undefined) {
+        for (const ch of c.characters) {
+          const beforeSpan = prevSpans.get(ch.name);
+          const afterSpan = effectiveSpanOf(ch);
+          if (beforeSpan === undefined || beforeSpan === afterSpan || cellOf(c, ch) === undefined) continue;
+          if (afterSpan > beforeSpan) {
+            const resizeNote = adjustAnchorOnResize(c, ch);
+            if (resizeNote !== undefined) lines.push(resizeNote);
+          } else {
+            lines.push(`${ch.name} 体型恢复为${SIZE_NAMES[effectiveSizeOf(ch)]}${afterSpan > 1 ? `（${afterSpan}×${afterSpan}）` : '（1×1）'}`);
+          }
+        }
       }
       if (c.initiative !== undefined && casterCh !== undefined && casterCh.kind !== 'monster'
         && (spellName !== undefined || slotLevel !== undefined)) {

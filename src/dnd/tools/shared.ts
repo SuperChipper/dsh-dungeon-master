@@ -71,6 +71,7 @@ setQuestStatus,siteCard,
 updateNpc
 } from '../story.ts';
 import { ABILITIES,ABILITY_NAMES,type Ability,type Skill,SKILLS,abilityModifier,parseAbility,parseSkill,proficiencyBonus,skillLabel } from '../rules.ts';
+import { effectiveSizeOf, effectiveSpanOf, parseCreatureSize, sizeLabel } from '../size.ts';
 import { type SrdEntry,type SrdKind,candidatesText,resolveSrdQuery,zhTable } from '../srd-lookup.ts';
 import { type AbilityActionKind,type CardEntryKind,type SpellInput,type UrlCheck,spellLine } from '../spell-links.ts';
 import {
@@ -561,9 +562,13 @@ export function sheet(ch: Character, who: (openid: string) => string = (id) => i
   const effMax = effectiveMaxHp(ch);
   const delTag = delegationTag(ch);
   const compTag = companionStatusTag(ch);
+  const effSize = effectiveSizeOf(ch);
+  const effSpan = effectiveSpanOf(ch);
+  const sizePart = effSize !== 'medium' || ch.size !== undefined ? `  体型 ${sizeLabel(effSize, effSpan)}` : '';
+  const reachPart = ch.reach !== undefined && ch.reach > 5 ? `  触及 ${ch.reach}尺` : '';
   const lines = [
     `${ch.name}${ch.player ? `〈${ch.player}${ch.playerId ? ` ${who(ch.playerId)}` : ''}〉` : ''}｜${ch.kind === 'pc' ? 'PC' : (ch.kind === 'npc' ? 'NPC' : '怪物')}${ch.className ? ` ${ch.className}` : ''} ${ch.level} 级${delTag ? `［${delTag}］` : ''}${compTag ? `［${compTag}］` : ''}${isAbsent(ch) ? '［暂离队伍］' : ''}`,
-    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${campaign?.initiative?.shielded?.includes(ch.name) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}`,
+    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${campaign?.initiative?.shielded?.includes(ch.name) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}${sizePart}${reachPart}`,
     abilities,
     `固定先攻 ${initBonusOf(ch) >= 0 ? '+' : ''}${initBonusOf(ch)}${ch.initBonus === undefined ? '（敏捷；备注中的额外被动不会自动计入）' : '（角色卡总加值，开战时不要重复添加）'}`,
   ];
@@ -642,11 +647,15 @@ export function characterUpdateSummary(
       + `${ch.kind === 'pc' ? 'PC' : (ch.kind === 'npc' ? 'NPC' : '怪物')}${ch.className ? ` ${ch.className}` : ''} ${ch.level} 级`,
     );
   }
-  if (args.ac !== undefined || args.speed !== undefined || args.fly_speed !== undefined || args.hover !== undefined) {
+  if (args.ac !== undefined || args.speed !== undefined || args.fly_speed !== undefined || args.hover !== undefined || args.size !== undefined || args.footprint !== undefined || args.reach !== undefined) {
+    const effSize = effectiveSizeOf(ch);
+    const effSpan = effectiveSpanOf(ch);
     lines.push(
       `AC ${armorClass(c, ch)}`
       + `${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}`
-      + `${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}`,
+      + `${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}`
+      + `${effSize !== 'medium' || args.size !== undefined || args.footprint !== undefined ? `  体型 ${sizeLabel(effSize, effSpan)}` : ''}`
+      + `${ch.reach !== undefined && ch.reach > 5 ? `  触及 ${ch.reach}尺` : ''}`,
     );
   }
   if (args.init_bonus !== undefined) {
@@ -1169,6 +1178,18 @@ export function srdMonsterInput(data: Record<string, unknown>): Omit<CharacterIn
   const fly = /(\d+)/.exec(String(speedObj?.fly ?? ''));
   if (fly !== null && Number(fly[1]) > 0) input.flySpeed = Number(fly[1]);
   if (speedObj?.hover === true) input.hover = true;
+  const parsedSize = parseCreatureSize(data.size);
+  if (parsedSize !== undefined && parsedSize !== 'medium') input.size = parsedSize;
+  let maxReach = 5;
+  for (const act of actions) {
+    const desc = typeof act.desc === 'string' ? act.desc : '';
+    const rm = /reach\s+(\d+)\s*ft/i.exec(desc);
+    if (rm !== null) {
+      const r = Number(rm[1]);
+      if (Number.isInteger(r) && r > maxReach && r <= 60) maxReach = r;
+    }
+  }
+  if (maxReach > 5) input.reach = maxReach;
   const notes = [attack !== undefined ? `攻击：${String(attack.name)}` : '', specials.map((s) => String(s.name)).join('、')].filter(Boolean).join('；');
   if (notes) input.notes = notes;
   return input;

@@ -10,6 +10,12 @@
 
 ### 变更与优化
 
+- **D&D 5e 战斗生物体型、多格占格与动态变形系统**：
+  - 角色与怪物卡新增可选 `size`（微型 `tiny` / 小型 `small` / 中型 `medium` / 大型 `large` / 巨型 `huge` / 超巨型 `gargantuan`，默认 `medium`）、`footprint` 与默认近战 `reach`，SRD 刷怪（`srdMonsterInput`）自动导入 `size` 与最大近战触及；完全向后兼容既有存档；
+  - `dnd_apply` 支持 `override_size` / `override_footprint` / `size_delta` 动态体型状态（如变形术变成 3×3 巨型霸王龙、变巨术 +1 档、缩小术 -1 档），战中体型增大时自动微调西北角锚点避墙避重，专注打断或移除状态时自动还原；
+  - 全链路升级为 5e 边缘距离与多格碰撞：2D/2.5D 垂直高度重叠、多格寻路与开战自动阵型排布、体型差 `≥2` 档穿敌格（难行不可停格）、大 ≥2 档拖带免双倍耗速、`dnd_position move` 新增 `squeeze=true` 窄道挤压通行（自动挂/解「挤压」状态与攻防/敏捷豁免修正）、多格范围法术/持续区域/光环去重触发，以及 ASCII 字符图全占格绘制与 SVG 战棋图虚线占格框/体型铭牌渲染；
+  - 新增按房间可选的 **DMG 六边形宫格战场（`BattleMap.grid="hex"` / `dnd_position action="terrain" grid="hex"`）**：默认维持 `'square'` 方格零影响既有存档与原书方格底图（`art`）；开启 `grid="hex"` 后自动切换为 Pointy-top odd-r 6 向等距寻路、视线、范围法术与持续区域、DMG 多格占格簇（大型 3 格 / 巨型 7 格 / 超巨型 12 格）、错行 ASCII 图与原生六边形 SVG 战棋出图；
+  - 强化模组拆书与加载校验（`validateAdventure` / `adventureWarnings` / `adventureImageWarnings`）并新增一键自检命令 `npm run validate:adventures`：拦截自指门、自环出口、无法识别的出口检定技能/属性、非法怪物数值/体型（`size`/`footprint`/`reach`）与 `via`/`attitude`；自动巡检不可达房间、门与出口错配、缺少 `outside` 走廊、大体型生物塞不下/漏填 `size`、战斗底图缺失或疑似误用含编号/暗门的 DM 版原图，并在安装 `sharp` 时校验 `site.maps` 与 `battlemap.art` 的像素边界（防 10/20 尺图忘除 `art.cell`）。
 - **D&D 动态地下城生态与 Boss 机制增强**：
   - 新增 `dnd_clock` 工具（开团与停团期均可用，永不泄露到玩家状态），支持登记绑定 `long_rest` / `short_rest` / `any_rest` / `manual` 节奏的一次性或循环世界/派系时钟，并在 `dnd_rest` 结算时自动推进与在工具返回值提醒 DM，随 `dnd_undo` 原子回滚；
   - `dnd_initiative` 新增开战与战斗代理交接时的邻室守卫/待触发事件上下文（不含 AC/HP/DC）、按轮次自动触发的 DM 私有战场提醒（`start` 的 `alerts` 与战中 `alert`）、一键跨房间/模组触发器增援（`reinforce`，自动处理未探索邻室刷怪防重刷）、战中交涉暂停/恢复（`pause`/`resume`，保留站位、顺位与区域、暂停回合按钮并开放非攻击类交涉检定），以及 5e 预备动作登记与到期清理（`ready`）；

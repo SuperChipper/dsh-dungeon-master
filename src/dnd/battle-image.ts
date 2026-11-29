@@ -13,7 +13,14 @@ import type { Campaign, Character } from './campaign.ts';
 import { isOut } from './campaign.ts';
 import { normalizeCondition } from './conditions.ts';
 import { type CustomEffectDef, resolveEffectDef } from './custom-effects.ts';
-import { type BattleMap, areaName } from './terrain.ts';
+import {
+  hexDistanceCells,
+  hexFootprintCells,
+  hexFootprintCount,
+  hexNeighbors,
+} from './grid.ts';
+import { type CreatureSize, SIZE_NAMES, effectiveSizeOf, effectiveSpanOf, footprintDistanceFeet } from './size.ts';
+import { type BattleMap, areaAt, areaName } from './terrain.ts';
 import {
   type BattleZone,
   type VisualAuraRing,
@@ -37,6 +44,9 @@ export interface Token {
   x: number;
   y: number;
   z?: number;
+  /** 生物体型与水平占地格数（默认中型 1×1；大型 2×2、巨型 3×3、超巨型 4×4） */
+  size?: CreatureSize;
+  span?: number;
   kind: 'pc' | 'npc' | 'monster';
   down: boolean;
   current: boolean;
@@ -78,9 +88,11 @@ const DEBUFF_SHORT: Readonly<Record<string, StateShortMeta>> = {
   魅惑: { two: '魅惑', one: '魅', prio: 76 },
   迟缓术: { two: '迟缓', one: '迟', prio: 75 },
   中毒: { two: '中毒', one: '毒', prio: 72 },
+  挤压: { two: '挤压', one: '挤', prio: 70 },
   耳聋: { two: '耳聋', one: '聋', prio: 65 },
   妖火: { two: '妖火', one: '妖', prio: 64 },
   灾祸术: { two: '灾祸', one: '灾', prio: 62 },
+  缩小术: { two: '缩小', one: '缩', prio: 61 },
   脆弱诅咒: { two: '邪咒', one: '咒', prio: 60 },
   咒剑诅咒: { two: '咒剑', one: '咒', prio: 60 },
   猎人印记: { two: '印记', one: '印', prio: 58 },
@@ -91,6 +103,7 @@ const BUFF_SHORT: Readonly<Record<string, StateShortMeta>> = {
   隐形: { two: '隐形', one: '隐', prio: 54 },
   高等隐形: { two: '高隐', one: '隐', prio: 54 },
   狂暴: { two: '狂暴', one: '狂', prio: 52 },
+  变形术: { two: '变形', one: '变', prio: 51 },
   灵体卫士: { two: '灵卫', one: '卫', prio: 50 },
   护盾术: { two: '护盾', one: '盾', prio: 49 },
   闪避: { two: '闪避', one: '避', prio: 48 },
@@ -248,12 +261,16 @@ export function roomTokens(
     // 倒地（0 HP 在做死亡豁免）和死了都画成灰的：玩家一眼要看出谁需要救
     const down = isOut(ch) || ch.hp <= 0;
     const states = classifyTokenStates(c, ch, down, globalEffects);
+    const size = effectiveSizeOf(ch);
+    const span = effectiveSpanOf(ch);
     return {
       name: ch.name,
       label: labels.get(ch.name) ?? '?',
       x: cell.x,
       y: cell.y,
       ...(cell.z !== undefined && cell.z > 0 ? { z: cell.z } : {}),
+      ...(size !== 'medium' ? { size } : {}),
+      ...(span > 1 ? { span } : {}),
       kind: ch.kind === 'monster' ? 'monster' : (ch.kind === 'pc' ? 'pc' : 'npc'),
       down,
       current: ch.name === current,
@@ -279,10 +296,321 @@ const ZONE_PALETTE: Record<ZoneTheme, { fill: string; stroke: string; text: stri
   fog: { fill: '#546e7a', stroke: '#cfd8dc', text: '#f5f8fa', opacity: 0.44 },
 };
 
+const HEX_R = 28;
+const HEX_W = Math.sqrt(3) * HEX_R;
+const HEX_ROW_H = 1.5 * HEX_R;
+const HEX_MARGIN_L = 32;
+const HEX_MARGIN_T = 26;
+const HEX_PAD_R = 16;
+const HEX_PAD_B = 16;
+
+function battleCanvasSize(map: BattleMap): { width: number; height: number } {
+  if (map.grid === 'hex') {
+    const ox = HEX_MARGIN_L + HEX_W / 2;
+    const oy = TITLE_H + HEX_MARGIN_T + HEX_R;
+    const width = Math.ceil(ox + (map.width - 0.5) * HEX_W + (map.height > 1 ? HEX_W / 2 : 0) + HEX_PAD_R);
+    const height = Math.ceil(oy + (map.height - 1) * HEX_ROW_H + HEX_R + HEX_PAD_B);
+    return { width, height };
+  }
+  return {
+    width: MARGIN + map.width * CELL,
+    height: TITLE_H + MARGIN + map.height * CELL,
+  };
+}
+
+function buildHexBattleSvg(
+  map: BattleMap,
+  tokens: readonly Token[],
+  title: string,
+  marks: readonly { name: string; x: number; y: number }[] = [],
+  zones: readonly BattleZone[] = [],
+  auras: readonly VisualAuraRing[] = [],
+): string {
+  const ox = HEX_MARGIN_L + HEX_W / 2;
+  const oy = TITLE_H + HEX_MARGIN_T + HEX_R;
+  const { width: W, height: H } = battleCanvasSize(map);
+  const cxOf = (x: number, y: number): number => ox + x * HEX_W + ((y & 1) === 1 ? HEX_W / 2 : 0);
+  const cyOf = (y: number): number => oy + y * HEX_ROW_H;
+  const verts = (cx: number, cy: number, rad = HEX_R): Array<[number, number]> => {
+    const pts: Array<[number, number]> = [];
+    for (let k = 0; k < 6; k++) {
+      const ang = ((60 * k - 90) * Math.PI) / 180;
+      pts.push([cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)]);
+    }
+    return pts;
+  };
+  const polyStr = (pts: readonly [number, number][]): string =>
+    pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+
+  const drawClusterOutline = (
+    cells: readonly { x: number; y: number }[],
+    stroke: string,
+    strokeWidth: number,
+    dash?: string,
+    opacity = 0.9,
+  ): string => {
+    const set = new Set(cells.map((c) => `${c.x},${c.y}`));
+    const segs: string[] = [];
+    for (const c of cells) {
+      const vs = verts(cxOf(c.x, c.y), cyOf(c.y), HEX_R - 1.2);
+      const nbs = hexNeighbors(c);
+      for (let k = 0; k < 6; k++) {
+        const nb = nbs[k]!;
+        if (!set.has(`${nb.x},${nb.y}`)) {
+          const [x1, y1] = vs[k]!;
+          const [x2, y2] = vs[(k + 1) % 6]!;
+          segs.push(
+            `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-opacity="${opacity}" stroke-width="${strokeWidth}" stroke-linecap="round"${dash !== undefined ? ` stroke-dasharray="${dash}"` : ''}/>`,
+          );
+        }
+      }
+    }
+    return segs.join('');
+  };
+
+  const p: string[] = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`];
+  p.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#1b1d22"/>`);
+  p.push(`<text x="12" y="28" font-family="${FONT}" font-size="20" font-weight="bold" fill="#e8dcc0">${esc(title)}</text>`);
+  if (W >= 340) {
+    p.push(`<text x="${W - 12}" y="27" font-family="${FONT}" font-size="12" fill="#9ca3af" text-anchor="end">六边形宫格 · 5尺</text>`);
+  }
+
+  for (let x = 0; x < map.width; x++) {
+    p.push(`<text x="${cxOf(x, 0).toFixed(1)}" y="${(TITLE_H + 17).toFixed(1)}" font-family="${FONT}" font-size="12.5" fill="#b8ad93" text-anchor="middle">${x}</text>`);
+  }
+  for (let y = 0; y < map.height; y++) {
+    p.push(`<text x="${(HEX_MARGIN_L - 6).toFixed(1)}" y="${(cyOf(y) + 4.5).toFixed(1)}" font-family="${FONT}" font-size="12.5" fill="${(y & 1) === 1 ? '#988f79' : '#d2c7ac'}" text-anchor="end">${y}</text>`);
+  }
+
+  const objectGroups = new Map<string, { name: string; pts: Array<[number, number]> }>();
+  for (let y = 0; y < map.height; y++) {
+    for (let x = 0; x < map.width; x++) {
+      const a = areaAt(map, { x, y });
+      const cx = cxOf(x, y);
+      const cy = cyOf(y);
+      const pts = polyStr(verts(cx, cy, HEX_R));
+      let fill = '#d9d2bf';
+      let stroke = 'rgba(0,0,0,0.20)';
+      let sw = 1;
+      if (a?.kind === 'wall') {
+        fill = '#3b3c42';
+        stroke = '#28292e';
+        sw = 1.2;
+      } else if (a?.kind === 'outside') {
+        fill = '#bdb6a4';
+      } else if (a?.kind === 'door') {
+        fill = '#9b6a3a';
+        stroke = '#6b4422';
+        sw = 2.4;
+      } else if (a?.kind === 'difficult') {
+        fill = '#b6c192';
+        stroke = '#4e6b22';
+        sw = 1.4;
+      } else if (a?.kind === 'object') {
+        fill = '#7b808a';
+        stroke = '#4a4e56';
+        sw = 1.8;
+        const gk = `${a.x},${a.y},${areaName(a)}`;
+        const grp = objectGroups.get(gk) ?? { name: areaName(a), pts: [] };
+        grp.pts.push([cx, cy]);
+        objectGroups.set(gk, grp);
+      }
+      p.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>`);
+      if (a?.kind === 'door') {
+        p.push(`<text x="${cx.toFixed(1)}" y="${(cy + 4.5).toFixed(1)}" font-family="${FONT}" font-size="12" font-weight="bold" fill="#fef3c7" text-anchor="middle">门</text>`);
+      }
+    }
+  }
+  for (const grp of objectGroups.values()) {
+    const mx = grp.pts.reduce((s, v) => s + v[0], 0) / grp.pts.length;
+    const my = grp.pts.reduce((s, v) => s + v[1], 0) / grp.pts.length;
+    const maxLen = grp.pts.length >= 4 ? 5 : grp.pts.length >= 2 ? 4 : 2;
+    const label = grp.name.length <= maxLen ? grp.name : grp.name.slice(0, maxLen);
+    p.push(`<text x="${mx.toFixed(1)}" y="${(my + 5).toFixed(1)}" font-family="${FONT}" font-size="${grp.pts.length > 1 ? 13.5 : 12}" font-weight="bold" fill="#fff" stroke="#111" stroke-width="0.6" text-anchor="middle">${esc(label)}</text>`);
+  }
+
+  const zoneLabels: Array<{ x: number; y: number; text: string; stroke: string; color: string }> = [];
+  for (const aura of auras) {
+    const col = ZONE_PALETTE[aura.theme ?? 'radiant'];
+    const auraSpan = Math.max(1, aura.span ?? 1);
+    const cells: Array<{ x: number; y: number }> = [];
+    for (let y = 0; y < map.height; y++) {
+      for (let x = 0; x < map.width; x++) {
+        if (areaAt(map, { x, y })?.kind === 'wall') continue;
+        if (footprintDistanceFeet({ x, y }, 1, { x: aura.x, y: aura.y }, auraSpan, 'hex') <= aura.radius) {
+          cells.push({ x, y });
+        }
+      }
+    }
+    if (cells.length === 0) continue;
+    for (const c of cells) {
+      p.push(`<polygon points="${polyStr(verts(cxOf(c.x, c.y), cyOf(c.y), HEX_R - 0.6))}" fill="${col.fill}" fill-opacity="0.18"/>`);
+    }
+    p.push(drawClusterOutline(cells, col.stroke, 2.2, '6 4', 0.88));
+    const maxY = Math.max(...cells.map((c) => c.y));
+    const lx = Math.min(Math.max(HEX_MARGIN_L + 34, cxOf(aura.x, aura.y)), W - 34);
+    const ly = Math.min(H - 12, cyOf(maxY) + HEX_R * 0.2);
+    zoneLabels.push({ x: lx, y: ly, text: aura.name, stroke: col.stroke, color: col.text });
+  }
+
+  for (const z of zones) {
+    const col = ZONE_PALETTE[z.theme ?? 'fog'];
+    const cells: Array<{ x: number; y: number }> = [];
+    if (z.shape === 'sphere') {
+      const rSteps = Math.max(1, Math.round((z.radius ?? 15) / 5));
+      for (let y = 0; y < map.height; y++) {
+        for (let x = 0; x < map.width; x++) {
+          if (areaAt(map, { x, y })?.kind === 'wall') continue;
+          if (hexDistanceCells({ x, y }, { x: z.x, y: z.y }) <= rSteps) cells.push({ x, y });
+        }
+      }
+    } else {
+      const zw = z.w ?? 1;
+      const zh = z.h ?? 1;
+      for (let y = z.y; y < Math.min(map.height, z.y + zh); y++) {
+        for (let x = z.x; x < Math.min(map.width, z.x + zw); x++) {
+          if (areaAt(map, { x, y })?.kind === 'wall') continue;
+          cells.push({ x, y });
+        }
+      }
+    }
+    if (cells.length === 0) continue;
+    for (const c of cells) {
+      p.push(`<polygon points="${polyStr(verts(cxOf(c.x, c.y), cyOf(c.y), HEX_R - 0.6))}" fill="${col.fill}" fill-opacity="${col.opacity}"/>`);
+    }
+    p.push(drawClusterOutline(cells, col.stroke, 2.5, '8 4', 0.95));
+    const minY = Math.min(...cells.map((c) => c.y));
+    const avgX = cells.reduce((s, c) => s + cxOf(c.x, c.y), 0) / cells.length;
+    const zLabel = `${z.name}${z.roundsLeft !== undefined && z.roundsLeft <= 20 ? `(${z.roundsLeft})` : ''}`;
+    const lx = Math.min(Math.max(HEX_MARGIN_L + 36, avgX), W - 36);
+    const ly = Math.max(TITLE_H + HEX_MARGIN_T + 14, cyOf(minY) - HEX_R * 0.15);
+    zoneLabels.push({ x: lx, y: ly, text: zLabel, stroke: col.stroke, color: col.text });
+  }
+
+  for (const m of marks) {
+    const cx = cxOf(m.x, m.y);
+    const cy = cyOf(m.y);
+    p.push(`<path d="M ${cx.toFixed(1)} ${(cy - 12).toFixed(1)} L ${(cx + 12).toFixed(1)} ${cy.toFixed(1)} L ${cx.toFixed(1)} ${(cy + 12).toFixed(1)} L ${(cx - 12).toFixed(1)} ${cy.toFixed(1)} Z" fill="#e8b830" stroke="#fff" stroke-width="2"/>`);
+    p.push(`<text x="${cx.toFixed(1)}" y="${(cy + 24).toFixed(1)}" font-family="${FONT}" font-size="12" fill="#fff" stroke="#000" stroke-width="0.5" text-anchor="middle">${esc(m.name.slice(0, 4))}</text>`);
+  }
+
+  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1));
+  const cellGroups = new Map<string, Token[]>();
+  for (const t of orderedTokens) {
+    if ((t.span ?? 1) > 1) continue;
+    const k = `${t.x},${t.y}`;
+    cellGroups.set(k, [...(cellGroups.get(k) ?? []), t]);
+  }
+  const badges: string[] = [];
+
+  for (const t of orderedTokens) {
+    const span = Math.max(1, t.span ?? 1);
+    const cells = hexFootprintCells({ x: t.x, y: t.y }, span);
+    const hexCount = cells.length;
+    const fill = t.down ? '#6b6b6b' : TOKEN_FILL[t.kind];
+    const hasBuff = (t.buffs?.length ?? 0) > 0;
+    const hasDebuff = (t.debuffs?.length ?? 0) > 0;
+    const hasStatusRing = !t.down && (hasBuff || hasDebuff);
+
+    if (hexCount > 1) {
+      for (const hc of cells) {
+        p.push(`<polygon points="${polyStr(verts(cxOf(hc.x, hc.y), cyOf(hc.y), HEX_R - 1.2))}" fill="${fill}" fill-opacity="0.22"/>`);
+      }
+      p.push(drawClusterOutline(cells, fill, 2.6, '6 4', 0.85));
+    }
+
+    const siblings = span === 1 ? (cellGroups.get(`${t.x},${t.y}`) ?? [t]) : [t];
+    const idx = siblings.indexOf(t);
+    const shift = siblings.length > 1 ? (idx === 0 ? -7 : 7) : 0;
+    const cx = cells.reduce((s, hc) => s + cxOf(hc.x, hc.y), 0) / hexCount + shift;
+    const cy = cells.reduce((s, hc) => s + cyOf(hc.y), 0) / hexCount - shift * 0.6;
+    const r = hexCount >= 12
+      ? HEX_R * 2.45
+      : hexCount >= 7
+        ? HEX_R * 2.02
+        : hexCount >= 3
+          ? HEX_R * 1.24
+          : (siblings.length > 1 ? HEX_R * 0.56 : (hasStatusRing ? HEX_R * 0.65 : HEX_R * 0.72));
+
+    if (t.current) {
+      const curR = hasStatusRing ? r + (hexCount > 1 ? 8 : 6.2) : r + (hexCount > 1 ? 6 : 5);
+      p.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${curR.toFixed(1)}" fill="none" stroke="#f5d142" stroke-width="${hexCount > 1 ? 4.5 : (hasStatusRing ? 3 : 4)}"/>`);
+    }
+    p.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(2)}" fill="${fill}" stroke="#fff" stroke-width="${hexCount > 1 ? 3 : 2.3}"/>`);
+
+    if (hasStatusRing) {
+      const ringR = r + (hexCount > 1 ? 4 : 2.9);
+      const rr = ringR.toFixed(2);
+      const bgW = hexCount > 1 ? 6.4 : 4.8;
+      const fgW = hexCount > 1 ? 4 : 3;
+      p.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rr}" fill="none" stroke="#12141a" stroke-width="${bgW}" stroke-opacity="0.88"/>`);
+      if (hasBuff && !hasDebuff) {
+        p.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rr}" fill="none" stroke="#38bdf8" stroke-width="${fgW}"/>`);
+      } else if (hasDebuff && !hasBuff) {
+        p.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rr}" fill="none" stroke="#ff3b5c" stroke-width="${fgW}"/>`);
+      } else {
+        const topY = (cy - ringR).toFixed(2);
+        const botY = (cy + ringR).toFixed(2);
+        p.push(`<path d="M ${cx.toFixed(1)} ${topY} A ${rr} ${rr} 0 0 0 ${cx.toFixed(1)} ${botY}" fill="none" stroke="#38bdf8" stroke-width="${fgW}"/>`);
+        p.push(`<path d="M ${cx.toFixed(1)} ${topY} A ${rr} ${rr} 0 0 1 ${cx.toFixed(1)} ${botY}" fill="none" stroke="#ff3b5c" stroke-width="${fgW}"/>`);
+      }
+    }
+
+    const fontScale = hexCount >= 12 ? 2.15 : hexCount >= 7 ? 1.85 : hexCount >= 3 ? 1.38 : 1;
+    const baseSize = t.label.length <= 1 ? (hasStatusRing ? 20 : 22) : (t.label.length === 2 ? 15 : 12);
+    const size = Math.round(baseSize * fontScale);
+    p.push(`<text x="${cx.toFixed(1)}" y="${(cy + size * 0.35 - (t.badge !== undefined ? 1.5 * fontScale : 0)).toFixed(1)}" font-family="${FONT}" font-size="${size}" font-weight="bold" fill="#fff" text-anchor="middle">${esc(t.label)}</text>`);
+    if (t.down) {
+      p.push(`<path d="M ${(cx - r * 0.6).toFixed(1)} ${(cy - r * 0.6).toFixed(1)} L ${(cx + r * 0.6).toFixed(1)} ${(cy + r * 0.6).toFixed(1)} M ${(cx + r * 0.6).toFixed(1)} ${(cy - r * 0.6).toFixed(1)} L ${(cx - r * 0.6).toFixed(1)} ${(cy + r * 0.6).toFixed(1)}" stroke="#fff" stroke-width="${hexCount > 1 ? 4.5 : 3}"/>`);
+    }
+
+    if (hexCount > 1) {
+      const szText = `${t.size !== undefined ? SIZE_NAMES[t.size] : ''}${hexFootprintCount(span)}格`;
+      const sw = Math.max(46, szText.length * 9 + 10);
+      const hasZ = (t.z ?? 0) > 0;
+      const sx = Math.min(W - sw - 2, Math.max(HEX_MARGIN_L + 2, hasZ ? cx - sw - 2 : cx - sw / 2));
+      const sy = Math.max(TITLE_H + 2, cy - r - 15);
+      badges.push(`<rect x="${sx.toFixed(1)}" y="${sy.toFixed(1)}" width="${sw}" height="16" rx="8" fill="#14161c" fill-opacity="0.93" stroke="#e8dcc0" stroke-width="1.2"/>`);
+      badges.push(`<text x="${(sx + sw / 2).toFixed(1)}" y="${(sy + 11.8).toFixed(1)}" font-family="${FONT}" font-size="10.5" font-weight="bold" fill="#e8dcc0" text-anchor="middle">${esc(szText)}</text>`);
+    }
+    if (t.badge !== undefined) {
+      const charW = [...t.badge].reduce((w, cChar) => w + (cChar.charCodeAt(0) > 127 ? 9.5 : 5.5), 6);
+      const bw = Math.min(r * 2.2, Math.max(24, charW * (hexCount > 1 ? 1.15 : 1)));
+      const bh = hexCount > 1 ? 16 : 13;
+      const bx = Math.min(W - bw - 1, Math.max(HEX_MARGIN_L + 1, cx - bw / 2));
+      const by = Math.min(H - bh - 1, cy + r - (hexCount > 1 ? 10 : 8.2));
+      const isNegBadge = hasDebuff || t.badge === '濒死';
+      const badgeStroke = isNegBadge ? '#ff4d6d' : (t.badge === '稳定' ? '#69f0ae' : '#38bdf8');
+      const badgeText = isNegBadge ? '#ffd6de' : (t.badge === '稳定' ? '#e0ffe8' : '#dff6ff');
+      badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="${(bh / 2).toFixed(1)}" fill="#14161c" fill-opacity="0.94" stroke="${badgeStroke}" stroke-width="1.3"/>`);
+      badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + (hexCount > 1 ? 12 : 9.9)).toFixed(1)}" font-family="${FONT}" font-size="${hexCount > 1 ? 11 : 9.5}" font-weight="bold" fill="${badgeText}" text-anchor="middle">${esc(t.badge)}</text>`);
+    }
+    if ((t.z ?? 0) > 0) {
+      const zText = `↑${t.z}'`;
+      const bw = Math.max(28, zText.length * 7 + 8);
+      const bx = Math.min(W - bw - 2, hexCount > 1 ? cx + 3 : cx + r * 0.42);
+      const by = Math.max(TITLE_H + 2, hexCount > 1 ? cy - r - 15 : cy - r - 10);
+      badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="16" rx="8" fill="#1b1d22" stroke="#ffd54f" stroke-width="1.4"/>`);
+      badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 11.8).toFixed(1)}" font-family="${FONT}" font-size="10.5" font-weight="bold" fill="#ffd54f" text-anchor="middle">${esc(zText)}</text>`);
+    }
+  }
+
+  for (const zl of zoneLabels) {
+    const bw = Math.max(48, zl.text.length * 10.5 + 14);
+    const bx = Math.min(W - bw - 2, Math.max(HEX_MARGIN_L + 2, zl.x - bw / 2));
+    const by = Math.min(H - 20, Math.max(TITLE_H + 4, zl.y - 11));
+    p.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="18" rx="9" fill="#14161c" fill-opacity="0.82" stroke="${zl.stroke}" stroke-width="1.2"/>`);
+    p.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 13).toFixed(1)}" font-family="${FONT}" font-size="11.5" font-weight="bold" fill="${zl.color}" text-anchor="middle">${esc(zl.text)}</text>`);
+  }
+  p.push(...badges);
+  p.push('</svg>');
+  return p.join('');
+}
+
 /**
  * 叠在底图上的那一层（或者没有底图时的整张图）。坐标都是输出图的像素，左上留出标题和坐标的边。
  * withArt=false 时把地形本身也画出来：地面、墙、门、障碍、难行地形；
- * 同时支持叠加持续区域（黑暗术、毒雾、蛛网术等）、移动光环（灵体卫士）与飞行高度角标。
+ * map.grid === 'hex' 时自动切换为 DMG 5 尺六边形宫格（Pointy-top odd-r）渲染。
  */
 export function buildBattleSvg(
   map: BattleMap,
@@ -293,6 +621,9 @@ export function buildBattleSvg(
   zones: readonly BattleZone[] = [],
   auras: readonly VisualAuraRing[] = [],
 ): string {
+  if (map.grid === 'hex') {
+    return buildHexBattleSvg(map, tokens, title, marks, zones, auras);
+  }
   const W = MARGIN + map.width * CELL;
   const H = TITLE_H + MARGIN + map.height * CELL;
   const ox = MARGIN;
@@ -331,10 +662,11 @@ export function buildBattleSvg(
     for (const aura of auras) {
       const col = ZONE_PALETTE[aura.theme ?? 'radiant'];
       const rCells = Math.max(1, Math.round(aura.radius / 5));
+      const auraSpan = Math.max(1, aura.span ?? 1);
       const rx = px(aura.x - rCells) + 2;
       const ry = py(aura.y - rCells) + 2;
-      const rw = (rCells * 2 + 1) * CELL - 4;
-      const rh = (rCells * 2 + 1) * CELL - 4;
+      const rw = (rCells * 2 + auraSpan) * CELL - 4;
+      const rh = (rCells * 2 + auraSpan) * CELL - 4;
       p.push(`<rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="14" fill="${col.fill}" fill-opacity="0.16" stroke="${col.stroke}" stroke-width="2" stroke-dasharray="5 5"/>`);
       const tagX = Math.min(Math.max(ox + 36, rx + rw / 2), W - 36);
       const tagY = Math.max(oy + 15, ry + 15);
@@ -384,63 +716,92 @@ export function buildBattleSvg(
     p.push(`<text x="${cx}" y="${cy + 26}" font-family="${FONT}" font-size="12" fill="#fff" stroke="#000" stroke-width="0.5" text-anchor="middle">${esc(m.name.slice(0, 4))}</text>`);
   }
 
-  // 同一平面格有多枚棋子（如高空飞行悬在地面角色头顶）时微错位排布，避免完全遮挡
+  // 同一平面格有多枚棋子（如高空飞行悬在地面角色头顶）时微错位排布，避免完全遮挡；大体型棋子先画在下层
+  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1));
   const cellGroups = new Map<string, Token[]>();
-  for (const t of tokens) {
+  for (const t of orderedTokens) {
+    if ((t.span ?? 1) > 1) continue;
     const k = `${t.x},${t.y}`;
     cellGroups.set(k, [...(cellGroups.get(k) ?? []), t]);
   }
   const badges: string[] = [];
-  for (const t of tokens) {
-    const siblings = cellGroups.get(`${t.x},${t.y}`) ?? [t];
-    const idx = siblings.indexOf(t);
-    const shift = siblings.length > 1 ? (idx === 0 ? -7 : 7) : 0;
-    const cx = px(t.x) + CELL / 2 + shift;
-    const cy = py(t.y) + CELL / 2 - shift * 0.6;
+  for (const t of orderedTokens) {
+    const span = Math.max(1, t.span ?? 1);
+    const fill = t.down ? '#6b6b6b' : TOKEN_FILL[t.kind];
     const hasBuff = (t.buffs?.length ?? 0) > 0;
     const hasDebuff = (t.debuffs?.length ?? 0) > 0;
     const hasStatusRing = !t.down && (hasBuff || hasDebuff);
-    const r = siblings.length > 1 ? CELL * 0.34 : (hasStatusRing ? CELL * 0.38 : CELL * 0.42);
-    if (t.current) {
-      const curR = hasStatusRing ? r + 6.2 : r + 5;
-      p.push(`<circle cx="${cx}" cy="${cy}" r="${curR.toFixed(1)}" fill="none" stroke="#f5d142" stroke-width="${hasStatusRing ? 3 : 4}"/>`);
+
+    if (span > 1) {
+      const fx = px(t.x) + 2;
+      const fy = py(t.y) + 2;
+      const fw = span * CELL - 4;
+      const fh = span * CELL - 4;
+      p.push(`<rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" rx="10" fill="${fill}" fill-opacity="0.16" stroke="${fill}" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="6 4"/>`);
     }
-    p.push(`<circle cx="${cx}" cy="${cy}" r="${r.toFixed(2)}" fill="${t.down ? '#6b6b6b' : TOKEN_FILL[t.kind]}" stroke="#fff" stroke-width="2.3"/>`);
+
+    const siblings = span === 1 ? (cellGroups.get(`${t.x},${t.y}`) ?? [t]) : [t];
+    const idx = siblings.indexOf(t);
+    const shift = siblings.length > 1 ? (idx === 0 ? -7 : 7) : 0;
+    const cx = px(t.x) + (span * CELL) / 2 + shift;
+    const cy = py(t.y) + (span * CELL) / 2 - shift * 0.6;
+    const r = span > 1
+      ? span * CELL * (hasStatusRing ? 0.39 : 0.42)
+      : (siblings.length > 1 ? CELL * 0.34 : (hasStatusRing ? CELL * 0.38 : CELL * 0.42));
+    if (t.current) {
+      const curR = hasStatusRing ? r + (span > 1 ? 8 : 6.2) : r + (span > 1 ? 6 : 5);
+      p.push(`<circle cx="${cx}" cy="${cy}" r="${curR.toFixed(1)}" fill="none" stroke="#f5d142" stroke-width="${span > 1 ? 4.5 : (hasStatusRing ? 3 : 4)}"/>`);
+    }
+    p.push(`<circle cx="${cx}" cy="${cy}" r="${r.toFixed(2)}" fill="${fill}" stroke="#fff" stroke-width="${span > 1 ? 3 : 2.3}"/>`);
     if (hasStatusRing) {
-      const ringR = r + 2.9;
+      const ringR = r + (span > 1 ? 4 : 2.9);
       const rr = ringR.toFixed(2);
-      // 深色衬底环保证蓝圈叠蓝棋子、红圈叠红棋子在任何底图上都清晰分明，且外径严格 <=24px 不挤压邻格
-      p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#12141a" stroke-width="4.8" stroke-opacity="0.88"/>`);
+      const bgW = span > 1 ? 6.4 : 4.8;
+      const fgW = span > 1 ? 4 : 3;
+      // 深色衬底环保证蓝圈叠蓝棋子、红圈叠红棋子在任何底图上都清晰分明，且单格棋子外径严格 <=24px 不挤压邻格
+      p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#12141a" stroke-width="${bgW}" stroke-opacity="0.88"/>`);
       if (hasBuff && !hasDebuff) {
-        p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#38bdf8" stroke-width="3"/>`);
+        p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#38bdf8" stroke-width="${fgW}"/>`);
       } else if (hasDebuff && !hasBuff) {
-        p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#ff3b5c" stroke-width="3"/>`);
+        p.push(`<circle cx="${cx}" cy="${cy}" r="${rr}" fill="none" stroke="#ff3b5c" stroke-width="${fgW}"/>`);
       } else {
         const topY = (cy - ringR).toFixed(2);
         const botY = (cy + ringR).toFixed(2);
-        p.push(`<path d="M ${cx} ${topY} A ${rr} ${rr} 0 0 0 ${cx} ${botY}" fill="none" stroke="#38bdf8" stroke-width="3"/>`);
-        p.push(`<path d="M ${cx} ${topY} A ${rr} ${rr} 0 0 1 ${cx} ${botY}" fill="none" stroke="#ff3b5c" stroke-width="3"/>`);
+        p.push(`<path d="M ${cx} ${topY} A ${rr} ${rr} 0 0 0 ${cx} ${botY}" fill="none" stroke="#38bdf8" stroke-width="${fgW}"/>`);
+        p.push(`<path d="M ${cx} ${topY} A ${rr} ${rr} 0 0 1 ${cx} ${botY}" fill="none" stroke="#ff3b5c" stroke-width="${fgW}"/>`);
       }
     }
-    const size = t.label.length <= 1 ? (hasStatusRing ? 20 : 22) : (t.label.length === 2 ? 15 : 12);
-    p.push(`<text x="${cx}" y="${(cy + size * 0.35 - (t.badge !== undefined ? 1.5 : 0)).toFixed(1)}" font-family="${FONT}" font-size="${size}" font-weight="bold" fill="#fff" text-anchor="middle">${esc(t.label)}</text>`);
-    if (t.down) p.push(`<path d="M ${cx - r * 0.6} ${cy - r * 0.6} L ${cx + r * 0.6} ${cy + r * 0.6} M ${cx + r * 0.6} ${cy - r * 0.6} L ${cx - r * 0.6} ${cy + r * 0.6}" stroke="#fff" stroke-width="3"/>`);
+    const fontScale = span > 1 ? Math.min(2.2, 1 + (span - 1) * 0.48) : 1;
+    const baseSize = t.label.length <= 1 ? (hasStatusRing ? 20 : 22) : (t.label.length === 2 ? 15 : 12);
+    const size = Math.round(baseSize * fontScale);
+    p.push(`<text x="${cx}" y="${(cy + size * 0.35 - (t.badge !== undefined ? 1.5 * fontScale : 0)).toFixed(1)}" font-family="${FONT}" font-size="${size}" font-weight="bold" fill="#fff" text-anchor="middle">${esc(t.label)}</text>`);
+    if (t.down) p.push(`<path d="M ${cx - r * 0.6} ${cy - r * 0.6} L ${cx + r * 0.6} ${cy + r * 0.6} M ${cx + r * 0.6} ${cy - r * 0.6} L ${cx - r * 0.6} ${cy + r * 0.6}" stroke="#fff" stroke-width="${span > 1 ? 4.5 : 3}"/>`);
+    if (span > 1) {
+      const szText = `${t.size !== undefined ? SIZE_NAMES[t.size] : ''}${span}×${span}`;
+      const sw = Math.max(40, szText.length * 8 + 8);
+      const sx = px(t.x) + 4;
+      const sy = py(t.y) + 4;
+      badges.push(`<rect x="${sx}" y="${sy}" width="${sw}" height="15" rx="7" fill="#14161c" fill-opacity="0.92" stroke="#e8dcc0" stroke-width="1.2"/>`);
+      badges.push(`<text x="${sx + sw / 2}" y="${sy + 11.2}" font-family="${FONT}" font-size="10" font-weight="bold" fill="#e8dcc0" text-anchor="middle">${esc(szText)}</text>`);
+    }
     if (t.badge !== undefined) {
       const charW = [...t.badge].reduce((w, cChar) => w + (cChar.charCodeAt(0) > 127 ? 9.5 : 5.5), 6);
-      const bw = Math.min(CELL - 4, Math.max(24, charW));
+      const maxBw = span * CELL - 4;
+      const bw = Math.min(maxBw, Math.max(24, charW * (span > 1 ? 1.15 : 1)));
+      const bh = span > 1 ? 16 : 13;
       const bx = Math.min(W - bw - 1, Math.max(ox + 1, cx - bw / 2));
-      const by = Math.min(H - 14, cy + r - 8.2);
+      const by = Math.min(H - bh - 1, cy + r - (span > 1 ? 10 : 8.2));
       const isNegBadge = hasDebuff || t.badge === '濒死';
       const badgeStroke = isNegBadge ? '#ff4d6d' : (t.badge === '稳定' ? '#69f0ae' : '#38bdf8');
       const badgeText = isNegBadge ? '#ffd6de' : (t.badge === '稳定' ? '#e0ffe8' : '#dff6ff');
-      badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="13" rx="6.5" fill="#14161c" fill-opacity="0.94" stroke="${badgeStroke}" stroke-width="1.3"/>`);
-      badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 9.9).toFixed(1)}" font-family="${FONT}" font-size="9.5" font-weight="bold" fill="${badgeText}" text-anchor="middle">${esc(t.badge)}</text>`);
+      badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="${(bh / 2).toFixed(1)}" fill="#14161c" fill-opacity="0.94" stroke="${badgeStroke}" stroke-width="1.3"/>`);
+      badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + (span > 1 ? 12 : 9.9)).toFixed(1)}" font-family="${FONT}" font-size="${span > 1 ? 11 : 9.5}" font-weight="bold" fill="${badgeText}" text-anchor="middle">${esc(t.badge)}</text>`);
     }
     if ((t.z ?? 0) > 0) {
       const zText = `↑${t.z}'`;
       const bw = Math.max(26, zText.length * 7 + 6);
-      const bx = Math.min(W - bw - 2, cx + r * 0.35);
-      const by = Math.max(oy + 2, cy - r - 8);
+      const bx = Math.min(W - bw - 2, span > 1 ? px(t.x) + span * CELL - bw - 4 : cx + r * 0.35);
+      const by = Math.max(oy + 2, span > 1 ? py(t.y) + 4 : cy - r - 8);
       badges.push(`<rect x="${bx}" y="${by}" width="${bw}" height="15" rx="7" fill="#1b1d22" stroke="#ffd54f" stroke-width="1.4"/>`);
       badges.push(`<text x="${bx + bw / 2}" y="${by + 11.5}" font-family="${FONT}" font-size="10.5" font-weight="bold" fill="#ffd54f" text-anchor="middle">${esc(zText)}</text>`);
     }
@@ -506,14 +867,13 @@ export async function renderBattleImage(
   if (map === undefined) return undefined;
   const sharp = await loadSharp<SharpFactory>();
   if (sharp === undefined) return undefined;
-  const path = map.art === undefined ? undefined : artPath(adv, map.art.image);
+  const path = map.grid === 'hex' || map.art === undefined ? undefined : artPath(adv, map.art.image);
   const base = path === undefined ? undefined : await cropArt(sharp, path, map).catch(() => undefined);
   const marks = Object.entries(c.initiative?.marks ?? {}).filter(([, m]) => m.room === room).map(([name, m]) => ({ name, x: m.x, y: m.y }));
   const zones = zonesInRoom(c, room);
   const auras = activeVisualAurasInRoom(c, room, visible, globalEffects);
   const svg = Buffer.from(buildBattleSvg(map, roomTokens(c, room, visible, globalEffects), title, base !== undefined, marks, zones, auras));
-  const W = MARGIN + map.width * CELL;
-  const H = TITLE_H + MARGIN + map.height * CELL;
+  const { width: W, height: H } = battleCanvasSize(map);
   const layers = base === undefined ? [{ input: svg }] : [{ input: base, left: MARGIN, top: TITLE_H + MARGIN }, { input: svg }];
   const out = outPath.replace(/\.[a-z]+$/i, '') + '.jpg';
   mkdirSync(dirname(out), { recursive: true });

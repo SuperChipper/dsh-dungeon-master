@@ -30,6 +30,8 @@ import {
   normalizeMonsterResources,
 } from './dungeon.ts';
 import { ABILITIES, type Ability, type Skill, abilityModifier, parseAbility, parseSkill, proficiencyBonus, SKILLS } from './rules.ts';
+import { gridOf } from './grid.ts';
+import { type CreatureSize, actorDistanceFeet } from './size.ts';
 import { type MoveRequest, battleGridLines, battleLines, canReact, cellOf, distancesFrom, hiddenFromPlayers } from './battlefield.ts';
 import {
   type ActiveState,
@@ -125,6 +127,12 @@ export interface Character {
   flySpeed?: number;
   /** 悬浮（hover）：高空陷入倒地或速度归 0 时不会坠机 */
   hover?: boolean;
+  /** 生物体型（tiny/small/medium/large/huge/gargantuan，缺省按 medium 处理） */
+  size?: CreatureSize;
+  /** 自定义水平占地格数（默认按体型：大=2、巨=3、超巨=4；超巨型 Boss 可填 5/6） */
+  footprint?: number;
+  /** 默认近战触及（尺，缺省 5；如霸王龙 10、成年龙 15） */
+  reach?: number;
   /** 能改写攻击结果的反应；工具按它决定要不要停下来等（见 pending-attack.ts）。缺省时从备注推断 */
   reactions?: ReactionDef[];
   /** 所在房间。怪物离开房间就不进先攻；PC/NPC 缺省时跟着队伍主位置（currentRoom） */
@@ -842,6 +850,9 @@ export interface CharacterInput {
   speed?: number;
   flySpeed?: number;
   hover?: boolean;
+  size?: CreatureSize;
+  footprint?: number;
+  reach?: number;
   reactions?: ReactionDef[];
   weapons?: Weapon[];
   spells?: CardSpell[];
@@ -917,6 +928,20 @@ export function upsertCharacter(c: Campaign, input: CharacterInput): { character
   if (input.hover !== undefined) {
     if (input.hover) next.hover = true;
     else delete next.hover;
+  }
+  if (input.size !== undefined) {
+    if (input.size === 'medium') delete next.size;
+    else next.size = input.size;
+  }
+  if (input.footprint !== undefined) {
+    const fp = clampInt(input.footprint, 1, 8);
+    if (fp > 1) next.footprint = fp;
+    else delete next.footprint;
+  }
+  if (input.reach !== undefined) {
+    const rc = clampInt(input.reach, 5, 60);
+    if (rc > 5) next.reach = rc;
+    else delete next.reach;
   }
   if (input.reactions !== undefined) next.reactions = input.reactions;
   if (input.weapons !== undefined) next.weapons = input.weapons;
@@ -1275,7 +1300,7 @@ export function checkAllAirborneCrashes(
   return out;
 }
 
-export interface ChangeConditionOptions extends Pick<ActiveState, 'saveDc' | 'slotLevel' | 'acBonus' | 'hitBonus'> {
+export interface ChangeConditionOptions extends Pick<ActiveState, 'saveDc' | 'slotLevel' | 'acBonus' | 'hitBonus' | 'overrideSize' | 'overrideFootprint' | 'sizeDelta'> {
   source?: string;
   concentration?: boolean;
   replaceConcentration?: boolean;
@@ -1316,6 +1341,9 @@ export function changeCondition(
         ...(options.slotLevel !== undefined ? { slotLevel: options.slotLevel } : {}),
         ...(options.acBonus !== undefined ? { acBonus: options.acBonus } : {}),
         ...(options.hitBonus !== undefined ? { hitBonus: options.hitBonus } : {}),
+        ...(options.overrideSize !== undefined ? { overrideSize: options.overrideSize } : {}),
+        ...(options.overrideFootprint !== undefined ? { overrideFootprint: options.overrideFootprint } : {}),
+        ...(options.sizeDelta !== undefined ? { sizeDelta: options.sizeDelta } : {}),
       },
       { replaceConcentration: options.replaceConcentration, globalEffects: options.globalEffects },
     );
@@ -1368,7 +1396,7 @@ export function wakeFromEffect(c: Campaign, actor: Character, target: Character,
   assertNoPending(c, '唤醒');
   if (actor === target || actor.hp <= 0 || roomOf(c, actor) !== roomOf(c, target)) throw new Error('必须由同场的另一名生物唤醒');
   const from = cellOf(c, actor), to = cellOf(c, target);
-  if (from !== undefined && to !== undefined && Math.max(Math.abs(from.x - to.x), Math.abs(from.y - to.y), Math.abs((from.z ?? 0) - (to.z ?? 0)) / 5) > 1) {
+  if (from !== undefined && to !== undefined && actorDistanceFeet(from, actor, to, target, gridOf(c.battlemaps?.[from.room])) > 5) {
     throw new Error('必须进入目标 5 尺内才能唤醒');
   }
   const matches = ongoingEffects(target).filter((effect) => effect.wakeAsAction
@@ -2462,6 +2490,9 @@ export function spawnMonsters(c: Campaign, roomId: string, monsters: readonly Du
         initBonus: monster.initBonus,
         room: roomId,
         ...(monster.srd !== undefined ? { srd: monster.srd } : {}),
+        ...(monster.size !== undefined && monster.size !== 'medium' ? { size: monster.size } : {}),
+        ...(monster.footprint !== undefined && monster.footprint > 1 ? { footprint: monster.footprint } : {}),
+        ...(monster.reach !== undefined && monster.reach > 5 ? { reach: monster.reach } : {}),
         ...(monster.notes !== undefined ? { notes: monster.notes } : {}),
         ...(monster.traits !== undefined ? { traits: [...monster.traits] } : {}),
         ...(monsterResources !== undefined ? { resources: monsterResources } : {}),

@@ -13,6 +13,7 @@ import { combatParticipantCard } from '../combat-context.ts';
 import { assertTurnActionAllowed, ensureTurnState, hasCondition, recordTurnSpellCast } from '../conditions.ts';
 import { settleOngoingSaves } from '../save-effect.ts';
 import { findRoom,resolveRoom } from '../dungeon.ts';
+import { effectiveSpanOf } from '../size.ts';
 import {
 type AreaRequest,
 type MoveRequest,
@@ -427,6 +428,7 @@ export function registerCombatTools(kit: ToolKit): void {
       room: { type: 'string', description: 'For terrain / zone: room id (default: the room of the fight / the party).' },
       width: { type: 'integer', description: 'For terrain: map width in cells, including walls and corridor cells (max 40).' },
       height: { type: 'integer', description: 'For terrain: map height in cells (max 40).' },
+      grid: { type: 'string', enum: ['square', 'hex'], description: 'For terrain: optional grid geometry ("square" default 5-ft square grid; "hex" optional DMG 5-ft pointy-top odd-r hexagonal grid for wilderness/caverns/open arenas without square module art).' },
       ceiling: { type: 'integer', description: 'For terrain: optional room ceiling height in feet (multiple of 5, e.g. 20 or 40); caps flying altitude z.' },
       areas: {
         type: 'array',
@@ -534,6 +536,7 @@ export function registerCombatTools(kit: ToolKit): void {
       drag: { type: 'string', description: 'For move: drag this adjacent creature along (costs double, ends right behind).' },
       disengage: { type: 'boolean', description: 'For move: the mover took Disengage; no opportunity attacks.' },
       crawl: { type: 'boolean', description: 'For move while 倒地 (prone): crawl along the ground (costs double movement, keeps 倒地) instead of automatically spending half speed to stand up first.' },
+      squeeze: { type: 'boolean', description: 'For move of Large/Huge/Gargantuan creatures: squeeze through narrow corridors/doors using a 1-step smaller footprint (costs double movement and tracks the 挤压 condition).' },
       enter_hazards: { type: 'boolean', description: 'For move: allow taking a direct path straight through damaging/restraining zones or hostile auras instead of automatically detouring around them within available movement.' },
       ignore_state_mods: { type: 'boolean', description: 'For move: bypass automatic condition restrictions (speed=0, prone auto-stand, fear source block) when a special feature/immunity overrides standard 5e rules.' },
       from: { type: 'string', description: 'For show: list distances from this creature.' },
@@ -567,7 +570,7 @@ export function registerCombatTools(kit: ToolKit): void {
         const roomArg = str(args.room);
         const room = roomArg === undefined ? fightRoom(c) : resolveRoom(graph, roomArg)?.id;
         if (room === undefined) throw new Error(`没有这个房间: ${roomArg}`);
-        const { map, misplaced } = setBattleMap(c, room, { width: args.width, height: args.height, ceiling: args.ceiling, areas: args.areas });
+        const { map, misplaced } = setBattleMap(c, room, { width: args.width, height: args.height, grid: args.grid, ceiling: args.ceiling, areas: args.areas });
         const unknown = map.areas.filter((a) => a.to !== undefined && findRoom(graph, a.to) === undefined).map((a) => a.to);
         const lines = [`已存 ${roomName(room)} 的场地图（再进这间沿用）。${terrainLine(map)}`];
         if (unknown.length > 0) lines.push(`【DM】to 里的房间 id 不认识：${unknown.join('、')}，用 dnd_lookup 查准再画一次。`);
@@ -619,8 +622,10 @@ export function registerCombatTools(kit: ToolKit): void {
           const who = findCharacter(c, at);
           const point = who !== undefined ? cellOf(c, who) : c.initiative?.marks?.[at];
           if (point === undefined) throw new Error(`找不到定位对象「${at}」的坐标，请传 x 和 y`);
-          zx = point.x;
-          zy = point.y;
+          const isHexRoom = mapOf(c, point.room)?.grid === 'hex';
+          const half = !isHexRoom && who !== undefined && effectiveSpanOf(who) > 1 ? Math.floor(effectiveSpanOf(who) / 2) : 0;
+          zx = point.x + half;
+          zy = point.y + half;
           zRoom ??= point.room;
         }
         if (zx === undefined || zy === undefined) {
@@ -814,6 +819,7 @@ export function registerCombatTools(kit: ToolKit): void {
         if (args.dash === true) request.dash = true;
         if (args.disengage === true) request.disengage = true;
         if (args.crawl === true) request.crawl = true;
+        if (args.squeeze === true) request.squeeze = true;
         if (args.enter_hazards === true) request.enterHazards = true;
         if (args.ignore_state_mods === true) request.ignoreStateMods = true;
         const result = beginMovement(c, ch.name, request, { roller: service.roller, globalEffects: service.globalEffects() });

@@ -32,7 +32,9 @@ import {
   reactionsOf,
   roomOf,
 } from './campaign.ts';
-import { canReact, cellOf, distanceFeet } from './battlefield.ts';
+import { canReact, cellOf } from './battlefield.ts';
+import { gridOf } from './grid.ts';
+import { actorDistanceFeet } from './size.ts';
 
 export { reactionsOf };
 
@@ -148,7 +150,7 @@ export function eligibleReactors(
       if (r.range !== undefined) {
         // 没摆位就不按距离筛：宁可多问一句，也别把够得着的人漏掉
         const mine = cellOf(c, ch);
-        if (mine !== undefined && attackerCell !== undefined && distanceFeet(mine, attackerCell) > r.range) continue;
+        if (mine !== undefined && attackerCell !== undefined && actorDistanceFeet(mine, ch, attackerCell, attacker, gridOf(c.battlemaps?.[mine.room])) > r.range) continue;
       }
       if (isDamagedReaction(r)) {
         if (free && ch.name === target.name && outcome.hit) {
@@ -205,7 +207,7 @@ export function eligibleSpellReactors(
       if (r.when === 'foe_casts' || isCounterspellReaction(r.name)) {
         const range = r.range ?? 60;
         const mine = cellOf(c, ch);
-        if (mine !== undefined && casterCell !== undefined && distanceFeet(mine, casterCell) > range) continue;
+        if (mine !== undefined && casterCell !== undefined && actorDistanceFeet(mine, ch, casterCell, caster, gridOf(c.battlemaps?.[mine.room])) > range) continue;
         pushOption(ch.name, r.name, dmManaged);
       } else if (isMagicMissile && isShieldReaction(r.name) && options.targets?.includes(ch.name)) {
         pushOption(ch.name, r.name, dmManaged);
@@ -243,7 +245,7 @@ export function hostileSpellcasterHints(
       const counter = reactionsOf(m).find((r) => (r.when === 'foe_casts' || isCounterspellReaction(r.name)) && hasReactionResource(m, r));
       if (counter === undefined) continue;
       const mCell = cellOf(c, m);
-      const dist = mCell !== undefined && actorCell !== undefined ? distanceFeet(mCell, actorCell) : undefined;
+      const dist = mCell !== undefined && actorCell !== undefined ? actorDistanceFeet(mCell, m, actorCell, actor, gridOf(c.battlemaps?.[mCell.room])) : undefined;
       if (dist !== undefined && dist > (counter.range ?? 60)) continue;
       const slots = availableSpellSlots(m, 3);
       const slotDesc = slots.length > 0 ? slots.map((s) => `${s.key} ${s.current}/${s.max}`).join('、') : '按角色卡施法能力';

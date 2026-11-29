@@ -12,10 +12,22 @@
  * 加 `adventures/<id>/sites/*.json`（大模组按场景拆文件）。商业模组的文本只放本地，不要提交。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Logger } from '../types.ts';
-import { type Dungeon, type DungeonMonster, type DungeonRoom, DungeonLibrary, type RoomGraph, validateRooms } from './dungeon.ts';
+import {
+  type Dungeon,
+  type DungeonMonster,
+  type DungeonRoom,
+  DungeonLibrary,
+  type RoomGraph,
+  exitsOf,
+  validateMonster,
+  validateRooms,
+} from './dungeon.ts';
 import { BUILTIN_DUNGEONS } from './dungeons/index.ts';
+import { gridOf } from './grid.ts';
+import { type CreatureSize, SIZE_NAMES, defaultSpanForSize, sizeLabel } from './size.ts';
+import { blocksMove, footprintBlocksMove } from './terrain.ts';
 
 // ── 条件 ──
 
@@ -24,6 +36,8 @@ export type QuestStatus = 'offered' | 'active' | 'completed' | 'rewarded' | 'fai
 
 export const ATTITUDES: readonly Attitude[] = ['friendly', 'indifferent', 'hostile'];
 export const QUEST_STATUSES: readonly QuestStatus[] = ['offered', 'active', 'completed', 'rewarded', 'failed'];
+export const FACT_VIAS = ['ask', 'persuade', 'intimidate', 'insight', 'captured', 'charmed', 'rumor'] as const;
+export type FactVia = typeof FACT_VIAS[number];
 
 /** 字符串是 flag id 的简写 */
 export type Condition =
@@ -406,9 +420,18 @@ export function validateAdventure(input: unknown): Adventure {
     if (typeof site.name !== 'string' || !Array.isArray(site.rooms) || site.rooms.length === 0) throw new Error(`场景 ${site.id} 缺少 name 或 rooms`);
     if (site.kind !== undefined && site.kind !== 'dungeon' && site.kind !== 'hub') throw new Error(`场景 ${site.id} 的 kind 只能是 dungeon 或 hub`);
     if (isHub(site)) layoutHub(site);
-    validateRooms(`场景 ${site.id}`, site.rooms, roomIds);
+    validateRooms(`场景 ${site.id}`, site.rooms, roomIds, { deferBattlemapTo: true });
     if (!site.rooms.some((r) => r.id === site.entry)) throw new Error(`场景 ${site.id} 的 entry 不是本场景的房间`);
     validateSiteMaps(site);
+  }
+  for (const site of adv.sites) {
+    for (const room of site.rooms) {
+      for (const area of room.battlemap?.areas ?? []) {
+        if (area.to !== undefined && !roomIds.has(area.to)) {
+          throw new Error(`房间 ${room.id} 的 battlemap：${area.name ?? area.kind} 的 to 指向不存在的房间 ${area.to}`);
+        }
+      }
+    }
   }
   if (!roomIds.has(adv.start)) throw new Error(`${where}：start 不是有效房间`);
   if (adv.opening !== undefined && (!Array.isArray(adv.opening) || adv.opening.some((s) => typeof s !== 'string'))) {
@@ -465,6 +488,10 @@ export function validateAdventure(input: unknown): Adventure {
         checkFlags(t.set, `触发器 ${t.id}`);
         checkFlags(t.clear, `触发器 ${t.id}`);
         checkLeads(t.leads, `触发器 ${t.id}`);
+        if (t.spawn !== undefined) {
+          need(Array.isArray(t.spawn), `触发器 ${t.id} 的 spawn 要是怪物数组`);
+          t.spawn.forEach((m, i) => validateMonster(`触发器 ${t.id} 的 spawn[${i}]`, m));
+        }
         if (t.mutex !== undefined) {
           need(Array.isArray(t.mutex), `触发器 ${t.id} 的 mutex 要是字符串数组`);
           for (const mId of t.mutex) {
@@ -476,26 +503,28 @@ export function validateAdventure(input: unknown): Adventure {
     }
   }
   for (const { fact } of allFacts(adv)) {
+    need(FACT_VIAS.includes(fact.via), `信息 ${fact.id} 的 via 无效（收到 ${String(fact.via)}），只能是 ${FACT_VIAS.join('/')}`);
     checkCondition(fact.requires, `信息 ${fact.id}`);
     checkFlags(fact.set, `信息 ${fact.id}`);
     checkLeads(fact.leads, `信息 ${fact.id}`);
   }
   for (const npc of adv.npcs) {
     need(roomIds.has(npc.home?.room), `NPC ${npc.id} 的 home.room 不存在`);
+    need(ATTITUDES.includes(npc.attitude), `NPC ${npc.id} 的 attitude 无效（收到 ${String(npc.attitude)}），只能是 ${ATTITUDES.join('/')}`);
     need(Array.isArray(npc.knows), `NPC ${npc.id} 缺少 knows`);
+    if (npc.stat !== undefined) {
+      if ('hp' in npc.stat || 'ac' in npc.stat || 'name' in npc.stat) {
+        validateMonster(`NPC ${npc.id} 的 stat`, npc.stat, { allowOmitCount: true });
+      } else {
+        need(typeof npc.stat.srd === 'string' && npc.stat.srd.trim().length > 0, `NPC ${npc.id} 的 stat 要写完整怪物数据或有效 srd`);
+      }
+    }
     if (npc.spellbook !== undefined) {
       need(Array.isArray(npc.spellbook) && npc.spellbook.every((s) => typeof s === 'string' && s.trim().length > 0), `NPC ${npc.id} 的 spellbook 要是非空字符串数组`);
     }
     if (npc.escort !== undefined) {
       need(Array.isArray(npc.escort), `NPC ${npc.id} 的 escort 要是怪物数组`);
-      for (const m of npc.escort) {
-        need(
-          typeof m?.name === 'string' && m.name.trim().length > 0
-          && typeof m.count === 'number' && m.count >= 1
-          && typeof m.hp === 'number' && typeof m.ac === 'number',
-          `NPC ${npc.id} 的 escort 缺少完整的怪物数值（name/count/hp/ac）`,
-        );
-      }
+      npc.escort.forEach((m, i) => validateMonster(`NPC ${npc.id} 的 escort[${i}]`, m));
     }
     for (const id of npc.offers ?? []) need(questIds.has(id), `NPC ${npc.id} 发布了不存在的任务 ${id}`);
   }
@@ -592,9 +621,11 @@ export function adventureWarnings(adv: Adventure): string[] {
     const statSrd = stat !== undefined && 'srd' in stat ? stat.srd : undefined;
     const statNotes = stat !== undefined && 'hp' in stat ? (stat.notes ?? '') : '';
     const isBareSrdCaster = stat !== undefined && !('hp' in stat) && statSrd !== undefined && SRD_CASTER_RE.test(statSrd);
-    const isSpellbookCaster = !/非施法|不会施法/.test(npc.role) && (
+    const explicitNonCasterSrd = statSrd !== undefined && !SRD_CASTER_RE.test(statSrd)
+      && !/施法|法术位|法术书|spellbook|spellcasting/i.test(statNotes);
+    const isSpellbookCaster = !/非施法|不会施法/.test(npc.role) && !explicitNonCasterSrd && (
       (statSrd !== undefined && /^(?:mage|archmage|lich|drow-mage|necromancer|evoker|conjurer|abjurer|enchanter|illusionist|diviner|transmuter)$/i.test(statSrd))
-      || SPELLBOOK_CASTER_RE.test(`${npc.role} ${statNotes}`)
+      || SPELLBOOK_CASTER_RE.test(`${npc.role.replace(/法师塔|法师居所/g, '')} ${statNotes}`)
     );
     if (isBareSrdCaster) {
       warnings.push(`具名施法者 NPC ${npc.id} 仅使用裸 SRD 模板（${statSrd}），开战不会自动带入法术位或护卫，建议写全 stat（含 resources）与 escort`);
@@ -603,6 +634,198 @@ export function adventureWarnings(adv: Adventure): string[] {
     }
     if (isSpellbookCaster && (npc.spellbook?.length ?? 0) === 0) {
       warnings.push(`具名施法者 NPC ${npc.id} 未写 spellbook（可抄/随身法术清单），玩家搜查法术书时 DM 需临时翻原书`);
+    }
+  }
+
+  // ── 空间与体型巡检（防不可达房间、门出口错配、10/20尺未翻倍、大体型塞不下与漏写 size） ──
+  const graph = roomGraph(adv);
+  for (const site of adv.sites) {
+    if (!isHub(site) && site.rooms.length > 1) {
+      const siteGraph: RoomGraph = { rooms: site.rooms };
+      const reachable = new Set<string>([site.entry]);
+      const queue = [site.entry];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (const e of exitsOf(siteGraph, cur)) {
+          if (!reachable.has(e.to)) {
+            reachable.add(e.to);
+            queue.push(e.to);
+          }
+        }
+      }
+      for (const room of site.rooms) {
+        if (!reachable.has(room.id)) {
+          warnings.push(`场景 ${site.id} 的房间 ${room.id} 从入口 ${site.entry} 不可达（缺少出口连通）`);
+        }
+      }
+    }
+
+    for (const room of site.rooms) {
+      const roomExits = exitsOf(graph, room.id);
+      const exitTargets = new Set(roomExits.map((e) => e.to));
+      const roomNpcs = adv.npcs.filter((n) => n.home.room === room.id);
+      const roomMonsters: Array<{ owner: string; monster: DungeonMonster; combat: boolean }> = [
+        ...(room.encounter ?? []).map((monster) => ({ owner: `房间 ${room.id}`, monster, combat: true })),
+        ...(room.triggers ?? []).flatMap((t) => (t.spawn ?? []).map((monster) => ({ owner: `触发器 ${t.id}`, monster, combat: true }))),
+        ...roomNpcs.flatMap((n) => {
+          const list: Array<{ owner: string; monster: DungeonMonster; combat: boolean }> = [];
+          if (n.stat !== undefined && 'hp' in n.stat) {
+            list.push({ owner: `NPC ${n.id}`, monster: n.stat, combat: n.attitude === 'hostile' });
+          }
+          for (const esc of n.escort ?? []) {
+            list.push({ owner: `NPC ${n.id} 的 escort`, monster: esc, combat: n.attitude === 'hostile' });
+          }
+          return list;
+        }),
+      ];
+
+      for (const { owner, monster } of roomMonsters) {
+        if (monster.size === undefined) {
+          const expected = expectedLargePlusSrdSize(monster.srd);
+          if (expected !== undefined) {
+            warnings.push(`${owner} 怪物「${monster.name}」（srd: ${monster.srd}）按 5e 规则为${SIZE_NAMES[expected]}（${expected}），建议显式补充 size 与 reach`);
+          }
+        }
+      }
+
+      const bm = room.battlemap;
+      if (bm === undefined) continue;
+
+      for (const area of bm.areas) {
+        if (area.kind === 'door' && area.to !== undefined && !exitTargets.has(area.to)) {
+          warnings.push(`房间 ${room.id} 的 battlemap 门「${area.name ?? '门'}」指向 ${area.to}，但该房间 exits 中未与之连通`);
+        }
+      }
+
+      const hasNonWall = bm.areas.some((a) => a.kind !== 'wall');
+      const hasVisibleExit = roomExits.some((e) => e.hidden !== true);
+      if (!isHub(site) && hasNonWall && hasVisibleExit && !bm.areas.some((a) => a.kind === 'outside')) {
+        warnings.push(`房间 ${room.id} 的 battlemap 缺少 outside（门外走廊/前厅）格，角色将无法退到门外或从走廊接敌/增援`);
+      }
+
+      let walkable = 0;
+      for (let y = 0; y < bm.height; y++) {
+        for (let x = 0; x < bm.width; x++) {
+          if (!blocksMove(bm, { x, y })) walkable++;
+        }
+      }
+      const grid = gridOf(bm);
+      let maxSpan = 1;
+      const checkedLarge = new Set<string>();
+      for (const { monster } of roomMonsters) {
+        const sz = monster.size ?? 'medium';
+        const span = monster.footprint ?? defaultSpanForSize(sz);
+        if (span > maxSpan) maxSpan = span;
+        if (span >= 2 && !checkedLarge.has(`${monster.name}|${span}`)) {
+          checkedLarge.add(`${monster.name}|${span}`);
+          let fits = false;
+          outer: for (let y = 0; y < bm.height; y++) {
+            for (let x = 0; x < bm.width; x++) {
+              if (!footprintBlocksMove(bm, { x, y }, span)) {
+                fits = true;
+                break outer;
+              }
+            }
+          }
+          if (!fits) {
+            warnings.push(`房间 ${room.id} 的 battlemap 容不下${sizeLabel(sz, span, grid)}怪物「${monster.name}」（疑似原书 10/20 尺比例尺未翻倍或墙体过窄）`);
+          }
+        }
+      }
+      const hasCombat = roomMonsters.some((m) => m.combat);
+      if (hasCombat && walkable > 0) {
+        if (maxSpan >= 2 && walkable < 20) {
+          warnings.push(`房间 ${room.id} 含大体型怪物但 battlemap 可通行空间仅 ${walkable} 格，建议核对原书 10/20 尺比例尺是否已翻倍，或把门外走廊包进 outside`);
+        } else if (maxSpan === 1 && walkable < 12) {
+          warnings.push(`房间 ${room.id} 含战斗遭遇但 battlemap 可通行空间仅 ${walkable} 格，疑似 10 尺图未 ×2 或未把门外走廊包进 outside`);
+        }
+      }
+    }
+  }
+  return warnings;
+}
+
+const GARGANTUAN_SRD = new Set([
+  'dragon-turtle', 'kraken', 'purple-worm', 'roc', 'tarrasque',
+]);
+const HUGE_SRD = new Set([
+  'behir', 'cloud-giant', 'elephant', 'fire-giant', 'frost-giant', 'giant-ape',
+  'giant-constrictor-snake', 'giant-crocodile', 'giant-elk', 'giant-shark',
+  'hill-giant', 'hydra', 'mammoth', 'remorhaz', 'stone-giant', 'storm-giant',
+  'treant', 'triceratops', 'tyrannosaurus-rex', 'balor', 'goristro', 'pit-fiend',
+]);
+const LARGE_SRD = new Set([
+  'aboleth', 'air-elemental', 'allosaurus', 'ankylosaurus', 'beholder', 'black-pudding',
+  'brown-bear', 'bulette', 'centaur', 'chimera', 'clay-golem', 'cloaker', 'dire-wolf',
+  'djinni', 'drider', 'earth-elemental', 'efreeti', 'ettin', 'fire-elemental', 'flesh-golem',
+  'gelatinous-cube', 'giant-boar', 'giant-eagle', 'giant-hyena', 'giant-octopus',
+  'giant-scorpion', 'giant-spider', 'giant-toad', 'giant-vulture', 'glabrezu', 'gorgon',
+  'griffon', 'guardian-naga', 'hezrou', 'hippogriff', 'iron-golem', 'lamia', 'manticore',
+  'marilith', 'minotaur', 'nalfeshnee', 'nightmare', 'ochre-jelly', 'ogre', 'oni', 'owlbear',
+  'pegasus', 'planetar', 'plesiosaurus', 'polar-bear', 'rhinoceros', 'riding-horse', 'roper',
+  'saber-toothed-tiger', 'shambling-mound', 'solar', 'spirit-naga', 'stone-golem', 'troll',
+  'umber-hulk', 'unicorn', 'vrock', 'warhorse', 'water-elemental', 'winter-wolf', 'worg', 'wyvern',
+]);
+
+/** 判断常见 SRD 怪物是否属于大型及以上（用于提醒补写 size/reach，不误报小型/中型龙裔或幼龙） */
+export function expectedLargePlusSrdSize(srd: string | undefined): CreatureSize | undefined {
+  if (srd === undefined) return undefined;
+  const id = srd.trim().toLowerCase();
+  if (id.length === 0) return undefined;
+  if (GARGANTUAN_SRD.has(id) || /^ancient-[a-z-]+-dragon$/.test(id)) return 'gargantuan';
+  if (HUGE_SRD.has(id) || /^adult-[a-z-]+-dragon$/.test(id)) return 'huge';
+  if (LARGE_SRD.has(id) || /^young-[a-z-]+-dragon$/.test(id)) return 'large';
+  return undefined;
+}
+
+const DM_MAP_NAME_RE = /(?:^|[-_.\s])dm(?:[-_.\s.]|$)|dm[-_]?map/i;
+
+/** 校验模组引用的地图与战斗底图文件（路径越界、文件缺失、疑似误用含编号/暗门的 DM 版原图） */
+export function adventureImageWarnings(adv: Adventure, isDir: boolean): string[] {
+  const warnings: string[] = [];
+  const check = (owner: string, relImage: string): void => {
+    if (!isDir) {
+      warnings.push(`单文件模组用不了地图图片（${relImage}），要放进目录`);
+      return;
+    }
+    if (adv.dir === undefined) return;
+    const full = resolve(adv.dir, relImage);
+    const rel = relative(adv.dir, full);
+    if (rel.startsWith('..') || isAbsolute(rel)) {
+      warnings.push(`${owner} 的图片路径越出模组目录: ${relImage}`);
+      return;
+    }
+    if (!existsSync(full)) {
+      warnings.push(`${owner} 的地图图片不存在: ${relImage}`);
+      return;
+    }
+    const base = basename(full);
+    if (!/player/i.test(base)) {
+      if (DM_MAP_NAME_RE.test(base)) {
+        warnings.push(`${owner} 疑似引用了含编号/暗门标记的 DM 版地图（${relImage}），请改用玩家版地图`);
+        return;
+      }
+      const ext = extname(base);
+      const stem = base.slice(0, base.length - ext.length);
+      const parent = dirname(full);
+      for (const sep of ['-', '_']) {
+        const sibling = `${stem}${sep}player${ext}`;
+        if (existsSync(join(parent, sibling))) {
+          warnings.push(`${owner} 引用了 ${relImage}，但同目录存在玩家版 ${sibling}，请确认未误用 DM 版原图`);
+          break;
+        }
+      }
+    }
+  };
+
+  for (const site of adv.sites) {
+    for (const map of site.maps ?? []) {
+      check(`场景 ${site.id}`, map.image);
+    }
+    for (const room of site.rooms) {
+      if (room.battlemap?.art !== undefined) {
+        check(`房间 ${room.id} 的 battlemap.art`, room.battlemap.art.image);
+      }
     }
   }
   return warnings;
@@ -701,12 +924,7 @@ export class AdventureLibrary {
     const adventure = validateAdventure({ ...data, sites });
     if (isDir) adventure.dir = path;
     for (const w of adventureWarnings(adventure)) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: ${w}`);
-    for (const site of adventure.sites) {
-      for (const map of site.maps ?? []) {
-        if (!isDir) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: 单文件模组用不了地图图片（${map.image}），要放进目录`);
-        else if (!existsSync(join(path, map.image))) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: 场景 ${site.id} 的地图图片不存在: ${map.image}`);
-      }
-    }
+    for (const w of adventureImageWarnings(adventure, isDir)) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: ${w}`);
     this.cache.set(path, { mtime, adventure });
     return adventure;
   }

@@ -12,6 +12,8 @@ import { type Campaign, explored, findCharacter, isOut, partyPositions, roomOf }
 import type { CustomEffectDef } from './custom-effects.ts';
 import { findRoom } from './dungeon.ts';
 import { renderMapPng } from './map-render.ts';
+import { type GridKind, gridOf } from './grid.ts';
+import { type CreatureSize, sizeLabel } from './size.ts';
 import { exitsLine } from './text-map.ts';
 import { activeVisualAurasInRoom, formatZonePlayerLegend, zonesInRoom } from './zones.ts';
 
@@ -63,6 +65,7 @@ export function mapCaption(
 ): string {
   if (kind === 'battle') {
     const room = battleRoom(c);
+    const grid = gridOf(mapOf(c, room));
     const tokens = roomTokens(c, room, (ch) => !hiddenFromPlayers(ch), globalEffects);
     const placedNames = new Set(tokens.map((t) => t.name));
     const stateSuffix = (t: { buffs?: string[]; debuffs?: string[] }): string => {
@@ -73,8 +76,9 @@ export function mapCaption(
       const placed = tokens.filter((t) => t.kind === k && !t.down).map((t) => {
         const hp = `${t.hp}/${t.maxHp}${t.tempHp > 0 ? `(+${t.tempHp})` : ''}`;
         const alt = (t.z ?? 0) > 0 ? `↑${t.z}'` : '';
+        const sz = (t.span ?? 1) > 1 ? `[${sizeLabel(t.size ?? 'large', t.span, grid)}]` : '';
         const st = stateSuffix(t);
-        return t.label === t.name ? `${t.name}${alt}${hp}${st}` : `${t.label}=${t.name}${alt}${hp}${st}`;
+        return t.label === t.name ? `${t.name}${sz}${alt}${hp}${st}` : `${t.label}=${t.name}${sz}${alt}${hp}${st}`;
       });
       const unplaced = (c.initiative?.order ?? [])
         .map((e) => findCharacter(c, e.name))
@@ -82,7 +86,7 @@ export function mapCaption(
         .map((ch) => `${ch.name}${ch.hp}/${ch.maxHp}${(ch.tempHp ?? 0) > 0 ? `(+${ch.tempHp})` : ''}`);
       return [...placed, ...unplaced].join(' ');
     };
-    const monsterGroup = legendEntries(tokens.filter((t) => t.kind === 'monster' && !t.down)).join(' ');
+    const monsterGroup = legendEntries(tokens.filter((t) => t.kind === 'monster' && !t.down), grid).join(' ');
     const lines = [
       ...(allyGroup('pc') ? [`🔵 ${allyGroup('pc')}`] : []),
       ...(allyGroup('npc') ? [`🟢 ${allyGroup('npc')}`] : []),
@@ -142,17 +146,21 @@ export function mapCaption(
  * 图例条目。同名带编号的怪合成一条（「翼1–8=翼手族」），八只怪逐个列要占一整行；
  * 编号不连续就列出来（「翼1,3,5=翼手族」）。
  */
-function legendEntries(tokens: readonly { name: string; label: string; z?: number; buffs?: string[]; debuffs?: string[] }[]): string[] {
+function legendEntries(
+  tokens: readonly { name: string; label: string; z?: number; size?: CreatureSize; span?: number; buffs?: string[]; debuffs?: string[] }[],
+  grid: GridKind = 'square',
+): string[] {
   const entries: string[] = [];
   const packs = new Map<string, { prefix: string; base: string; nums: number[] }>();
   for (const t of tokens) {
     const alt = (t.z ?? 0) > 0 ? `↑${t.z}'` : '';
+    const sz = (t.span ?? 1) > 1 ? `[${sizeLabel(t.size ?? 'large', t.span, grid)}]` : '';
     const tags = [...(t.debuffs ?? []), ...(t.buffs ?? [])];
     const st = tags.length > 0 ? `[${tags.join(',')}]` : '';
     const name = /^(.*?)(\d+)$/.exec(t.name);
     const label = /^(.*?)(\d+)$/.exec(t.label);
-    if (alt !== '' || st !== '' || name === null || label === null || name[2] !== label[2]) {
-      entries.push(t.label === t.name ? `${t.name}${alt}${st}` : `${t.label}=${t.name}${alt}${st}`);
+    if (alt !== '' || st !== '' || sz !== '' || name === null || label === null || name[2] !== label[2]) {
+      entries.push(t.label === t.name ? `${t.name}${sz}${alt}${st}` : `${t.label}=${t.name}${sz}${alt}${st}`);
       continue;
     }
     const key = `${label[1]}=${name[1]}`;

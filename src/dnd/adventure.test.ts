@@ -7,6 +7,7 @@ import {
   type Adventure,
   AdventureLibrary,
   adventureFromDungeon,
+  adventureImageWarnings,
   adventureWarnings,
   validateAdventure,
 } from './adventure.ts';
@@ -166,6 +167,97 @@ describe('模组校验', () => {
     const warnings = adventureWarnings(validateAdventure(thin));
     expect(warnings.some((w) => w.includes('vault-open'))).toBe(true);
     expect(warnings.some((w) => w.includes('场景 mine 只有 1 条线索'))).toBe(true);
+  });
+
+  it('拆书代码加固：拦自指门/自环出口/非法技能与怪物 size，并巡检不可达房间、大体型容积与误用 DM 图', () => {
+    const base = fixture();
+
+    // 1) 硬错误：门指向自己、出口指向自己、无法识别的技能、非法怪物 size/reach、非法 fact.via/npc.attitude
+    const selfDoor = structuredClone(base);
+    selfDoor.sites[1]!.rooms[0]!.battlemap = { width: 6, height: 6, areas: [{ kind: 'door', x: 0, y: 2, to: 'mine-mouth' }] };
+    expect(() => validateAdventure(selfDoor)).toThrow(/不能指向本房间自己/);
+
+    const selfExit = structuredClone(base);
+    selfExit.sites[1]!.rooms[0]!.exits.push({ to: 'mine-mouth', label: '原地打转' });
+    expect(() => validateAdventure(selfExit)).toThrow(/出口不能指向本房间自己/);
+
+    const badSkill = structuredClone(base);
+    badSkill.sites[1]!.rooms[0]!.exits[0]!.check = { skill: '不存在的技能', dc: 12, fail: '摔倒' };
+    expect(() => validateAdventure(badSkill)).toThrow(/出口检定技能无法识别/);
+
+    const badSize = structuredClone(base);
+    badSize.sites[1]!.rooms[0]!.encounter = [{ ...rat, size: 'colossal' as never }];
+    expect(() => validateAdventure(badSize)).toThrow(/size 无效/);
+
+    const badVia = structuredClone(base);
+    badVia.npcs[0]!.knows[0]!.via = 'whisper' as never;
+    expect(() => validateAdventure(badVia)).toThrow(/via 无效/);
+
+    // 中文/大写体型会被规整为规范枚举值
+    const zhSize = structuredClone(base);
+    zhSize.sites[1]!.rooms[0]!.encounter = [{ ...rat, name: '巨龙', srd: 'adult-red-dragon', size: '巨型' as never, reach: 15 }];
+    expect(validateAdventure(zhSize).sites[1]!.rooms[0]!.encounter![0]!.size).toBe('huge');
+
+    // 2) 软警告：不可达房间、battlemap 门指向非出口、缺 outside、大体型塞不下、SRD 大体型漏写 size
+    const warnCase = structuredClone(base);
+    warnCase.sites[1]!.rooms.push({
+      id: 'mine-orphan', name: '孤立密室', x: 10, y: 0, w: 3, h: 3, playerView: '', dmNotes: '', exits: [],
+    });
+    warnCase.sites[1]!.rooms[0]!.encounter = [
+      { srd: 'adult-red-dragon', name: '红龙', count: 1, hp: 256, ac: 19, initBonus: 0, attackBonus: 14, damage: '2d10+8', size: 'huge', reach: 15 },
+      { srd: 'owlbear', name: '枭熊', count: 1, hp: 59, ac: 13, initBonus: 1, attackBonus: 7, damage: '2d8+5' },
+    ];
+    warnCase.sites[1]!.rooms[0]!.battlemap = {
+      width: 4, height: 4,
+      areas: [
+        { kind: 'wall', x: 0, y: 0, w: 4 },
+        { kind: 'wall', x: 0, y: 3, w: 4 },
+        { kind: 'wall', x: 0, y: 0, h: 4 },
+        { kind: 'wall', x: 3, y: 0, h: 4 },
+        { kind: 'door', x: 3, y: 1, name: '错门', to: 'mine-orphan' },
+      ],
+    };
+    const w = adventureWarnings(validateAdventure(warnCase));
+    expect(w.some((s) => s.includes('mine-orphan') && s.includes('不可达'))).toBe(true);
+    expect(w.some((s) => s.includes('错门') && s.includes('未与之连通'))).toBe(true);
+    expect(w.some((s) => s.includes('缺少 outside'))).toBe(true);
+    expect(w.some((s) => s.includes('容不下巨型3×3怪物「红龙」'))).toBe(true);
+    expect(w.some((s) => s.includes('枭熊') && s.includes('srd: owlbear') && s.includes('size'))).toBe(true);
+
+    // 3) 仅含外墙 + art 的草稿战图不误报缺 outside
+    const draftCase = structuredClone(base);
+    draftCase.sites[1]!.rooms[0]!.battlemap = {
+      width: 10, height: 10,
+      areas: [{ kind: 'wall', x: 0, y: 0, w: 10 }],
+      art: { image: 'img/mine-player.webp', left: 0, top: 0, cell: 32 },
+    };
+    expect(adventureWarnings(validateAdventure(draftCase)).some((s) => s.includes('缺少 outside'))).toBe(false);
+
+    // 4) 地图与 battlemap.art 文件校验：缺失、越界、DM 版命名、同目录存在 -player 兄弟图
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dnd-img-guard-'));
+    mkdirSync(join(tmpDir, 'img'), { recursive: true });
+    writeFileSync(join(tmpDir, 'img', 'castle.webp'), 'stub');
+    writeFileSync(join(tmpDir, 'img', 'castle-player.webp'), 'stub');
+    writeFileSync(join(tmpDir, 'img', 'lair-dm.webp'), 'stub');
+    const imgAdv = structuredClone(base);
+    imgAdv.dir = tmpDir;
+    imgAdv.sites[1]!.maps = [
+      { image: 'img/castle.webp', rooms: { 'mine-mouth': [0, 0, 10, 10] } },
+      { image: '../escape.webp', rooms: { 'mine-mouth': [0, 0, 10, 10] } },
+    ];
+    imgAdv.sites[1]!.rooms[0]!.battlemap = {
+      width: 8, height: 8, areas: [],
+      art: { image: 'img/lair-dm.webp', left: 0, top: 0, cell: 32 },
+    };
+    imgAdv.sites[1]!.rooms[1]!.battlemap = {
+      width: 8, height: 8, areas: [],
+      art: { image: 'img/missing.webp', left: 0, top: 0, cell: 32 },
+    };
+    const iw = adventureImageWarnings(validateAdventure(imgAdv), true);
+    expect(iw.some((s) => s.includes('castle-player.webp') && s.includes('DM 版原图'))).toBe(true);
+    expect(iw.some((s) => s.includes('越出模组目录'))).toBe(true);
+    expect(iw.some((s) => s.includes('lair-dm.webp') && s.includes('DM 版地图'))).toBe(true);
+    expect(iw.some((s) => s.includes('missing.webp') && s.includes('不存在'))).toBe(true);
   });
 });
 

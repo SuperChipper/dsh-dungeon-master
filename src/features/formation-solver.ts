@@ -3,6 +3,7 @@ export interface FormationPoint {
   x: number;
   y: number;
   z?: number;
+  span?: number;
 }
 
 export interface FormationCandidate extends FormationPoint {
@@ -15,6 +16,7 @@ export interface FormationCandidate extends FormationPoint {
 export interface FormationMember {
   name: string;
   rank: number;
+  span?: number;
   /** First cells cover the preferred depth and several lateral bands. */
   candidates: readonly FormationCandidate[];
 }
@@ -26,6 +28,10 @@ export interface FormationProblem {
   cellFeet: number;
   targetGap: number;
   fallback: ReadonlyMap<string, FormationPoint>;
+  /** 可选自定义占地重叠判定（如六边形网格的 1/3/7/12 格簇）；省略时按方格矩形判定 */
+  overlaps?: (a: FormationPoint, spanA: number, b: FormationPoint, spanB: number) => boolean;
+  /** 可选自定义占地边缘间距函数（尺）；省略时按方格切比雪夫边缘距判定 */
+  gapFeet?: (a: FormationPoint, spanA: number, b: FormationPoint, spanB: number) => number;
 }
 
 export interface FormationSolution {
@@ -50,6 +56,19 @@ const emptyFormation: PartialFormation = { placements: [], score: [0, 0, 0, 0, 0
 
 function sameCell(a: FormationPoint, b: FormationPoint): boolean {
   return a.x === b.x && a.y === b.y;
+}
+
+function overlapsFootprint(a: FormationPoint, spanA: number, b: FormationPoint, spanB: number): boolean {
+  return a.x < b.x + spanB && b.x < a.x + spanA && a.y < b.y + spanB && b.y < a.y + spanA;
+}
+
+function footprintGapFeet(a: FormationPoint, spanA: number, b: FormationPoint, spanB: number, cellFeet: number): number {
+  const dx = Math.max(0, a.x - (b.x + spanB - 1), b.x - (a.x + spanA - 1));
+  const dy = Math.max(0, a.y - (b.y + spanB - 1), b.y - (a.y + spanA - 1));
+  const az = a.z ?? 0;
+  const bz = b.z ?? 0;
+  const dz = Math.max(0, az - (bz + (spanB - 1) * cellFeet), bz - (az + (spanA - 1) * cellFeet));
+  return Math.max(dx * cellFeet, dy * cellFeet, dz);
 }
 
 function compareName(a: FormationMember, b: FormationMember): number {
@@ -78,7 +97,7 @@ function trimBeam(formations: PartialFormation[]): PartialFormation[] {
   for (const formation of formations.sort(compareFormations)) {
     // Exchanging equal-rank members leaves the same constraints for later placements.
     const key = formation.placements.map(({ member, cell }) =>
-      `${member.rank}:${cell.x},${cell.y},${cell.z ?? 0},${cell.depth}`).sort().join(';');
+      `${member.rank}:${member.span ?? 1}:${cell.x},${cell.y},${cell.z ?? 0},${cell.depth}`).sort().join(';');
     if (footprints.has(key)) continue;
     footprints.add(key);
     beam.push(formation);
@@ -90,7 +109,14 @@ function trimBeam(formations: PartialFormation[]): PartialFormation[] {
 function addPlacement(
   problem: FormationProblem, partial: PartialFormation, member: FormationMember, cell: FormationCandidate,
 ): PartialFormation | undefined {
-  if (problem.occupied.some((point) => sameCell(point, cell)) || partial.placements.some((item) => sameCell(item.cell, cell))) {
+  const span = member.span ?? cell.span ?? 1;
+  const checkOverlap = problem.overlaps ?? overlapsFootprint;
+  const calcGap = problem.gapFeet ?? ((a: FormationPoint, sa: number, b: FormationPoint, sb: number) =>
+    footprintGapFeet(a, sa, b, sb, problem.cellFeet));
+  if (
+    problem.occupied.some((point) => checkOverlap(point, point.span ?? 1, cell, span))
+    || partial.placements.some((item) => checkOverlap(item.cell, item.member.span ?? 1, cell, span))
+  ) {
     return undefined;
   }
   const score: Score = [...partial.score];
@@ -101,13 +127,12 @@ function addPlacement(
     const rankDifference = Math.sign(member.rank - other.member.rank);
     if (rankDifference !== 0 && (cell.depth - other.cell.depth) * rankDifference < problem.cellFeet) score[1]++;
   }
-  const neighbors = [...problem.fixedAllies, ...partial.placements.map((item) => item.cell)];
+  const neighbors: Array<{ point: FormationPoint; span: number }> = [
+    ...problem.fixedAllies.map((point) => ({ point, span: point.span ?? 1 })),
+    ...partial.placements.map((item) => ({ point: item.cell, span: item.member.span ?? 1 })),
+  ];
   for (const other of neighbors) {
-    const distance = Math.max(
-      Math.abs(cell.x - other.x) * problem.cellFeet,
-      Math.abs(cell.y - other.y) * problem.cellFeet,
-      Math.abs((cell.z ?? 0) - (other.z ?? 0)),
-    );
+    const distance = calcGap(cell, span, other.point, other.span);
     if (distance < problem.targetGap) {
       score[2]++;
       score[3] += problem.targetGap - distance;
@@ -135,7 +160,10 @@ export function solveFormation(problem: FormationProblem, maxExpansions = FORMAT
   let examined = 0;
   for (const limit of CANDIDATE_LIMITS) {
     const members = [...problem.members].sort((a, b) =>
-      Math.min(a.candidates.length, limit) - Math.min(b.candidates.length, limit) || a.rank - b.rank || compareName(a, b));
+      (b.span ?? 1) - (a.span ?? 1)
+      || Math.min(a.candidates.length, limit) - Math.min(b.candidates.length, limit)
+      || a.rank - b.rank
+      || compareName(a, b));
     let beam = [emptyFormation];
     for (const [index, member] of members.entries()) {
       const next: PartialFormation[] = [];

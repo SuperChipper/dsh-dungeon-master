@@ -47,6 +47,7 @@
     "lint": "eslint src/",
     "test": "vitest run",
     "typecheck:client": "tsc -p tsconfig.client.json",
+    "validate:adventures": "node scripts/validate-adventures.mjs",
     "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('lib',{recursive:true,force:true})\""
   },
   "keywords": [

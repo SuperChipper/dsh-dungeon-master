@@ -11,7 +11,8 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { Logger } from '../types.ts';
 import type { Condition, KnowledgeBlock, Trigger, Variant } from './adventure.ts';
-import type { Ability } from './rules.ts';
+import { type Ability, parseAbility, parseSkill } from './rules.ts';
+import { type CreatureSize, parseCreatureSize } from './size.ts';
 import { BUILTIN_DUNGEONS } from './dungeons/index.ts';
 import { type BattleMap, parseBattleMap } from './terrain.ts';
 
@@ -79,6 +80,12 @@ export interface DungeonMonster {
   attackBonus: number;
   /** 攻击伤害表达式，如 1d6+2 */
   damage: string;
+  /** 生物体型（tiny/small/medium/large/huge/gargantuan，缺省 medium） */
+  size?: CreatureSize;
+  /** 可选自定义占地格数（默认按体型：大=2、巨=3、超巨=4；超巨 Boss 可设 5 或 6） */
+  footprint?: number;
+  /** 默认近战触及距离（尺，缺省 5；如霸王龙 10、成年龙 15） */
+  reach?: number;
   /** 给 DM 看的一句话战术/特性 */
   notes?: string;
   /** 和默认 10 不同的属性值（豁免、不死坚韧要用） */
@@ -151,11 +158,54 @@ export function validateDungeon(input: unknown): Dungeon {
   } as Dungeon;
 }
 
+/** 校验单个怪物数值与体型字段（encounter / trigger.spawn / npc.stat / npc.escort 共用） */
+export function validateMonster(owner: string, raw: unknown, opts: { allowOmitCount?: boolean } = {}): void {
+  if (typeof raw !== 'object' || raw === null) throw new Error(`${owner} 必须是怪物对象`);
+  const m = raw as Record<string, unknown>;
+  if (typeof m.name !== 'string' || m.name.trim().length === 0) throw new Error(`${owner} 缺少怪物名称 name`);
+  const label = `${owner} 怪物「${m.name.trim()}」`;
+  if (m.count !== undefined || !opts.allowOmitCount) {
+    if (typeof m.count !== 'number' || !Number.isInteger(m.count) || m.count < 1) {
+      throw new Error(`${label} 的 count 要是正整数，收到 ${String(m.count)}`);
+    }
+  }
+  if (typeof m.hp !== 'number' || !Number.isFinite(m.hp) || m.hp < 1) {
+    throw new Error(`${label} 的 hp 要是不小于 1 的数字，收到 ${String(m.hp)}`);
+  }
+  if (typeof m.ac !== 'number' || !Number.isFinite(m.ac) || m.ac < 1) {
+    throw new Error(`${label} 的 ac 要是不小于 1 的数字，收到 ${String(m.ac)}`);
+  }
+  if (m.initBonus !== undefined && (typeof m.initBonus !== 'number' || !Number.isFinite(m.initBonus))) {
+    throw new Error(`${label} 的 initBonus 要是数字，收到 ${String(m.initBonus)}`);
+  }
+  if (m.attackBonus !== undefined && (typeof m.attackBonus !== 'number' || !Number.isFinite(m.attackBonus))) {
+    throw new Error(`${label} 的 attackBonus 要是数字，收到 ${String(m.attackBonus)}`);
+  }
+  if (m.size !== undefined) {
+    const parsed = parseCreatureSize(m.size);
+    if (parsed === undefined) {
+      throw new Error(`${label} 的 size 无效：${String(m.size)}（支持 tiny/small/medium/large/huge/gargantuan）`);
+    }
+    m.size = parsed;
+  }
+  if (m.footprint !== undefined && (typeof m.footprint !== 'number' || !Number.isInteger(m.footprint) || m.footprint < 1 || m.footprint > 8)) {
+    throw new Error(`${label} 的 footprint 要是 1-8 的整数，收到 ${String(m.footprint)}`);
+  }
+  if (m.reach !== undefined && (typeof m.reach !== 'number' || !Number.isFinite(m.reach) || m.reach < 5 || m.reach > 120)) {
+    throw new Error(`${label} 的 reach 要是 5-120 的数字（尺），收到 ${String(m.reach)}`);
+  }
+}
+
 /**
  * 校验一组房间：坐标、出口齐全，出口只指向同一组里的房间。
  * seen 是别处已经用掉的房间 id（整本模组里房间 id 全局唯一），校验完会把这组的 id 加进去。
  */
-export function validateRooms(owner: string, rooms: readonly DungeonRoom[], seen: Set<string>): void {
+export function validateRooms(
+  owner: string,
+  rooms: readonly DungeonRoom[],
+  seen: Set<string>,
+  opts: { deferBattlemapTo?: boolean } = {},
+): void {
   const ids = new Set<string>();
   for (const room of rooms) {
     if (typeof room.id !== 'string' || ids.has(room.id) || seen.has(room.id)) throw new Error(`${owner} 房间 id 缺失或重复: ${room.id}`);
@@ -164,6 +214,10 @@ export function validateRooms(owner: string, rooms: readonly DungeonRoom[], seen
       if (typeof room[key] !== 'number') throw new Error(`房间 ${room.id} 缺少坐标 ${key}`);
     }
     if (!Array.isArray(room.exits)) throw new Error(`房间 ${room.id} 缺少 exits`);
+    if (room.encounter !== undefined) {
+      if (!Array.isArray(room.encounter)) throw new Error(`房间 ${room.id} 的 encounter 要是数组`);
+      room.encounter.forEach((m, i) => validateMonster(`房间 ${room.id} 的 encounter[${i}]`, m));
+    }
     if (room.battlemap !== undefined) {
       try {
         room.battlemap = parseBattleMap(room.battlemap);
@@ -175,14 +229,26 @@ export function validateRooms(owner: string, rooms: readonly DungeonRoom[], seen
   for (const room of rooms) {
     // 场地图上的门和出口一样要指向真实的房间；写错了 DM 开战时的「从哪扇门进来」就对不上
     for (const area of room.battlemap?.areas ?? []) {
-      if (area.to !== undefined && !ids.has(area.to) && !seen.has(area.to)) {
+      if (area.to === room.id) {
+        throw new Error(`房间 ${room.id} 的 battlemap：${area.name ?? area.kind} 的 to 不能指向本房间自己`);
+      }
+      if (!opts.deferBattlemapTo && area.to !== undefined && !ids.has(area.to) && !seen.has(area.to)) {
         throw new Error(`房间 ${room.id} 的 battlemap：${area.name ?? area.kind} 的 to 指向不存在的房间 ${area.to}`);
       }
     }
     for (const exit of room.exits) {
+      if (exit.to === room.id) throw new Error(`房间 ${room.id} 的出口不能指向本房间自己`);
       if (!ids.has(exit.to)) throw new Error(`房间 ${room.id} 的出口指向不存在的房间 ${exit.to}`);
-      if (exit.check !== undefined && (typeof exit.check.dc !== 'number' || (exit.check.skill === undefined && exit.check.ability === undefined))) {
-        throw new Error(`房间 ${room.id} → ${exit.to} 的出口检定需要 dc 和 skill/ability`);
+      if (exit.check !== undefined) {
+        if (typeof exit.check.dc !== 'number' || (exit.check.skill === undefined && exit.check.ability === undefined)) {
+          throw new Error(`房间 ${room.id} → ${exit.to} 的出口检定需要 dc 和 skill/ability`);
+        }
+        if (exit.check.skill !== undefined && parseSkill(exit.check.skill) === undefined) {
+          throw new Error(`房间 ${room.id} → ${exit.to} 的出口检定技能无法识别: ${exit.check.skill}`);
+        }
+        if (exit.check.ability !== undefined && parseAbility(exit.check.ability) === undefined) {
+          throw new Error(`房间 ${room.id} → ${exit.to} 的出口检定属性无法识别: ${exit.check.ability}`);
+        }
       }
     }
   }

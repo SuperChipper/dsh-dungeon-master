@@ -11,8 +11,14 @@ import { type BattleCell, type Campaign, type Character, type HpChange, applyDam
 import { activeEffectDefsFor, computeDefenseStateMod, isIncapacitated } from './conditions.ts';
 import type { AuraHazardSpec, CustomEffectDef } from './custom-effects.ts';
 import { type Roller, rollExpression } from './dice.ts';
+import { type GridKind, cellDistanceFeet, gridOf } from './grid.ts';
 import { ABILITY_NAMES, abilityModifier, parseAbility, proficiencyBonus, type Ability } from './rules.ts';
 import { DEFENSE_NAMES, resolveSaveEffect, saveDamage } from './save-effect.ts';
+import { effectiveSpanOf, footprintCells, footprintDistanceFeet } from './size.ts';
+
+function roomGrid(c: Campaign | undefined, room: string): GridKind {
+  return gridOf(c?.battlemaps?.[room]);
+}
 
 export type ZoneTheme = 'darkness' | 'poison' | 'fire' | 'radiant' | 'frost' | 'fog' | 'nature';
 export type ZoneTrigger = 'enter' | 'turn_start' | 'turn_end';
@@ -141,17 +147,36 @@ export function inferZoneTheme(name: string, damageType?: string, obscured?: Bat
   return 'fog';
 }
 
-export function zoneCoversCell(zone: BattleZone, cell: { x: number; y: number; z?: number; room?: string }): boolean {
+export function zoneCoversCell(
+  zone: BattleZone,
+  cell: { x: number; y: number; z?: number; room?: string },
+  grid: GridKind = 'square',
+): boolean {
   if (cell.room !== undefined && cell.room !== zone.room) return false;
   const maxZ = zone.height ?? zone.radius ?? 20;
   if ((cell.z ?? 0) > maxZ) return false;
   if (zone.shape === 'sphere') {
     const r = zone.radius ?? 15;
-    return Math.max(Math.abs(cell.x - zone.x), Math.abs(cell.y - zone.y)) * 5 <= r;
+    return cellDistanceFeet({ x: cell.x, y: cell.y }, { x: zone.x, y: zone.y }, grid) <= r;
   }
   const w = zone.w ?? 1;
   const h = zone.h ?? 1;
   return cell.x >= zone.x && cell.x < zone.x + w && cell.y >= zone.y && cell.y < zone.y + h;
+}
+
+/** 边长为 span 的多格占地只要任一格落入区域即算覆盖（按生物去重，不会重复吃多次伤害） */
+export function zoneCoversFootprint(
+  zone: BattleZone,
+  anchor: { x: number; y: number; z?: number; room?: string },
+  span = 1,
+  grid: GridKind = 'square',
+): boolean {
+  const s = Math.max(1, Math.trunc(span));
+  if (s === 1) return zoneCoversCell(zone, anchor, grid);
+  if (anchor.room !== undefined && anchor.room !== zone.room) return false;
+  const maxZ = zone.height ?? zone.radius ?? 20;
+  if ((anchor.z ?? 0) > maxZ) return false;
+  return footprintCells(anchor, s, grid).some((cell) => zoneCoversCell(zone, { ...cell, z: anchor.z, room: anchor.room }, grid));
 }
 
 export function zonesInRoom(c: Campaign | undefined, room: string): BattleZone[] {
@@ -159,7 +184,18 @@ export function zonesInRoom(c: Campaign | undefined, room: string): BattleZone[]
 }
 
 export function zonesAtCell(c: Campaign | undefined, room: string, cell: { x: number; y: number; z?: number }): BattleZone[] {
-  return zonesInRoom(c, room).filter((z) => zoneCoversCell(z, { ...cell, room }));
+  const grid = roomGrid(c, room);
+  return zonesInRoom(c, room).filter((z) => zoneCoversCell(z, { ...cell, room }, grid));
+}
+
+export function zonesAtFootprint(
+  c: Campaign | undefined,
+  room: string,
+  anchor: { x: number; y: number; z?: number },
+  span = 1,
+): BattleZone[] {
+  const grid = roomGrid(c, room);
+  return zonesInRoom(c, room).filter((z) => zoneCoversFootprint(z, { ...anchor, room }, span, grid));
 }
 
 export function zoneAffectsCharacter(c: Campaign, zone: BattleZone, ch: Character): boolean {
@@ -301,6 +337,11 @@ export function isCellHeavilyObscured(c: Campaign | undefined, cell: BattleCell 
   return zonesAtCell(c, cell.room, cell).find((z) => z.obscured === 'darkness' || z.obscured === 'heavy');
 }
 
+export function isFootprintHeavilyObscured(c: Campaign | undefined, cell: BattleCell | undefined, span = 1): BattleZone | undefined {
+  if (c === undefined || cell === undefined) return undefined;
+  return zonesAtFootprint(c, cell.room, cell, span).find((z) => z.obscured === 'darkness' || z.obscured === 'heavy');
+}
+
 function charRoomOf(c: Campaign, ch: Character): string | undefined {
   return ch.kind === 'monster' ? ch.room : (ch.room ?? c.currentRoom);
 }
@@ -308,10 +349,6 @@ function charRoomOf(c: Campaign, ch: Character): string | undefined {
 function cellOfChar(c: Campaign, ch: Character): BattleCell | undefined {
   const pos = c.initiative?.positions?.[ch.name];
   return pos !== undefined && pos.room === charRoomOf(c, ch) ? pos : undefined;
-}
-
-function dist3d(a: { x: number; y: number; z?: number }, b: { x: number; y: number; z?: number }): number {
-  return Math.max(Math.abs(a.x - b.x) * 5, Math.abs(a.y - b.y) * 5, Math.abs((a.z ?? 0) - (b.z ?? 0)));
 }
 
 function isHostilePair(a: Character, b: Character): boolean {
@@ -444,22 +481,25 @@ function applyHazardAuraToCharacter(
   return line;
 }
 
-/** 计算某一格因持续区域（蛛网/荆棘）或敌方减速光环（灵体卫士）产生的移动力倍率 */
+/** 计算某一格（或多格占地）因持续区域（蛛网/荆棘）或敌方减速光环（灵体卫士）产生的移动力倍率 */
 export function extraCellCostMultiplier(
   c: Campaign,
   mover: Character,
   at: { x: number; y: number; z?: number },
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
+  moverSpan = effectiveSpanOf(mover),
 ): number {
+  const grid = roomGrid(c, room);
   let mult = 1;
-  for (const z of zonesAtCell(c, room, at)) {
+  for (const z of zonesAtFootprint(c, room, at, moverSpan)) {
     if (z.difficult && zoneAffectsCharacter(c, z, mover)) mult = Math.max(mult, 2);
   }
   for (const other of c.characters) {
     if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
     const otherCell = cellOfChar(c, other);
     if (otherCell === undefined || otherCell.room !== room) continue;
+    const otherSpan = effectiveSpanOf(other);
     for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
       const aura = def.aura;
       if (aura?.slowFactor === undefined) continue;
@@ -467,7 +507,7 @@ export function extraCellCostMultiplier(
       if (aura.target === 'enemies' && !hostile) continue;
       if (aura.target === 'allies' && hostile) continue;
       const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (dist3d(at, otherCell) <= radius) {
+      if (footprintDistanceFeet(at, moverSpan, otherCell, otherSpan, grid) <= radius) {
         mult = Math.max(mult, Math.max(2, Math.round(1 / aura.slowFactor)));
       }
     }
@@ -487,7 +527,9 @@ export function stepHazardNamesAt(
   next: { x: number; y: number; z?: number },
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
+  moverSpan = effectiveSpanOf(mover),
 ): string[] {
+  const grid = roomGrid(c, room);
   const names: string[] = [];
   const pushUnique = (n: string): void => {
     if (!names.includes(n)) names.push(n);
@@ -497,10 +539,10 @@ export function stepHazardNamesAt(
     const hasHarm = zone.damage !== undefined || (zone.onFailConditions?.length ?? 0) > 0;
     if (!hasHarm) continue;
     if (zone.perStep === true) {
-      if (zoneCoversCell(zone, next)) pushUnique(zone.name);
+      if (zoneCoversFootprint(zone, next, moverSpan, grid)) pushUnique(zone.name);
       continue;
     }
-    if (!zoneCoversCell(zone, prev) && zoneCoversCell(zone, next)) {
+    if (!zoneCoversFootprint(zone, prev, moverSpan, grid) && zoneCoversFootprint(zone, next, moverSpan, grid)) {
       pushUnique(zone.name);
     }
   }
@@ -508,6 +550,7 @@ export function stepHazardNamesAt(
     if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
     const otherCell = cellOfChar(c, other);
     if (otherCell === undefined || otherCell.room !== room) continue;
+    const otherSpan = effectiveSpanOf(other);
     for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
       const aura = def.aura;
       if (aura?.hazard === undefined) continue;
@@ -515,7 +558,7 @@ export function stepHazardNamesAt(
       if (aura.target === 'enemies' && !hostile) continue;
       if (aura.target === 'allies' && hostile) continue;
       const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (dist3d(prev, otherCell) > radius && dist3d(next, otherCell) <= radius) {
+      if (footprintDistanceFeet(prev, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(next, moverSpan, otherCell, otherSpan, grid) <= radius) {
         pushUnique(`${other.name}的${def.name}`);
       }
     }
@@ -524,7 +567,7 @@ export function stepHazardNamesAt(
 }
 
 /**
- * 纯几何查询（零副作用）：某一格上覆盖 mover 的所有领域/区域/光环技能名（含遮蔽/难行/伤害型区域与光环）。
+ * 纯几何查询（零副作用）：某一格（或多格占地）上覆盖 mover 的所有领域/区域/光环技能名（含遮蔽/难行/伤害型区域与光环）。
  */
 export function domainNamesAtCell(
   c: Campaign,
@@ -532,18 +575,21 @@ export function domainNamesAtCell(
   at: { x: number; y: number; z?: number },
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
+  moverSpan = effectiveSpanOf(mover),
 ): string[] {
+  const grid = roomGrid(c, room);
   const names: string[] = [];
   const pushUnique = (n: string): void => {
     if (!names.includes(n)) names.push(n);
   };
-  for (const z of zonesAtCell(c, room, at)) {
+  for (const z of zonesAtFootprint(c, room, at, moverSpan)) {
     if (zoneAffectsCharacter(c, z, mover)) pushUnique(z.name);
   }
   for (const other of c.characters) {
     if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
     const otherCell = cellOfChar(c, other);
     if (otherCell === undefined || otherCell.room !== room) continue;
+    const otherSpan = effectiveSpanOf(other);
     for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
       const aura = def.aura;
       if (aura?.hazard === undefined && aura?.slowFactor === undefined) continue;
@@ -551,7 +597,7 @@ export function domainNamesAtCell(
       if (aura.target === 'enemies' && !hostile) continue;
       if (aura.target === 'allies' && hostile) continue;
       const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (dist3d(at, otherCell) <= radius) {
+      if (footprintDistanceFeet(at, moverSpan, otherCell, otherSpan, grid) <= radius) {
         pushUnique(`${other.name}的${def.name}`);
       }
     }
@@ -584,10 +630,12 @@ export function settleMovementHazards(
   path: readonly BattleCell[],
   roller: Roller,
   globalEffects?: Record<string, CustomEffectDef>,
+  moverSpan = effectiveSpanOf(mover),
 ): string[] {
   if (c.initiative === undefined || path.length < 2) return [];
   const state = c.initiative;
   const room = path[0]!.room;
+  const grid = roomGrid(c, room);
   const logs: string[] = [];
 
   // 1. 持续战场区域（BattleZone）
@@ -595,7 +643,7 @@ export function settleMovementHazards(
     if (!zone.triggers?.includes('enter')) continue;
     if (mover.conditions.includes('死亡')) break;
     if (zone.perStep === true) {
-      const stepsIn = path.slice(1).filter((step) => zoneCoversCell(zone, step)).length;
+      const stepsIn = path.slice(1).filter((step) => zoneCoversFootprint(zone, step, moverSpan, grid)).length;
       if (stepsIn > 0) {
         const line = applyZoneToCharacter(c, zone, mover, '移动穿行', roller, globalEffects, stepsIn);
         if (line !== undefined) logs.push(line);
@@ -604,7 +652,7 @@ export function settleMovementHazards(
     }
     const key = `${zone.id}->${mover.name}`;
     if (state.zoneTriggered?.includes(key)) continue;
-    const entered = path.some((step, i) => i > 0 && !zoneCoversCell(zone, path[i - 1]!) && zoneCoversCell(zone, step));
+    const entered = path.some((step, i) => i > 0 && !zoneCoversFootprint(zone, path[i - 1]!, moverSpan, grid) && zoneCoversFootprint(zone, step, moverSpan, grid));
     if (entered) {
       (state.zoneTriggered ??= []).push(key);
       const line = applyZoneToCharacter(c, zone, mover, '踏入区域', roller, globalEffects);
@@ -618,6 +666,7 @@ export function settleMovementHazards(
     if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
     const otherCell = cellOfChar(c, other);
     if (otherCell === undefined || otherCell.room !== room) continue;
+    const otherSpan = effectiveSpanOf(other);
     for (const { def, state: st } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
       const aura = def.aura;
       if (aura?.hazard === undefined) continue;
@@ -627,7 +676,7 @@ export function settleMovementHazards(
       const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
       const key = `${other.name}:${def.name}->${mover.name}`;
       if (state.auraTriggered?.includes(key)) continue;
-      const entered = path.some((step, i) => i > 0 && dist3d(path[i - 1]!, otherCell) > radius && dist3d(step, otherCell) <= radius);
+      const entered = path.some((step, i) => i > 0 && footprintDistanceFeet(path[i - 1]!, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(step, moverSpan, otherCell, otherSpan, grid) <= radius);
       if (entered) {
         (state.auraTriggered ??= []).push(key);
         const line = applyHazardAuraToCharacter(c, other, def.name, aura.hazard, st?.slotLevel, st?.saveDc, mover, '踏入光环', roller, globalEffects);
@@ -649,9 +698,10 @@ export function settleMovementHazards(
         if (aura.target === 'allies' && hostile) continue;
         const otherCell = cellOfChar(c, other);
         if (otherCell === undefined || otherCell.room !== room) continue;
+        const otherSpan = effectiveSpanOf(other);
         const key = `${mover.name}:${def.name}->${other.name}`;
         if (state.auraTriggered?.includes(key)) continue;
-        const swept = path.some((step, i) => i > 0 && dist3d(path[i - 1]!, otherCell) > radius && dist3d(step, otherCell) <= radius);
+        const swept = path.some((step, i) => i > 0 && footprintDistanceFeet(path[i - 1]!, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(step, moverSpan, otherCell, otherSpan, grid) <= radius);
         if (swept) {
           (state.auraTriggered ??= []).push(key);
           const line = applyHazardAuraToCharacter(c, mover, def.name, aura.hazard, st?.slotLevel, st?.saveDc, other, '光环扫过', roller, globalEffects);
@@ -679,7 +729,7 @@ export function settleTurnBoundaryHazards(
     const prevCh = c.characters.find((x) => x.name === prevActor);
     const prevCell = prevCh === undefined ? undefined : cellOfChar(c, prevCh);
     if (prevCh !== undefined && prevCell !== undefined && !prevCh.conditions.includes('死亡')) {
-      for (const zone of zonesAtCell(c, prevCell.room, prevCell)) {
+      for (const zone of zonesAtFootprint(c, prevCell.room, prevCell, effectiveSpanOf(prevCh))) {
         if (!zone.triggers?.includes('turn_end')) continue;
         const line = applyZoneToCharacter(c, zone, prevCh, '回合结束', roller, globalEffects);
         if (line !== undefined) logs.push(line);
@@ -690,7 +740,9 @@ export function settleTurnBoundaryHazards(
   const nextCh = c.characters.find((x) => x.name === nextActor);
   const nextCell = nextCh === undefined ? undefined : cellOfChar(c, nextCh);
   if (nextCh !== undefined && nextCell !== undefined && !nextCh.conditions.includes('死亡')) {
-    for (const zone of zonesAtCell(c, nextCell.room, nextCell)) {
+    const nextSpan = effectiveSpanOf(nextCh);
+    const nextGrid = roomGrid(c, nextCell.room);
+    for (const zone of zonesAtFootprint(c, nextCell.room, nextCell, nextSpan)) {
       if (!zone.triggers?.includes('turn_start')) continue;
       if (nextCh.conditions.includes('死亡')) break;
       const line = applyZoneToCharacter(c, zone, nextCh, '回合开始', roller, globalEffects);
@@ -702,6 +754,7 @@ export function settleTurnBoundaryHazards(
       if (caster.name === nextCh.name || caster.hp <= 0 || caster.conditions.includes('死亡') || isIncapacitated(caster)) continue;
       const casterCell = cellOfChar(c, caster);
       if (casterCell === undefined || casterCell.room !== nextCell.room) continue;
+      const casterSpan = effectiveSpanOf(caster);
       for (const { def, state: st } of activeEffectDefsFor(caster, c.customEffects, globalEffects)) {
         const aura = def.aura;
         if (aura?.hazard === undefined) continue;
@@ -709,7 +762,7 @@ export function settleTurnBoundaryHazards(
         if (aura.target === 'enemies' && !hostile) continue;
         if (aura.target === 'allies' && hostile) continue;
         const radius = caster.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-        if (dist3d(nextCell, casterCell) <= radius) {
+        if (footprintDistanceFeet(nextCell, nextSpan, casterCell, casterSpan, nextGrid) <= radius) {
           const line = applyHazardAuraToCharacter(c, caster, def.name, aura.hazard, st?.slotLevel, st?.saveDc, nextCh, '回合开始', roller, globalEffects);
           if (line !== undefined) logs.push(line);
         }
@@ -725,6 +778,8 @@ export interface VisualAuraRing {
   name: string;
   x: number;
   y: number;
+  /** 施法者水平占地边长（格数，默认 1） */
+  span?: number;
   radius: number;
   theme: ZoneTheme;
 }
@@ -741,6 +796,7 @@ export function activeVisualAurasInRoom(
     if (ch.hp <= 0 || ch.conditions.includes('死亡') || isIncapacitated(ch) || !visible(ch)) continue;
     const cell = cellOfChar(c, ch);
     if (cell === undefined || cell.room !== room) continue;
+    const span = effectiveSpanOf(ch);
     for (const { def } of activeEffectDefsFor(ch, c.customEffects, globalEffects)) {
       if (def.aura?.hazard === undefined) continue;
       const radius = ch.level >= 18 && def.aura.radiusAt18 !== undefined ? def.aura.radiusAt18 : def.aura.radius;
@@ -749,6 +805,7 @@ export function activeVisualAurasInRoom(
         name: def.name,
         x: cell.x,
         y: cell.y,
+        ...(span > 1 ? { span } : {}),
         radius,
         theme: inferZoneTheme(def.name, def.aura.hazard.damageType),
       });

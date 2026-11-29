@@ -1,5 +1,6 @@
 import { armorClass, fightRooms, initBonusOf, isAbsent, reactionBlocked, roomOf, weaponAttackModifier, weaponDamage, type Campaign, type Character } from './campaign.ts';
 import { canReact } from './battlefield.ts';
+import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf } from './size.ts';
 
 /** 单个参战我方角色（PC / 同伴 NPC）的完整战斗机械卡，供开战快照与中途 dnd_initiative join 共用。 */
 export function combatParticipantCard(campaign: Campaign, ch: Character) {
@@ -7,9 +8,13 @@ export function combatParticipantCard(campaign: Campaign, ch: Character) {
   const weapons = ch.weapons?.map((weapon) => ({
     ...weapon, baseAttackModifier: weaponAttackModifier(ch, weapon), baseDamage: weaponDamage(ch, weapon),
   }));
+  const effSize = effectiveSizeOf(ch);
+  const effSpan = effectiveSpanOf(ch);
   return {
     name: ch.name, kind: ch.kind, player: ch.player, className: ch.className, level: ch.level,
     participating: true,
+    ...(effSize !== 'medium' || ch.size !== undefined ? { size: SIZE_NAMES[effSize], span: effSpan } : {}),
+    ...(ch.reach !== undefined ? { reach: ch.reach } : {}),
     abilities: ch.abilities, skills: ch.skills, expertise: ch.expertise, saves: ch.saves,
     ac: armorClass(campaign, ch), baseAc: ch.ac, hp: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, speed: ch.speed ?? 30,
     ...(ch.flySpeed !== undefined ? { flySpeed: ch.flySpeed } : {}),

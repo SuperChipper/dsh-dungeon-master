@@ -253,11 +253,19 @@ export const BUILTIN_EFFECTS: Readonly<Record<string, CustomEffectDef>> = {
   变巨术: {
     name: '变巨术',
     aliases: ['enlarge', 'enlarge/reduce', '变巨', '成长药水', '变巨缩小术'],
-    description: '力量检定与力量豁免优势，武器攻击命中额外造成 1d4 伤害。',
+    description: '体型增大一档（空间自动扩大），力量检定与力量豁免优势，武器攻击命中额外造成 1d4 伤害。',
     concentration: true,
     defaultRounds: 10,
     hitRider: { damageDice: '1d4', damageType: '武器同型', weaponOnly: true },
     saveMod: { abilities: ['str'], advantage: 'advantage' },
+  },
+  缩小术: {
+    name: '缩小术',
+    aliases: ['reduce', '缩小'],
+    description: '体型缩小一档，力量检定与力量豁免劣势，武器攻击伤害减 1d4（最低 1 点）。',
+    concentration: true,
+    defaultRounds: 10,
+    saveMod: { abilities: ['str'], advantage: 'disadvantage' },
   },
   防护毒素: {
     name: '防护毒素',

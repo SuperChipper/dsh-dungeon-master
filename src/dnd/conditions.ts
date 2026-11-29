@@ -17,7 +17,9 @@ import type { Advantage } from './dice.ts';
 import { buildFormulaContext, evalIntFormula, extractClassLevel } from './formula.ts';
 import type { Ability } from './rules.ts';
 import type { Defense } from './save-effect.ts';
-import { isCellHeavilyObscured } from './zones.ts';
+import { gridOf } from './grid.ts';
+import { type CreatureSize, SIZE_NAMES, actorDistanceFeet, effectiveSpanOf } from './size.ts';
+import { isFootprintHeavilyObscured } from './zones.ts';
 
 export interface StateRiderSpec {
   damageDice?: string;
@@ -48,6 +50,12 @@ export interface ActiveState {
   saveDc?: number;
   /** 随状态挂载的额外命中附伤 */
   riders?: StateRiderSpec[];
+  /** 动态体型覆写（如变形术变成巨型霸王龙 overrideSize="huge"，断专注自动恢复原体型） */
+  overrideSize?: CreatureSize;
+  /** 动态占地边长覆写（格数，默认随 overrideSize 推导） */
+  overrideFootprint?: number;
+  /** 相对体型档位增减（如变巨术 +1、缩小术 -1） */
+  sizeDelta?: number;
   ongoing?: ActiveOngoingEffect;
 }
 
@@ -261,6 +269,15 @@ const CONDITION_ALIASES: Record<string, string> = {
   变巨缩小术: '变巨术',
   变巨术: '变巨术',
 
+  reduce: '缩小术',
+  缩小: '缩小术',
+  缩小术: '缩小术',
+
+  squeezing: '挤压',
+  squeeze: '挤压',
+  挤入: '挤压',
+  挤压: '挤压',
+
   fly: '飞行术',
   飞行术: '飞行术',
 
@@ -378,7 +395,7 @@ export const ZERO_SPEED_CONDITIONS = new Set(['死亡', '擒抱', '束缚', '麻
 /** 默认需要维持专注的常见状态（未显式传 concentration=false 时自动启用专注管理；灵体武器/防护毒素等非专注已排除） */
 export const DEFAULT_CONCENTRATION_STATES = new Set([
   '祝福术', '灾祸术', '护盾信仰', '加速术', '妖火', '猎人印记', '脆弱诅咒',
-  '神恩', '灵体卫士', '变巨术', '飞行术', '人类定身术', '怪物定身术', '放逐术',
+  '神恩', '灵体卫士', '变巨术', '缩小术', '飞行术', '人类定身术', '怪物定身术', '放逐术',
   '云雾术', '黑暗术', '力场墙', '防护善恶', '蛛网术', '纠缠术',
   '月华之光', '催眠图纹', '恐惧术', '迟缓术', '变形术', '隐形术', '高等隐形',
   '荆棘丛生', '匕首之云', '火墙术', '沉默术', '臭云术', '死云术', '雪雨暴',
@@ -826,10 +843,14 @@ export function upsertActiveState(
     ...(input.saveDc !== undefined ? { saveDc: input.saveDc } : {}),
     ...(input.ongoing !== undefined ? { ongoing: input.ongoing } : {}),
     ...(input.riders !== undefined && input.riders.length > 0 ? { riders: input.riders } : {}),
+    ...(input.overrideSize !== undefined ? { overrideSize: input.overrideSize } : {}),
+    ...(input.overrideFootprint !== undefined ? { overrideFootprint: input.overrideFootprint } : {}),
+    ...(input.sizeDelta !== undefined && input.sizeDelta !== 0 ? { sizeDelta: input.sizeDelta } : {}),
   };
   const hasMetadata = clean.source !== undefined || clean.target !== undefined || clean.concentration === true
     || clean.expires !== undefined || clean.roundsLeft !== undefined || clean.hitBonus !== undefined
     || clean.acBonus !== undefined || clean.slotLevel !== undefined || clean.saveDc !== undefined || clean.riders !== undefined
+    || clean.overrideSize !== undefined || clean.overrideFootprint !== undefined || clean.sizeDelta !== undefined
     || clean.ongoing !== undefined;
 
   if (hasMetadata || ch.activeStates !== undefined) {
@@ -1329,10 +1350,6 @@ function cellOfInCampaign(c: Campaign | undefined, ch: Character): BattleCell | 
   return pos.room === charRoom(c, ch) ? pos : undefined;
 }
 
-function chebyshev3dFeet(a: BattleCell, b: BattleCell): number {
-  return Math.max(Math.abs(a.x - b.x) * 5, Math.abs(a.y - b.y) * 5, Math.abs((a.z ?? 0) - (b.z ?? 0)));
-}
-
 function hasConditionMatch(states: readonly ActiveState[], required: readonly string[]): boolean {
   const present = new Set(states.map((s) => normalizeCondition(s.name)));
   return required.some((req) => present.has(normalizeCondition(req)));
@@ -1354,7 +1371,7 @@ function hasNonIncapacitatedAllyAdjacentTo(
     if (!c.initiative.order.some((e) => e.name === other.name)) continue;
     if (charRoom(c, other) !== targetRoom) continue;
     const otherCell = cellOfInCampaign(c, other);
-    if (otherCell !== undefined && chebyshev3dFeet(otherCell, tgtCell) <= 5) return 'yes';
+    if (otherCell !== undefined && actorDistanceFeet(otherCell, other, tgtCell, target, gridOf(c.battlemaps?.[tgtCell.room])) <= 5) return 'yes';
   }
   return 'no';
 }
@@ -1466,6 +1483,7 @@ export function computeAttackStateMods(
   if (atkStates.some((s) => s.name === '中毒')) disadvReasons.push('自身中毒(劣)');
   if (atkStates.some((s) => s.name === '倒地')) disadvReasons.push('自身倒地(劣)');
   if (atkStates.some((s) => s.name === '束缚')) disadvReasons.push('自身束缚(劣)');
+  if (atkStates.some((s) => s.name === '挤压')) disadvReasons.push('自身挤压(劣)');
   const atkExh = exhaustionLevel(attacker);
   if (atkExh >= 3) disadvReasons.push(`自身力竭:${atkExh}(劣)`);
 
@@ -1490,6 +1508,7 @@ export function computeAttackStateMods(
   if (tgtStates.some((s) => s.name === '束缚')) advReasons.push('目标束缚(优)');
   if (tgtStates.some((s) => s.name === '震慑')) advReasons.push('目标震慑(优)');
   if (tgtStates.some((s) => s.name === '昏迷')) advReasons.push('目标昏迷(优)');
+  if (tgtStates.some((s) => s.name === '挤压')) advReasons.push('目标挤压(优)');
 
   if (tgtStates.some((s) => s.name === '闪避')) {
     const tgtMove = movementSpeedInfo(target);
@@ -1505,8 +1524,8 @@ export function computeAttackStateMods(
   }
 
   // 4b. 战场持续遮蔽区域（黑暗术 / 云雾术）
-  const atkObscured = isCellHeavilyObscured(c, cellOfInCampaign(c, attacker));
-  const tgtObscured = isCellHeavilyObscured(c, cellOfInCampaign(c, target));
+  const atkObscured = isFootprintHeavilyObscured(c, cellOfInCampaign(c, attacker), effectiveSpanOf(attacker));
+  const tgtObscured = isFootprintHeavilyObscured(c, cellOfInCampaign(c, target), effectiveSpanOf(target));
   const obsZone = atkObscured ?? tgtObscured;
   if (obsZone !== undefined) {
     disadvReasons.push(`「${obsZone.name}」看不见目标(劣)`);
@@ -1871,6 +1890,7 @@ export function computeSaveStateMods(
       advReasons.push('闪避(优)');
     }
     if (states.some((s) => s.name === '束缚')) disadvReasons.push('束缚(劣)');
+    if (states.some((s) => s.name === '挤压')) disadvReasons.push('挤压(劣)');
   }
   if (ability === 'str' && states.some((s) => s.name === '狂暴')) {
     advReasons.push('狂暴(优)');
@@ -1943,7 +1963,7 @@ export function computeSaveStateMods(
         if (other.name !== ch.name) {
           if (c.initiative !== undefined) {
             if (chCell === undefined || otherCell === undefined) continue;
-            if (chebyshev3dFeet(chCell, otherCell) > radius) continue;
+            if (actorDistanceFeet(chCell, ch, otherCell, other, gridOf(c.battlemaps?.[chCell.room])) > radius) continue;
           }
         }
         const val = evalIntFormula(aura.saveBonusFormula, buildFormulaContext(other));
@@ -1989,6 +2009,9 @@ export function computeCheckStateMods(
 
   if (ability === 'str' && (states.some((s) => s.name === '狂暴') || states.some((s) => s.name === '变巨术'))) {
     advReasons.push(states.some((s) => s.name === '狂暴') ? '狂暴(优)' : '变巨术(优)');
+  }
+  if (ability === 'str' && states.some((s) => s.name === '缩小术')) {
+    disadvReasons.push('缩小术(劣)');
   }
   if (states.some((s) => s.name === '中毒')) disadvReasons.push('中毒(劣)');
   const exh = exhaustionLevel(ch);
@@ -2088,6 +2111,8 @@ export function formatCharacterStates(c: Campaign, ch: Character): string {
     if (s.hitBonus !== undefined && s.hitBonus !== 0) meta.push(`命中${s.hitBonus > 0 ? '+' : ''}${s.hitBonus}`);
     if (s.acBonus !== undefined && s.acBonus !== 0) meta.push(`AC${s.acBonus > 0 ? '+' : ''}${s.acBonus}`);
     if (s.slotLevel !== undefined) meta.push(`${s.slotLevel}环`);
+    if (s.overrideSize !== undefined) meta.push(`体型→${SIZE_NAMES[s.overrideSize]}${s.overrideFootprint !== undefined && s.overrideFootprint > 1 ? `${s.overrideFootprint}×${s.overrideFootprint}` : ''}`);
+    else if (s.sizeDelta !== undefined && s.sizeDelta !== 0) meta.push(`体型${s.sizeDelta > 0 ? `+${s.sizeDelta}` : s.sizeDelta}`);
     if (s.roundsLeft !== undefined) meta.push(`剩${s.roundsLeft}轮`);
     if (s.concentration === true) meta.push(s.source !== undefined && s.source !== ch.name ? `由${s.source}专注` : '专注');
     return `${s.name}${meta.length > 0 ? `(${meta.join(',')})` : ''}`;

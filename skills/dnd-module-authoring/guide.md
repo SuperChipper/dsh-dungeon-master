@@ -20,7 +20,7 @@
 目录形式的模组里，加载器只读 `adventure.json` 和 `sites/*.json`，同目录下放离线备团资料（`text-en/`、`text-zh/`、`img/`、`data/`、`译名对照表.md`、`build/`）互不干扰，`img/` 里的图片还能直接给场景地图和战斗底图引用。
 旧的单地城格式（`dungeons/*.json`）还能用，会被当成只有一个场景的模组。
 
-长篇模组用 `build/` 分片时，推荐按文件名定顺序：`00-core.json` 放顶层字段，`10-*.json`、`20-*.json` 按章放 `chapters` / `sites` / `npcs` / `leads` / `quests` / `flags`，`60-maps.json` 放场景地图矩形，`61-battlemaps.json` 放战斗场地图。合并脚本除拼接同名顶层数组外，支持三个增量键最省事：
+长篇模组用 `build/` 分片时，推荐按文件名定顺序：`00-core.json` 放顶层字段，`10-*.json`、`20-*.json` 按章放 `chapters` / `sites` / `npcs` / `leads` / `quests` / `flags`，`60-maps-*.json`（或 `60-maps.json`）按场景放探索地图矩形，`61-battlemaps-*.json`（或 `61-battlemaps.json`）按场景放战斗场地图。采用「主 Agent 冻结 `00-core.json` + `CONTRACT.md` 契约 → 剧情子 Agent 与地图子 Agent 分片并行拆解 → 主 Agent 合并与 `--strict` 验收」时，按章拆成 `1x-chX-*.json` / `60-maps-chX.json` / `61-battlemaps-chX.json` 可实现零文件冲突并行。合并脚本除拼接同名顶层数组外，支持三个增量键最省事：
 
 - `addRooms: { "<场景id>": [房间...] }`：大地下城分几个文件往已定义的场景里追加房间。
 - `siteMaps: { "<场景id>": [地图...] }`：把玩家版地图和房间像素框单独挂到场景的 `maps` 上。
@@ -31,9 +31,9 @@
 - 文件改了会自动重新读（按修改时间），不用重启 bot；但正在跑的团只在下一回合看到新内容。
 - 结构错误：这个模组不加载，日志里有 `im-qqbot: 模组 xxx 加载失败: 原因`。
 - 可疑但不致命的地方（没人设置的 flag、发布人 `offers` 漏列任务、线索太少的场景）：照样加载，日志里打 `im-qqbot: 模组 xxx: 警告`。
-- 不用起 bot 也能在插件目录一行跑完结构与警告校验：
+- 不用起 bot 也能在插件目录一行跑完结构、空间、防剧透与像素越界校验（加 `--strict` 可在存在警告时返回非零退出码）：
   ```bash
-  node -e "import('./src/dnd/adventure.ts').then(({ AdventureLibrary }) => new AdventureLibrary({ adventures: '../dnd/adventures' }, console).list())"
+  npm run validate:adventures -- ../dnd/adventures --id <模组id>
   ```
 - 群里发 `/dnd dungeons` 能看到加载成功的模组；`/dnd new <id>` 开团。
 
@@ -141,11 +141,12 @@
 ```json
 { "srd": "goblin", "name": "地精", "count": 2, "hp": 7, "ac": 15, "initBonus": 2,
   "attackBonus": 4, "damage": "1d6+2", "abilities": { "dex": 14 },
+  "size": "small", "reach": 5,
   "resources": { "1环法术位": 4, "2环法术位": { "max": 3, "reset": "long" } },
   "notes": "灵巧脱逃……" }
 ```
 
-房间 `encounter`、触发器 `spawn` 与 NPC `escort` 直接按上面写的数值刷怪，运行时不联网拉数据，所以 `hp`、`ac`、`initBonus`、`attackBonus`、`damage` 都要填齐；`srd` 是 dnd5eapi.co 的 index，留在卡上供 DM 用 `dnd_srd` 查完整动作与法术。不在 SRD 的怪物把数据填全即可。
+房间 `encounter`、触发器 `spawn` 与 NPC `escort` 直接按上面写的数值刷怪，运行时不联网拉数据，所以 `hp`、`ac`、`initBonus`、`attackBonus`、`damage` 都要填齐；大型及以上怪物务必补上 `size`（`large`/`huge`/`gargantuan`，默认 `medium`）与非 5 尺默认近战 `reach`（如 `10` / `15`），以启用多格占格、边缘测距与触及借机；`srd` 是 dnd5eapi.co 的 index，留在卡上供 DM 用 `dnd_srd` 查完整动作与法术。不在 SRD 的怪物把数据填全即可。
 `count > 1` 时自动编号（地精1、地精2）。`traits: ["不死坚韧"]` 由工具自动结算。
 施法者/首领怪务必补齐 `resources`（法术位、传奇抗性、充能次数，支持简写数字或 `{ max, reset?, current? }`），开战刷卡时会自动入库，避免主 DM 临场手调十几次 `dnd_resource set`。
 
@@ -227,7 +228,7 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 
 ## 5. 战斗场地图（battlemap）
 
-房间的 `x y w h` 只管方框示意图画在哪，打仗用不上。战斗时的站位、寻路、借机、范围法术和战斗图使用的是另一张 5 尺一格的场地图。房间上写了 `battlemap`，第一次在这个房间开战时就拷进团档；没写的话，DM 开战时会被要求用 `dnd_position terrain` 照房间描述现画一张，也存进团档。以后再在这个房间打仗，用的都是团档里的那张。
+房间的 `x y w h` 只管方框示意图画在哪，打仗用不上。战斗时的站位、寻路、借机、范围法术和战斗图使用的是另一张 5 尺一格的场地图（默认 `'square'` 方格；无原书方格底图的野外/天然溶洞/空旷竞技场可选写 `"grid": "hex"` 启用 DMG 5 尺六边形宫格）。房间上写了 `battlemap`，第一次在这个房间开战时就拷进团档；没写的话，DM 开战时会被要求用 `dnd_position terrain` 照房间描述现画一张，也存进团档。以后再在这个房间打仗，用的都是团档里的那张。
 
 ```json
 "battlemap": {
@@ -280,19 +281,40 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 }
 ```
 
-- `image` 相对模组目录；`left`、`top` 是格子 `(0,0)` 左上角在原图上的**像素坐标**，`cell` 是一格对应的**原图像素数**（≥ 8，可写小数对齐原图网格线）。
+- `image` 相对模组目录；`left`、`top` 是格子 `(0,0)` 左上角在原图上的**像素坐标**，`cell` 是一格对应的**原图像素数**（≥ 8，可写小数对齐原图网格线）。**注意**：官方导出的 DM 版与 `-player.webp` 玩家版地图像素分辨率可能不同，务必先将 DM 参考图等比缩放到玩家版尺寸，再以玩家版原图校准 `(origin_x, origin_y, cell)`，避免量图与挂图错位。
 - `shade` 是 `[x, y, 宽, 高]` 的**场地图格子坐标**（不是像素），标出裁剪框里不属于本房间的区域（隔壁未探索房间、外围岩体）：出图时涂黑，规则上自动算作墙，但 `areas` 里画在上面的 `door` / `outside` 仍然优先通行。
 - 从原书地图批量生成场地图草稿时，可以只标外墙和 `art`：只要 `areas` 里还没有门、石柱这类非墙地形，开战时系统会提示 DM 按房间描述用 `dnd_position terrain` 补上——**保持 `width` 和 `height` 不变重画时，原有的 `art` 底图和 `shade` 会自动保留**。
 
+### 网格形态选型：方格（默认）vs 六边形（`"grid": "hex"`）
+
+- **探索大地图（`60-maps.json` / `site.maps`）**：一律沿用原书无编号玩家版地图揭迷雾，不受战斗网格形态影响。
+- **战斗场地图（`61-battlemaps.json` / `room.battlemap`）**：按场景分流最稳妥：
+  - **带官方 5 尺方格底图（`art`）的直角室内地城**：保持默认 `square`，保留手绘石砖与家具，避免原图方格线与六边形线双网打架（引擎也会禁止 `grid: "hex"` 与方格 `art` 同时使用）。
+  - **野外遭遇、天然溶洞、圆形大厅、浮空堡/龙巢、大型/巨型 Boss 空旷战区，或纯矢量不挂 `art` 的房间**：直接标 `"grid": "hex"`，享受 DMG 6 向等距、无斜走失真、大体型 3/7/12 格圆润花簇，并省去逐房标像素 `left/top/cell/shade` 的工作量。
+
+### 比例尺换算与防小房间过挤（拆书硬检）
+
+1. **原书 10 尺 / 20 尺比例尺必须展开成 5 尺格**：
+   - 动笔前**先看原书地图图例确认真实比例尺**（例如龙蛋孵化场 Map 3.1 为 5 尺格，而潮音洞穴、卡纳斯路屋、纳瑞塔地下、迪德里乌斯之墓等常见 `1 square = 10 feet`，纳瑞塔地面、云端城堡、提亚马特神殿等为 `1 square = 20 feet`）。
+   - **10 尺格必须长宽 ×2**（可用面积扩大 4 倍；若挂原书 `art`，`art.cell` 同步除以 2）。
+   - **20 尺格必须长宽 ×4**（`art.cell` 同步除以 4）；若单张图展开后超过 `40×40`（200×200 尺）硬上限，按核心交战区域切分，并在 `dmNotes` 说明外围视野与追击边界。
+   - 运行 `npm run validate:adventures -- <目录> --id <id> --strict`（装有 `sharp` 时）会自动校验 `art.left + width * art.cell` 是否越出原图，忘除 `art.cell` 或用错 DM 图尺寸都会第一时间报警。
+2. **小房间主动把门外走廊/前厅包进 `outside`**：
+   - 单房地图上限高达 `40×40` 格，**不要把 `5×5` / `6×6` 小室紧贴门框死切**。
+   - 拆 `61-battlemaps.json` 时，顺手把门外主走廊、相邻拐角、甚至隔门相连的前厅一并画进 `outside`（`to` 指向对应邻室），未探索邻室涂黑或画墙——这样远程能退进走廊风筝、大体型能在走廊卡门护队友、邻室增援也能从走廊远端跑过来，且不破坏原书的房间探索编号。
+3. **大体型生物容积校验**：
+   - 房间里有大型（2×2 / 3 格）、巨型（3×3 / 7 格）或超巨型（4×4 / 12 格）生物时，务必填齐 `size` 与 `reach`，并核对内厅与通道宽度；`validate:adventures` 会自动扫描 `battlemap` 能否容下该体型及可通行格数是否过窄。
+
 写的时候注意：
 
-- **门外留两三格 `outside`**。玩家常说「退到门外」「守在门口」，怪物逃跑或邻室增援也要经由门口/门外格；图上没有门外就只能把人从站位上拿掉。
+- **门外留两三格以上 `outside`**。玩家常说「退到门外」「守在门口」，怪物逃跑或邻室增援也要经由门口/门外格；小室优先把整段门外走廊包进来。
 - **门的 `to` 和房间出口严格对上**。队伍从哪个房间进来，开战时 DM 就被提示把 PC 摆在 `to` 等于那个房间的门边；同时**战中逃跑路线校验（`assertCombatExit`）与跨房增援定位（`near="<门名>"`）**也都依赖 `door.to` 和 `outside`，凡有逃跑、暗道或邻室增援线的房间务必画齐对应门与门外格。
-  `to` 写错（指向不存在的房间，或指向本房间自己）会报错。
-- **没有底图时宽度尽量不超过 22 格**。字符网格在 15 格以内一格画 3 个字符，16–22 格一格 2 个字符，整张都画得出来；再宽就只截有人那一块。书上的地图如果是 10 尺一格，记得换成 5 尺一格（格数翻倍，`art.cell` 减半）。
+  `to` 写错（指向不存在的房间，或指向本房间自己）会在加载时直接报错，指向非连通邻室也会打警告。
+- **单格 `object.name` 用 2 字短名**：单个方格/六边形里只放得下前 2–3 个汉字，优先写 `石柱`、`木桌`、`兵架`、`岩坎`、`宝箱`，不要加 `10A`/`10B` 区域号前缀（否则图上会被截断成 `10`），详细描述留在 `dmNotes`；跨多格的宽屏障（如 `w >= 3`）再写长一点的名字。
+- **没有底图时宽度尽量不超过 22 格**（需包大段走廊或大体型战区时可放宽至 28–40 格，字符网格会自动围绕在场单位截取视口）。
 - **怪物开场站哪不在这里写**，放进 `dmNotes`（「丧尸散在大厅各处，焰颅浮在熔炉上方」），DM 开战时照着摆。
 - **改模组不会自动覆盖已经开过战的存档**：那个房间的场地图已经拷进团档了，而团档受保护不能手改 JSON。想让旧团换上模组里的新预设图，让 DM 调 `dnd_position action=clear_terrain`（清除存档里的图并恢复模组预设 `battlemap`），或直接 `dnd_position action=terrain` 重画。
-- 越界、`object` 没写名字、`to` 指向不存在的房间、`art.shade` 超出宽高，模组都会加载失败，日志里写明是哪个房间哪一项。
+- 越界、`object` 没写名字、`to` 指向不存在的房间或本房间自己、`art.shade` 超出宽高、`grid: "hex"` 与 `art` 混用，模组都会加载失败，日志里写明是哪个房间哪一项。
 
 ## 6. 写作建议
 
@@ -309,12 +331,13 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
   - **非死战终局、逃跑与预备动作**：有智力的首领、信使或人质房，在 `dmNotes` 明确半血/头目倒下时的挟持、诈降交涉条件（提示 `dnd_initiative pause` / `ready`）与逃跑目标房间 id；无心智不死生物/构装体标明死战不谈判。
   - **世界/派系时钟**：涉及次日黎明机关修复、敌方趁休息换防或按天推进的诅咒/局势，拆进 `site.features` 或对应房 `dmNotes`，顺手标注建议的 `dnd_clock` 节奏（`long_rest` / `short_rest` / `any_rest` / `manual` 与是否 `repeat`）。
   - **Boss 护盾节点与神话转阶段**：可破坏符石/祭坛节点可直接作为独立怪物卡放进 `encounter` / `escort`，并在 `dmNotes` 写明事先可察的视觉征兆及对应的 `dnd_rule`（`defense_mod.while_alive` / `phase_shift`）挂法。
-- **模组拆解验收清单**（加载校验 `adventureWarnings` 会自动巡检以下项）：
+- **模组拆解验收清单**（运行 `npm run validate:adventures -- ../dnd/adventures --id <id>` 会自动巡检以下项）：
   1. 凡涉及法术书战利品或重要施法者的具名 NPC（红袍法师、巫妖、大法师等），写全 `stat`（含法术位 `resources`）与结构化 `spellbook` 清单，不再只留裸 `{ "srd": "mage" }`；带随行护卫的 Boss 同步写进 `escort`。
-  2. 同房间的互斥机关/多结局触发器（例如门开 vs 掉坑）必须声明 `mutex` 或 `requires`，不要全标成无约束的 `once: false`。
-  3. 邻室已有 `encounter` 的驻军不要再重复写进当前房 `trigger.spawn`（改为提示 `dnd_initiative reinforce from_room=...`）；有逃跑或邻室增援线的房间，`battlemap` 须画齐对应 `door(to)` 与 `outside`。
-  4. 非线性沙盒/多章模组务必为每个 `site` 填准 `chapter` 字段——全队 PC 进入新章场景时系统会自动对齐章节并输出新章 `dmGuide`，无须依赖严格线性 `next`。
-  5. 写完先跑一遍加载校验看警告，再用 `/dnd new <id> blank` 在测试群跑一遍。
+  2. 大型及以上怪物（龙、巨人、食人魔、魔像、霸王龙等）补齐 `size` 与非 5 尺 `reach`，确认所在房 `battlemap` 已按 5 尺比例尺展开（原书 10 尺 ×2、20 尺 ×4）并容得下其占地。
+  3. 同房间的互斥机关/多结局触发器（例如门开 vs 掉坑）必须声明 `mutex` 或 `requires`，不要全标成无约束的 `once: false`。
+  4. 邻室已有 `encounter` 的驻军不要再重复写进当前房 `trigger.spawn`（改为提示 `dnd_initiative reinforce from_room=...`）；有逃跑或邻室增援线的房间，`battlemap` 须画齐对应 `door(to)` 与 `outside`（小室顺手把门外主走廊包进 `outside`）。
+  5. 非线性沙盒/多章模组务必为每个 `site` 填准 `chapter` 字段——全队 PC 进入新章场景时系统会自动对齐章节并输出新章 `dmGuide`，无须依赖严格线性 `next`。
+  6. 写完先跑一遍 `npm run validate:adventures` 确认 0 报错并核清警告（含不可达房间、防误用 DM 版图与像素越界），再用 `/dnd new <id> blank` 在测试群跑一遍。
 
 ## 7. 最小示例
 

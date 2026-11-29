@@ -51,10 +51,11 @@ import {
   formatZonePlayerLegend,
   formatZoneSummary,
   hasActiveDomainsInRoom,
-  isCellHeavilyObscured,
+  isFootprintHeavilyObscured,
   settleMovementHazards,
   stepHazardNamesAt,
   zonesAtCell,
+  zonesAtFootprint,
   zonesInRoom,
 } from './zones.ts';
 import {
@@ -67,6 +68,7 @@ import {
   blocksMove,
   cellKey,
   findArea,
+  footprintBlocksMove,
   nearestFree,
   parseBattleMap,
   parseKey,
@@ -74,7 +76,33 @@ import {
   terrainLine,
   walk,
   wallBetween,
+  wallBetweenFootprints,
 } from './terrain.ts';
+import {
+  type GridKind,
+  cellDistanceFeet,
+  gridOf,
+  hexDistanceCells,
+  hexFootprintCount,
+  hexNeighbors,
+  hexRayCells,
+  hexRing,
+} from './grid.ts';
+import {
+  SIZE_NAMES,
+  actorDistanceFeet,
+  canGrappleTarget,
+  canPassThroughHostile,
+  dragNoSpeedPenalty,
+  effectiveSizeOf,
+  effectiveSpanOf,
+  footprintCells,
+  footprintDistanceFeet,
+  footprintsOverlap2D,
+  footprintsOverlap3D,
+  formatFootprintCoord,
+  sizeLabel,
+} from './size.ts';
 
 export const CELL_FEET = 5;
 export const DEFAULT_SPEED = 30;
@@ -85,16 +113,21 @@ const MAX_ALTITUDE_FEET = 300;
 export function distanceFeet(
   a: { x: number; y: number; z?: number },
   b: { x: number; y: number; z?: number },
+  grid: GridKind = 'square',
 ): number {
-  return Math.max(
-    Math.abs(a.x - b.x) * CELL_FEET,
-    Math.abs(a.y - b.y) * CELL_FEET,
-    Math.abs((a.z ?? 0) - (b.z ?? 0)),
-  );
+  return cellDistanceFeet(a, b, grid);
+}
+
+function gridOfRoom(c: Campaign, room: string): GridKind {
+  return gridOf(mapOf(c, room));
 }
 
 function fmtCoord(cell: { x: number; y: number; z?: number }): string {
   return (cell.z ?? 0) > 0 ? `(${cell.x},${cell.y},↑${cell.z}尺)` : `(${cell.x},${cell.y})`;
+}
+
+function fmtActorCoord(ch: Character, cell: { x: number; y: number; z?: number }, grid: GridKind = 'square'): string {
+  return formatFootprintCoord(cell, effectiveSpanOf(ch), effectiveSizeOf(ch), grid);
 }
 
 /** 角色当前的格子；换过房间后旧坐标作废（room 对不上就当没摆位，比沿用错坐标安全） */
@@ -116,8 +149,11 @@ export function assertCombatExit(c: Campaign, ch: Character, targetRoom: string)
   if (!inInitiative(c, ch.name) || roomOf(c, ch) === targetRoom) return;
   const at = cellOf(c, ch);
   const map = at === undefined ? undefined : mapOf(c, at.room);
-  const area = at === undefined || map === undefined ? undefined : areaAt(map, at);
-  if (area === undefined || !['door', 'outside'].includes(area.kind) || area.to !== targetRoom) {
+  const onExit = at !== undefined && map !== undefined && footprintCells(at, effectiveSpanOf(ch), gridOf(map)).some((fc) => {
+    const area = areaAt(map, fc);
+    return area !== undefined && ['door', 'outside'].includes(area.kind) && area.to === targetRoom;
+  });
+  if (!onExit) {
     throw new Error(`${ch.name} 还没走到通往 ${targetRoom} 的出口。战斗中先 dnd_position move 到门口/门外并处理借机，再换 room；没有出口格就先 terrain 标出 door/outside 和 to。不能用改卡代替逃跑路线。`);
   }
 }
@@ -130,9 +166,9 @@ function placedIn(c: Campaign, room: string): Array<{ ch: Character; cell: Battl
   });
 }
 
-function occupant(c: Campaign, room: string, at: { x: number; y: number; z?: number }, except: string): Character | undefined {
-  const az = at.z ?? 0;
-  return placedIn(c, room).find(({ ch, cell }) => ch.name !== except && cell.x === at.x && cell.y === at.y && (cell.z ?? 0) === az)?.ch;
+function occupant(c: Campaign, room: string, at: { x: number; y: number; z?: number }, except: string, span = 1): Character | undefined {
+  const grid = gridOfRoom(c, room);
+  return placedIn(c, room).find(({ ch, cell }) => ch.name !== except && footprintsOverlap3D(at, span, cell, effectiveSpanOf(ch), grid))?.ch;
 }
 
 function requireCoord(value: unknown, label: string): number {
@@ -229,16 +265,18 @@ function sameSize(a: BattleMap, b: BattleMap): boolean {
 /** 画/重画一个房间的场地图；返回站在墙里、障碍里的人，让 DM 挪出来 */
 export function setBattleMap(c: Campaign, room: string, input: unknown): { map: BattleMap; misplaced: string[] } {
   const map = parseBattleMap(input);
-  // DM 在模组底图上补门、补障碍时只会重画 areas；尺寸没变就还是同一张底图，别把它丢了
+  const grid = gridOf(map);
+  // DM 在模组底图上补门、补障碍时只会重画 areas；尺寸没变且未切换为六边形时保留同一张底图
   const previous = mapOf(c, room)?.art;
-  if (map.art === undefined && previous !== undefined && sameSize(mapOf(c, room)!, map)) map.art = previous;
+  if (map.art === undefined && grid !== 'hex' && previous !== undefined && sameSize(mapOf(c, room)!, map)) map.art = previous;
   for (const area of map.areas) {
     if (area.to !== undefined && area.to === room) throw new Error(`${areaName(area)} 的 to 是这个房间自己（${room}），应该填门通往的房间`);
   }
   (c.battlemaps ??= {})[room] = map;
   const misplaced = c.initiative === undefined
     ? []
-    : placedIn(c, room).filter(({ cell }) => blocksMove(map, cell)).map(({ ch, cell }) => `${ch.name}(${cell.x},${cell.y})`);
+    : placedIn(c, room).filter(({ ch, cell }) => footprintBlocksMove(map, cell, effectiveSpanOf(ch), (cell.z ?? 0) >= 15))
+      .map(({ ch, cell }) => `${ch.name}${fmtActorCoord(ch, cell, grid)}`);
   return { map, misplaced };
 }
 
@@ -261,7 +299,7 @@ function spotCells(c: Campaign, room: string, query: string): { cells: Cell[]; b
   const ch = findCharacter(c, query);
   if (ch !== undefined) {
     const cell = cellOf(c, ch);
-    if (cell !== undefined && cell.room === room) return { cells: [cell], blocking: true, label: ch.name, who: ch };
+    if (cell !== undefined && cell.room === room) return { cells: footprintCells(cell, effectiveSpanOf(ch), gridOfRoom(c, room)), blocking: true, label: ch.name, who: ch };
   }
   const mark = Object.entries(c.initiative?.marks ?? {}).find(([n, m]) => m.room === room && (n === query || n.includes(query)));
   if (mark !== undefined) return { cells: [mark[1]], blocking: false, label: mark[0] };
@@ -288,17 +326,20 @@ const FORMATION_STEPS: readonly Cell[] = [
   { x: 1, y: 1 }, { x: 1, y: -1 }, { x: -1, y: 1 }, { x: -1, y: -1 },
 ];
 
-/** 多源 8 向最短步数距离（每格 5 尺，自动绕墙与矮障碍、禁止双墙斜穿角） */
+/** 多源最短步数距离（每格 5 尺；方格 8 向防穿墙角，六边形 6 向等距） */
 function gridFeetFromSeeds(
   map: BattleMap | undefined,
   seeds: readonly Cell[],
   bounds: { x0: number; y0: number; x1: number; y1: number },
 ): Map<string, number> {
+  const grid = gridOf(map);
   const dist = new Map<string, number>();
   const queue: Cell[] = [];
   const inWin = (at: Cell): boolean =>
     at.x >= bounds.x0 && at.x <= bounds.x1 && at.y >= bounds.y0 && at.y <= bounds.y1;
   const passable = (at: Cell): boolean => inWin(at) && !blocksMove(map, at);
+  const neighborsOf = (at: Cell): Cell[] =>
+    grid === 'hex' ? hexNeighbors(at) : FORMATION_STEPS.map((st) => ({ x: at.x + st.x, y: at.y + st.y }));
 
   for (const s of seeds) {
     const k = cellKey(s);
@@ -309,8 +350,7 @@ function gridFeetFromSeeds(
   for (const s of seeds) {
     if (passable(s)) continue;
     // 种子本身是阻挡格（如以「石棺/祭坛」或站着怪物的格子为参照）时，从其相邻可通行格起算 5 尺
-    for (const st of FORMATION_STEPS) {
-      const nb = { x: s.x + st.x, y: s.y + st.y };
+    for (const nb of neighborsOf(s)) {
       if (!passable(nb)) continue;
       const k = cellKey(nb);
       if (!dist.has(k)) {
@@ -324,13 +364,12 @@ function gridFeetFromSeeds(
   while (head < queue.length) {
     const cur = queue[head++]!;
     const curFeet = dist.get(cellKey(cur))!;
-    for (const st of FORMATION_STEPS) {
-      const next = { x: cur.x + st.x, y: cur.y + st.y };
+    for (const next of neighborsOf(cur)) {
       if (!passable(next)) continue;
       if (
-        st.x !== 0 && st.y !== 0 && map !== undefined
-        && blocksMove(map, { x: cur.x + st.x, y: cur.y })
-        && blocksMove(map, { x: cur.x, y: cur.y + st.y })
+        grid === 'square' && next.x !== cur.x && next.y !== cur.y && map !== undefined
+        && blocksMove(map, { x: next.x, y: cur.y })
+        && blocksMove(map, { x: cur.x, y: next.y })
       ) continue;
       const nk = cellKey(next);
       if (dist.has(nk)) continue;
@@ -470,11 +509,12 @@ function placeSideByRanks(
   if (entries.length === 0) return { examined: 0 };
   const state = requireInitiative(c);
   const map = mapOf(c, room);
+  const grid = gridOf(map);
   const entryNames = new Set(entries.map((e) => e.ch.name));
   const fixed = placedIn(c, room).filter(({ ch }) => !entryNames.has(ch.name));
   const existingOpponents = fixed
     .filter(({ ch }) => (ch.kind === 'monster') !== isMonsterSide)
-    .map(({ cell }) => ({ x: cell.x, y: cell.y }));
+    .flatMap(({ ch, cell }) => footprintCells(cell, effectiveSpanOf(ch), grid));
   const refOpponents = existingOpponents.length > 0 ? existingOpponents : [...fallbackOpponentHints];
 
   const anchorCells = resolveSideAnchorCells(c, room, spec, undefined, isMonsterSide, refOpponents);
@@ -511,7 +551,7 @@ function placeSideByRanks(
     !zonesAtCell(c, room, { ...at, z: 0 }).some((z) => z.damage !== undefined || (z.onFailConditions?.length ?? 0) > 0);
   const isCellOutside = (at: Cell): boolean => map !== undefined && areaAt(map, at)?.kind === 'outside';
 
-  const blocked = new Set(fixed.map(({ cell }) => cellKey(cell)));
+  const blocked = new Set(fixed.flatMap(({ ch, cell }) => footprintCells(cell, effectiveSpanOf(ch), grid).map(cellKey)));
   const baseCandidates: Cell[] = [];
   for (let y = bounds.y0; y <= bounds.y1; y++) {
     for (let x = bounds.x0; x <= bounds.x1; x++) {
@@ -520,8 +560,12 @@ function placeSideByRanks(
       baseCandidates.push(at);
     }
   }
-  if (baseCandidates.length < entries.length) {
-    throw new Error(`房间「${room}」从入场点可达的空格不足（需 ${entries.length} 格，仅剩 ${baseCandidates.length} 格）。可改入口或明确指定已有站位。`);
+  const neededCells = entries.reduce((sum, e) => {
+    const sp = effectiveSpanOf(e.ch);
+    return sum + (grid === 'hex' ? hexFootprintCount(sp) : sp ** 2);
+  }, 0);
+  if (baseCandidates.length < neededCells) {
+    throw new Error(`房间「${room}」从入场点可达的空格不足（需 ${neededCells} 格，仅剩 ${baseCandidates.length} 格）。可改入口或明确指定已有站位。`);
   }
 
   const unsafe = new Set(baseCandidates.filter((at) => !isCellSafe(at)).map(cellKey));
@@ -531,9 +575,9 @@ function placeSideByRanks(
   // 若并未显式把锚点钉在敌人脸上，开战阵型默认与真敌群保留 >=10 尺缓冲，避免还没开打就把全队塞进怪堆贴脸
   const explicitAnchor = spec?.x !== undefined || spec?.y !== undefined || spec?.entry !== undefined;
   const explicitCloseAnchor = explicitAnchor && existingOpponents.length > 0
-    && anchorCells.some((at) => minFeet(existingOpponents, at) <= MELEE_REACH_FEET);
+    && anchorCells.some((at) => minFeet(existingOpponents, at, grid) <= MELEE_REACH_FEET);
   const buffered = !explicitCloseAnchor && existingOpponents.length > 0
-    ? cleanPool.filter((at) => (dOppMap.get(cellKey(at)) ?? distanceFeet(at, existingOpponents[0]!)) >= 10)
+    ? cleanPool.filter((at) => (dOppMap.get(cellKey(at)) ?? distanceFeet(at, existingOpponents[0]!, grid)) >= 10)
     : cleanPool;
   const workingSet = safeCandidates.length >= entries.length && buffered.length >= entries.length ? buffered : cleanPool;
 
@@ -545,7 +589,7 @@ function placeSideByRanks(
   // 从入场锚点向外扩张，给所选间距和排数留出空间。
   const gap = spec?.spacing === 'compact' ? CELL_FEET : spec?.spacing === 'spread' ? 15 : 10;
   const dAnc = (at: Cell): number => dAnchorMap.get(cellKey(at))!;
-  const dOpp = (at: Cell): number => dOppMap.get(cellKey(at)) ?? minFeet(opponentSeeds, at);
+  const dOpp = (at: Cell): number => dOppMap.get(cellKey(at)) ?? minFeet(opponentSeeds, at, grid);
   let maxRadius = gap;
   let squadPool = workingSet.filter((at) => dAnc(at) <= maxRadius);
   const distinctOppDepths = (pts: readonly Cell[]): number => new Set(pts.map(dOpp)).size;
@@ -558,48 +602,77 @@ function placeSideByRanks(
   if (squadPool.length < entries.length) squadPool = [...workingSet];
 
   const takenKeys = new Set<string>();
-  const squadPlaced: Cell[] = [];
+  const squadPlaced: Array<{ cell: Cell; span: number }> = [];
   const fallback = new Map<string, Cell>();
-  const fixedAllies = fixed.filter(({ ch }) => (ch.kind === 'monster') === isMonsterSide).map(({ cell }) => cell);
-  const spacingPenalty = (at: Cell): number => gap === CELL_FEET ? 0
-    : Math.max(0, gap - Math.min(minFeet(fixedAllies, at), minFeet(squadPlaced, at)));
+  const fixedAllies = fixed.filter(({ ch }) => (ch.kind === 'monster') === isMonsterSide)
+    .map(({ ch, cell }) => ({ x: cell.x, y: cell.y, ...(cell.z !== undefined ? { z: cell.z } : {}), span: effectiveSpanOf(ch) }));
+  const fixedAllyPoints = fixedAllies.map(({ x, y }) => ({ x, y }));
+  const spacingPenalty = (at: Cell, span = 1): number => {
+    if (gap === CELL_FEET) return 0;
+    const allyDists = [
+      ...fixedAllies.map((fa) => footprintDistanceFeet(at, span, fa, fa.span, grid)),
+      ...squadPlaced.map((sp) => footprintDistanceFeet(at, span, sp.cell, sp.span, grid)),
+    ];
+    if (allyDists.length === 0) return 0;
+    return Math.max(0, gap - Math.min(...allyDists));
+  };
   const lateralBias = (at: Cell): number => Math.abs(at.y - anchorAvgY) + Math.abs(at.x - anchorAvgX) * 0.25;
-  const squadCohesion = (at: Cell): number => {
+  const squadCohesion = (at: Cell, span = 1): number => {
     if (squadPlaced.length === 0) return 0;
-    const mf = minFeet(squadPlaced, at);
+    const mf = Math.min(...squadPlaced.map((sp) => footprintDistanceFeet(at, span, sp.cell, sp.span, grid)));
     return mf <= 10 ? 0 : mf;
   };
+  const fitsSpan = (at: Cell, span: number, poolKeys?: ReadonlySet<string>): boolean => {
+    if (span <= 1) return !takenKeys.has(cellKey(at));
+    if (footprintBlocksMove(map, at, span)) return false;
+    for (const fc of footprintCells(at, span, grid)) {
+      const k = cellKey(fc);
+      if (blocked.has(k) || takenKeys.has(k) || !dAnchorMap.has(k)) return false;
+      if (poolKeys !== undefined && !poolKeys.has(k)) return false;
+    }
+    return true;
+  };
+  const squadPoolKeys = new Set(squadPool.map(cellKey));
+  const workingKeys = new Set(workingSet.map(cellKey));
 
   const takeBest = (
     group: ReadonlyArray<{ ch: Character; rank: FormationRank; z: number }>,
-    cmp: (a: Cell, b: Cell) => number,
+    cmp: (a: Cell, b: Cell, span: number) => number,
   ): number | undefined => {
     let tierMaxDOpp: number | undefined;
-    for (const item of group) {
-      let avail = squadPool.filter((at) => !takenKeys.has(cellKey(at)));
-      if (avail.length === 0) avail = workingSet.filter((at) => !takenKeys.has(cellKey(at)));
-      avail.sort(cmp);
+    // 大体型成员优先选位，避免先被单格单位割碎空地
+    const orderedGroup = [...group].sort((a, b) => effectiveSpanOf(b.ch) - effectiveSpanOf(a.ch));
+    for (const item of orderedGroup) {
+      const span = effectiveSpanOf(item.ch);
+      let avail = squadPool.filter((at) => fitsSpan(at, span, span > 1 ? squadPoolKeys : undefined));
+      if (avail.length === 0) avail = workingSet.filter((at) => fitsSpan(at, span, span > 1 ? workingKeys : undefined));
+      if (avail.length === 0 && span > 1) avail = baseCandidates.filter((at) => fitsSpan(at, span));
+      if (avail.length === 0) {
+        throw new Error(`房间「${room}」没有足够宽阔的空地容纳 ${item.ch.name}（${sizeLabel(effectiveSizeOf(item.ch), span, grid)}）。请手动指定坐标或改入口。`);
+      }
+      avail.sort((a, b) => cmp(a, b, span));
       const chosen = avail[0]!;
-      takenKeys.add(cellKey(chosen));
-      squadPlaced.push(chosen);
-      const chosenDOpp = dOpp(chosen);
+      for (const fc of footprintCells(chosen, span, grid)) takenKeys.add(cellKey(fc));
+      squadPlaced.push({ cell: chosen, span });
+      const chosenDOpp = span <= 1 ? dOpp(chosen) : Math.min(...footprintCells(chosen, span, grid).map(dOpp));
       tierMaxDOpp = tierMaxDOpp === undefined ? chosenDOpp : Math.max(tierMaxDOpp, chosenDOpp);
       fallback.set(item.ch.name, chosen);
     }
     return tierMaxDOpp;
   };
+  void fixedAllyPoints;
 
   // 1. 前排（front）：优先踏入室内（非门外走廊）、离对手最近、紧靠入场阵线居中并肩排开
   const frontLimit = Math.min(...anchorCells.map(dOpp)) - CELL_FEET;
   const aheadOfEntry = (at: Cell): number => gap > CELL_FEET && dOpp(at) < frontLimit ? 1 : 0;
-  const frontMaxDOpp = takeBest(frontGroup, (a, b) => {
+  const frontMaxDOpp = takeBest(frontGroup, (a, b, span) => {
     const outA = isCellOutside(a) ? 1 : 0;
     const outB = isCellOutside(b) ? 1 : 0;
     return outA - outB
       || aheadOfEntry(a) - aheadOfEntry(b)
-      || spacingPenalty(a) - spacingPenalty(b)
+      || spacingPenalty(a, span) - spacingPenalty(b, span)
       || dOpp(a) - dOpp(b)
-      || squadCohesion(a) - squadCohesion(b)
+      || squadCohesion(a, span) - squadCohesion(b, span)
       || dAnc(a) - dAnc(b)
       || lateralBias(a) - lateralBias(b);
   });
@@ -608,7 +681,7 @@ function placeSideByRanks(
   const poolSortedOpp = [...squadPool].map(dOpp).sort((a, b) => a - b);
   const medianDOpp = poolSortedOpp[Math.floor(poolSortedOpp.length / 2)] ?? 15;
   const targetMidDOpp = frontMaxDOpp !== undefined ? frontMaxDOpp + CELL_FEET : medianDOpp;
-  const midMaxDOpp = takeBest(midGroup, (a, b) => {
+  const midMaxDOpp = takeBest(midGroup, (a, b, span) => {
     const rankBucket = (p: Cell): number => {
       if (frontMaxDOpp === undefined) return 0;
       const d = dOpp(p);
@@ -616,8 +689,8 @@ function placeSideByRanks(
     };
     return rankBucket(a) - rankBucket(b)
       || Math.abs(dOpp(a) - targetMidDOpp) - Math.abs(dOpp(b) - targetMidDOpp)
-      || spacingPenalty(a) - spacingPenalty(b)
-      || squadCohesion(a) - squadCohesion(b)
+      || spacingPenalty(a, span) - spacingPenalty(b, span)
+      || squadCohesion(a, span) - squadCohesion(b, span)
       || (isCellOutside(a) ? 1 : 0) - (isCellOutside(b) ? 1 : 0)
       || dAnc(a) - dAnc(b)
       || lateralBias(a) - lateralBias(b);
@@ -626,7 +699,7 @@ function placeSideByRanks(
   // 3. 后排（back）：排在中排/前排更后侧（dOpp >= prevTierMaxDOpp + 5），可自然退守门廊/门口后排掩护位
   const prevTierDOpp = midMaxDOpp ?? frontMaxDOpp;
   const targetBackDOpp = prevTierDOpp !== undefined ? prevTierDOpp + CELL_FEET : (poolSortedOpp.at(-1) ?? 20);
-  takeBest(backGroup, (a, b) => {
+  takeBest(backGroup, (a, b, span) => {
     const rankBucket = (p: Cell): number => {
       if (prevTierDOpp === undefined) return 0;
       const d = dOpp(p);
@@ -636,8 +709,8 @@ function placeSideByRanks(
       || (prevTierDOpp !== undefined
         ? Math.abs(dOpp(a) - targetBackDOpp) - Math.abs(dOpp(b) - targetBackDOpp)
         : dOpp(b) - dOpp(a))
-      || spacingPenalty(a) - spacingPenalty(b)
-      || squadCohesion(a) - squadCohesion(b)
+      || spacingPenalty(a, span) - spacingPenalty(b, span)
+      || squadCohesion(a, span) - squadCohesion(b, span)
       || dAnc(a) - dAnc(b)
       || lateralBias(a) - lateralBias(b);
   });
@@ -649,28 +722,49 @@ function placeSideByRanks(
   const bearingLength = Math.hypot(bearingX, bearingY);
   const lateral = (at: Cell): number => bearingLength === 0 ? at.y - anchorAvgY
     : (bearingX * (at.y - anchorAvgY) - bearingY * (at.x - anchorAvgX)) / bearingLength;
-  const candidatesByRank = new Map<FormationRank, readonly FormationCandidate[]>();
-  for (const rank of ['front', 'mid', 'back'] as const) {
-    if (!entries.some((entry) => entry.rank === rank)) continue;
+  const candidatesByRankSpan = new Map<string, readonly FormationCandidate[]>();
+  const buildCandidates = (rank: FormationRank, span: number): readonly FormationCandidate[] => {
+    const key = `${rank}:${span}`;
+    const cached = candidatesByRankSpan.get(key);
+    if (cached !== undefined) return cached;
     const target = rankTargets[rank];
-    const candidates = workingSet.map((at): FormationCandidate => {
-      const depth = dOpp(at);
+    const sourceCells = span <= 1
+      ? workingSet
+      : baseCandidates.filter((at) => !footprintBlocksMove(map, at, span)
+        && footprintCells(at, span, grid).every((fc) => dAnchorMap.has(cellKey(fc)) && !blocked.has(cellKey(fc))));
+    const candidates = sourceCells.map((at): FormationCandidate => {
+      const cells = span <= 1 ? [at] : footprintCells(at, span, grid);
+      const depth = Math.min(...cells.map(dOpp));
+      const anchorDistance = Math.min(...cells.map(dAnc));
+      const hazardous = cells.some((fc) => unsafe.has(cellKey(fc)));
       return {
-        ...at, depth, anchorDistance: dAnc(at), hazardous: unsafe.has(cellKey(at)),
+        ...at, ...(span > 1 ? { span } : {}), depth, anchorDistance, hazardous,
         rankDeviation: Math.abs(depth - target) + (rank === 'front' ? CELL_FEET * (Number(isCellOutside(at)) + aheadOfEntry(at)) : 0),
       };
     });
-    candidatesByRank.set(rank, orderFormationCandidates(candidates, target, lateral));
-  }
+    const ordered = orderFormationCandidates(candidates, target, lateral);
+    candidatesByRankSpan.set(key, ordered);
+    return ordered;
+  };
 
   const rankOrder = { front: 0, mid: 1, back: 2 };
   const solution = solveFormation({
-    members: entries.map((entry) => ({
-      name: entry.ch.name, rank: rankOrder[entry.rank],
-      candidates: entry.z === 0 ? candidatesByRank.get(entry.rank)! : candidatesByRank.get(entry.rank)!.map((at) => ({ ...at, z: entry.z })),
-    })),
-    occupied: fixed.map(({ cell }) => cell),
+    members: entries.map((entry) => {
+      const span = effectiveSpanOf(entry.ch);
+      const cands = buildCandidates(entry.rank, span);
+      return {
+        name: entry.ch.name,
+        rank: rankOrder[entry.rank],
+        ...(span > 1 ? { span } : {}),
+        candidates: entry.z === 0 ? cands : cands.map((at) => ({ ...at, z: entry.z })),
+      };
+    }),
+    occupied: fixed.map(({ ch, cell }) => ({ ...cell, span: effectiveSpanOf(ch) })),
     fixedAllies, cellFeet: CELL_FEET, targetGap: gap, fallback,
+    ...(grid === 'hex' ? {
+      overlaps: (a, sa, b, sb) => footprintsOverlap2D(a, sa, b, sb, 'hex'),
+      gapFeet: (a, sa, b, sb) => footprintDistanceFeet(a, sa, b, sb, 'hex'),
+    } : {}),
   }, maxExpansions);
   if (solution === undefined) throw new Error(`房间「${room}」没有可用的完整阵型`);
   for (const [name, at] of solution.positions) {
@@ -737,18 +831,31 @@ function placeFormation(
     const room = roomOf(c, ch);
     if (room === undefined) throw new Error(`${ch.name} 没有所在房间，先 dnd_character update room`);
     const map = mapOf(c, room);
+    const grid = gridOf(map);
     const z = requireAltitude(p.z, `${p.name} 的 z`, map?.ceiling);
+    const span = effectiveSpanOf(ch);
     let at: Cell;
     if (p.x === undefined && p.y === undefined && p.near !== undefined) {
       const spot = spotCells(c, room, p.near);
       if (spot === undefined) throw unknownSpot(c, room, p.near);
-      const taken = (cell: Cell): boolean => occupant(c, room, { ...cell, z }, ch.name) !== undefined || (spot.blocking && z < 15 && spot.cells.some((s) => s.x === cell.x && s.y === cell.y));
-      const free = nearestFree(map, spot.cells, taken);
-      if (free === undefined) throw new Error(`${spot.label} 附近没有空格了`);
+      const taken = (cell: Cell): boolean =>
+        occupant(c, room, { ...cell, z }, ch.name, span) !== undefined
+        || (spot.blocking && z < 15 && footprintCells(cell, span, grid).some((fc) => spot.cells.some((s) => s.x === fc.x && s.y === fc.y)));
+      const free = nearestFree(map, spot.cells, taken, span);
+      if (free === undefined) throw new Error(`${spot.label} 附近没有足够容纳 ${ch.name}${span > 1 ? `（${sizeLabel(effectiveSizeOf(ch), span, grid)}）` : ''} 的空格了`);
       at = free;
     } else {
       at = { x: requireCoord(p.x, `${p.name} 的 x`), y: requireCoord(p.y, `${p.name} 的 y`) };
-      if (blocksMove(map, at, z >= 15)) throw new Error(`(${at.x},${at.y}) 是${map === undefined ? '' : terrainHere(map, at)}，${ch.name} 站不上去；换一格，或用 near / formation`);
+      const outOfBounds = grid === 'hex'
+        ? footprintCells(at, span, 'hex').some((fc) => fc.x < 0 || fc.y < 0 || fc.x > MAX_COORD || fc.y > MAX_COORD)
+        : (at.x + span - 1 > MAX_COORD || at.y + span - 1 > MAX_COORD);
+      if (outOfBounds) {
+        throw new Error(`${ch.name}（${sizeLabel(effectiveSizeOf(ch), span, grid)}）在 (${at.x},${at.y}) 超出坐标范围 0-${MAX_COORD}`);
+      }
+      if (footprintBlocksMove(map, at, span, z >= 15)) {
+        const blockedCell = footprintCells(at, span, grid).find((fc) => blocksMove(map, fc, z >= 15)) ?? at;
+        throw new Error(`${fmtActorCoord(ch, at, grid)} 的 (${blockedCell.x},${blockedCell.y}) 是${map === undefined ? '' : terrainHere(map, blockedCell)}，${ch.name} 站不上去；换一格，或用 near / formation`);
+      }
     }
     (state.positions ??= {})[ch.name] = { x: at.x, y: at.y, ...(z > 0 ? { z } : {}), room };
     directNames.add(ch.name);
@@ -846,12 +953,79 @@ function placeFormation(
     const ch = requireCharacter(c, name);
     const cell = state.positions?.[ch.name];
     if (cell === undefined) continue;
-    const other = occupant(c, cell.room, cell, ch.name);
-    if (other !== undefined && !notes.some((n) => n.includes(ch.name) && n.includes('同一格'))) {
-      notes.push(`【DM】${ch.name} 和 ${other.name} 在同一格 ${fmtCoord(cell)}，不是故意的话改一下。`);
+    const span = effectiveSpanOf(ch);
+    const other = occupant(c, cell.room, cell, ch.name, span);
+    if (other !== undefined && !notes.some((n) => n.includes(ch.name) && (n.includes('同一格') || n.includes('占格重叠')))) {
+      const otherSpan = effectiveSpanOf(other);
+      const otherCell = state.positions?.[other.name];
+      const cellGrid = gridOfRoom(c, cell.room);
+      if (span === 1 && otherSpan === 1) {
+        notes.push(`【DM】${ch.name} 和 ${other.name} 在同一格 ${fmtCoord(cell)}，不是故意的话改一下。`);
+      } else {
+        notes.push(`【DM】${ch.name}${fmtActorCoord(ch, cell, cellGrid)} 和 ${other.name}${otherCell ? fmtActorCoord(other, otherCell, cellGrid) : ''} 占格重叠，不是故意的话改一下。`);
+      }
     }
   }
   return notes;
+}
+
+/**
+ * 战斗中体型变化（如施放变形术变成巨型霸王龙、变巨术增大一档、或修改 size）后自动校验并微调占格锚点：
+ * 若原位置展开会撞墙或重叠，优先寻找包含/紧邻原格子的最近合法展开位。
+ */
+export function adjustAnchorOnResize(c: Campaign, ch: Character): string | undefined {
+  if (c.initiative?.positions === undefined) return undefined;
+  const cell = cellOf(c, ch);
+  if (cell === undefined) return undefined;
+  const size = effectiveSizeOf(ch);
+  const span = effectiveSpanOf(ch);
+  if (span <= 1) return undefined;
+  const map = mapOf(c, cell.room);
+  const grid = gridOf(map);
+  const z = cell.z ?? 0;
+  const highAlt = z >= 15;
+  const fitsWalls = (at: Cell): boolean =>
+    (grid === 'hex'
+      ? footprintCells(at, span, 'hex').every((fc) => fc.x >= 0 && fc.y >= 0 && fc.x <= MAX_COORD && fc.y <= MAX_COORD)
+      : (at.x >= 0 && at.y >= 0 && at.x + span - 1 <= MAX_COORD && at.y + span - 1 <= MAX_COORD))
+    && !footprintBlocksMove(map, at, span, highAlt);
+  const fitsAll = (at: Cell): boolean =>
+    fitsWalls(at) && occupant(c, cell.room, { ...at, z }, ch.name, span) === undefined;
+
+  if (fitsAll(cell)) {
+    return `${ch.name} 当前体型为${sizeLabel(size, span, grid)}，占格 ${fmtActorCoord(ch, cell, grid)}`;
+  }
+
+  const candidates: Array<{ x: number; y: number; dist: number }> = [];
+  if (grid === 'hex') {
+    for (const r of [0, 1, 2]) {
+      for (const pt of hexRing(cell, r)) {
+        candidates.push({ x: pt.x, y: pt.y, dist: hexDistanceCells(pt, cell) });
+      }
+    }
+  } else {
+    for (let dy = 0; dy < span; dy++) {
+      for (let dx = 0; dx < span; dx++) {
+        candidates.push({ x: cell.x - dx, y: cell.y - dy, dist: dx + dy });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist || a.y - b.y || a.x - b.x);
+
+  const clean = candidates.find((cand) => fitsAll(cand));
+  if (clean !== undefined) {
+    const nextCell: BattleCell = { x: clean.x, y: clean.y, ...(z > 0 ? { z } : {}), room: cell.room };
+    c.initiative.positions[ch.name] = nextCell;
+    return `${ch.name} 体型变为${sizeLabel(size, span, grid)}，已自动微调占格为 ${fmtActorCoord(ch, nextCell, grid)} 以避开墙壁/其他生物`;
+  }
+  const wallOnly = candidates.find((cand) => fitsWalls(cand));
+  if (wallOnly !== undefined) {
+    const nextCell: BattleCell = { x: wallOnly.x, y: wallOnly.y, ...(z > 0 ? { z } : {}), room: cell.room };
+    c.initiative.positions[ch.name] = nextCell;
+    const clash = occupant(c, cell.room, nextCell, ch.name, span);
+    return `【DM】${ch.name} 体型变为${sizeLabel(size, span, grid)}，已微调占格为 ${fmtActorCoord(ch, nextCell, grid)}，但仍与 ${clash?.name ?? '其他生物'} 占格重叠，请按规则将邻近单位挪开或用 dnd_position set 调整`;
+  }
+  return `【DM】${ch.name} 体型变为${sizeLabel(size, span, grid)}，但当前所处空间不足以完整展开（可判定空间受限、用 dnd_position set 移至空旷处，或用 squeeze=true 挤压通行）`;
 }
 
 function terrainHere(map: BattleMap, at: Cell): string {
@@ -927,7 +1101,7 @@ export function upsertBattleZone(
   pushLog(c, `放置战场区域：${formatZoneSummary(zone)}`);
 
   const affected = placedIn(c, room)
-    .filter(({ cell }) => zonesAtCell(c, room, cell).some((z) => z.id === zone.id))
+    .filter(({ ch, cell }) => zonesAtFootprint(c, room, cell, effectiveSpanOf(ch)).some((z) => z.id === zone.id))
     .map(({ ch }) => ch.name);
   return { zone, broken, affected };
 }
@@ -983,6 +1157,8 @@ export interface MoveRequest {
   disengage?: boolean;
   /** 倒地时保持爬行（不自动扣半速起身，每格按双倍移动力计算） */
   crawl?: boolean;
+  /** 挤压通过狭窄空间（大/巨/超巨型按小一档占格穿行，每格耗双倍移动力，并自动同步「挤压」状态） */
+  squeeze?: boolean;
   /** 允许直接穿行伤害/控制类领域区域（默认在可用移动力内自动优先绕开危险区域） */
   enterHazards?: boolean;
   /** 特例豁免移动类状态限制（如自由行动戒指） */
@@ -998,6 +1174,11 @@ export interface MoveResult {
   name: string;
   from: BattleCell;
   to: BattleCell;
+  /** 移动者的有效占地格数（默认 1）与体型（仅多格时附带） */
+  span?: number;
+  size?: ReturnType<typeof effectiveSizeOf>;
+  /** 房间网格形态（六边形时附带，供坐标格式化） */
+  grid?: GridKind;
   feet: number;
   /** 本回合累计 */
   totalFeet: number;
@@ -1036,7 +1217,9 @@ function straightPath(from: Cell, to: Cell): Cell[] {
   }));
 }
 
-const minFeet = (cells: readonly Cell[], at: Cell): number => Math.min(...cells.map((c) => distanceFeet(c, at)));
+const minFeet = (cells: readonly Cell[], at: Cell, grid: GridKind = 'square'): number => Math.min(...cells.map((c) => distanceFeet(c, at, grid)));
+const minFeetFootprint = (cells: readonly Cell[], at: Cell, span: number, grid: GridKind = 'square'): number =>
+  Math.min(...cells.map((c) => footprintDistanceFeet(at, span, c, 1, grid)));
 
 function hasBlindOrSpecialSight(ch: Character): boolean {
   const text = `${ch.notes ?? ''} ${(ch.traits ?? []).join(' ')}`;
@@ -1059,12 +1242,22 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const from = cellOf(c, ch);
   if (from === undefined) throw new Error(`${ch.name} 还没摆位，先 dnd_position set`);
   const map = mapOf(c, from.room);
+  const grid = gridOf(map);
   const fromZ = from.z ?? 0;
   const swapPartner = request.swap === undefined ? undefined : requireCharacter(c, request.swap);
   let swapAllyCell: BattleCell | undefined;
   let swapAllyMoveInfo: ReturnType<typeof movementSpeedInfo> | undefined;
+  const moverSize = effectiveSizeOf(ch);
+  const rawSpan = effectiveSpanOf(ch);
+  const squeezingMove = (request.squeeze === true || hasCondition(ch, '挤压')) && rawSpan > 1;
+  const moveSpan = squeezingMove ? Math.max(1, rawSpan - 1) : rawSpan;
+  const sizeNotes: string[] = [];
+
   if (swapPartner !== undefined) {
     if (swapPartner.name === ch.name) throw new Error('不能和自己交换站位');
+    if (rawSpan !== effectiveSpanOf(swapPartner)) {
+      throw new Error(`${ch.name}（${sizeLabel(moverSize, rawSpan, grid)}）与 ${swapPartner.name}（${sizeLabel(effectiveSizeOf(swapPartner), effectiveSpanOf(swapPartner), grid)}）占地格数不同，无法直接互换站位；请各自移动或由大体型方主动让位`);
+    }
     if (request.drag !== undefined) throw new Error('swap（交换站位）与 drag（拖带）不能同时使用');
     if (request.x !== undefined || request.y !== undefined || request.to !== undefined || request.adjacentTo !== undefined || request.awayFrom !== undefined) {
       throw new Error('swap 会直接走向队友并互换所在格，无需同时传 x/y/to/adjacent_to/away_from');
@@ -1094,7 +1287,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   }
   const allyZ = swapAllyCell?.z ?? 0;
   const targetZ = swapPartner !== undefined
-    ? (request.swapApproved !== true && distanceFeet(from, swapAllyCell!) <= MELEE_REACH_FEET ? fromZ : allyZ)
+    ? (request.swapApproved !== true && distanceFeet(from, swapAllyCell!, grid) <= MELEE_REACH_FEET ? fromZ : allyZ)
     : (request.z !== undefined ? requireAltitude(request.z, 'z', map?.ceiling) : fromZ);
   const isAirborneMove = fromZ > 0 || targetZ > 0 || allyZ > 0;
   const canFly = (ch.flySpeed ?? 0) > 0 || ch.hover === true || hasCondition(ch, '飞行术');
@@ -1140,7 +1333,10 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const dragged = request.drag === undefined ? undefined : requireCharacter(c, request.drag);
   if (dragged !== undefined) {
     const at = cellOf(c, dragged);
-    if (at === undefined || at.room !== from.room || distanceFeet(at, from) > MELEE_REACH_FEET) throw new Error(`${dragged.name} 不在 ${ch.name} 身边，拖不了；先走过去`);
+    if (at === undefined || at.room !== from.room || actorDistanceFeet(at, dragged, from, ch, grid) > MELEE_REACH_FEET) throw new Error(`${dragged.name} 不在 ${ch.name} 身边，拖不了；先走过去`);
+    if (!canGrappleTarget(moverSize, effectiveSizeOf(dragged))) {
+      sizeNotes.push(`${dragged.name}（${SIZE_NAMES[effectiveSizeOf(dragged)]}）比 ${ch.name}（${SIZE_NAMES[moverSize]}）大 2 档以上，按 5e 规则常规擒抱无法拖带，请确认是否有特殊能力`);
+    }
   }
   const keep = request.keepAdjacent === undefined ? undefined : requireCharacter(c, request.keepAdjacent);
   const keepCell = keep === undefined ? undefined : cellOf(c, keep);
@@ -1151,21 +1347,25 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const moverInvisible = request.ignoreStateMods !== true && isInvisibleState(ch) && !hasCondition(ch, '妖火');
   const reactors = moverInvisible ? [] : foes.filter(({ ch: o }) => inInitiative(c, o.name) && canReact(o) && !hasCondition(o, '失明') && reactionBlocked(c, o.name) === undefined
     && !request.ignoredReactors?.includes(o.name));
-  const reachesOf = (other: Character): number[] => {
-    const reaches = (other.weapons ?? [])
-      .map((w) => weaponReach(w, true))
-      .filter((r): r is number => r !== undefined);
-    return reaches.length === 0 ? [MELEE_REACH_FEET] : [...new Set(reaches)].sort((a, b) => a - b);
-  };
+  const reachesOf = (other: Character): number[] => characterReaches(other);
 
   const highAltitude = fromZ >= 15 && targetZ >= 15;
-  // 5e：能穿过友方的格子，不能穿过同一高度层的敌人的格子；高空飞越地面敌人不阻挡
-  const blocked = (at: Cell): boolean => foes.some(({ cell }) => cell.x === at.x && cell.y === at.y && Math.abs((cell.z ?? 0) - targetZ) < CELL_FEET);
-  const taken = (at: Cell): boolean => others.some(({ cell }) => cell.x === at.x && cell.y === at.y && (cell.z ?? 0) === targetZ);
-  const cellCostMult = (at: Cell): number => extraCellCostMultiplier(c, ch, { ...at, z: targetZ }, from.room, options.globalEffects);
+  // 5e：能穿过友方的格子；同高度层的敌人除非体型相差 ≥ 2 档（算难行且不能停留），否则不可穿过
+  const passesThroughHostile = (at: Cell): boolean =>
+    foes.some(({ ch: foe, cell }) => footprintsOverlap3D({ ...at, z: targetZ }, moveSpan, cell, effectiveSpanOf(foe), grid)
+      && canPassThroughHostile(moverSize, effectiveSizeOf(foe)));
+  const blocked = (at: Cell): boolean =>
+    foes.some(({ ch: foe, cell }) => footprintsOverlap3D({ ...at, z: targetZ }, moveSpan, cell, effectiveSpanOf(foe), grid)
+      && !canPassThroughHostile(moverSize, effectiveSizeOf(foe)));
+  const taken = (at: Cell): boolean =>
+    others.some(({ ch: o, cell }) => footprintsOverlap3D({ ...at, z: targetZ }, moveSpan, cell, effectiveSpanOf(o), grid));
+  const cellCostMult = (at: Cell): number => Math.max(
+    extraCellCostMultiplier(c, ch, { ...at, z: targetZ }, from.room, options.globalEffects, moveSpan),
+    passesThroughHostile(at) ? 2 : 1,
+  );
   const canReactorSeeAt = (other: Character, reactorCell: BattleCell, moverCell: BattleCell): { ok: boolean; reason?: string } => {
     if (hasBlindOrSpecialSight(other)) return { ok: true };
-    const obs = isCellHeavilyObscured(c, moverCell) ?? isCellHeavilyObscured(c, reactorCell);
+    const obs = isFootprintHeavilyObscured(c, moverCell, moveSpan) ?? isFootprintHeavilyObscured(c, reactorCell, effectiveSpanOf(other));
     if (obs !== undefined) return { ok: false, reason: `「${obs.name}」遮蔽视线，${other.name} 无法借机攻击` };
     return { ok: true };
   };
@@ -1174,18 +1374,20 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       const a3: BattleCell = { ...a, ...(targetZ > 0 ? { z: targetZ } : {}), room: from.room };
       const b3: BattleCell = { ...b, ...(targetZ > 0 ? { z: targetZ } : {}), room: from.room };
       if (!canReactorSeeAt(other, cell, a3).ok) return false;
-      const dA = distanceFeet(a3, cell);
-      const dB = distanceFeet(b3, cell);
+      const otherSpan = effectiveSpanOf(other);
+      const dA = footprintDistanceFeet(a3, moveSpan, cell, otherSpan, grid);
+      const dB = footprintDistanceFeet(b3, moveSpan, cell, otherSpan, grid);
       return reachesOf(other).some((reach) => dA <= reach && dB > reach);
     }).length;
-  const factor = (dragged === undefined ? 1 : 2) * (crawling ? 2 : 1);
+  const dragFactor = dragged === undefined ? 1 : (dragNoSpeedPenalty(moverSize, effectiveSizeOf(dragged)) ? 1 : 2);
+  const factor = dragFactor * (crawling ? 2 : 1) * (squeezingMove ? 2 : 1);
   const entersHazardAtZ = (zLevel: number) => (a: Cell, b: Cell): boolean =>
-    stepHazardNamesAt(c, ch, { ...a, z: zLevel }, { ...b, z: zLevel }, from.room, options.globalEffects).length > 0;
+    stepHazardNamesAt(c, ch, { ...a, z: zLevel }, { ...b, z: zLevel }, from.room, options.globalEffects, moveSpan).length > 0;
   const entersHazard = entersHazardAtZ(targetZ);
   const pathHazardNames = (pts: readonly Cell[], zLevel = targetZ): string[] => {
     const out: string[] = [];
     for (let i = 1; i < pts.length; i++) {
-      for (const h of stepHazardNamesAt(c, ch, { ...pts[i - 1]!, z: zLevel }, { ...pts[i]!, z: zLevel }, from.room, options.globalEffects)) {
+      for (const h of stepHazardNamesAt(c, ch, { ...pts[i - 1]!, z: zLevel }, { ...pts[i]!, z: zLevel }, from.room, options.globalEffects, moveSpan)) {
         if (!out.includes(h)) out.push(h);
       }
     }
@@ -1215,7 +1417,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
 
     let approachPath: Cell[];
     let approachFeet: number;
-    const alreadyAdjacent = distanceFeet(from, swapAllyCell) <= MELEE_REACH_FEET
+    const alreadyAdjacent = distanceFeet(from, swapAllyCell, grid) <= MELEE_REACH_FEET
       && (from.x !== swapAllyCell.x || from.y !== swapAllyCell.y || fromZ !== allyZ)
       && wallBetween(map, from, swapAllyCell) === undefined;
 
@@ -1225,7 +1427,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       if (swapAdjZ > 0 && !allyCanFly && request.ignoreStateMods !== true) {
         throw new Error(`${swapPartner.name} 没有飞行能力，无法换到空中 z=${swapAdjZ} 尺位置`);
       }
-      if (keepCell !== undefined && distanceFeet(swapAllyCell, keepCell) > MELEE_REACH_FEET) {
+      if (keepCell !== undefined && distanceFeet(swapAllyCell, keepCell, grid) > MELEE_REACH_FEET) {
         throw new Error(`与 ${swapPartner.name} 交换站位后在 ${fmtCoord(swapAllyCell)}，不再贴着 ${keep!.name}`);
       }
       if (maxFeet < swapStepFeet) {
@@ -1238,7 +1440,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       if (swapAdjZ > 0 && !allyCanFly && request.ignoreStateMods !== true) {
         throw new Error(`${swapPartner.name} 没有飞行能力，无法在空中 z=${swapAdjZ} 尺交换站位`);
       }
-      if (keepCell !== undefined && distanceFeet(swapAllyCell, keepCell) > MELEE_REACH_FEET) {
+      if (keepCell !== undefined && distanceFeet(swapAllyCell, keepCell, grid) > MELEE_REACH_FEET) {
         throw new Error(`与 ${swapPartner.name} 交换站位后在 ${fmtCoord(swapAllyCell)}，不再贴着 ${keep!.name}`);
       }
       const pickBestSwapAdj = (reachedMap: Map<string, Reach>): { at: Cell; feet: number; provokes: number } | undefined => {
@@ -1246,7 +1448,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         for (const [k, r] of reachedMap) {
           const at = parseKey(k);
           if (taken(at) && !(at.x === from.x && at.y === from.y && swapAdjZ === fromZ)) continue;
-          if (distanceFeet({ ...at, z: swapAdjZ }, swapAllyCell!) > MELEE_REACH_FEET) continue;
+          if (distanceFeet({ ...at, z: swapAdjZ }, swapAllyCell!, grid) > MELEE_REACH_FEET) continue;
           if (at.x === swapAllyCell!.x && at.y === swapAllyCell!.y && swapAdjZ === allyZ) continue;
           if (wallBetween(map, at, swapAllyCell!) !== undefined) continue;
           if (cand === undefined || r.feet < cand.feet || (r.feet === cand.feet && r.provokes < cand.provokes)) {
@@ -1255,7 +1457,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         }
         return cand;
       };
-      const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult });
+      const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult, span: moveSpan });
       let best = pickBestSwapAdj(anyReached);
       if (best === undefined) {
         throw new Error(`无法与 ${swapPartner.name} 交换站位：其周围 5 尺没有可落脚的空格（被墙壁或其他生物堵满）`);
@@ -1270,6 +1472,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
             costFactor: factor,
             highAltitude,
             cellCostMultiplier: cellCostMult,
+            span: moveSpan,
             avoid: entersHazardAtZ(swapAdjZ),
           });
           const safeBest = pickBestSwapAdj(safeReached);
@@ -1295,7 +1498,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         const srcCh = findCharacter(c, srcName);
         const srcCell = srcCh === undefined ? undefined : cellOf(c, srcCh);
         if (srcCh !== undefined && srcCell !== undefined && srcCell.room === from.room) {
-          if (distanceFeet(allyLandCell, srcCell) < distanceFeet(swapAllyCell, srcCell)) {
+          if (distanceFeet(allyLandCell, srcCell, grid) < distanceFeet(swapAllyCell, srcCell, grid)) {
             throw new Error(`${swapPartner.name} 正对 ${srcCh.name} 处于「恐慌」状态，不能通过换位移向恐惧源`);
           }
         }
@@ -1313,8 +1516,8 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     }
   } else if (pureVertical) {
     dest = { x: from.x, y: from.y };
-    if (blocksMove(map, dest, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 无法停靠`);
-    const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name);
+    if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 无法停靠`);
+    const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
     if (occupied !== undefined && occupied.name !== dragged?.name) {
       throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度`);
     }
@@ -1323,8 +1526,18 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   } else if (explicit) {
     if (target !== undefined || request.awayFrom !== undefined) throw new Error('x/y 和 to/away_from 二选一');
     dest = { x: requireCoord(request.x ?? from.x, 'x'), y: requireCoord(request.y ?? from.y, 'y') };
-    if (blocksMove(map, dest, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 是${terrainHere(map!, dest)}，站不上去；要去旁边用 to`);
-    const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name);
+    const destOob = grid === 'hex'
+      ? footprintCells(dest, moveSpan, 'hex').some((fc) => fc.x < 0 || fc.y < 0 || fc.x > MAX_COORD || fc.y > MAX_COORD)
+      : (dest.x + moveSpan - 1 > MAX_COORD || dest.y + moveSpan - 1 > MAX_COORD);
+    if (destOob) {
+      throw new Error(`${ch.name}（${sizeLabel(moverSize, moveSpan, grid)}）在 (${dest.x},${dest.y}) 超出坐标范围 0-${MAX_COORD}`);
+    }
+    if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) {
+      const blockedCell = footprintCells(dest, moveSpan, grid).find((fc) => blocksMove(map, fc, targetZ >= 15)) ?? dest;
+      const sqHint = rawSpan > 1 && !squeezingMove ? '（大体型要挤过狭窄门廊可传 squeeze=true）' : '';
+      throw new Error(`(${blockedCell.x},${blockedCell.y}) 是${terrainHere(map!, blockedCell)}，站不上去；要去旁边用 to${sqHint}`);
+    }
+    const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
     if (occupied !== undefined && occupied.name !== dragged?.name) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格，或用 to`);
     const hasExtraTerrain = map !== undefined || foes.length > 0 || (state.zones?.length ?? 0) > 0
       || c.characters.some((o) => o.name !== ch.name && (o.activeStates?.length ?? 0) > 0);
@@ -1332,9 +1545,12 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       path = straightPath(from, dest);
       horizFeet = Math.max(Math.abs(from.x - dest.x), Math.abs(from.y - dest.y)) * CELL_FEET * factor;
     } else {
-      const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult, stopAt: dest });
+      const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult, span: moveSpan, stopAt: dest });
       const anyFound = pathTo(anyReached, dest);
-      if (anyFound === undefined) throw new Error(`走不到 (${dest.x},${dest.y})：被墙或敌人堵死了`);
+      if (anyFound === undefined) {
+        const sqHint = rawSpan > 1 && !squeezingMove ? `（${ch.name} 当前为${sizeLabel(moverSize, rawSpan, grid)}，若要挤过狭窄通道/门洞请传 squeeze=true）` : '';
+        throw new Error(`走不到 (${dest.x},${dest.y})：被墙或敌人堵死了${sqHint}`);
+      }
       path = anyFound;
       horizFeet = anyReached.get(cellKey(dest))!.feet;
       if (request.enterHazards !== true) {
@@ -1347,6 +1563,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
             costFactor: factor,
             highAltitude,
             cellCostMultiplier: cellCostMult,
+            span: moveSpan,
             avoid: entersHazard,
             stopAt: dest,
           });
@@ -1375,23 +1592,25 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       if (spot === undefined) throw unknownSpot(c, from.room, target);
       // 人和挡路的东西：贴上去就算到；门、门外这种能站的地方：要站进去
       score = spot.blocking
-        ? (at) => Math.max(0, minFeet(spot.cells, at) - MELEE_REACH_FEET)
-        : (at) => minFeet(spot.cells, at);
+        ? (at) => Math.max(0, minFeetFootprint(spot.cells, at, moveSpan, grid) - MELEE_REACH_FEET)
+        : (at) => minFeetFootprint(spot.cells, at, moveSpan, grid);
       targetSpotScore = score;
       goal = spot.label;
     } else {
       const away = requireCharacter(c, request.awayFrom!);
       const awayCell = cellOf(c, away);
       if (awayCell === undefined || awayCell.room !== from.room) throw new Error(`${away.name} 不在这个房间的站位上`);
-      score = (at) => -distanceFeet({ ...at, z: targetZ }, awayCell);
+      const awaySpan = effectiveSpanOf(away);
+      score = (at) => -footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, awayCell, awaySpan, grid);
       goal = `远离 ${away.name}`;
     }
+    const keepSpan = keep === undefined ? 1 : effectiveSpanOf(keep);
     const pickBestGoal = (reachedMap: Map<string, Reach>): { at: Cell; s: number; feet: number; provokes: number } | undefined => {
       let cand: { at: Cell; s: number; feet: number; provokes: number } | undefined;
       for (const [k, r] of reachedMap) {
         const at = parseKey(k);
         if (taken(at) && !(at.x === from.x && at.y === from.y && targetZ === fromZ)) continue;
-        if (keepCell !== undefined && distanceFeet({ ...at, z: targetZ }, keepCell) > MELEE_REACH_FEET) continue;
+        if (keepCell !== undefined && footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, keepCell, keepSpan, grid) > MELEE_REACH_FEET) continue;
         const s = score(at);
         if (cand === undefined || s < cand.s || (s === cand.s && (r.feet < cand.feet || (r.feet === cand.feet && r.provokes < cand.provokes)))) {
           cand = { at, s, feet: r.feet, provokes: r.provokes };
@@ -1399,9 +1618,12 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       }
       return cand;
     };
-    const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult, maxFeet });
+    const anyReached = walk(map, from, { blocked, provokes: provokesOn, costFactor: factor, highAltitude, cellCostMultiplier: cellCostMult, span: moveSpan, maxFeet });
     let best = pickBestGoal(anyReached);
-    if (best === undefined) throw new Error(`${keep === undefined ? '' : `贴着 ${keep.name} 的`}格子都走不到或站满了`);
+    if (best === undefined) {
+      const sqHint = rawSpan > 1 && !squeezingMove ? `（${ch.name} 为${sizeLabel(moverSize, rawSpan, grid)}，挤过狭道可传 squeeze=true）` : '';
+      throw new Error(`${keep === undefined ? '' : `贴着 ${keep.name} 的`}格子都走不到或站满了${sqHint}`);
+    }
     let chosenReached = anyReached;
     if (request.enterHazards !== true) {
       const anyHaz = pathHazardNames(pathTo(anyReached, best.at)!);
@@ -1412,6 +1634,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
           costFactor: factor,
           highAltitude,
           cellCostMultiplier: cellCostMult,
+          span: moveSpan,
           avoid: entersHazard,
           maxFeet,
         });
@@ -1436,12 +1659,12 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       short = `${limit}走到这里，离 ${goal} 还有 ${best.s} 尺`;
     }
   }
-  const blocker = occupant(c, from.room, { ...dest, z: targetZ }, ch.name);
+  const blocker = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
   const allowedSwapOccupant = swapPartner !== undefined && request.swapApproved === true && blocker?.name === swapPartner.name;
   if (blocker !== undefined && blocker.name !== dragged?.name && !allowedSwapOccupant) {
     throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${blocker.name}，换一格，或用 to`);
   }
-  if (keepCell !== undefined && distanceFeet({ ...dest, z: targetZ }, keepCell) > MELEE_REACH_FEET) {
+  if (keepCell !== undefined && footprintDistanceFeet({ ...dest, z: targetZ }, moveSpan, keepCell, effectiveSpanOf(keep!), grid) > MELEE_REACH_FEET) {
     throw new Error(`走到 ${fmtCoord({ ...dest, z: targetZ })} 就不贴着 ${keep!.name} 了；不给坐标、传 to + keep_adjacent，工具会挑贴着他的格子`);
   }
 
@@ -1462,7 +1685,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   }
 
   let feet = horizSteps === 0
-    ? path3d.slice(1).reduce((sum, step) => sum + CELL_FEET * factor * extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects), 0)
+    ? path3d.slice(1).reduce((sum, step) => sum + CELL_FEET * factor * extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects, moveSpan), 0)
     : Math.max(horizFeet, Math.abs(targetZ - fromZ) * factor);
 
   if (!reaction && request.ignoreStateMods !== true && moveInfo.fearSources.length > 0) {
@@ -1470,8 +1693,9 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       const srcCh = findCharacter(c, srcName);
       const srcCell = srcCh === undefined ? undefined : cellOf(c, srcCh);
       if (srcCh !== undefined && srcCell !== undefined && srcCell.room === from.room) {
-        const startDist = distanceFeet(from, srcCell);
-        const closer = path3d.some((step, i) => i > 0 && distanceFeet(step, srcCell) < startDist);
+        const srcSpan = effectiveSpanOf(srcCh);
+        const startDist = footprintDistanceFeet(from, moveSpan, srcCell, srcSpan, grid);
+        const closer = path3d.some((step, i) => i > 0 && footprintDistanceFeet(step, moveSpan, srcCell, srcSpan, grid) < startDist);
         if (closer) {
           throw new Error(`${ch.name} 正对 ${srcCh.name} 处于「恐慌」状态，不能主动移向恐惧源（若免疫或强制位移请传 ignore_state_mods=true 或用 set）`);
         }
@@ -1486,11 +1710,12 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   if (request.interrupt === true && !disengaged) {
     const triggers: Array<{ stop: number; character: string; reaction: string }> = [];
     for (const { ch: other, cell } of reactors) {
+      const otherSpan = effectiveSpanOf(other);
       const reaches = reachesOf(other);
       for (let i = 0; i + 1 < path3d.length; i++) {
-        const dA = distanceFeet(path3d[i]!, cell);
-        const dB = distanceFeet(path3d[i + 1]!, cell);
-        if (reaches.some((reach) => dA <= reach && dB > reach) && wallBetween(map, path3d[i]!, cell) === undefined) {
+        const dA = footprintDistanceFeet(path3d[i]!, moveSpan, cell, otherSpan, grid);
+        const dB = footprintDistanceFeet(path3d[i + 1]!, moveSpan, cell, otherSpan, grid);
+        if (reaches.some((reach) => dA <= reach && dB > reach) && wallBetweenFootprints(map, path3d[i]!, moveSpan, cell, otherSpan) === undefined) {
           const sight = canReactorSeeAt(other, cell, path3d[i]!);
           if (!sight.ok) {
             if (sight.reason) blockedSightNotes.add(sight.reason);
@@ -1502,7 +1727,10 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       }
       for (const r of reactionsOf(other).filter((r) => r.enter === true)) {
         for (let i = 0; i + 1 < path3d.length; i++) {
-          if (distanceFeet(path3d[i]!, cell) > (r.range ?? MELEE_REACH_FEET) && distanceFeet(path3d[i + 1]!, cell) <= (r.range ?? MELEE_REACH_FEET) && wallBetween(map, path3d[i + 1]!, cell) === undefined) {
+          const enterReach = r.range ?? MELEE_REACH_FEET;
+          if (footprintDistanceFeet(path3d[i]!, moveSpan, cell, otherSpan, grid) > enterReach
+            && footprintDistanceFeet(path3d[i + 1]!, moveSpan, cell, otherSpan, grid) <= enterReach
+            && wallBetweenFootprints(map, path3d[i + 1]!, moveSpan, cell, otherSpan) === undefined) {
             const sight = canReactorSeeAt(other, cell, path3d[i + 1]!);
             if (!sight.ok) {
               if (sight.reason) blockedSightNotes.add(sight.reason);
@@ -1535,6 +1763,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         ...(request.drag !== undefined ? { drag: request.drag } : {}),
         ...(request.keepAdjacent !== undefined ? { keepAdjacent: request.keepAdjacent } : {}),
         ...(request.crawl === true ? { crawl: true } : {}),
+        ...(request.squeeze === true ? { squeeze: true } : {}),
         ...(request.enterHazards === true ? { enterHazards: true } : {}),
         ...(request.ignoreStateMods === true ? { ignoreStateMods: true } : {}),
       } };
@@ -1543,8 +1772,11 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       dest = { x: stopCell.x, y: stopCell.y };
       feet = path3d.slice(1).reduce((sum, step) => {
         const stepHigh = (step.z ?? 0) >= 15;
-        const mapMult = !stepHigh && map !== undefined && areaAt(map, step)?.kind === 'difficult' ? 2 : 1;
-        const zoneMult = extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects);
+        const mapMult = !stepHigh && map !== undefined && footprintCells(step, moveSpan, grid).some((fc) => areaAt(map, fc)?.kind === 'difficult') ? 2 : 1;
+        const zoneMult = Math.max(
+          extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects, moveSpan),
+          passesThroughHostile(step) ? 2 : 1,
+        );
         return sum + CELL_FEET * factor * Math.max(mapMult, zoneMult);
       }, 0);
       short = '已在借机触发处暂停，剩余路程等反应结算后再走';
@@ -1573,12 +1805,13 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const enters: Array<{ name: string; reach: number; reaction: string }> = [];
   if (!disengaged) {
     for (const { ch: other, cell } of reactors) {
+      const otherSpan = effectiveSpanOf(other);
       const reaches = reachesOf(other);
       const leaves = path3d.some((step, i) => {
         const next = path3d[i + 1];
         if (next === undefined) return false;
-        const dA = distanceFeet(step, cell);
-        const dB = distanceFeet(next, cell);
+        const dA = footprintDistanceFeet(step, moveSpan, cell, otherSpan, grid);
+        const dB = footprintDistanceFeet(next, moveSpan, cell, otherSpan, grid);
         if (!reaches.some((reach) => dA <= reach && dB > reach)) return false;
         const sight = canReactorSeeAt(other, cell, step);
         if (!sight.ok) {
@@ -1589,9 +1822,9 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       });
       if (leaves) provokes.push(other.name);
       else if (opportunity === undefined && path3d.length > 1) {
-        const startDist = distanceFeet(path3d[0]!, cell);
+        const startDist = footprintDistanceFeet(path3d[0]!, moveSpan, cell, otherSpan, grid);
         const heldReach = reaches.find((reach) => startDist <= reach);
-        if (heldReach !== undefined && path3d.every((step) => distanceFeet(step, cell) <= heldReach)) {
+        if (heldReach !== undefined && path3d.every((step) => footprintDistanceFeet(step, moveSpan, cell, otherSpan, grid) <= heldReach)) {
           stayedIn.push(other.name);
         }
       }
@@ -1601,7 +1834,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         const reach = r.range ?? MELEE_REACH_FEET;
         const steppedIn = path3d.some((step, i) => {
           const next = path3d[i + 1];
-          if (next === undefined || distanceFeet(step, cell) <= reach || distanceFeet(next, cell) > reach) return false;
+          if (next === undefined || footprintDistanceFeet(step, moveSpan, cell, otherSpan, grid) <= reach || footprintDistanceFeet(next, moveSpan, cell, otherSpan, grid) > reach) return false;
           const sight = canReactorSeeAt(other, cell, next);
           if (!sight.ok) {
             if (sight.reason) blockedSightNotes.add(sight.reason);
@@ -1619,10 +1852,23 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   (state.positions ??= {})[ch.name] = to;
   let draggedTo: { name: string; to: BattleCell } | undefined;
   if (dragged !== undefined) {
-    // 拖着的人落在你走过的最后一格（原地没动就不动他）
+    // 拖着的人落在你走过的最后一格（多格生物时挑紧邻新占格且不重叠的最近空格）
     const behind = path3d.length >= 2 ? path3d[path3d.length - 2]! : undefined;
     if (behind !== undefined && (behind.x !== to.x || behind.y !== to.y || (behind.z ?? 0) !== (to.z ?? 0))) {
-      const cell: BattleCell = { x: behind.x, y: behind.y, ...(behind.z !== undefined && behind.z > 0 ? { z: behind.z } : {}), room: from.room };
+      const dragSpan = effectiveSpanOf(dragged);
+      let cell: BattleCell = { x: behind.x, y: behind.y, ...(behind.z !== undefined && behind.z > 0 ? { z: behind.z } : {}), room: from.room };
+      if (moveSpan > 1 || dragSpan > 1) {
+        if (footprintsOverlap3D(cell, dragSpan, to, moveSpan, grid) || footprintBlocksMove(map, cell, dragSpan, (cell.z ?? 0) >= 15)) {
+          const free = nearestFree(
+            map,
+            footprintCells(to, moveSpan, grid),
+            (cand) => footprintsOverlap3D({ ...cand, z: to.z }, dragSpan, to, moveSpan, grid)
+              || occupant(c, from.room, { ...cand, z: to.z }, dragged.name, dragSpan) !== undefined,
+            dragSpan,
+          );
+          if (free !== undefined) cell = { x: free.x, y: free.y, ...(to.z !== undefined && to.z > 0 ? { z: to.z } : {}), room: from.room };
+        }
+      }
       state.positions[dragged.name] = cell;
       draggedTo = { name: dragged.name, to: cell };
     }
@@ -1640,7 +1886,40 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     pushLog(c, `${ch.name} 与 ${swapPartner.name} 交换站位 ${fmtCoord(allyDest)}↔${fmtCoord(swapAllyCell)}`);
   }
   const moved = state.moved ?? {};
-  const notes: string[] = [...moveInfo.notes, ...blockedSightNotes];
+  const notes: string[] = [...moveInfo.notes, ...sizeNotes, ...blockedSightNotes];
+  if (rawSpan > 1) {
+    const tightAtDest = footprintBlocksMove(map, to, rawSpan, (to.z ?? 0) >= 15);
+    const sqDesc = grid === 'hex' ? `${hexFootprintCount(moveSpan)}格` : `${moveSpan}×${moveSpan}`;
+    if (squeezingMove && tightAtDest) {
+      if (!hasCondition(ch, '挤压')) {
+        changeCondition(c, ch.name, '挤压', true);
+        notes.push(`${ch.name}（${sizeLabel(moverSize, rawSpan, grid)}）正挤在狭窄空间中，已自动挂上「挤压」状态（移动双倍耗速、攻击/敏捷豁免劣势、被攻击优势）`);
+      } else {
+        notes.push(`${ch.name} 仍在狭窄空间中以挤压姿态（${sqDesc}）穿行，每格按双倍耗速`);
+      }
+    } else if (!tightAtDest && hasCondition(ch, '挤压')) {
+      changeCondition(c, ch.name, '挤压', false);
+      notes.push(`${ch.name} 已进入宽阔区域，自动解除「挤压」状态`);
+    } else if (squeezingMove) {
+      notes.push(`${ch.name} 以挤压姿态（${sqDesc}）穿行，每格按双倍耗速`);
+    }
+  }
+  const passedHostiles = [
+    ...new Set(
+      path3d.slice(1).flatMap((step) =>
+        foes
+          .filter(({ ch: foe, cell }) => canPassThroughHostile(moverSize, effectiveSizeOf(foe))
+            && footprintsOverlap3D(step, moveSpan, cell, effectiveSpanOf(foe), grid))
+          .map(({ ch: foe }) => foe.name),
+      ),
+    ),
+  ];
+  if (passedHostiles.length > 0) {
+    notes.push(`${ch.name} 穿过体型悬殊敌方空间（${passedHostiles.join('、')}），途经格按难行地形（双倍耗速）结算`);
+  }
+  if (dragged !== undefined && dragFactor === 1) {
+    notes.push(`${ch.name}（${SIZE_NAMES[moverSize]}）比 ${dragged.name}（${SIZE_NAMES[effectiveSizeOf(dragged)]}）大至少 2 档，拖带免双倍移动力惩罚`);
+  }
   if (autoStandUp) {
     changeCondition(c, ch.name, '倒地', false);
     if (ts !== undefined && ts.actor === ch.name) ts.stoodUp = true;
@@ -1651,14 +1930,17 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   if (!reaction) moved[ch.name] = (moved[ch.name] ?? 0) + standCost + feet;
   state.moved = moved;
 
-  const hazardLines = settleMovementHazards(c, ch, path3d, options.roller ?? cryptoRoller, options.globalEffects);
+  const hazardLines = settleMovementHazards(c, ch, path3d, options.roller ?? cryptoRoller, options.globalEffects, moveSpan);
   notes.push(...hazardLines);
 
   // 领域/区域绕行提示与 5e 拆分移动提醒
   const stepCostAt = (step: BattleCell): number => {
     const stepHigh = (step.z ?? 0) >= 15;
-    const mapMult = !stepHigh && map !== undefined && areaAt(map, step)?.kind === 'difficult' ? 2 : 1;
-    const zoneMult = extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects);
+    const mapMult = !stepHigh && map !== undefined && footprintCells(step, moveSpan, grid).some((fc) => areaAt(map, fc)?.kind === 'difficult') ? 2 : 1;
+    const zoneMult = Math.max(
+      extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects, moveSpan),
+      passesThroughHostile(step) ? 2 : 1,
+    );
     return CELL_FEET * factor * Math.max(mapMult, zoneMult);
   };
   const leftAfterMove = reaction ? 0 : Math.max(0, speed - (moved[ch.name] ?? 0));
@@ -1668,9 +1950,9 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   for (let i = 1; i < path3d.length; i++) {
     const prevStep = path3d[i - 1]!;
     const curStep = path3d[i]!;
-    const prevDom = domainNamesAtCell(c, ch, prevStep, from.room, options.globalEffects);
-    const curDom = domainNamesAtCell(c, ch, curStep, from.room, options.globalEffects);
-    const stepHaz = stepHazardNamesAt(c, ch, prevStep, curStep, from.room, options.globalEffects);
+    const prevDom = domainNamesAtCell(c, ch, prevStep, from.room, options.globalEffects, moveSpan);
+    const curDom = domainNamesAtCell(c, ch, curStep, from.room, options.globalEffects, moveSpan);
+    const stepHaz = stepHazardNamesAt(c, ch, prevStep, curStep, from.room, options.globalEffects, moveSpan);
     for (const h of stepHaz) {
       if (!crossedHazards.includes(h)) crossedHazards.push(h);
       if (!crossedDomains.includes(h)) crossedDomains.push(h);
@@ -1707,10 +1989,10 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
           for (const [k, r] of reachedMap) {
             const at = parseKey(k);
             const nonFoeOccupied = others.some(
-              ({ ch: o, cell }) => (!allowFoeOccupied || !isHostile(ch, o)) && cell.x === at.x && cell.y === at.y && (cell.z ?? 0) === targetZ,
+              ({ ch: o, cell }) => (!allowFoeOccupied || !isHostile(ch, o)) && footprintsOverlap3D({ ...at, z: targetZ }, moveSpan, cell, effectiveSpanOf(o), grid),
             );
             if (nonFoeOccupied && !(at.x === from.x && at.y === from.y && targetZ === fromZ)) continue;
-            if (keepCell !== undefined && distanceFeet({ ...at, z: targetZ }, keepCell) > MELEE_REACH_FEET) continue;
+            if (keepCell !== undefined && footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, keepCell, effectiveSpanOf(keep!), grid) > MELEE_REACH_FEET) continue;
             if (targetSpotScore(at) !== 0) continue;
             if (bestSafe === undefined || r.feet < bestSafe.feet || (r.feet === bestSafe.feet && r.provokes < bestSafe.provokes)) {
               bestSafe = { at, feet: r.feet, provokes: r.provokes };
@@ -1729,6 +2011,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
           costFactor: factor,
           highAltitude,
           cellCostMultiplier: cellCostMult,
+          span: moveSpan,
           avoid: entersHazard,
           maxFeet: unblockedBudget,
         });
@@ -1736,7 +2019,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         if (unblockedGoal !== undefined) {
           const uPath = pathTo(unblockedReached, unblockedGoal.at) ?? [];
           const blockingFoes = foes
-            .filter(({ cell }) => uPath.some((p) => p.x === cell.x && p.y === cell.y && Math.abs((cell.z ?? 0) - targetZ) < CELL_FEET))
+            .filter(({ ch: foe, cell }) => uPath.some((p) => footprintsOverlap3D({ ...p, z: targetZ }, moveSpan, cell, effectiveSpanOf(foe), grid)))
             .map(({ ch: f }) => f.name);
           if (blockingFoes.length > 0) {
             splitTips.push(`若先攻击清掉或推开挡路的「${blockingFoes.join('、')}」，再用剩余移动力拆分移动，只需 ${unblockedGoal.feet} 尺即可无伤绕开`);
@@ -1752,6 +2035,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
             costFactor: factor,
             highAltitude,
             cellCostMultiplier: cellCostMult,
+            span: moveSpan,
             avoid: entersHazard,
             maxFeet: dashBudget,
           });
@@ -1794,7 +2078,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
           && !hasCondition(foe, '失明')
           && reactionBlocked(c, foe.name) === undefined
           && canReactorSeeAt(foe, cell, swapped!.from).ok
-          && reachesOf(foe).some((reach) => distanceFeet(swapped!.from, cell) <= reach && distanceFeet(swapped!.to, cell) > reach),
+          && reachesOf(foe).some((reach) => distanceFeet(swapped!.from, cell, grid) <= reach && distanceFeet(swapped!.to, cell, grid) > reach),
         )
         .map(({ ch: foe }) => foe.name);
       if (allyLeaves.length > 0) {
@@ -1843,6 +2127,8 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     name: ch.name,
     from,
     to: postPos,
+    ...(rawSpan > 1 ? { span: moveSpan, size: moverSize } : {}),
+    ...(grid === 'hex' ? { grid } : {}),
     feet,
     totalFeet: moved[ch.name] ?? 0,
     speed,
@@ -1851,7 +2137,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     enters,
     disengaged,
     stayedIn,
-    detour: swapped === undefined && feet > distanceFeet(from, postPos) * factor,
+    detour: swapped === undefined && feet > distanceFeet(from, postPos, grid) * factor,
     ...(area !== undefined && area.kind !== 'wall' ? { where: areaName(area) } : {}),
     adjacent: adjacentFoes(c, ch, postPos),
     ...(draggedTo !== undefined ? { dragged: draggedTo } : {}),
@@ -1867,9 +2153,11 @@ export function moveResultText(r: MoveResult): string {
   const how = [
     r.swapped !== undefined ? `与 ${r.swapped.name} 交换站位` : '',
     r.detour ? '绕开挡路的' : '',
-    r.dragged !== undefined ? `拖着 ${r.dragged.name}，每格算双倍` : '',
+    r.dragged !== undefined ? `拖着 ${r.dragged.name}` : '',
   ].filter(Boolean).join('，');
-  const lines = [`${r.name} ${fmtCoord(r.from)}→${fmtCoord(r.to)}，走 ${r.feet} 尺${how ? `（${how}）` : ''}，本回合累计 ${r.totalFeet}/${r.speed} 尺${r.dashed ? '（冲刺）' : ''}`];
+  const fromStr = (r.span ?? 1) > 1 ? formatFootprintCoord(r.from, r.span, r.size, r.grid) : fmtCoord(r.from);
+  const toStr = (r.span ?? 1) > 1 ? formatFootprintCoord(r.to, r.span, r.size, r.grid) : fmtCoord(r.to);
+  const lines = [`${r.name} ${fromStr}→${toStr}，走 ${r.feet} 尺${how ? `（${how}）` : ''}，本回合累计 ${r.totalFeet}/${r.speed} 尺${r.dashed ? '（冲刺）' : ''}`];
   const now = [
     (r.to.z ?? 0) > 0 ? `离地 ${r.to.z} 尺` : '',
     r.where !== undefined ? `站在${r.where}` : '',
@@ -1904,10 +2192,11 @@ export function moveResultText(r: MoveResult): string {
   return lines.join('\n');
 }
 
-/** 敌对且贴身的人 */
+/** 敌对且贴身的人（按占地边缘距离 ≤ 5 尺判定） */
 function adjacentFoes(c: Campaign, ch: Character, cell: BattleCell): string[] {
+  const grid = gridOfRoom(c, cell.room);
   return placedIn(c, cell.room)
-    .filter(({ ch: other, cell: at }) => other.name !== ch.name && isHostile(ch, other) && distanceFeet(cell, at) <= MELEE_REACH_FEET)
+    .filter(({ ch: other, cell: at }) => other.name !== ch.name && isHostile(ch, other) && actorDistanceFeet(cell, ch, at, other, grid) <= MELEE_REACH_FEET)
     .map(({ ch: other }) => other.name);
 }
 
@@ -1949,28 +2238,29 @@ export function combatReachabilityHint(
   if (remFeet < CELL_FEET) return undefined;
 
   const map = mapOf(c, from.room);
+  const grid = gridOf(map);
   const others = placedIn(c, from.room).filter(({ ch: o }) => o.name !== ch.name);
   const foes = others.filter(({ ch: o }) => isHostile(ch, o) && !(ch.kind !== 'monster' && hiddenFromPlayers(o)));
   if (foes.length === 0) return undefined;
 
-  const weaponReaches = (ch.weapons ?? [])
-    .map((w) => weaponReach(w, true))
-    .filter((r): r is number => r !== undefined);
-  const meleeReach = weaponReaches.length > 0 ? Math.max(...weaponReaches) : MELEE_REACH_FEET;
+  const chSize = effectiveSizeOf(ch);
+  const chSpan = effectiveSpanOf(ch);
+  const meleeReach = Math.max(...characterReaches(ch));
   const highAlt = fromZ >= 15;
   const blocked = (at: Cell): boolean =>
-    others.some(({ ch: o, cell }) => isHostile(ch, o) && cell.x === at.x && cell.y === at.y && Math.abs((cell.z ?? 0) - fromZ) < CELL_FEET);
+    others.some(({ ch: o, cell }) => isHostile(ch, o) && footprintsOverlap3D({ ...at, z: fromZ }, chSpan, cell, effectiveSpanOf(o), grid) && !canPassThroughHostile(chSize, effectiveSizeOf(o)));
   const taken = (at: Cell): boolean =>
-    others.some(({ cell }) => cell.x === at.x && cell.y === at.y && (cell.z ?? 0) === fromZ);
-  const cellCostMult = (at: Cell): number => extraCellCostMultiplier(c, ch, { ...at, z: fromZ }, from.room, globalEffects);
+    others.some(({ ch: o, cell }) => footprintsOverlap3D({ ...at, z: fromZ }, chSpan, cell, effectiveSpanOf(o), grid));
+  const cellCostMult = (at: Cell): number => extraCellCostMultiplier(c, ch, { ...at, z: fromZ }, from.room, globalEffects, chSpan);
   const entersHazard = (a: Cell, b: Cell): boolean =>
-    stepHazardNamesAt(c, ch, { ...a, z: fromZ }, { ...b, z: fromZ }, from.room, globalEffects).length > 0;
+    stepHazardNamesAt(c, ch, { ...a, z: fromZ }, { ...b, z: fromZ }, from.room, globalEffects, chSpan).length > 0;
 
   const safeReached = walk(map, from, {
     blocked,
     costFactor: 1,
     highAltitude: highAlt,
     cellCostMultiplier: cellCostMult,
+    span: chSpan,
     avoid: entersHazard,
     maxFeet: remFeet,
   });
@@ -1979,16 +2269,17 @@ export function combatReachabilityHint(
     costFactor: 1,
     highAltitude: highAlt,
     cellCostMultiplier: cellCostMult,
+    span: chSpan,
     maxFeet: remFeet,
   });
 
-  const minFeetToFoe = (reachedMap: Map<string, Reach>, foeCell: BattleCell): number | undefined => {
+  const minFeetToFoe = (reachedMap: Map<string, Reach>, foeCell: BattleCell, foeSpan: number): number | undefined => {
     let best: number | undefined;
     for (const [k, r] of reachedMap) {
       const at = parseKey(k);
       if (taken(at) && !(at.x === from.x && at.y === from.y)) continue;
-      if (distanceFeet({ ...at, z: fromZ }, foeCell) > meleeReach) continue;
-      if (wallBetween(map, at, foeCell) !== undefined) continue;
+      if (footprintDistanceFeet({ ...at, z: fromZ }, chSpan, foeCell, foeSpan, grid) > meleeReach) continue;
+      if (wallBetweenFootprints(map, at, chSpan, foeCell, foeSpan) !== undefined) continue;
       if (best === undefined || r.feet < best) best = r.feet;
     }
     return best;
@@ -1996,9 +2287,10 @@ export function combatReachabilityHint(
 
   const reachable: string[] = [];
   for (const foe of foes) {
-    if (distanceFeet(from, foe.cell) <= meleeReach && wallBetween(map, from, foe.cell) === undefined) continue;
-    const safeFeet = minFeetToFoe(safeReached, foe.cell);
-    const anyFeet = minFeetToFoe(anyReached, foe.cell);
+    const foeSpan = effectiveSpanOf(foe.ch);
+    if (footprintDistanceFeet(from, chSpan, foe.cell, foeSpan, grid) <= meleeReach && wallBetweenFootprints(map, from, chSpan, foe.cell, foeSpan) === undefined) continue;
+    const safeFeet = minFeetToFoe(safeReached, foe.cell, foeSpan);
+    const anyFeet = minFeetToFoe(anyReached, foe.cell, foeSpan);
     if (safeFeet !== undefined) {
       const detouredAroundHazard = anyFeet !== undefined && safeFeet > anyFeet;
       reachable.push(`${foe.ch.name}(${safeFeet}尺${detouredAroundHazard ? '无伤绕开区域可达' : '可达'})`);
@@ -2026,12 +2318,13 @@ export function turnPositionNote(c: Campaign, name: string, globalEffects?: Reco
   const foes = placedIn(c, cell.room).filter(({ ch: other }) => isHostile(ch, other));
   const adjacent = adjacentFoes(c, ch, cell);
   const map = mapOf(c, cell.room);
+  const grid = gridOf(map);
   const area = map === undefined || (cell.z ?? 0) >= 15 ? undefined : areaAt(map, cell);
-  const zonesHere = zonesAtCell(c, cell.room, cell);
-  let where = `【站位】${ch.name}${fmtCoord(cell)}${area !== undefined && area.kind !== 'wall' ? `（${areaName(area)}）` : ''}${zonesHere.length > 0 ? `（处于区域：${zonesHere.map((z) => z.name).join('、')}）` : ''}`;
+  const zonesHere = zonesAtFootprint(c, cell.room, cell, effectiveSpanOf(ch));
+  let where = `【站位】${ch.name}${fmtActorCoord(ch, cell, grid)}${area !== undefined && area.kind !== 'wall' ? `（${areaName(area)}）` : ''}${zonesHere.length > 0 ? `（处于区域：${zonesHere.map((z) => z.name).join('、')}）` : ''}`;
   if (adjacent.length > 0) where += `，贴身：${adjacent.join('、')}`;
   else if (foes.length > 0) {
-    const nearest = foes.map((f) => ({ name: f.ch.name, feet: distanceFeet(cell, f.cell) })).sort((a, b) => a.feet - b.feet)[0]!;
+    const nearest = foes.map((f) => ({ name: f.ch.name, feet: actorDistanceFeet(cell, ch, f.cell, f.ch, grid) })).sort((a, b) => a.feet - b.feet)[0]!;
     where += `，最近的敌人 ${nearest.name} ${nearest.feet} 尺`;
   }
   const reachHint = combatReachabilityHint(c, ch, globalEffects);
@@ -2080,11 +2373,13 @@ export function battleLines(c: Campaign, roomName: (id: string) => string, visib
         }
       }
     }
+    const map = mapOf(c, room);
+    const grid = gridOf(map);
     const roomMarks = marks.filter(([, cell]) => cell.room === room).map(([n, cell]) => `${n}(${cell.x},${cell.y})`);
-    lines.push(`站位｜${roomName(room)}（格=5尺，x东y南）：${members.map(({ ch, cell }) => `${ch.name}${fmtCoord(cell)}`).join('、') || '无'}`
+    const gridTag = grid === 'hex' ? '六边形宫格·格=5尺·odd-r' : '格=5尺，x东y南';
+    lines.push(`站位｜${roomName(room)}（${gridTag}）：${members.map(({ ch, cell }) => `${ch.name}${fmtActorCoord(ch, cell, grid)}`).join('、') || '无'}`
       + `${pairs.length > 0 ? `；贴身：${pairs.join('、')}` : ''}`
       + `${roomMarks.length > 0 ? `；标记：${roomMarks.join('、')}` : ''}`);
-    const map = mapOf(c, room);
     if (map !== undefined) lines.push(`　${terrainLine(map)}`);
     const roomZones = zonesInRoom(c, room);
     if (roomZones.length > 0) {
@@ -2207,17 +2502,28 @@ export function battleGridLines(c: Campaign, roomName: (id: string) => string, v
   const offView: string[] = [];
   const shownGlyphs = new Set<string>();
   const terrainNames = new Map<string, Set<string>>();
+  let hasHexRoom = false;
   for (const room of rooms) {
     const map = mapOf(c, room);
+    const grid = gridOf(map);
+    if (grid === 'hex') hasHexRoom = true;
     const people = placed.filter((p) => p.cell.room === room);
     const items = [
-      ...people.map((p) => ({ g: glyph.get(p.ch.name)!, key: p.ch.name, name: p.ch.name, x: p.cell.x, y: p.cell.y })),
+      ...people.flatMap((p) => footprintCells(p.cell, effectiveSpanOf(p.ch), grid).map((fc) => ({ g: glyph.get(p.ch.name)!, key: p.ch.name, name: p.ch.name, x: fc.x, y: fc.y }))),
       ...marks.filter(([, m]) => m.room === room).map(([name, m]) => ({ g: glyph.get(`mark:${name}`)!, key: `mark:${name}`, name, x: m.x, y: m.y })),
     ];
     if (items.length === 0) continue;
-    const view = viewport(map, items, people.map((p) => p.cell));
+    const peopleCells = people.flatMap((p) => footprintCells(p.cell, effectiveSpanOf(p.ch), grid));
+    const view = viewport(map, items, peopleCells);
     const inView = (i: Cell): boolean => i.x >= view.x0 && i.x <= view.x1 && i.y >= view.y0 && i.y <= view.y1;
-    offView.push(...items.filter((i) => !inView(i)).map((i) => `${i.name}(${i.x},${i.y})`));
+    const offSeen = new Set<string>();
+    for (const i of items) {
+      if (!inView(i) && !offSeen.has(i.key)) {
+        offSeen.add(i.key);
+        const owner = people.find((p) => p.ch.name === i.name);
+        offView.push(owner !== undefined ? `${i.name}${fmtActorCoord(owner.ch, owner.cell, grid)}` : `${i.name}(${i.x},${i.y})`);
+      }
+    }
     const at = new Map<string, typeof items>();
     for (const i of items.filter(inView)) at.set(`${i.x},${i.y}`, [...(at.get(`${i.x},${i.y}`) ?? []), i]);
     const ground = (x: number, y: number): string => {
@@ -2254,13 +2560,15 @@ export function battleGridLines(c: Campaign, roomName: (id: string) => string, v
       terrainNames.get(g)!.add(areaName(area));
       return g;
     };
-    // 坐标照实标：玩家说「走到 (4,2)」和 DM 工具里的是同一套
+    // 坐标照实标：玩家说「走到 (4,2)」和 DM 工具里的是同一套；六边形模式奇数行缩进半格以呈现错行
     const cols = Array.from({ length: view.x1 - view.x0 + 1 }, (_, k) => view.x0 + k);
     const width = cols.length <= GRID_MAX ? 3 : 2;
+    const oddIndent = grid === 'hex' ? ' '.repeat(Math.max(1, Math.floor(width / 2))) : '';
     if (rooms.length > 1) out.push(`${roomName(room)}：`);
     out.push('```', ...headerLines(cols, width));
     for (let y = view.y0; y <= view.y1; y++) {
-      out.push(`${String(y).padStart(3)}${cols.map((x) => {
+      const shift = (y & 1) === 1 ? oddIndent : '';
+      out.push(`${String(y).padStart(3)}${shift}${cols.map((x) => {
         const here = at.get(`${x},${y}`);
         if (here !== undefined) for (const i of here) shownGlyphs.add(i.key);
         return (here === undefined ? ground(x, y) : here.length > 1 ? '@' : here[0]!.g).padStart(width);
@@ -2270,12 +2578,18 @@ export function battleGridLines(c: Campaign, roomName: (id: string) => string, v
     for (const here of at.values()) if (here.length > 1) stacked.push(`@=${here.map((i) => i.name).join('+')}`);
   }
   const altByKey = new Map(placed.filter((p) => (p.cell.z ?? 0) > 0).map((p) => [p.ch.name, p.cell.z!]));
+  const sizeByKey = new Map(
+    placed
+      .filter((p) => effectiveSpanOf(p.ch) > 1)
+      .map((p) => [p.ch.name, sizeLabel(effectiveSizeOf(p.ch), effectiveSpanOf(p.ch), gridOfRoom(c, p.cell.room))]),
+  );
   const legend = [...glyph]
     .filter(([key]) => shownGlyphs.has(key))
     .map(([key, g]) => {
       const label = key.replace(/^mark:/, '');
       const z = altByKey.get(key);
-      return `${g}=${label}${z !== undefined ? `(↑${z}尺)` : ''}`;
+      const sz = sizeByKey.get(key);
+      return `${g}=${label}${sz !== undefined ? `[${sz}]` : ''}${z !== undefined ? `(↑${z}尺)` : ''}`;
     });
   const terrain = [...terrainNames].map(([g, names]) => `${g}=${[...names].join('/')}`);
   out.push([...legend, ...stacked].join('　'));
@@ -2283,7 +2597,9 @@ export function battleGridLines(c: Campaign, roomName: (id: string) => string, v
   const activeZones = rooms.flatMap((room) => zonesInRoom(c, room));
   if (activeZones.length > 0) out.push(`🌀 区域：${activeZones.map(formatZonePlayerLegend).join('；')}`);
   if (offView.length > 0) out.push(`图外：${offView.join('、')}`);
-  out.push('每格 5 尺，x 向东（右）、y 向南（下）');
+  out.push(hasHexRoom
+    ? '六边形宫格（Pointy-top odd-r，奇数行向右错半格），每格 5 尺、6 向等距'
+    : '每格 5 尺，x 向东（右）、y 向南（下）');
   const missing = unplaced(c).filter((n) => {
     const ch = findCharacter(c, n);
     return ch !== undefined && visible(ch);
@@ -2297,15 +2613,17 @@ export function distancesFrom(c: Campaign, name: string, visible: (ch: Character
   const ch = requireCharacter(c, name);
   const cell = cellOf(c, ch);
   if (cell === undefined) throw new Error(`${ch.name} 还没摆位，先 dnd_position set`);
+  const grid = gridOfRoom(c, cell.room);
+  const mySpan = effectiveSpanOf(ch);
   const others = placedIn(c, cell.room)
     .filter(({ ch: other }) => other.name !== ch.name && visible(other))
-    .map(({ ch: other, cell: at }) => ({ name: other.name, feet: distanceFeet(cell, at), foe: isHostile(ch, other) }))
+    .map(({ ch: other, cell: at }) => ({ name: other.name, feet: actorDistanceFeet(cell, ch, at, other, grid), foe: isHostile(ch, other) }))
     .sort((a, b) => a.feet - b.feet);
   const marks = Object.entries(c.initiative?.marks ?? {})
     .filter(([, at]) => at.room === cell.room)
-    .map(([n, at]) => `${n} ${distanceFeet(cell, at)} 尺`);
+    .map(([n, at]) => `${n} ${footprintDistanceFeet(cell, mySpan, at, 1, grid)} 尺`);
   const who = others.map((o) => `${o.foe ? '敌 ' : ''}${o.name} ${o.feet} 尺`).join('、') || '房间里没有别人';
-  return `${ch.name}${fmtCoord(cell)} 到：${who}${marks.length > 0 ? `；标记：${marks.join('、')}` : ''}`;
+  return `${ch.name}${fmtActorCoord(ch, cell, grid)} 到：${who}${marks.length > 0 ? `；标记：${marks.join('、')}` : ''}`;
 }
 
 export type AreaShape = 'sphere' | 'cube' | 'line';
@@ -2326,7 +2644,7 @@ export interface AreaRequest {
 /**
  * 范围法术会罩到谁。11-08 的火球是 DM 凭眼睛摆的，说「三只都能罩住，队友一个都进不去」，
  * 可两只蜘蛛各贴着一个队友，按格子不连队友根本圈不住。
- * 距离和工具别处一样按格算（斜着也是 5 尺）；球心落在格子上。锥形各家画法不一，不在这里算。
+ * 距离和工具别处一样按格算（方格斜向 5 尺，六边形 6 向等距 5 尺）；球心落在格子上。锥形各家画法不一，不在这里算。
  */
 export function areaReport(c: Campaign, req: AreaRequest): string {
   if (!Number.isInteger(req.size) || req.size < 5 || req.size % 5 !== 0) throw new Error('size 要是 5 的倍数（尺）');
@@ -2335,21 +2653,30 @@ export function areaReport(c: Campaign, req: AreaRequest): string {
   let point: BattleCell | undefined;
   if (req.at !== undefined) {
     const who = findCharacter(c, req.at);
-    point = who !== undefined ? cellOf(c, who) : c.initiative?.marks?.[req.at];
-    if (point === undefined) throw new Error(`${req.at} 没摆位，也不是标记；给 x/y`);
+    const rawPoint = who !== undefined ? cellOf(c, who) : c.initiative?.marks?.[req.at];
+    if (rawPoint === undefined) throw new Error(`${req.at} 没摆位，也不是标记；给 x/y`);
+    const targetGrid = gridOfRoom(c, rawPoint.room);
+    if (who !== undefined && effectiveSpanOf(who) > 1 && targetGrid === 'square') {
+      const half = Math.floor(effectiveSpanOf(who) / 2);
+      point = { ...rawPoint, x: rawPoint.x + half, y: rawPoint.y + half };
+    } else {
+      point = rawPoint;
+    }
   } else if (req.x !== undefined && req.y !== undefined) {
     const room = casterCell?.room ?? fightRoomOf(c);
     point = { x: requireCoord(req.x, 'x'), y: requireCoord(req.y, 'y'), room };
   } else {
     throw new Error('要给 at（人或标记），或者 x/y');
   }
+  const grid = gridOfRoom(c, point.room);
+  const casterSpan = caster === undefined ? 1 : effectiveSpanOf(caster);
   const cells = req.shape === 'sphere'
-    ? (at: Cell): boolean => distanceFeet(at, point) <= req.size
+    ? (at: Cell): boolean => distanceFeet(at, point, grid) <= req.size
     : req.shape === 'cube'
       ? (at: Cell): boolean => at.x >= point.x && at.y >= point.y && at.x < point.x + req.size / 5 && at.y < point.y + req.size / 5
-      : lineCells(casterCell, point, req.size);
-  // 球与立方也可能罩住施法者；线的起点由 lineCells 自身排除，不能统一豁免施法者。
-  const inside = placedIn(c, point.room).filter(({ cell }) => cells(cell));
+      : lineCells(casterCell, point, req.size, casterSpan, grid);
+  // 球与立方也可能罩住施法者；线的起点由 lineCells 自身排除，不能统一豁免施法者；大体型生物任一占地格落入即算覆盖（去重只计一次）。
+  const inside = placedIn(c, point.room).filter(({ ch, cell }) => footprintCells(cell, effectiveSpanOf(ch), grid).some(cells));
   const marks = Object.entries(c.initiative?.marks ?? {}).filter(([, at]) => at.room === point.room && cells(at)).map(([n]) => n);
   const side = (ch: Character): boolean => (caster !== undefined ? isHostile(caster, ch) : ch.kind === 'monster');
   const foes = inside.filter(({ ch }) => side(ch)).map(({ ch }) => ch.name);
@@ -2368,24 +2695,58 @@ function fightRoomOf(c: Campaign): string {
   return (ch === undefined ? undefined : roomOf(c, ch)) ?? c.currentRoom;
 }
 
-/** 线：从施法者所在格朝目标点走直线，走满长度为止（不含施法者自己那格） */
-function lineCells(from: BattleCell | undefined, toward: BattleCell, feet: number): (at: Cell) => boolean {
+/** 线：从施法者所在格（多格生物取中心格并排除自身全部占格）朝目标点走直线，走满长度为止 */
+function lineCells(
+  from: BattleCell | undefined,
+  toward: BattleCell,
+  feet: number,
+  casterSpan = 1,
+  grid: GridKind = 'square',
+): (at: Cell) => boolean {
   if (from === undefined) throw new Error('line 要给 caster，而且他要已经摆位');
-  const dx = toward.x - from.x;
-  const dy = toward.y - from.y;
+  const own = new Set(footprintCells(from, casterSpan, grid).map((c) => `${c.x},${c.y}`));
+  if (grid === 'hex') {
+    if (from.x === toward.x && from.y === toward.y) throw new Error('线的方向点不能是施法者自己那格');
+    const ray = hexRayCells(from, toward, feet / 5, own);
+    const hit = new Set(ray.map((p) => `${p.x},${p.y}`));
+    return (at) => hit.has(`${at.x},${at.y}`);
+  }
+  const half = casterSpan > 1 ? Math.floor(casterSpan / 2) : 0;
+  const originX = from.x + half;
+  const originY = from.y + half;
+  const dx = toward.x - originX;
+  const dy = toward.y - originY;
   const steps = Math.max(Math.abs(dx), Math.abs(dy));
   if (steps === 0) throw new Error('线的方向点不能是施法者自己那格');
   const hit = new Set<string>();
-  for (let i = 1; i <= feet / 5; i++) {
-    hit.add(`${Math.round(from.x + (dx * i) / steps)},${Math.round(from.y + (dy * i) / steps)}`);
+  for (let i = 1; i <= feet / 5 + half; i++) {
+    const k = `${Math.round(originX + (dx * i) / steps)},${Math.round(originY + (dy * i) / steps)}`;
+    if (own.has(k)) continue;
+    hit.add(k);
+    if (hit.size >= feet / 5) break;
   }
   return (at) => hit.has(`${at.x},${at.y}`);
 }
 
-/** 近战判断只看备注里写明的投掷/触及；其余按普通近战武器 */
+/** 近战触及：支持备注里写明具体尺数（如「触及 15 尺」「reach 15」），写「触及/reach」默认 10 尺，其余 5 尺 */
 export function weaponReach(weapon: Weapon, melee = false): number | undefined {
   if (isRangedWeapon(weapon) || (!melee && /投掷|thrown/i.test(weapon.notes ?? ''))) return undefined;
-  return /触及|reach/i.test(weapon.notes ?? '') ? 10 : MELEE_REACH_FEET;
+  const text = weapon.notes ?? '';
+  const explicit = /(?:触及|reach)\s*(\d+)\s*(?:尺|ft\.?)?/i.exec(text);
+  if (explicit !== null) {
+    const feet = Number(explicit[1]);
+    if (Number.isInteger(feet) && feet >= MELEE_REACH_FEET) return feet;
+  }
+  return /触及|reach/i.test(text) ? 10 : MELEE_REACH_FEET;
+}
+
+/** 生物可用的全部近战触及挡位（武器触及 + 角色卡默认 reach，兜底 5 尺） */
+export function characterReaches(ch: Character): number[] {
+  const reaches = (ch.weapons ?? [])
+    .map((w) => weaponReach(w, true))
+    .filter((r): r is number => r !== undefined);
+  if (ch.reach !== undefined && ch.reach >= MELEE_REACH_FEET) reaches.push(ch.reach);
+  return reaches.length === 0 ? [MELEE_REACH_FEET] : [...new Set(reaches)].sort((a, b) => a - b);
 }
 
 /**
@@ -2401,16 +2762,18 @@ export function attackRangeNote(
   const from = cellOf(c, attacker);
   const to = cellOf(c, target);
   if (from === undefined || to === undefined || from.room !== to.room) return undefined;
-  const feet = distanceFeet(from, to);
+  const grid = gridOfRoom(c, from.room);
+  const feet = actorDistanceFeet(from, attacker, to, target, grid);
   const parts = [`距离 ${feet} 尺`];
   // 只看直线上有没有墙和障碍：挡住了多半够不着、也看不见；门洞、柱子边上的掩护仍由 DM 判
-  const wall = wallBetween(mapOf(c, from.room), from, to);
+  const wall = wallBetweenFootprints(mapOf(c, from.room), from, effectiveSpanOf(attacker), to, effectiveSpanOf(target));
   // object 是挡路的东西（裂谷、桌子、熔炉、石柱），不一定挡视线：18 号的裂谷让隔坑射箭报了三次「看不见」
   if (wall?.kind === 'wall') parts.push(`中间隔着${areaName(wall)}，多半打不到也看不见；判错了 dnd_undo`);
   else if (wall !== undefined) parts.push(`中间有${areaName(wall)}：坑和矮家具不挡视线，高的柱子、熔炉可能给掩护，你判`);
   const reach = options.weapon === undefined ? undefined : weaponReach(options.weapon);
   if (options.weapon === undefined) {
-    if (feet > MELEE_REACH_FEET && options.reaction !== true) parts.push(`如果是近战就够不到：应先 dnd_position move，判错了 dnd_undo`);
+    const innateReach = attacker.reach ?? MELEE_REACH_FEET;
+    if (feet > innateReach && options.reaction !== true) parts.push(`如果是近战就够不到（触及 ${innateReach} 尺）：应先 dnd_position move，判错了 dnd_undo`);
   } else if (reach !== undefined) {
     if (feet > reach && options.reaction !== true) parts.push(`${options.weapon.name} 够不到（触及 ${reach} 尺）：应先 dnd_position move，判错了 dnd_undo`);
   } else if (isRangedWeapon(options.weapon) && options.advantage !== 'disadvantage') {

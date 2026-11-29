@@ -15,6 +15,7 @@ import {
 npcAlive
 } from '../story.ts';
 import { ABILITIES,type Ability,abilityModifier,proficiencyBonus } from '../rules.ts';
+import { effectiveSpanOf, parseCreatureSize } from '../size.ts';
 import {
 assertTurnActionAllowed,breakConcentration,concentratingOn,defaultStateRounds,ensureTurnState,hasCondition,isDefaultConcentrationState,isTransferableState,normalizeCondition,prepareOngoingEffect,recordTurnSpellCast,transferConcentration,upsertActiveState
 } from '../conditions.ts';
@@ -25,7 +26,7 @@ import { resolveSrdQuery,zhTable } from '../srd-lookup.ts';
 import { type CardSpell,mergeSpells,resolveSpells } from '../spell-links.ts';
 import { hookHint } from '../hooks.ts';
 import { advanceClocksOnRest } from '../clocks.ts';
-import { assertCombatExit, canReact } from '../battlefield.ts';
+import { adjustAnchorOnResize, assertCombatExit, canReact } from '../battlefield.ts';
 import { eligibleSpellReactors, holdNotice, hostileSpellcasterHints } from '../pending-attack.ts';
 import {
 SECRET_NOTE,
@@ -298,6 +299,9 @@ export function registerCharacterTools(kit: ToolKit): void {
       speed: { type: 'integer', description: 'Walking speed in feet (default 30). dnd_position warns when a turn\'s movement exceeds it.' },
       fly_speed: { type: 'integer', description: 'Flying speed in feet (e.g. 60 for Young Green Dragon); enables 2.5D vertical movement (z > 0) in dnd_position.' },
       hover: { type: 'boolean', description: 'True if the creature can hover (immune to falling/crash damage when prone or speed=0 while airborne).' },
+      size: { type: 'string', description: 'Creature size category: tiny/small/medium/large/huge/gargantuan (or 微型/小型/中型/大型/巨型/超巨型; default medium). Large=2×2, Huge=3×3 (e.g. T-Rex, Adult Dragon), Gargantuan=4×4.' },
+      footprint: { type: 'integer', description: 'Optional custom square footprint width in 5-ft cells (1-8) for extra-large Gargantuan bosses (e.g. 5 for 25×25 ft).' },
+      reach: { type: 'integer', description: 'Default melee reach in feet for natural attacks/monsters (default 5; e.g. 10 for T-Rex bite, 15 for Adult Dragon tail).' },
       reactions: {
         type: 'array',
         description: 'Reactions that can change an attack or spell; attacks/spells pause for the player when one applies (replaces the list). '
@@ -519,6 +523,12 @@ export function registerCharacterTools(kit: ToolKit): void {
         if (rawCompanion !== undefined && rawCompanion !== 'following' && rawCompanion !== 'stationed' && rawCompanion !== 'retired') {
           throw new Error(`companion_status 只能是 following / stationed / retired，收到 ${rawCompanion}`);
         }
+        const rawSize = str(args.size);
+        const parsedSize = rawSize !== undefined ? parseCreatureSize(rawSize) : undefined;
+        if (rawSize !== undefined && parsedSize === undefined) {
+          throw new Error(`未知体型「${rawSize}」；可用 tiny/small/medium/large/huge/gargantuan（微型/小型/中型/大型/巨型/超巨型）`);
+        }
+        const prevSpan = prevExisting !== undefined ? effectiveSpanOf(prevExisting) : 1;
         const optional = {
           player: str(args.player), playerId: memberId(exec, args.player_id, 'player_id'), className: str(args.class_name), level: int(args.level), maxHp: int(args.max_hp),
           companionStatus: rawCompanion as CompanionStatus | undefined,
@@ -526,6 +536,7 @@ export function registerCharacterTools(kit: ToolKit): void {
           skills: parseSkills(strList(args.skills)), expertise: parseSkills(strList(args.expertise)), saves: parseAbilities(strList(args.saves)),
           weapons: parseWeapons(args.weapons), room: str(args.room), hitDie: str(args.hit_die), traits: strList(args.traits),
           speed: int(args.speed), flySpeed: int(args.fly_speed), hover: typeof args.hover === 'boolean' ? args.hover : undefined,
+          size: parsedSize, footprint: int(args.footprint), reach: int(args.reach),
           reactions: parseReactions(args.reactions),
           conditionImmunities: Array.isArray(args.condition_immunities) ? strList(args.condition_immunities) ?? [] : undefined,
         };
@@ -545,6 +556,10 @@ export function registerCharacterTools(kit: ToolKit): void {
         const roomsBefore = fightRooms(c);
         const { character, created } = upsertCharacter(c, input);
         const lines = [`${created ? '已建卡' : '已更新'}：`];
+        if (!created && c.initiative !== undefined && effectiveSpanOf(character) !== prevSpan) {
+          const resizeNote = adjustAnchorOnResize(c, character);
+          if (resizeNote !== undefined) lines.push(resizeNote);
+        }
         // 战斗中换到交战房间以外（逃跑、去报信）：移出先攻表，不然它会一直占着回合
         const newRoom = str(args.room);
         if (action === 'update' && typeof args.absent === 'boolean') {

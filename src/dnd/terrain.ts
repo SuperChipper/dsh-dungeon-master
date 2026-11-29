@@ -8,6 +8,16 @@
  * 门外的走廊也画在同一张图上（kind=outside）：站在那里的人还算这个房间，距离和借机照常算。
  * 这里只管几何，不认识角色；谁挡路由调用方传 blocked。
  */
+import {
+  type GridKind,
+  gridOf,
+  hexDistanceCells,
+  hexLineCells,
+  hexNeighbors,
+  hexRing,
+  parseGridKind,
+} from './grid.ts';
+import { footprintCells } from './size.ts';
 
 export type TerrainKind = 'wall' | 'object' | 'difficult' | 'door' | 'outside';
 export const TERRAIN_KINDS: readonly TerrainKind[] = ['wall', 'object', 'difficult', 'door', 'outside'];
@@ -28,6 +38,8 @@ export interface TerrainArea {
 export interface BattleMap {
   width: number;
   height: number;
+  /** 网格形态：默认 square（5e 标准方格）；可选 hex（DMG 六边形宫格，Pointy-top odd-r，不与原书方格 art 底图混用） */
+  grid?: GridKind;
   /** 洞顶/室内垂直限高（尺）；未设则视为露天不限高 */
   ceiling?: number;
   /** 后写的盖住先写的：先画整面墙，再在墙上开门 */
@@ -89,9 +101,20 @@ export function parseBattleMap(input: unknown): BattleMap {
     const to = typeof a.to === 'string' && a.to.trim().length > 0 ? a.to.trim() : undefined;
     return { kind, x, y, ...(w !== 1 ? { w } : {}), ...(h !== 1 ? { h } : {}), ...(name !== undefined ? { name } : {}), ...(to !== undefined ? { to } : {}) };
   });
+  const grid = parseGridKind(o.grid);
   const ceiling = o.ceiling === undefined ? undefined : intIn(o.ceiling, 5, 500, 'ceiling');
   const art = o.art === undefined ? undefined : parseArt(o.art, width, height);
-  return { width, height, ...(ceiling !== undefined ? { ceiling } : {}), areas, ...(art !== undefined ? { art } : {}) };
+  if (grid === 'hex' && art !== undefined) {
+    throw new Error('带原书方格底图（art）的场地图不支持 grid=hex，请移除 art 或使用默认方格');
+  }
+  return {
+    width,
+    height,
+    ...(grid === 'hex' ? { grid } : {}),
+    ...(ceiling !== undefined ? { ceiling } : {}),
+    areas,
+    ...(art !== undefined ? { art } : {}),
+  };
 }
 
 function parseArt(input: unknown, width: number, height: number): BattleArt {
@@ -144,6 +167,18 @@ export function blocksMove(map: BattleMap | undefined, at: Cell, highAltitude = 
   return kind === 'wall' || (!highAltitude && kind === 'object');
 }
 
+/** 边长为 span 的多格生物占地是否撞墙/越界/撞障碍（自动适配方格与六边形） */
+export function footprintBlocksMove(map: BattleMap | undefined, anchor: Cell, span = 1, highAltitude = false): boolean {
+  const s = Math.max(1, Math.trunc(span));
+  if (s === 1) return blocksMove(map, anchor, highAltitude);
+  if (map === undefined) return false;
+  const grid = gridOf(map);
+  for (const cell of footprintCells(anchor, s, grid)) {
+    if (blocksMove(map, cell, highAltitude)) return true;
+  }
+  return false;
+}
+
 export function areaCells(map: BattleMap, area: TerrainArea): Cell[] {
   const cells: Cell[] = [];
   for (let y = area.y; y < area.y + (area.h ?? 1); y++) {
@@ -188,6 +223,8 @@ export interface WalkOptions {
   highAltitude?: boolean;
   /** 额外地形/法术区域耗速倍率（如蛛网/荆棘/灵体卫士减速区返回 2） */
   cellCostMultiplier?: (at: Cell) => number;
+  /** 生物水平占地边长（格数，默认 1；大型=2、巨型=3、超巨型=4） */
+  span?: number;
   /** 可选禁行边（如第一遍无伤寻路时避开踏入火墙术/毒雾/敌方灵体卫士） */
   avoid?: (from: Cell, to: Cell) => boolean;
 }
@@ -201,17 +238,20 @@ const STEPS: readonly Cell[] = [
 const OPEN_MAX = 99;
 
 /**
- * 从 from 出发能走到的每一格和最省的走法（Dijkstra，八方向，斜走也算 5 尺）。
- * 难行地形进去算 10 尺；斜着穿墙角（两边都是墙）不行。
+ * 从 from 出发能走到的每一格和最省的走法（Dijkstra）。
+ * - 方格模式：八方向（斜走也算 5 尺，斜着穿墙角两边都是墙不行）；
+ * - 六边形模式：六方向严格等距（每步 5 尺，邻格共边无需墙角校验）。
  */
 export function walk(map: BattleMap | undefined, from: Cell, options: WalkOptions): Map<string, Reach> {
   const factor = options.costFactor ?? 1;
   const highAlt = options.highAltitude === true;
+  const span = Math.max(1, Math.trunc(options.span ?? 1));
+  const grid = gridOf(map);
   const best = new Map<string, Reach>([[key(from), { feet: 0, provokes: 0 }]]);
   const open: Array<Cell & Reach> = [{ ...from, feet: 0, provokes: 0 }];
   const passable = (at: Cell): boolean => {
-    if (map === undefined) return at.x >= 0 && at.y >= 0 && at.x <= OPEN_MAX && at.y <= OPEN_MAX;
-    return !blocksMove(map, at, highAlt);
+    if (map === undefined) return at.x >= 0 && at.y >= 0 && at.x + span - 1 <= OPEN_MAX && at.y + span - 1 <= OPEN_MAX;
+    return !footprintBlocksMove(map, at, span, highAlt);
   };
   while (open.length > 0) {
     open.sort((a, b) => a.feet - b.feet || a.provokes - b.provokes);
@@ -219,13 +259,17 @@ export function walk(map: BattleMap | undefined, from: Cell, options: WalkOption
     const known = best.get(key(cur))!;
     if (cur.feet > known.feet || (cur.feet === known.feet && cur.provokes > known.provokes)) continue;
     if (options.stopAt?.x === cur.x && options.stopAt.y === cur.y) break;
-    for (const step of STEPS) {
-      const next = { x: cur.x + step.x, y: cur.y + step.y };
+    const nextCells = grid === 'hex'
+      ? hexNeighbors(cur)
+      : STEPS.map((step) => ({ x: cur.x + step.x, y: cur.y + step.y }));
+    for (const next of nextCells) {
       if (!passable(next) || options.blocked(next)) continue;
       if (options.avoid?.(cur, next) === true) continue;
-      if (step.x !== 0 && step.y !== 0 && map !== undefined
-        && blocksMove(map, { x: cur.x + step.x, y: cur.y }, highAlt) && blocksMove(map, { x: cur.x, y: cur.y + step.y }, highAlt)) continue;
-      const terrainDifficult = !highAlt && map !== undefined && areaAt(map, next)?.kind === 'difficult';
+      if (grid === 'square' && next.x !== cur.x && next.y !== cur.y && map !== undefined
+        && footprintBlocksMove(map, { x: next.x, y: cur.y }, span, highAlt)
+        && footprintBlocksMove(map, { x: cur.x, y: next.y }, span, highAlt)) continue;
+      const terrainDifficult = !highAlt && map !== undefined
+        && footprintCells(next, span, grid).some((cell) => areaAt(map, cell)?.kind === 'difficult');
       const extraMult = options.cellCostMultiplier?.(next) ?? 1;
       const enter = CELL_FEET * Math.max(terrainDifficult ? 2 : 1, extraMult);
       const feet = cur.feet + enter * factor;
@@ -262,9 +306,27 @@ export function parseKey(k: string): Cell {
   return { x: x!, y: y! };
 }
 
-/** 摆位用：离 anchor 最近、能站人的空格（按格数一圈圈往外找） */
-export function nearestFree(map: BattleMap | undefined, anchors: readonly Cell[], taken: (at: Cell) => boolean): Cell | undefined {
+/** 摆位用：离 anchor 最近、能放下对应体型生物的空格（按格数一圈圈往外找） */
+export function nearestFree(map: BattleMap | undefined, anchors: readonly Cell[], taken: (at: Cell) => boolean, span = 1): Cell | undefined {
+  const s = Math.max(1, Math.trunc(span));
+  const grid = gridOf(map);
   const limit = map === undefined ? 10 : Math.max(map.width, map.height);
+  if (grid === 'hex') {
+    for (let r = 0; r <= limit; r++) {
+      const seen = new Map<string, Cell>();
+      for (const a of anchors) {
+        for (const pt of hexRing(a, r)) seen.set(key(pt), pt);
+      }
+      const ring = [...seen.values()].sort((p, q) => {
+        const dp = Math.min(...anchors.map((a) => hexDistanceCells(p, a)));
+        const dq = Math.min(...anchors.map((a) => hexDistanceCells(q, a)));
+        return dp - dq || p.y - q.y || p.x - q.x;
+      });
+      const hit = ring.find((at) => !footprintBlocksMove(map, at, s) && !taken(at));
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
   for (let r = 0; r <= limit; r++) {
     const ring: Cell[] = [];
     for (const a of anchors) {
@@ -281,7 +343,8 @@ export function nearestFree(map: BattleMap | undefined, anchors: readonly Cell[]
       const dq = Math.min(...anchors.map((a) => (q.x - a.x) ** 2 + (q.y - a.y) ** 2));
       return dp - dq || p.y - q.y || p.x - q.x;
     });
-    const hit = ring.find((at) => at.x >= 0 && at.y >= 0 && at.x <= OPEN_MAX && at.y <= OPEN_MAX && !blocksMove(map, at) && !taken(at));
+    const hit = ring.find((at) => at.x >= 0 && at.y >= 0 && at.x + s - 1 <= OPEN_MAX && at.y + s - 1 <= OPEN_MAX
+      && !footprintBlocksMove(map, at, s) && !taken(at));
     if (hit !== undefined) return hit;
   }
   return undefined;
@@ -290,6 +353,14 @@ export function nearestFree(map: BattleMap | undefined, anchors: readonly Cell[]
 /** 直线上有没有墙/障碍挡着（隔墙够不着、射不到），不算两端 */
 export function wallBetween(map: BattleMap | undefined, a: Cell, b: Cell): TerrainArea | undefined {
   if (map === undefined) return undefined;
+  if (gridOf(map) === 'hex') {
+    const line = hexLineCells(a, b);
+    for (let i = 1; i + 1 < line.length; i++) {
+      const area = areaAt(map, line[i]!);
+      if (area?.kind === 'wall' || area?.kind === 'object') return area;
+    }
+    return undefined;
+  }
   const steps = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
   for (let i = 1; i < steps; i++) {
     const at = { x: Math.round(a.x + ((b.x - a.x) * i) / steps), y: Math.round(a.y + ((b.y - a.y) * i) / steps) };
@@ -297,6 +368,30 @@ export function wallBetween(map: BattleMap | undefined, a: Cell, b: Cell): Terra
     if (area?.kind === 'wall' || area?.kind === 'object') return area;
   }
   return undefined;
+}
+
+/** 多格占地之间是否存在无遮挡视线/触及连线：只要任意一对占格之间无墙/障碍，即返回 undefined */
+export function wallBetweenFootprints(
+  map: BattleMap | undefined,
+  a: Cell,
+  spanA: number,
+  b: Cell,
+  spanB: number,
+): TerrainArea | undefined {
+  if (map === undefined) return undefined;
+  const sa = Math.max(1, Math.trunc(spanA));
+  const sb = Math.max(1, Math.trunc(spanB));
+  if (sa === 1 && sb === 1) return wallBetween(map, a, b);
+  const grid = gridOf(map);
+  let blocker: TerrainArea | undefined;
+  for (const ca of footprintCells(a, sa, grid)) {
+    for (const cb of footprintCells(b, sb, grid)) {
+      const hit = wallBetween(map, ca, cb);
+      if (hit === undefined) return undefined;
+      if (blocker === undefined || (blocker.kind !== 'wall' && hit.kind === 'wall')) blocker = hit;
+    }
+  }
+  return blocker;
 }
 
 /** 给 DM 的一行：有名字的地形和位置（墙不列，太长） */
@@ -310,6 +405,9 @@ export function terrainLine(map: BattleMap): string {
       const tag = a.kind === 'difficult' ? '难行' : a.kind === 'object' ? '挡路' : a.kind === 'outside' ? '门外' : '门';
       return `${areaName(a)}${span}${areaName(a).includes(tag) ? '' : `[${tag}]`}`;
     });
-  const ceilTag = map.ceiling !== undefined ? `（限高${map.ceiling}尺）` : '';
-  return `场地 ${map.width}×${map.height}${ceilTag}${parts.length > 0 ? `：${parts.join('、')}` : ''}`;
+  const tags: string[] = [];
+  if (map.grid === 'hex') tags.push('六边形宫格');
+  if (map.ceiling !== undefined) tags.push(`限高${map.ceiling}尺`);
+  const metaTag = tags.length > 0 ? `（${tags.join('，')}）` : '';
+  return `场地 ${map.width}×${map.height}${metaTag}${parts.length > 0 ? `：${parts.join('、')}` : ''}`;
 }
