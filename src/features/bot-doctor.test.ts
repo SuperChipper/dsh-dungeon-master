@@ -162,6 +162,7 @@ describe('bot-doctor', () => {
       config: {
         groupTriggerMode: 'mention',
         browser: { enabled: true, mode: 'local' },
+        bili: { enabled: true },
         asr: { enabled: true, mode: 'chat', chatBaseUrl: '' },
         modelFailover: { enabled: true, backupProvider: '', backupModel: '' },
         dnd: { enabled: true, combatAgent: { enabled: true, provider: '', model: '' } },
@@ -177,6 +178,7 @@ describe('bot-doctor', () => {
 
     expect(report.warnings).toEqual(expect.arrayContaining([
       expect.stringContaining('browser 字段'),
+      expect.stringContaining('bili 字段'),
       expect.stringContaining('asr 已启用（chat 模式）'),
       expect.stringContaining('modelFailover 已启用'),
       expect.stringContaining('dnd.combatAgent 已启用'),

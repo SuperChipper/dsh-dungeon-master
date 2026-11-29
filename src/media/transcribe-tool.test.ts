@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// transcribe-tool 在模块顶层 promisify(execFile)，所以必须在 import 之前 mock
+// mock node:child_process 供共享 execFileAsync 使用
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }));
 
 import { execFile } from 'node:child_process';
@@ -22,11 +22,11 @@ interface ToolDef {
 function stubMediaBinaries(duration = '115.0'): void {
   realExecFile.mockImplementation(((_file: string, args: string[], _opts: unknown, cb: Function) => {
     if (args.includes('-show_entries')) {
-      cb(null, { stdout: `${duration}\n`, stderr: '' });
+      cb(null, `${duration}\n`, '');
       return;
     }
     writeFileSync(args[args.length - 1]!, Buffer.alloc(2048, 1));
-    cb(null, { stdout: '', stderr: '' });
+    cb(null, '', '');
   }) as never);
 }
 
@@ -173,7 +173,7 @@ describe('qqbot_transcribe', () => {
 
   it('没抽出音轨（ffmpeg 没产出文件）时报错', async () => {
     realExecFile.mockImplementation(((_file: string, args: string[], _opts: unknown, cb: Function) => {
-      cb(null, { stdout: args.includes('-show_entries') ? '115.0\n' : '', stderr: '' });
+      cb(null, args.includes('-show_entries') ? '115.0\n' : '', '');
     }) as never);
     const fetchMock = stubFetch('x');
     const tool = register();

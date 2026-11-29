@@ -89,7 +89,7 @@ export interface VisionConfig {
 }
 
 export interface VideoConfig {
-  /** 是否注册 qqbot_describe_video（需 vision 已配置 + ffmpeg 可用） */
+  /** 是否注册统一视频理解工具 qqbot_describe_video（支持本地视频与 B 站链接、高清抽帧；需 vision/视频直传已配置 + ffmpeg 可用） */
   enabled: boolean;
   /** ffmpeg 可执行文件（空 = PATH 里的 ffmpeg；ffprobe 取同目录） */
   ffmpegPath: string;
@@ -352,11 +352,6 @@ export interface PersonasConfig {
   root: string;
 }
 
-export interface BiliConfig {
-  /** 是否注册 qqbot_bili / qqbot_bili_auth B 站只读工具 */
-  enabled: boolean;
-}
-
 export interface SingConfig {
   /** 是否注册 qqbot_sing 点歌工具（对接外部唱歌 HTTP 服务） */
   enabled: boolean;
@@ -570,7 +565,7 @@ export interface ImQQBotConfig {
   vision: VisionConfig;
   /** 在线语音识别（OpenAI 兼容 /audio/transcriptions） */
   asr: AsrConfig;
-  /** 视频理解（qqbot_describe_video：抽帧宫格 + 音轨 ASR） */
+  /** 视频理解（qqbot_describe_video：本地/B站视频分段理解、高清抽帧与音轨 ASR） */
   video: VideoConfig;
   /** 附件发送（qqbot_send_file 工具） */
   sendFile: SendFileConfig;
@@ -595,8 +590,6 @@ export interface ImQQBotConfig {
   personas?: PersonasConfig;
   /** 共享笔记库（qqbot_notes_search / qqbot_notes_save + 自动召回） */
   notes: NotesConfig;
-  /** B 站只读工具（qqbot_bili / qqbot_bili_auth，默认关闭） */
-  bili?: BiliConfig;
   /** 外部唱歌服务工具（qqbot_sing，默认关闭） */
   sing?: SingConfig;
   /** 以图搜图工具（qqbot_reverse_image，默认关闭） */
@@ -719,10 +712,6 @@ export const NotesSchema: Schema<NotesConfig> = Schema.object({
   semantic: NotesSemanticSchema.description('向量语义检索'),
   judge: NoteJudgeSchema.description('注入相关性打分'),
 });
-
-export const BiliSchema: Schema<BiliConfig> = Schema.object({
-  enabled: Schema.boolean().default(false).description('是否注册 qqbot_bili / qqbot_bili_auth B 站只读工具'),
-}).default({ enabled: false });
 
 export const SingSchema: Schema<SingConfig> = Schema.object({
   enabled: Schema.boolean().default(false).description('是否注册 qqbot_sing 点歌工具'),
@@ -886,7 +875,7 @@ export const AsrSchema: Schema<AsrConfig> = Schema.object({
 
 /** 视频理解子 Schema */
 export const VideoSchema: Schema<VideoConfig> = Schema.object({
-  enabled: Schema.boolean().default(true).description('是否注册 qqbot_describe_video（需 vision 已配置 + ffmpeg 可用）'),
+  enabled: Schema.boolean().default(true).description('是否注册统一视频理解工具 qqbot_describe_video（支持本地与 B 站视频及高清抽帧；需 vision/视频直传 + ffmpeg）'),
   ffmpegPath: Schema.string().default('').description('ffmpeg 路径（空=PATH 里的 ffmpeg）'),
   maxFrames: Schema.number().default(8).description('每段降级抽帧时的最大帧数（拼成宫格图）'),
   maxSeconds: Schema.number().default(300).description('每段最多秒数（实际封顶300；长片逐段处理，每次最多24段/2小时）'),
@@ -1146,7 +1135,6 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     },
     judge: NOTE_JUDGE_DEFAULTS,
   }).description('共享笔记库配置'),
-  bili: BiliSchema.description('B 站只读工具开关（默认关闭）'),
   sing: SingSchema.description('点歌工具配置（默认关闭，需外部唱歌 HTTP 服务）'),
   reverseImage: ReverseImageSchema.description('以图搜图工具开关（默认关闭）'),
   fanart: FanartSchema.default({

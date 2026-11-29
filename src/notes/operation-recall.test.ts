@@ -19,10 +19,28 @@ describe('operation recall', () => {
     expect(evidence?.operations).toContain('credentials.resolve.missing');
     expect(JSON.stringify(evidence)).not.toContain('fake-secret');
   });
-  it('partial, truncated and missing speech retain coverage facts', () => {
+  it('partial, truncated and missing speech retain coverage facts, while extract frame mode is not flagged incomplete', () => {
     const evidence = toolOperationEvidence('qqbot_describe_video', { value: { partial: true, analyzedStart: 0, analyzedEnd: 30, transcribed: false } });
     expect(evidence?.incomplete).toBe(true);
     expect(evidence?.facts.join(' ')).toContain('0–30秒');
+
+    const frames = toolOperationEvidence('qqbot_describe_video', {
+      value: { mode: 'extract', frames: 2, extractedFrames: [{ timestamp: 1 }, { timestamp: 2 }], text: 'Original video duration: 10s.' },
+    });
+    expect(frames?.operations).toEqual(['media.video.frames']);
+    expect(frames?.incomplete).toBe(false);
+
+    const nativeVideo = toolOperationEvidence('qqbot_describe_video', {
+      value: { mode: 'native', transcribed: false, text: '[Bilibili] 标题：纯画面短片', analyzedStart: 0, analyzedEnd: 12 },
+    });
+    expect(nativeVideo?.operations).toEqual(['media.video.inspect']);
+    expect(nativeVideo?.incomplete).toBe(false);
+
+    const readAudio = toolOperationEvidence('read_media', {
+      value: { mediaKind: 'audio', text: 'audio/wav audio, 4096 bytes' },
+    });
+    expect(readAudio?.operations).toEqual(['media.audio.transcribe']);
+    expect(readAudio?.incomplete).toBe(false);
   });
   it('content revision changes dedup identity', () => {
     expect(noteRevisionKey({ file: 'a', heading: 'b', text: 'one' })).not.toBe(noteRevisionKey({ file: 'a', heading: 'b', text: 'two' }));

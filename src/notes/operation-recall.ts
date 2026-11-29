@@ -8,10 +8,10 @@ export interface OperationEvidence {
   facts: string[];
 }
 const TOOL_OPERATIONS: Record<string, string> = {
-  qqbot_describe_video: 'media.video.inspect', qqbot_video_fetch: 'media.video.fetch',
-  qqbot_bili: 'media.video.fetch',
+  qqbot_describe_video: 'media.video.inspect',
+  read_media: 'media.video.inspect',
   qqbot_transcribe: 'media.audio.transcribe', qqbot_describe_image: 'media.image.inspect',
-  qqbot_reverse_image: 'media.image.origin', qqbot_video_frames: 'media.video.frames',
+  qqbot_reverse_image: 'media.image.origin',
 };
 export function operationQueryTerms(operations: readonly string[]): string {
   const terms: Record<string, string> = {
@@ -37,22 +37,27 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   const operation = TOOL_OPERATIONS[name];
   if (!operation) return undefined;
   const failed = result.isError === true;
-  if (name === 'qqbot_bili' && !failed && (typeof result.value !== 'string' || !result.value.includes('已下载《'))) {
-    return undefined;
-  }
   const value = result.value && typeof result.value === 'object' ? result.value as Record<string, unknown> : {};
   const error = result.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : {};
+  const isFrameExtract = name === 'qqbot_describe_video' && !failed
+    && (value.mode === 'extract' || Array.isArray(value.extractedFrames));
+  const isNativeVideo = name === 'qqbot_describe_video' && !failed && value.mode === 'native';
+  const effectiveOperation = isFrameExtract
+    ? 'media.video.frames'
+    : name === 'read_media' && value.mediaKind === 'audio'
+      ? 'media.audio.transcribe'
+      : operation;
   const partial = value.partial === true || value.truncated === true || value.textTruncated === true;
   const facts = [`工具:${name}`, `结果:${failed ? '失败' : partial ? '部分完成' : '成功'}`];
   if (typeof value.analyzedStart === 'number' && typeof value.analyzedEnd === 'number') facts.push(`实际覆盖:${value.analyzedStart}–${value.analyzedEnd}秒`);
-  if (value.transcribed === false && name === 'qqbot_describe_video') facts.push('音轨未转写，不能据此声称已听完');
+  const missingSpeech = !isFrameExtract && !isNativeVideo && value.transcribed === false && name === 'qqbot_describe_video';
+  if (missingSpeech) facts.push('音轨未转写，不能据此声称已听完');
   // Error text is classified, never copied into the note query (could include URLs or credentials).
   const errorMessage = typeof error.message === 'string' ? error.message : '';
-  const operations = [operation];
+  const operations = [effectiveOperation];
   if (failed && /凭证|credential|api.?key|unauthorized/i.test(errorMessage)) operations.push('credentials.resolve.missing');
   const allowed = failed ? '' : [value.text, value.title].filter((x): x is string => typeof x === 'string').join('\n');
   const query = allowed.replace(/(?:https?:\/\/|[A-Za-z]:[\\/])\S+/g, ' ').slice(0, 4000);
-  const missingSpeech = value.transcribed === false && name === 'qqbot_describe_video';
   return { operations, query, media: true, incomplete: failed || partial || missingSpeech, facts };
 }
 

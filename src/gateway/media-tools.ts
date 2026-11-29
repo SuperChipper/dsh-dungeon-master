@@ -8,7 +8,7 @@ import type { SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
 import { PLUGIN_ROOT } from '../shared/index.ts';
 import { BiliClient } from '../bili/client.ts';
-import { registerBiliTools } from '../bili/tools.ts';
+import { registerBiliAuthTool } from '../bili/tools.ts';
 import { biliPermission } from '../bili/permissions.ts';
 import { registerFanartTool } from '../fanart/fanart-tool.ts';
 import { createHttpGet } from '../fanart/http.ts';
@@ -51,7 +51,7 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
     getFfmpegPath: () => manager.ffmpegPath,
   });
 
-  // ── 视频理解工具（qqbot_describe_video：抽帧宫格 + 音轨 ASR；ffmpeg 不可用时跳过） ──
+  // ── 统一视频理解工具（qqbot_describe_video：本地视频 / B 站链接理解 + 高清抽帧；ffmpeg 不可用时跳过） ──
   // 先找 ffmpeg：winget 装的不在 PATH 里时，把它的目录补进本进程 PATH（终端工具会继承），并在 prompt 里点名路径
   const ffmpegBins = await locateFfmpeg(config.video.ffmpegPath);
   if (ffmpegBins !== undefined && isAbsolute(ffmpegBins.ffmpeg)) {
@@ -64,14 +64,35 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
     manager.ffmpegPath = ffmpegBins.ffmpeg;
     logger.info(`im-qqbot: 使用 ffmpeg ${ffmpegBins.ffmpeg}（目录已补进 PATH）`);
   }
-  await registerDescribeVideoTool(
+  const biliClient = config.video.enabled ? new BiliClient() : undefined;
+  const videoRegistered = await registerDescribeVideoTool(
     ctx,
     ffmpegBins !== undefined ? { ...config.video, ffmpegPath: ffmpegBins.ffmpeg === 'ffmpeg' ? '' : ffmpegBins.ffmpeg } : config.video,
     config.vision,
     config.asr,
     logger,
     resolveTmpDir(config),
+    biliClient !== undefined ? { biliClient } : {},
   );
+  // 随视频理解提供主人/管理员私聊扫码登录（L0 对群聊与普通私聊自动隐藏），避免 B 站游客态风控限流
+  if (videoRegistered && biliClient !== undefined) {
+    const biliTools = ctx.get('tools') as { register(definition: unknown): unknown } | undefined;
+    if (biliTools !== undefined) {
+      registerBiliAuthTool(biliTools, {
+        client: biliClient,
+        logger,
+        permission: (agent) => biliPermission(
+          manager.findByAgent(agent as never), 'login', config,
+        ),
+        sendQr: async (agent, qrPath, caption) => {
+          const record = manager.findByAgent(agent as never);
+          if (record === undefined) return false;
+          await mediaSender.sendImage(record.replyTarget, { localPath: qrPath }, { content: caption });
+          return true;
+        },
+      });
+    }
+  }
 
   // ── 听音频（qqbot_transcribe）：跟随 config.asr 协议/网关与 ffmpeg 路径 ──
   registerTranscribeTool(ctx, logger, config.asr, ffmpegBins);
@@ -106,28 +127,6 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
   // ── 生图与参考图编辑工具（qqbot_image_gen） ──
   if (config.imageGen?.enabled === true) {
     registerImageGenTool(ctx, mediaSender, manager, config, logger);
-  }
-
-  // ── Bilibili 只读工具（按 config.bili.enabled 显式开启） ──
-  if (config.bili?.enabled === true) {
-    const biliTools = ctx.get('tools') as { register(definition: unknown): unknown } | undefined;
-    if (biliTools !== undefined) {
-      const biliClient = new BiliClient();
-      registerBiliTools(biliTools, {
-        client: biliClient,
-        logger,
-        ffmpegPath: ffmpegBins !== undefined && isAbsolute(ffmpegBins.ffmpeg) ? ffmpegBins.ffmpeg : undefined,
-        permission: (agent, kind = 'login') => biliPermission(
-          manager.findByAgent(agent as never), kind, config,
-        ),
-        sendQr: async (agent, qrPath, caption) => {
-          const record = manager.findByAgent(agent as never);
-          if (record === undefined) return false;
-          await mediaSender.sendImage(record.replyTarget, { localPath: qrPath }, { content: caption });
-          return true;
-        },
-      });
-    }
   }
 
   // ── 点歌（qqbot_sing，按 config.sing.enabled 显式开启） ──

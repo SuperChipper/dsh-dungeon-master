@@ -6,6 +6,14 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [Unreleased]
+
+### 变更与优化
+
+- **随包附带 D&D 骰运统计、实战 DPS 账本与理论 DPR 计算器 Skill（`dnd-combat-stats`）**：随 npm 包提供 `skills/dnd-combat-stats/`（含 `SKILL.md`、多帧 `.jsonl.zstd` 会话日志自动解压去重脚本 `scripts/extract_rolls.mjs` 与统计绘图 CLI `scripts/dnd_stats.py`），支持全战役/分章节 d20 骰运分布与二项/正态假设检验（天然 1 率、区骰率 `≤5`）、全队累计造成伤害/单发最高爆发/命中率/重击率/承伤排行榜，以及任意 Build 在优势/劣势/精灵精准、GWM `-5/+10`、巨武器战斗与祝福术下的期望 DPR 与临界 AC 曲线看板生成。
+
+- **统一视频理解接口（`qqbot_describe_video`）**：收口冗余视频与 B 站工具，将本地视频分段理解、B 站视频读取（支持 BV 号 / 完整链接 / `b23.tv` 短链、自动缓存与可选字幕，不再提供评论读取与搜索）以及原 `qqbot_video_frames` 高清抽帧复查（`timestamps` / `crop`）合并为唯一视频工具 `qqbot_describe_video`；移除 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立 `config.bili` 开关（统一由 `config.video` 控制，旧配置中残留的 `bili` 键在保存设置时自动清理，`/bot-doctor` 同步提示）；保留仅主人/管理员私聊可见的 `qqbot_bili_auth` 扫码登录并在拉取 B 站视频时优先复用登录态 + `buvid3` 降低风控限流。
+
 ## [0.9.2] - 2026-11-27
 
 > 本版本向后兼容 `0.9.1`，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。若之前在配置里手动保存过 `idleCompactProviders: "google"`，建议清空或改为 `google, */*gemini*` 以覆盖聚合 provider 下的 Gemini 模型。

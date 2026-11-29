@@ -74,4 +74,46 @@ describe('attachmentProcessor 合并转发图片', () => {
     expect(downloadMediaAttachments).not.toHaveBeenCalled();
     expect(abortedNext).toHaveBeenCalledOnce();
   });
+
+  it('合并批携带多条 mergedQuotes 时，汇总下载全部引用附件并提取全部引用里的转发图片', async () => {
+    const { downloadMediaAttachments } = await import('../transport/attachment.ts');
+    vi.mocked(downloadMediaAttachments).mockClear();
+
+    const ctx = {
+      message: { content: '都看看', attachments: [] },
+      state: {
+        quote: { text: '第二条引用', attachments: [{ contentType: 'image/png', filename: 'q2.png', url: 'https://q/q2.png' }] },
+        mergedQuotes: [
+          {
+            senderId: 'u1',
+            quote: {
+              text: `[群聊的聊天记录]\n${line('f1.jpg', 'F1')}`,
+              attachments: [{ contentType: 'image/png', filename: 'q1.png', url: 'https://q/q1.png' }],
+            },
+          },
+          {
+            senderId: 'u2',
+            quote: {
+              text: `[群聊的聊天记录]\n${line('f2.jpg', 'F2')}`,
+              attachments: [
+                { contentType: 'image/png', filename: 'q2.png', url: 'https://q/q2.png' },
+                { contentType: 'image/png', filename: 'q1-dup.png', url: 'https://q/q1.png' },
+              ],
+            },
+          },
+        ],
+      },
+    } as unknown as MiddlewareContext;
+
+    await attachmentProcessor(config, logger)(ctx, async () => {});
+
+    expect(ctx.state.downloadedQuoteFiles).toEqual([
+      { filename: 'q1.png', contentType: 'image', localPath: '/media/q1.png' },
+      { filename: 'q2.png', contentType: 'image', localPath: '/media/q2.png' },
+    ]);
+    expect(ctx.state.forwardImages).toEqual([
+      { url: 'https://multimedia.nt.qq.com.cn/download?fileid=F1', filename: 'f1.jpg', localPath: '/media/f1.jpg' },
+      { url: 'https://multimedia.nt.qq.com.cn/download?fileid=F2', filename: 'f2.jpg', localPath: '/media/f2.jpg' },
+    ]);
+  });
 });

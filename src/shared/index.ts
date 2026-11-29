@@ -6,4 +6,5 @@ export { privilegedOpenids, isPrivilegedSender, accessPolicyFromConfig } from '.
 export { getScopePeer } from './scope.ts';
 export { sendMarkdownChunked } from './send-helper.ts';
 export { writeTextAtomic, writeJsonAtomic, type WriteAtomicOptions, type WriteJsonAtomicOptions } from './atomic-fs.ts';
+export { execFileAsync, type ExecFileTextOptions, type ExecFileTextResult } from './exec-file.ts';
 export * from './paths.ts';

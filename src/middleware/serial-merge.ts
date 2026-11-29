@@ -28,6 +28,11 @@ interface TargetQueue {
   refreshTimeout?: () => void;
 }
 
+export interface ExternalTurn {
+  isRunning(): boolean;
+  whenIdle(): Promise<void>;
+}
+
 export interface SerialMergeOptions {
   maxQueue: number;
   maxProcessingMs: number;
@@ -36,11 +41,37 @@ export interface SerialMergeOptions {
   steerWindowMs?: number | (() => number);
   /** 判断当前入站消息是否允许触发短时自动 steer（群聊显式 @bot / 私聊连发） */
   canSteer?: (ctx: MiddlewareContext) => boolean;
+  /**
+   * 查询目标会话当前是否存在“队列外正在运行的回合”（如 Web 端输入、/dnd end 后台备团、按钮唤醒）。
+   * 命中时先等待外部回合收敛，并将等待期间到达的所有入站消息合并为一轮后再执行。
+   */
+  getExternalTurn?: (target: { scope: string; targetId: string }) => ExternalTurn | undefined;
+}
+
+export interface SerialMergeHandle {
+  middleware: Middleware;
+  /** 该 peer 当前是否正被队列回合（含排队交接与外部活跃回合等待期）占用 */
+  isBusy(scope: string, targetId: string): boolean;
 }
 
 function resolveSteerWindowMs(value: SerialMergeOptions['steerWindowMs']): number {
   if (typeof value === 'function') return value();
   return value ?? 0;
+}
+
+async function waitExternalTurns(
+  initial: ExternalTurn,
+  target: { scope: string; targetId: string },
+  getExternalTurn: SerialMergeOptions['getExternalTurn'],
+): Promise<void> {
+  let current: ExternalTurn | undefined = initial;
+  while (current !== undefined && current.isRunning()) {
+    await current.whenIdle().catch(() => {});
+    const next = getExternalTurn?.(target);
+    // 防止异常替身在 whenIdle() 返回后仍保持 isRunning()=true 导致死循环
+    if (next === undefined || next === current || !next.isRunning()) break;
+    current = next;
+  }
 }
 
 async function drainSteers(queue: TargetQueue): Promise<void> {
@@ -67,9 +98,10 @@ async function drainSteers(queue: TargetQueue): Promise<void> {
 /**
  * SDK 1.0.5 的 merge 分支在唤醒 survivor 后就释放锁，survivor 也没有 watchdog。
  * 把同一把锁直接交给下一批，直到它自己的下游链收敛，避免慢工具期间并发 followup；
- * 同时支持短时间窗口内的显式 @bot / 私聊补充消息通过 submitChain 有序打断并 steer 当前回合。
+ * 同时支持短时间窗口内的显式 @bot / 私聊补充消息通过 submitChain 有序打断并 steer 当前回合，
+ * 并在检测到队列外活跃回合时先等其收敛再把期间新增消息合并为一轮。
  */
-export function serialMerge(options: SerialMergeOptions): Middleware {
+export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandle {
   const queues = new Map<string, TargetQueue>();
 
   function handoff(key: string, queue: TargetQueue): void {
@@ -95,21 +127,61 @@ export function serialMerge(options: SerialMergeOptions): Middleware {
     }
   }
 
-  return async (ctx, next) => {
+  function enqueueWaiter(waitingQueue: TargetQueue, ctx: MiddlewareContext, onEnqueued?: () => void): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const abort = () => {
+        const index = waitingQueue.pending.indexOf(waiter);
+        if (index >= 0) waitingQueue.pending.splice(index, 1);
+        waiter.admit(false);
+      };
+      const waiter: Waiter = {
+        ctx,
+        admit: (run) => {
+          ctx.signal.removeEventListener('abort', abort);
+          resolve(run);
+        },
+      };
+      waitingQueue.pending.push(waiter);
+      ctx.signal.addEventListener('abort', abort, { once: true });
+      onEnqueued?.();
+    });
+  }
+
+  const middleware: Middleware = async (ctx, next) => {
     if (ctx.signal.aborted) return;
     const target = ctx.message.replyTarget;
     const key = `${target.scope}:${target.targetId}`;
     let queue = queues.get(key);
     if (queue === undefined) {
-      queue = {
-        pending: [],
-        windowAnchorAt: Date.now(),
-        submitChain: Promise.resolve(),
-        inFlightSteers: 0,
-        closing: false,
-        extraRuns: [],
-      };
-      queues.set(key, queue);
+      const external = options.getExternalTurn?.({ scope: target.scope, targetId: target.targetId });
+      if (external !== undefined && external.isRunning()) {
+        // 外部回合（如 Web 端对话、/dnd end 备团）尚未结束：占位并等待其收敛，期间新增消息一律入队合并
+        queue = {
+          pending: [],
+          windowAnchorAt: Date.now(),
+          submitChain: Promise.resolve(),
+          inFlightSteers: 0,
+          closing: true,
+          extraRuns: [],
+        };
+        queues.set(key, queue);
+        const waitingQueue = queue;
+        const admitted = await enqueueWaiter(waitingQueue, ctx, () => {
+          void waitExternalTurns(external, { scope: target.scope, targetId: target.targetId }, options.getExternalTurn)
+            .finally(() => handoff(key, waitingQueue));
+        });
+        if (!admitted) return;
+      } else {
+        queue = {
+          pending: [],
+          windowAnchorAt: Date.now(),
+          submitChain: Promise.resolve(),
+          inFlightSteers: 0,
+          closing: false,
+          extraRuns: [],
+        };
+        queues.set(key, queue);
+      }
     } else {
       const windowMs = resolveSteerWindowMs(options.steerWindowMs);
       const steerable = windowMs > 0
@@ -164,23 +236,7 @@ export function serialMerge(options: SerialMergeOptions): Middleware {
         ctx.stop('concurrency:merge-full');
         return;
       }
-      const waitingQueue = queue;
-      const admitted = await new Promise<boolean>((resolve) => {
-        const abort = () => {
-          const index = waitingQueue.pending.indexOf(waiter);
-          if (index >= 0) waitingQueue.pending.splice(index, 1);
-          waiter.admit(false);
-        };
-        const waiter: Waiter = {
-          ctx,
-          admit: (run) => {
-            ctx.signal.removeEventListener('abort', abort);
-            resolve(run);
-          },
-        };
-        waitingQueue.pending.push(waiter);
-        ctx.signal.addEventListener('abort', abort, { once: true });
-      });
+      const admitted = await enqueueWaiter(queue, ctx);
       if (!admitted) return;
     }
 
@@ -233,4 +289,13 @@ export function serialMerge(options: SerialMergeOptions): Middleware {
       handoff(key, activeQueue);
     }
   };
+
+  return {
+    middleware,
+    isBusy: (scope: string, targetId: string) => queues.has(`${scope}:${targetId}`),
+  };
+}
+
+export function serialMerge(options: SerialMergeOptions): Middleware {
+  return createSerialMerge(options).middleware;
 }

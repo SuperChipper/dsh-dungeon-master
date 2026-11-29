@@ -19,7 +19,7 @@ operations:
 
 保存工具可传 operations 数组。旧笔记无需迁移：词面与语义路线仍可召回，操作别名还会为未打标签的旧经验提供内容词。
 
-已映射操作：media.video.inspect、media.video.fetch、media.video.frames、media.image.inspect、media.image.origin、media.audio.transcribe；媒体工具凭证失败另加 credentials.resolve.missing。未知工具不自动解析其输出。
+已映射操作：media.video.inspect（`qqbot_describe_video` 理解模式）、media.video.frames（`qqbot_describe_video` `timestamps` 高清抽帧模式）、media.image.inspect、media.image.origin、media.audio.transcribe；媒体工具凭证失败另加 credentials.resolve.missing。未知工具不自动解析其输出。
 
 ## 边界
 

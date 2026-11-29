@@ -156,6 +156,9 @@ export async function runBotDoctor(deps: {
   if (Object.prototype.hasOwnProperty.call(config, 'browser') && (config as Record<string, unknown>).browser !== undefined) {
     warnings.push('配置仍含已下线的 browser 字段（Playwright 已于 0.9.0 移除），保存一次设置会自动清理或可手动删除');
   }
+  if (Object.prototype.hasOwnProperty.call(config, 'bili') && (config as Record<string, unknown>).bili !== undefined) {
+    warnings.push('配置仍含已下线的 bili 字段（B 站视频读取已统一并入 qqbot_describe_video，由 video 开关控制），保存一次设置会自动清理或可手动删除');
+  }
   const asrChatUrl = (config.asr?.chatBaseUrl ?? '').trim()
     || (env.QQBOT_TRANSCRIBE_BASE_URL ?? '').trim()
     || (hasEnvKeyInFiles(envFiles, 'QQBOT_TRANSCRIBE_BASE_URL') ? 'configured' : '');

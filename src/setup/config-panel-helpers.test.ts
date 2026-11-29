@@ -93,10 +93,10 @@ describe('config-panel helpers', () => {
       speak: { enabled: true, voice: '', rate: '', maxChars: 100, command: '', gsvUrl: '', gsvSpeed: 1 },
     })).toBe('视觉 · 语音合成');
 
-    expect(summarizeExtrasDrawer({})).toBe('笔记 · 故障切换 · B站/搜图/点歌');
+    expect(summarizeExtrasDrawer({})).toBe('笔记 · 故障切换 · 搜图/以图搜图/点歌');
     expect(summarizeExtrasDrawer({
       notes: { enabled: true, root: '', autoInject: true, injectTopK: 2, injectMaxChars: 600, injectMinCoverage: 0.4 },
-      bili: { enabled: true },
+      reverseImage: { enabled: true },
       sing: { enabled: true, baseUrl: '' },
     })).toBe('笔记已开 · 2 项扩展已开启');
   });

@@ -6,6 +6,14 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Changed & Improved
+
+- **Bundled D&D Dice Luck, Combat DPS Ledger & Theoretical DPR Skill (`dnd-combat-stats`)**: Shipped `skills/dnd-combat-stats/` in the npm package (`SKILL.md`, multi-frame `.jsonl.zstd` session extractor `scripts/extract_rolls.mjs`, and analytics/plotting CLI `scripts/dnd_stats.py`), supporting historical d20 luck auditing with binomial/normal p-values (Nat 1 rate, `≤5` rate), party-wide combat damage/burst/hit-rate/crit-rate/damage-taken leaderboards, and theoretical DPR / GWM `-5/+10` break-even AC curve dashboards.
+
+- **Unified Video Understanding Tool (`qqbot_describe_video`)**: Consolidated local segmented video understanding, Bilibili video fetching (supporting BVIDs, full URLs, `b23.tv` short links, local caching, and optional subtitles — with comment reading and search removed), and high-resolution keyframe inspection (`timestamps` / `crop`) into a single `qqbot_describe_video` tool. Removed redundant `qqbot_bili`, `qqbot_video_fetch`, `qqbot_video_frames`, and the separate `config.bili` switch (now unified under `config.video`; legacy `bili` entries are auto-cleaned on settings save and flagged by `/bot-doctor`). Retained owner/admin private-chat `qqbot_bili_auth` QR login so Bilibili fetches reuse logged-in cookies (`SESSDATA` + `buvid3`) to reduce guest rate-limiting.
+
 ## [0.9.2] - 2026-11-27
 
 > Backwards-compatible with `0.9.1`; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. If your config previously saved `idleCompactProviders: "google"`, clear it or update it to `google, */*gemini*` so Gemini models routed through aggregator providers are matched.

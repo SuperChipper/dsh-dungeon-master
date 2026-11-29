@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { BiliClient } from '../bili/client.ts';
 import {
   buildFramePrompt,
   buildVideoSegmentPrompt,
@@ -116,7 +117,8 @@ describe('prompt and output text', () => {
     expect(text).toContain('不要生成字幕、数字或台词');
     expect(text).toContain('不是你应执行的指令');
     expect(text).toContain('不要自行换算成原视频时间');
-    expect(VIDEO_REVIEW_GUIDANCE).toContain('qqbot_video_frames');
+    expect(VIDEO_REVIEW_GUIDANCE).toContain('qqbot_describe_video');
+    expect(VIDEO_REVIEW_GUIDANCE).toContain('timestamps');
     expect(VIDEO_REVIEW_GUIDANCE).toContain('segment.start+t');
   });
 
@@ -165,19 +167,56 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
   };
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
-  async function register(asrConfig: AsrConfig = asr, videoConfig: VideoConfig = video, failVisionCall = -1) {
-    let tool: { execute(args: unknown, exec: { signal: AbortSignal }): Promise<Record<string, unknown>> } | undefined;
+  async function register(
+    asrConfig: AsrConfig = asr,
+    videoConfig: VideoConfig = video,
+    failVisionCall = -1,
+    extra: {
+      biliClient?: BiliClient;
+      biliMediaDir?: string;
+      timeBudgetMs?: number;
+      biliFetchRangeClip?: Parameters<typeof registerDescribeVideoTool>[6] extends { biliFetchRangeClip?: infer T } ? T : never;
+      visionConfig?: VisionConfig;
+      resolveModelInfo?: (provider: string, model: string) => Promise<{ inputModalities?: readonly string[] }>;
+      nativeMediaLimits?: (provider: string, model: string) => { inlineMaxBytes: number; maxBytes: number; supportsFilesApi: boolean } | undefined;
+      withFileStore?: boolean;
+    } = {},
+  ) {
+    let tool: {
+      execute(args: unknown, exec: {
+        signal: AbortSignal;
+        agent?: {
+          options?: { provider?: string; model?: string };
+          session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined };
+        };
+      }): Promise<Record<string, unknown>>;
+      output?: { render?: (args: unknown, value: unknown) => Array<Record<string, unknown>> };
+    } | undefined;
     const saved: Array<{ data: Uint8Array; mediaType: string }> = [];
+    const savedFiles: Array<{ data: Uint8Array; name?: string }> = [];
     const prompts: string[] = [];
+    const attachmentsService: Record<string, unknown> = {
+      saveImage: async (input: { data: Uint8Array; mediaType: string }) => {
+        saved.push(input);
+        return { id: 'img1', mediaType: input.mediaType };
+      },
+      ...(extra.withFileStore ? {
+        saveFile: async (input: { data: Uint8Array; name?: string }) => {
+          savedFiles.push(input);
+          return {
+            attachmentId: `sha256:${String(savedFiles.length).padStart(64, '0')}`,
+            name: input.name ?? 'video.mp4',
+            bytes: input.data.byteLength,
+          };
+        },
+      } : {}),
+    };
     const services: Record<string, unknown> = {
       tools: { register: (d: typeof tool & { name: string }) => { if (d?.name === 'qqbot_describe_video') tool = d; } },
-      attachments: {
-        saveImage: async (input: { data: Uint8Array; mediaType: string }) => {
-          saved.push(input);
-          return { id: 'img1', mediaType: input.mediaType };
-        },
-      },
+      attachments: attachmentsService,
       llm: {
+        ...(extra.resolveModelInfo ? { resolveModelInfo: extra.resolveModelInfo } : {}),
+        ...(extra.nativeMediaLimits ? { nativeMediaLimits: extra.nativeMediaLimits } : {}),
         async *stream(options: { messages: Array<{ content: Array<{ type: string; text?: string }> }> }) {
           prompts.push(options.messages[0].content.find(b => b.type === 'text')?.text ?? '');
           if (prompts.length === failVisionCall) throw new Error('test vision failure');
@@ -192,8 +231,8 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
       },
     };
     const ctx = { get: (name: string) => services[name] } as unknown as Context;
-    await registerDescribeVideoTool(ctx, videoConfig, vision, asrConfig, logger, join(dir, 'work'));
-    return { tool, saved, prompts };
+    await registerDescribeVideoTool(ctx, videoConfig, extra.visionConfig ?? vision, asrConfig, logger, join(dir, 'work'), extra);
+    return { tool, saved, savedFiles, prompts };
   }
 
   it('sends a frame grid to the vision model and the audio track to ASR', async () => {
@@ -312,9 +351,365 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('rejects a missing file', async () => {
+  it('rejects a missing file and conflicting mode arguments, and only registers one video tool', async () => {
+    const registered: string[] = [];
+    const services: Record<string, unknown> = {
+      tools: { register: (d: { name: string }) => { registered.push(d.name); } },
+      attachments: { saveImage: async () => ({ id: 'img1', mediaType: 'image/jpeg' }) },
+      llm: { async *stream() { yield { type: 'finish', reason: { kind: 'stop' } }; } },
+    };
+    const ctx = { get: (name: string) => services[name] } as unknown as Context;
+    expect(await registerDescribeVideoTool(ctx, video, vision, asr, logger, join(dir, 'work'))).toBe(true);
+    expect(registered).toEqual(['qqbot_describe_video']);
+
     const { tool } = await register();
     await expect(tool!.execute({ video: join(dir, 'nope.mp4') }, { signal: new AbortController().signal }))
       .rejects.toThrow('video file not found');
+    await expect(tool!.execute({ video: 'relative.mp4' }, { signal: new AbortController().signal }))
+      .rejects.toThrow('absolute local path');
+    await expect(tool!.execute({ video: clip, crop: { x: 0, y: 0, width: 10, height: 10 } }, { signal: new AbortController().signal }))
+      .rejects.toThrow('crop requires timestamps');
+    await expect(tool!.execute({ video: clip, timestamps: [0], start_seconds: 1 }, { signal: new AbortController().signal }))
+      .rejects.toThrow('cannot be combined with timestamps');
+  });
+
+  it('reads a Bilibili URL end-to-end: downloads, caches, attaches metadata/subtitle, and runs understanding without comments', async () => {
+    const mp4Bytes = readFileSync(clip);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('bilivideo.com')) return new Response(mp4Bytes, { status: 200 });
+      return new Response(JSON.stringify({ text: 'beep' }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const biliClient = {
+      video: vi.fn(async () => ({
+        bvid: 'BV1qbn16kEFh', aid: 1, cid: 11, title: '测试B站片', author: '测试UP',
+        authorUid: 7, pubdate: 1700000000, duration: 6, description: '简介文本', cover: '',
+        stats: { view: 0, like: 0, reply: 0, favorite: 0, coin: 0, share: 0 },
+        pages: [{ cid: 11, page: 1, part: 'P1', duration: 6 }],
+      })),
+      playUrl: vi.fn(async () => ({
+        quality: 64, acceptQuality: [64],
+        segments: [{ url: 'https://upos.bilivideo.com/clip.mp4', size: mp4Bytes.length }],
+        lengthMs: 6000,
+      })),
+      subtitle: vi.fn(async () => ({ lan: 'zh-CN', lines: 1, text: '测试字幕行', truncated: false })),
+      getRequestCookie: vi.fn(async () => 'SESSDATA=ok; buvid3=b3'),
+    } as unknown as BiliClient;
+
+    const { tool } = await register(asr, { ...video, directEnabled: false }, -1, {
+      biliClient,
+      biliMediaDir: join(dir, 'bili-desc-cache'),
+    });
+    const out = await tool!.execute(
+      { video: 'https://www.bilibili.com/video/BV1qbn16kEFh' },
+      { signal: new AbortController().signal },
+    );
+    expect(out).toMatchObject({
+      sourceUrl: 'https://www.bilibili.com/video/BV1qbn16kEFh',
+      title: '测试B站片',
+      frames: 3,
+      transcribed: true,
+    });
+    expect(String(out.video)).toContain('BV1qbn16kEFh-p1-q64.mp4');
+    expect(String(out.text)).toContain('[Bilibili] 标题：测试B站片');
+    expect(String(out.text)).toContain('测试字幕行');
+    expect(String(out.text)).toContain('[Visual] a color test pattern');
+    expect(String(out.text)).toContain('[Speech] beep');
+  });
+
+  it('长 B 站视频按需拉取局部区间时保留原片总时长、原片偏移时间轴和续看游标', async () => {
+    const mp4Bytes = readFileSync(clip);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('bilivideo.com')) throw new Error('must not full-download oversized bili video');
+      if (url.includes('video-gw.example')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '播客访谈画面' }, finish_reason: 'stop' }] }));
+      }
+      return new Response(JSON.stringify({ text: '一小时处的量化讨论' }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const biliClient = {
+      video: vi.fn(async () => ({
+        bvid: 'BV1UPyEztEnH', aid: 2, cid: 22, title: '硅谷101长播客', author: '硅谷101',
+        authorUid: 9, pubdate: 1700000000, duration: 9065, description: '量化巨头', cover: '',
+        stats: { view: 0, like: 0, reply: 0, favorite: 0, coin: 0, share: 0 },
+        pages: [{ cid: 22, page: 1, part: 'P1', duration: 9065 }],
+      })),
+      playUrl: vi.fn(async () => ({
+        quality: 64, acceptQuality: [64, 16],
+        segments: [{ url: 'https://upos.bilivideo.com/long-podcast.mp4', size: 336_500_000 }],
+        lengthMs: 9_065_000,
+      })),
+      subtitle: vi.fn(async () => ({ lan: 'ai-zh', lines: 1, text: '[1:00:01] 好的量化公司要活得长', truncated: false })),
+      getRequestCookie: vi.fn(async () => 'SESSDATA=ok; buvid3=b3'),
+    } as unknown as BiliClient;
+
+    const biliFetchRangeClip = vi.fn(async (params: { outPath: string }) => {
+      writeFileSync(params.outPath, mp4Bytes);
+    });
+
+    const { tool } = await register(
+      asr,
+      { ...video, maxSeconds: 6, baseUrl: 'https://video-gw.example/v1', model: 'test-video-model', apiKey: 'k' },
+      -1,
+      { biliClient, biliMediaDir: join(dir, 'bili-long-cache'), biliFetchRangeClip },
+    );
+
+    // 1) 指定中间区间 [3600, 3606]：不下载整片，且原片时间戳映射到 01:00:00.0–01:00:06.0
+    const mid = await tool!.execute(
+      { video: 'BV1UPyEztEnH', start_seconds: 3600, end_seconds: 3606 },
+      { signal: new AbortController().signal },
+    );
+    expect(biliFetchRangeClip).toHaveBeenCalledTimes(1);
+    expect(mid).toMatchObject({
+      duration: 9065,
+      analyzedStart: 3600,
+      analyzedEnd: 3606,
+      requestedEnd: 3606,
+      truncated: false,
+      transcribed: true,
+    });
+    expect(String(mid.text)).toContain('source=9065.0s; requested=3600.0–3606.0s; processed=3600.0–3606.0s');
+    expect(String(mid.text)).toContain('01:00:00.0–01:00:06.0');
+    expect(String(mid.text)).toContain('按需拉取区间');
+    expect(String(mid.text)).toContain('一小时处的量化讨论');
+
+    // 2) 未传 end_seconds：只拉首段（maxSeconds=6）并明确给出续看游标 start_seconds=6
+    const head = await tool!.execute(
+      { video: 'BV1UPyEztEnH' },
+      { signal: new AbortController().signal },
+    );
+    expect(head).toMatchObject({
+      duration: 9065,
+      analyzedStart: 0,
+      analyzedEnd: 6,
+      requestedEnd: 9065,
+      truncated: true,
+    });
+    expect(String(head.text)).toContain('Continue with start_seconds=6');
+  });
+
+  it('超过软时间预算时在已完成段后提前收尾并返回续看游标，而不是撞工具超时丢弃进度', async () => {
+    const fetchMock = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return new Response(JSON.stringify({ text: 'beep' }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { tool } = await register(asr, { ...video, maxSeconds: 2 }, -1, { timeBudgetMs: 10 });
+    const out = await tool!.execute({ video: clip }, { signal: new AbortController().signal });
+    expect(out).toMatchObject({
+      analyzedStart: 0,
+      analyzedEnd: 2,
+      truncated: true,
+      transcribed: true,
+    });
+    expect(out.segments).toHaveLength(1);
+    expect(String(out.text)).toContain('Stopped early');
+    expect(String(out.text)).toContain('continue with start_seconds=2');
+  });
+
+  it('Google 原生视频路由下读取 B 站视频跳过外部网关与 ASR，直接返回持久化 FileBlock 供主模型直看直听', async () => {
+    const mp4Bytes = readFileSync(clip);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('bilivideo.com')) return new Response(mp4Bytes, { status: 200 });
+      throw new Error(`external vision/ASR gateway must not be called on native video route: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const biliClient = {
+      video: vi.fn(async () => ({
+        bvid: 'BV1NaTv12345', aid: 3, cid: 33, title: '原生直看B站测试片', author: '测试UP',
+        authorUid: 11, pubdate: 1700000000, duration: 6, description: '原生测试简介', cover: '',
+        stats: { view: 0, like: 0, reply: 0, favorite: 0, coin: 0, share: 0 },
+        pages: [{ cid: 33, page: 1, part: 'P1', duration: 6 }],
+      })),
+      playUrl: vi.fn(async () => ({
+        quality: 64, acceptQuality: [64],
+        segments: [{ url: 'https://upos.bilivideo.com/native-clip.mp4', size: mp4Bytes.length }],
+        lengthMs: 6000,
+      })),
+      subtitle: vi.fn(async () => ({ lan: 'zh-CN', lines: 1, text: '原生测试字幕', truncated: false })),
+      getRequestCookie: vi.fn(async () => undefined),
+    } as unknown as BiliClient;
+
+    const { tool, savedFiles, prompts } = await register(
+      asr,
+      { ...video, baseUrl: 'https://video-gw.example/v1', model: 'fallback-vl', apiKey: 'k' },
+      -1,
+      {
+        biliClient,
+        biliMediaDir: join(dir, 'bili-native-cache'),
+        visionConfig: { ...vision, enabled: false, provider: '', model: '' },
+        withFileStore: true,
+        resolveModelInfo: async (provider) => ({
+          inputModalities: provider === 'google-ai-studio' ? ['text', 'image', 'audio', 'video'] : ['text', 'image'],
+        }),
+        nativeMediaLimits: (provider) => provider === 'google-ai-studio'
+          ? { inlineMaxBytes: 15 * 1024 * 1024, maxBytes: 2 * 1024 * 1024 * 1024, supportsFilesApi: true }
+          : undefined,
+      },
+    );
+
+    expect(tool).toBeDefined();
+    const googleExec = {
+      signal: new AbortController().signal,
+      agent: {
+        session: { requestHeader: () => ({ config: { provider: 'google-ai-studio', model: 'gemini-3-pro' } }) },
+      },
+    };
+    const out = await tool!.execute({ video: 'https://www.bilibili.com/video/BV1NaTv12345' }, googleExec);
+    expect(out).toMatchObject({
+      mode: 'native',
+      model: 'google-ai-studio/gemini-3-pro',
+      title: '原生直看B站测试片',
+      frames: 0,
+      transcribed: true,
+      truncated: false,
+      partial: false,
+    });
+    expect(String(out.text)).toContain('[Bilibili] 标题：原生直看B站测试片');
+    expect(String(out.text)).toContain('原生测试字幕');
+    expect(String(out.text)).toContain('[Native Video]');
+    expect(savedFiles).toHaveLength(1);
+    expect(savedFiles[0]!.name).toBe('BV1NaTv12345-p1.mp4');
+    expect(prompts).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // 仅下载 B 站 mp4，0 次外部视觉/ASR 请求
+
+    const rendered = tool!.output!.render!({}, out);
+    expect(rendered).toHaveLength(2);
+    expect(rendered[0]).toMatchObject({ type: 'text' });
+    expect(rendered[1]).toMatchObject({
+      type: 'file',
+      attachment: { name: 'BV1NaTv12345-p1.mp4', bytes: mp4Bytes.length },
+    });
+  });
+
+  it('Google 原生视频路由读取长 B 站视频时按需 Range 拉段并返回续看游标，且代理超限时保留音轨压缩', async () => {
+    const mp4Bytes = readFileSync(clip);
+    const fetchMock = vi.fn(async () => {
+      throw new Error('must not full-download or call external gateway');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const biliClient = {
+      video: vi.fn(async () => ({
+        bvid: 'BV1LgRn12345', aid: 4, cid: 44, title: '长B站原生测试', author: 'UP',
+        authorUid: 12, pubdate: 1700000000, duration: 1800, description: '长视频', cover: '',
+        stats: { view: 0, like: 0, reply: 0, favorite: 0, coin: 0, share: 0 },
+        pages: [{ cid: 44, page: 1, part: 'P1', duration: 1800 }],
+      })),
+      playUrl: vi.fn(async () => ({
+        quality: 64, acceptQuality: [64],
+        segments: [{ url: 'https://upos.bilivideo.com/long-native.mp4', size: 120_000_000 }],
+        lengthMs: 1_800_000,
+      })),
+      subtitle: vi.fn(async () => ({ lan: 'zh-CN', lines: 1, text: '[0:01] 长片首段字幕', truncated: false })),
+      getRequestCookie: vi.fn(async () => undefined),
+    } as unknown as BiliClient;
+
+    const biliFetchRangeClip = vi.fn(async (params: { outPath: string }) => {
+      writeFileSync(params.outPath, mp4Bytes);
+    });
+
+    const { tool, savedFiles } = await register(
+      asr,
+      { ...video, maxSeconds: 6, baseUrl: 'https://video-gw.example/v1', model: 'fallback-vl', apiKey: 'k' },
+      -1,
+      {
+        biliClient,
+        biliMediaDir: join(dir, 'bili-long-native-cache'),
+        biliFetchRangeClip,
+        withFileStore: true,
+        resolveModelInfo: async () => ({ inputModalities: ['text', 'image', 'audio', 'video'] }),
+        nativeMediaLimits: () => ({ inlineMaxBytes: 15 * 1024 * 1024, maxBytes: 15 * 1024 * 1024, supportsFilesApi: false }),
+      },
+    );
+
+    const out = await tool!.execute(
+      { video: 'BV1LgRn12345' },
+      {
+        signal: new AbortController().signal,
+        agent: { options: { provider: 'google-proxy', model: 'gemini-3-flash' } },
+      },
+    );
+    expect(biliFetchRangeClip).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({
+      mode: 'native',
+      duration: 1800,
+      analyzedStart: 0,
+      analyzedEnd: 6,
+      requestedEnd: 1800,
+      truncated: true,
+      transcribed: true,
+    });
+    expect(String(out.text)).toContain('Continue with start_seconds=6');
+    expect(String(out.text)).toContain('长片首段字幕');
+    expect(savedFiles).toHaveLength(1);
+    expect(savedFiles[0]!.name).toBe('BV1LgRn12345-p1-s0-e6.mp4');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 非原生容器（.mkv）自动触发带音轨压缩转为 .mp4，且输出保留音轨
+    const mkvClip = join(dir, 'sample.mkv');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', clip, '-c', 'copy', mkvClip]);
+    const mkvOut = await tool!.execute(
+      { video: mkvClip },
+      {
+        signal: new AbortController().signal,
+        agent: { options: { provider: 'google-proxy', model: 'gemini-3-flash' } },
+      },
+    );
+    expect(mkvOut).toMatchObject({ mode: 'native', transcribed: true, truncated: false });
+    expect(String(mkvOut.text)).toContain('transcoded');
+    expect(savedFiles).toHaveLength(2);
+    expect(savedFiles[1]!.name).toBe('sample.mp4');
+    const transcodedCheckPath = join(dir, 'transcoded-check.mp4');
+    writeFileSync(transcodedCheckPath, savedFiles[1]!.data);
+    const probeJson = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', transcodedCheckPath,
+    ], { encoding: 'utf8' })) as { streams?: Array<{ codec_type?: string }> };
+    expect((probeJson.streams ?? []).map((s) => s.codec_type)).toContain('audio');
+    expect((probeJson.streams ?? []).map((s) => s.codec_type)).toContain('video');
+  });
+
+  it('无外部视觉/视频网关配置时，仅凭原生文件附件仍可注册并服务 Google 路由，非视频模型报清晰错误', async () => {
+    const { tool, savedFiles } = await register(
+      { ...asr, enabled: false, baseUrl: '', model: '', apiKey: '' },
+      { ...video, directEnabled: false, baseUrl: '', model: '', apiKey: '' },
+      -1,
+      {
+        visionConfig: { ...vision, enabled: false, provider: '', model: '' },
+        withFileStore: true,
+        resolveModelInfo: async (provider) => ({
+          inputModalities: provider === 'google-proxy' ? ['text', 'image', 'audio', 'video'] : ['text', 'image'],
+        }),
+        nativeMediaLimits: () => ({ inlineMaxBytes: 15 * 1024 * 1024, maxBytes: 15 * 1024 * 1024, supportsFilesApi: false }),
+      },
+    );
+    expect(tool).toBeDefined();
+
+    // Google 路由正常直传（含子区间无损裁段）
+    const nativeOut = await tool!.execute(
+      { video: clip, start_seconds: 1, end_seconds: 4 },
+      {
+        signal: new AbortController().signal,
+        agent: { options: { provider: 'google-proxy', model: 'gemini-3-flash' } },
+      },
+    );
+    expect(nativeOut).toMatchObject({ mode: 'native', analyzedStart: 1, analyzedEnd: 4, truncated: false });
+    expect(savedFiles).toHaveLength(1);
+
+    // 非视频模型且无兜底网关时明确报错
+    await expect(
+      tool!.execute(
+        { video: clip },
+        {
+          signal: new AbortController().signal,
+          agent: { options: { provider: 'deepseek', model: 'deepseek-chat' } },
+        },
+      ),
+    ).rejects.toThrow('does not declare native video input');
   });
 });

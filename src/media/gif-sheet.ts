@@ -4,13 +4,11 @@
  * verifyNormalizedImage 还会断言产物单帧），动画到模型那里就没了。
  * 所以在插件侧先抽几帧拼成一张宫格图，宿主看到的仍是静态图，但动作信息没丢。
  */
-import { execFile } from 'node:child_process';
 import { dirname, extname, join } from 'node:path';
 import { basename } from 'node:path';
-import { promisify } from 'node:util';
+import { execFileAsync } from '../shared/exec-file.ts';
 import { resolveFfmpegBins } from './video-tool.ts';
 
-const execFileAsync = promisify(execFile);
 const FFMPEG_TIMEOUT_MS = 60_000;
 /** 宫格最多几帧：3x3 已经够看懂一个表情包了，再多每格就糊 */
 const MAX_SHEET_FRAMES = 9;

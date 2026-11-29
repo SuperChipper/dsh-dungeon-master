@@ -167,7 +167,7 @@ export function MediaConfigSections({
     createElement('div', { className: 'imqb2-group-title' }, '视频理解'),
     createElement(SwitchRow, {
       label: '启用视频理解', checked: video.enabled,
-      help: '注册 qqbot_describe_video：长片按时间分段，视频直传失败才抽帧；音轨逐段转写，需要视觉模型和 ffmpeg',
+      help: '注册统一视频工具 qqbot_describe_video：支持本地视频与 B 站链接/BV号/b23短链，长片分段直传或抽帧、音轨转写与按时间戳截高清帧（另在主人/管理员私聊提供 qqbot_bili_auth 扫码防限流），需要视觉模型/直传网关与 ffmpeg',
       onChange: (v) => { patch('video', { ...video, enabled: v }); },
     }),
     createElement(SwitchRow, {

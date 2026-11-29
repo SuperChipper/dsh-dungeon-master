@@ -7,14 +7,14 @@
  *
  * QQ 语音不支持 caption，后续文字由出站队列留出间隔后独立发送。
  */
-import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseEnv, promisify } from 'node:util';
+import { parseEnv } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
+import { execFileAsync } from '../shared/exec-file.ts';
 import { defaultEnvFiles } from '../shared/paths.ts';
 import {
   DEEPSEEK_SPEAK_DEFAULTS,
@@ -30,8 +30,6 @@ import { resolveOptionalKey } from './chat-gateway.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { withFreshReplyTarget } from './send-file-tool.ts';
 import { VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
-
-const execFileAsync = promisify(execFile);
 
 /** 工具名（qqbot 前缀避免与其他通道的同名工具冲突） */
 export const SPEAK_TOOL_NAME = 'qqbot_speak';

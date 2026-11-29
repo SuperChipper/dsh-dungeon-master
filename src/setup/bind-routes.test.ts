@@ -1035,14 +1035,13 @@ describe('bind-routes', () => {
     expect(updates).toHaveLength(1);
   });
 
-  it('POST config：bili / sing / reverseImage 扩展工具开关校验合法与非法入参', async () => {
+  it('POST config：sing / reverseImage 扩展工具开关校验合法与非法入参，并拒绝已下线的 bili 键', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (cfg) => { updates.push(cfg); return true; } });
     const okRes = fakeRes();
     await invoke(
       routes.get(BIND_CONFIG_PATH),
       fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' }, JSON.stringify({
-        bili: { enabled: true },
         sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' },
         reverseImage: { enabled: true },
       })),
@@ -1050,13 +1049,12 @@ describe('bind-routes', () => {
     );
     expect(okRes.statusCode).toBe(200);
     expect(updates[0]).toEqual({
-      bili: { enabled: true },
       sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' },
       reverseImage: { enabled: true },
     });
 
     for (const badPayload of [
-      { bili: { enabled: 'yes' } },
+      { bili: { enabled: true } },
       { sing: { enabled: true, baseUrl: 123 } },
       { reverseImage: { enabled: 'no' } },
     ]) {

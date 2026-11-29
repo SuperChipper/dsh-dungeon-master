@@ -139,6 +139,24 @@ describe('主 DM 的探索工具视图', () => {
     expect(narrative).not.toContain('next 传他的 declared_by');
     const full = t.service.promptSections(t.key).find((s) => s.name === 'qqbot:dnd-dm')!.text;
     expect(full).toContain('next 传他的 declared_by');
-    expect(t.service.combatInstructions()).toContain('next 传他的 declared_by');
+    const combat = t.service.combatInstructions();
+    expect(combat).toContain('next 传他的 declared_by');
+
+    // 通用带团标准在探索版、完整版与战斗子代理中同步可见，且不含单桌角色名
+    for (const rules of [narrative, full, combat]) {
+      expect(rules).toContain('机关、谜题与诱饵陷阱');
+      expect(rules).toContain('secret=true 暗骰');
+      expect(rules).toContain('遭遇战两极分流');
+      expect(rules).toContain('不靠临时暗加抗性');
+      expect(rules).not.toContain('奇塔露');
+    }
+    // 战斗残局收尾仅留在完整守则与战斗子代理，不污染探索态守则
+    expect(narrative).not.toContain('让残敌溃逃');
+    expect(full).toContain('让残敌溃逃');
+    expect(combat).toContain('让残敌溃逃');
+    // 停团守则同步保留「猜对不确认、猜错不纠正」
+    t.service.stop(t.key);
+    const paused = t.service.promptSections(t.key).find((s) => s.name === 'qqbot:dnd-paused')!.text;
+    expect(paused).toContain('猜对不确认、猜错不纠正');
   });
 });

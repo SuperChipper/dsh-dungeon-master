@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Middleware, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
-import { serialMerge } from './serial-merge.ts';
+import { createSerialMerge, serialMerge } from './serial-merge.ts';
 import { runInboundTurn } from '../transport/agent-turn.ts';
 import { AUTO_STEER_CANCEL_REASON, getTurnSlot, TurnSteerTracker } from '../transport/turn-steer.ts';
 import { canAutoSteer } from '../gateway/middleware-setup.ts';
@@ -310,6 +310,67 @@ describe('serialMerge', () => {
 
       idle.resolve();
       await Promise.all([p1, p2]);
+    });
+  });
+
+  describe('外部活跃回合检测与忙态追踪', () => {
+    it('队列外活跃回合运行期间到达的多条入站消息会等待其收敛并合并为一轮，期间不触发 steer', async () => {
+      const extIdle = deferred();
+      let extRunning = true;
+      const seen: string[] = [];
+
+      const handle = createSerialMerge({
+        maxQueue: 20,
+        maxProcessingMs: 0,
+        steerWindowMs: 10_000,
+        canSteer: () => true,
+        getExternalTurn: () => (extRunning ? { isRunning: () => extRunning, whenIdle: () => extIdle.promise } : undefined),
+        onMerge: (contexts) => {
+          const last = contexts[contexts.length - 1]!;
+          last.message.content = contexts.map((c) => c.message.content).join('+');
+          return last;
+        },
+      });
+
+      expect(handle.isBusy('c2c', 'p')).toBe(false);
+      const m1 = context('m1');
+      const m2 = context('m2');
+      const p1 = handle.middleware(m1, async () => { seen.push(`m1:${m1.message.content}`); });
+      const p2 = handle.middleware(m2, async () => { seen.push(`m2:${m2.message.content}`); });
+      await Promise.resolve();
+      expect(handle.isBusy('c2c', 'p')).toBe(true);
+      expect(seen).toEqual([]);
+
+      extRunning = false;
+      extIdle.resolve();
+      await Promise.all([p1, p2]);
+      expect(seen).toEqual(['m2:m1+m2']);
+      expect(handle.isBusy('c2c', 'p')).toBe(false);
+    });
+
+    it('等待外部回合期间所有等待者被中止后，外部回合收敛自动释放队列占用', async () => {
+      const extIdle = deferred();
+      let extRunning = true;
+      const handle = createSerialMerge({
+        maxQueue: 20,
+        maxProcessingMs: 0,
+        getExternalTurn: () => (extRunning ? { isRunning: () => extRunning, whenIdle: () => extIdle.promise } : undefined),
+        onMerge: (cs) => cs[cs.length - 1]!,
+      });
+
+      const m1 = context('m1');
+      const next = vi.fn(async () => {});
+      const p1 = handle.middleware(m1, next);
+      expect(handle.isBusy('c2c', 'p')).toBe(true);
+
+      m1.abort();
+      await p1;
+      expect(next).not.toHaveBeenCalled();
+
+      extRunning = false;
+      extIdle.resolve();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      expect(handle.isBusy('c2c', 'p')).toBe(false);
     });
   });
 });

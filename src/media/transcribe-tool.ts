@@ -7,19 +7,16 @@
  * 端点 / 模型 / 凭证解析都在 `chat-gateway.ts`（asr 和视频理解共用同一套），
  * 这里只管「本地切片 + 拼时间轴」：长音频按 10 分钟切，转完再合并。
  */
-import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { AsrConfig } from '../config.ts';
+import { execFileAsync } from '../shared/exec-file.ts';
 import { transcribeAudioBuffer } from './asr.ts';
 import { chatEndpointFromConfig, chatEndpointFromEnv, setChatKeyResolver, transcribeViaChat } from './chat-gateway.ts';
 import type { Logger } from '../types.ts';
-
-const run = promisify(execFile);
 
 export const TRANSCRIBE_TOOL_NAME = 'qqbot_transcribe';
 
@@ -66,12 +63,12 @@ interface TranscribeOutput {
 }
 
 async function ffmpeg(args: string[], ffmpegPath: string, signal?: AbortSignal): Promise<void> {
-  await run(ffmpegPath, args, { maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal });
+  await execFileAsync(ffmpegPath, args, { maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal });
 }
 
 async function probeDuration(file: string, ffprobePath: string, signal?: AbortSignal): Promise<number> {
   try {
-    const { stdout } = await run(ffprobePath, [
+    const { stdout } = await execFileAsync(ffprobePath, [
       '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', file,
     ], { windowsHide: true, signal });
     const n = Number.parseFloat(stdout.trim());

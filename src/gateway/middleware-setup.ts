@@ -23,12 +23,12 @@ import type { Middleware, RefIndexStore, ResolvedQuote } from '@tencent-connect/
 import { REPLY_JUDGE_DEFAULTS, resolveGroupTriggerPolicy, type ImQQBotConfig } from '../config.ts';
 import type { SessionManager } from '../session/index.ts';
 import type { Logger, RawAttachment } from '../types.ts';
-import { isImageContentType } from '../transport/attachment.ts';
+import { classifyContentType, isImageContentType } from '../transport/attachment.ts';
 import { SELF_SENDER_ID, type SelfSentIndex } from '../transport/self-sent.ts';
 import { buildCommandList } from '../commands/index.ts';
 import { attachmentProcessor } from '../middleware/attachment.ts';
 import { questionAnswer } from '../middleware/question-answer.ts';
-import { serialMerge } from '../middleware/serial-merge.ts';
+import { createSerialMerge } from '../middleware/serial-merge.ts';
 import { replyDecider, type JudgeDeps } from '../middleware/reply-decider.ts';
 import { JudgeQueue, ReplyJudge, type JudgeLlm } from '../features/reply-judge.ts';
 import { accessPolicyFromConfig } from '../shared/permissions.ts';
@@ -39,30 +39,167 @@ import { getSenderAliases } from '../features/sender-alias.ts';
 import { reactionWindow } from '../dnd/campaign.ts';
 import { classifyReactionReply, recordReactionReply, reactionReplyNote } from '../dnd/pending-attack.ts';
 
+/** 多条排队消息携带不同引用时，在 state.mergedQuotes 中按顺序保留每条引用及发送者 */
+export interface MergedQuoteItem {
+  quote: ResolvedQuote;
+  senderId: string;
+  senderName?: string;
+}
+
+function extractResolvedQuote(ctx: MiddlewareContext): ResolvedQuote | undefined {
+  const quote = ctx.state.quote as ResolvedQuote | undefined;
+  if (quote === undefined) return undefined;
+  const hasContent = Boolean(quote.text) || Boolean(quote.entry?.content) || (quote.attachments?.length ?? 0) > 0;
+  return hasContent ? quote : undefined;
+}
+
+function inlineAttachmentTags(attachments: readonly RawAttachment[] | undefined): string {
+  if (!attachments || attachments.length === 0) return '';
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  for (const att of attachments) {
+    const kind = classifyContentType(att.content_type);
+    if (kind === 'image' || kind === 'video') {
+      if (seen.has(kind)) continue;
+      seen.add(kind);
+      tags.push(kind === 'image' ? '[图片]' : '[视频]');
+    } else if (kind === 'voice') {
+      tags.push('[语音]');
+    } else {
+      tags.push(att.filename ? `[文件: ${att.filename}]` : '[文件]');
+    }
+  }
+  return tags.join(' ');
+}
+
+function hasMergeablePayload(ctx: MiddlewareContext): boolean {
+  const msg = ctx.message as { content?: string; attachments?: RawAttachment[] };
+  if (String(msg.content ?? '').trim() !== '') return true;
+  if ((msg.attachments?.length ?? 0) > 0) return true;
+  if ((ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned === true) return true;
+  return extractResolvedQuote(ctx) !== undefined;
+}
+
 /**
- * 排队消息合并：SDK 默认把几条内容直接拼起来、全算在第一条的发送者头上，
- * 群里几个人连着 @ 时，别人的话会被当成第一个人说的（跑团里就成了替别人宣告行动）。
- * 有多个发送者时每一行都带「[昵称 #U3]」（第一个人的后续行也带，否则它会被算到上一行那个人头上），
- * @ 了 bot 的那几行各自带 (@you)；state.senderTagged 告诉入站组装别再整体加一次标签。
- * 所有发送者记到 state.mergedSenders。
+ * 排队消息合并：保留最新一条有效上下文作为 survivor（最新的 messageId / timestamp / replyTarget），
+ * 同时合并期间全部消息的正文、纯附件消息、@提及、引用与发送者列表：
+ * - 多人合并时每行带「[昵称 #U3]」（纯图/纯附件消息补行内占位，不再串到他人名下），@ 了 bot 的行带 (@you)；
+ * - 单人连发时不加行标签，由入站组装统一加；任一条显式 @bot 时合并保留 wasMentioned；
+ * - 全部 messageId 记到 state.mergedMessageIds，供入站去重 [Chat history] 与推进群历史游标；
+ * - 全部发送者记到 state.mergedSenders（跑团 declared_by 校验用）。
  */
 export function mergeWithSenders(buffered: MiddlewareContext[], label: SenderLabeler): MiddlewareContext {
   const first = buffered[0]!;
   if (buffered.length === 1) return first;
-  const withContent = buffered.filter((ctx) => (ctx.message.content ?? '') !== '');
-  const multiSender = new Set(withContent.map((ctx) => ctx.message.senderId)).size > 1;
-  const lines = withContent.map((ctx) => {
-    const { senderId, senderName, content } = ctx.message as { senderId: string; senderName?: string; content?: string };
-    if (!multiSender) return String(content);
+
+  const payloadItems = buffered.filter(hasMergeablePayload);
+  const effective = payloadItems.length > 0 ? payloadItems : buffered;
+  const survivor = effective[effective.length - 1]!;
+  const multiSender = new Set(effective.map((ctx) => ctx.message.senderId)).size > 1;
+
+  const lines: string[] = [];
+  for (const ctx of effective) {
+    const msg = ctx.message as {
+      senderId: string;
+      senderName?: string;
+      content?: string;
+      attachments?: RawAttachment[];
+    };
+    const rawContent = String(msg.content ?? '');
+    if (!multiSender) {
+      if (rawContent !== '') lines.push(rawContent);
+      continue;
+    }
     const mentioned = (ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned === true;
-    return `${label(senderId, senderName)} ${String(content)}${mentioned ? ` ${MENTION_MARK}` : ''}`;
+    const attTag = inlineAttachmentTags(msg.attachments);
+    const body = [rawContent.trim(), attTag].filter(Boolean).join(' ');
+    const prefix = label(msg.senderId, msg.senderName);
+    const suffix = mentioned ? ` ${MENTION_MARK}` : '';
+    lines.push(body ? `${prefix} ${body}${suffix}` : `${prefix}${suffix}`);
+  }
+
+  (survivor.message as { content: string }).content = lines.join('\n');
+  if (multiSender) {
+    survivor.state.senderTagged = true;
+  } else {
+    delete survivor.state.senderTagged;
+  }
+
+  const attachments = buffered.flatMap((ctx) => (ctx.message as { attachments?: RawAttachment[] }).attachments ?? []);
+  if (attachments.length > 0) {
+    (survivor.message as { attachments?: RawAttachment[] }).attachments = attachments;
+  }
+
+  const mentions = buffered.flatMap((ctx) => {
+    const list = (ctx.message as { mentions?: unknown }).mentions;
+    return Array.isArray(list) ? list : [];
   });
-  if (lines.length > 0) (first.message as { content: string }).content = lines.join('\n');
-  if (multiSender) first.state.senderTagged = true;
-  const attachments = withContent.flatMap((ctx) => (ctx.message as { attachments?: unknown[] }).attachments ?? []);
-  if (attachments.length > 0) (first.message as { attachments?: unknown[] }).attachments = attachments;
-  first.state.mergedSenders = [...new Set(buffered.map((ctx) => ctx.message.senderId))];
-  return first;
+  if (mentions.length > 0) {
+    (survivor.message as { mentions?: unknown[] }).mentions = mentions;
+  }
+
+  const anyMentioned = buffered.some((ctx) => (ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned === true);
+  const anyImplicit = buffered.some((ctx) => (ctx.state.mention as { implicit?: boolean } | undefined)?.implicit === true);
+  if (buffered.some((ctx) => ctx.state.mention !== undefined) || anyMentioned || anyImplicit) {
+    const baseMention = survivor.state.mention as { reason?: 'no_mention' | 'other_mention' | 'passthrough' } | undefined;
+    survivor.state.mention = {
+      ...baseMention,
+      wasMentioned: anyMentioned,
+      implicit: anyImplicit,
+      shouldAnswer: true,
+      reason: baseMention?.reason ?? 'passthrough',
+    };
+  }
+
+  const quotes: MergedQuoteItem[] = [];
+  const seenRefKeys = new Map<string, number>();
+  for (const ctx of buffered) {
+    const quote = extractResolvedQuote(ctx);
+    if (quote === undefined) continue;
+    const item: MergedQuoteItem = {
+      quote,
+      senderId: ctx.message.senderId,
+      ...(ctx.message.senderName !== undefined ? { senderName: ctx.message.senderName } : {}),
+    };
+    if (quote.refKey) {
+      const existingIdx = seenRefKeys.get(quote.refKey);
+      if (existingIdx !== undefined) {
+        const prev = quotes[existingIdx]!.quote;
+        const prevRich = Boolean(prev.entry) || (prev.attachments?.length ?? 0) > 0;
+        const currRich = Boolean(quote.entry) || (quote.attachments?.length ?? 0) > 0;
+        if (currRich && !prevRich) quotes[existingIdx] = item;
+        continue;
+      }
+      seenRefKeys.set(quote.refKey, quotes.length);
+    }
+    quotes.push(item);
+  }
+  if (quotes.length === 0) {
+    delete survivor.state.quote;
+    delete survivor.state.mergedQuotes;
+  } else if (quotes.length === 1) {
+    survivor.state.quote = quotes[0]!.quote;
+    delete survivor.state.mergedQuotes;
+  } else {
+    survivor.state.quote = quotes[quotes.length - 1]!.quote;
+    survivor.state.mergedQuotes = quotes;
+  }
+
+  const modes = buffered.map((ctx) => (ctx.state.replyDesire as { mode?: string } | undefined)?.mode);
+  const uniformDesireMode = !anyMentioned && modes[0] !== undefined && modes.every((m) => m === modes[0]);
+  if (!uniformDesireMode) {
+    delete survivor.state.replyDesire;
+  }
+
+  survivor.state.mergedSenders = [...new Set(buffered.map((ctx) => ctx.message.senderId))];
+  const mergedMessageIds = [...new Set(
+    buffered
+      .map((ctx) => ctx.message.messageId)
+      .filter((id): id is string => typeof id === 'string' && id !== ''),
+  )];
+  if (mergedMessageIds.length > 0) survivor.state.mergedMessageIds = mergedMessageIds;
+
+  return survivor;
 }
 
 /** 这条群消息是不是在回应待结算攻击的反应询问 */
@@ -183,6 +320,29 @@ export function setupMiddlewares(
     await next();
   });
 
+  // 提前创建并发串行合并句柄，供群聊门控查询该群是否正忙（含队列外活跃回合）
+  const serial = createSerialMerge({
+    maxQueue: config.maxQueue,
+    maxProcessingMs: config.processingTimeoutMs,
+    steerWindowMs: () => config.steerWindowMs ?? 10_000,
+    canSteer: canAutoSteer,
+    getExternalTurn: ({ scope, targetId }) => {
+      if (scope !== 'c2c' && scope !== 'group') return undefined;
+      const running = manager.getRunningAgent?.(scope, targetId);
+      if (running === undefined) return undefined;
+      return {
+        isRunning: () => running.status === 'running',
+        whenIdle: () => running.whenIdle(),
+      };
+    },
+    onMerge: (buffered) => {
+      const peer = buffered[0]!.message.groupOpenid ?? buffered[0]!.message.senderId;
+      return mergeWithSenders(buffered, makeSenderLabeler((id) => getSenderAliases().aliasFor(config.appId, peer, id)));
+    },
+  });
+  const isGroupBusy = (groupId: string): boolean =>
+    serial.isBusy('group', groupId) || manager.isPeerBusy?.('group', groupId) === true;
+
   // 5. 群聊 @bot 门控（由 groupTriggerMode 统一收敛；desire 模式 passthrough 给 5.5 打分）
   const trigger = resolveGroupTriggerPolicy(config);
   bot.use(mentionGate({
@@ -194,15 +354,18 @@ export function setupMiddlewares(
       if (pendingReactionReply(ctx.message, manager) !== undefined) return true;
       const p = trigger.implicitProbability;
       if (!(p > 0 && Math.random() < p)) return false;
+      const groupId = ctx.message.groupOpenid;
+      // 上一轮尚未结束期间暂不随机插嘴，避免积压过期接话
+      if (groupId !== undefined && isGroupBusy(groupId)) return false;
       // 跑团期间默认照样随机插嘴：这类消息不带 (@you)，DM 守则规定只吐槽、不当成行动宣告去结算。
       // dnd.interjections=false 时开团后只回 @
       if (config.dnd?.interjections !== false) return true;
-      const groupId = ctx.message.groupOpenid;
       return groupId === undefined || manager.dndService?.active(manager.sessionKey('group', groupId)) === undefined;
     },
   }));
 
-  // 5.5. 回复欲望门控：desire 模式下未 @ 的群消息默认全部走灰区模型打分（llm 不可用时降级为纯规则）
+  // 5.5. 回复欲望门控：desire 模式下未 @ 的群消息默认全部走灰区模型打分（llm 不可用时降级为纯规则）；
+  //      bot 上一轮未结束期间跳过打分，避免积压过期隐式回复
   if (trigger.replyDesireEnabled) {
     let judgeDeps: JudgeDeps | undefined;
     if (llm?.stream === undefined) {
@@ -211,7 +374,7 @@ export function setupMiddlewares(
       const judgeConfig = () => config.replyDesire?.judge ?? REPLY_JUDGE_DEFAULTS;
       judgeDeps = { judge: new ReplyJudge(llm, judgeConfig, logger), queue: new JudgeQueue(judgeConfig) };
     }
-    bot.use(replyDecider(config, manager, logger, judgeDeps));
+    bot.use(replyDecider(config, manager, logger, judgeDeps, { isBusy: isGroupBusy }));
   }
 
   // 6. 内容清洗（去 @marker、表情标签、多余空白）
@@ -245,24 +408,9 @@ export function setupMiddlewares(
   // 8.5. 待答问题截获（在 concurrencyGuard 之前，答案消息不排队直接作答）
   bot.use(questionAnswer(manager));
 
-  // 9. 并发串行 + 消息合并（同 peer 排队，避免 session 冲突；短时显式 @bot / 私聊连发自动 steer 打断当前思考）
-  bot.use(serialMerge({
-    maxQueue: config.maxQueue,
-    maxProcessingMs: config.processingTimeoutMs,
-    steerWindowMs: () => config.steerWindowMs ?? 10_000,
-    canSteer: canAutoSteer,
-    onMerge: (buffered) => {
-      const peer = buffered[0]!.message.groupOpenid ?? buffered[0]!.message.senderId;
-      return mergeWithSenders(buffered, makeSenderLabeler((id) => getSenderAliases().aliasFor(config.appId, peer, id)));
-    },
-  }));
-
-  // 10. C2C 输入状态指示
-  bot.use(typingIndicator());
-
-  // 11. 引用消息解析（记录 + 解析被引用原文）
-  //     preferMsgElements 命中时 SDK 只留 msg_elements 的原文和附件，丢掉 store 里的发送者；
-  //     自己持有 store，紧接着补回 quote.entry，模型才知道被引用的是谁说的。
+  // 8.8. 引用消息解析（放在 serialMerge 之前：每条排队消息各自记入 refStore 并解析引用，合并时不丢引用）
+  //      preferMsgElements 命中时 SDK 只留 msg_elements 的原文和附件，丢掉 store 里的发送者；
+  //      自己持有 store，紧接着补回 quote.entry，模型才知道被引用的是谁说的。
   const refStore = new MemoryRefIndexStore(500);
   bot.use(quoteRef({
     store: refStore,
@@ -270,7 +418,13 @@ export function setupMiddlewares(
   }));
   bot.use(quoteSenderFill(refStore, selfSent));
 
-  // 11.5. 附件下载（file 附件下载到本地，供 @提及 / 工具访问）
+  // 9. 并发串行 + 消息合并（同 peer 排队，避免 session 冲突；短时显式 @bot / 私聊连发自动 steer 打断当前思考）
+  bot.use(serial.middleware);
+
+  // 10. C2C 输入状态指示
+  bot.use(typingIndicator());
+
+  // 11. 附件下载（file 附件下载到本地，供 @提及 / 工具访问）
   bot.use(attachmentProcessor(config, logger));
 
   // 12. 上下文组装（将 history + quote + sender 组成 envelope）

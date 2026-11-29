@@ -244,8 +244,20 @@ async function loadWindowJudgeImages(options: {
   return loaded;
 }
 
-export function replyDecider(config: ImQQBotConfig, manager: SessionManager, logger: Logger, judgeDeps?: JudgeDeps) {
+export interface ReplyDeciderOptions {
+  /** 判断该群当前是否正在处理上一轮回复（含排队与外部活跃回合），忙期间暂不触发 reply-desire 打分 */
+  isBusy?: (groupId: string) => boolean;
+}
+
+export function replyDecider(
+  config: ImQQBotConfig,
+  manager: SessionManager,
+  logger: Logger,
+  judgeDeps?: JudgeDeps,
+  options?: ReplyDeciderOptions,
+) {
   const tracker = getEngagementTracker();
+  const isBusy = options?.isBusy;
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
     const msg = ctx.message;
     const groupId = msg.groupOpenid;
@@ -295,6 +307,17 @@ export function replyDecider(config: ImQQBotConfig, manager: SessionManager, log
     if (dnd && config.dnd?.interjections === false) {
       tracker.record(groupId, { senderId: msg.senderId, stickerId });
       ctx.stop('reply-desire:dnd');
+      return;
+    }
+
+    // bot 上一轮尚未结束期间暂不触发 reply-desire 打分，避免长回合里反复打分并积压过期接话
+    if (isBusy?.(groupId) === true) {
+      tracker.record(groupId, { senderId: msg.senderId, stickerId });
+      queue?.cancel(groupId);
+      if (config.debug) {
+        logger.debug(`reply-desire: busy skip group=${groupId}`);
+      }
+      ctx.stop('reply-desire:busy');
       return;
     }
 
@@ -356,6 +379,13 @@ export function replyDecider(config: ImQQBotConfig, manager: SessionManager, log
       ctx.stop('reply-desire:superseded');
       return;
     }
+    if (isBusy?.(groupId) === true) {
+      if (config.debug) {
+        logger.debug(`reply-desire: busy skip after debounce group=${groupId}`);
+      }
+      ctx.stop('reply-desire:busy');
+      return;
+    }
     const judgeCfg = rd.judge ?? REPLY_JUDGE_DEFAULTS;
     const route = manager.getEffectiveModel('group', groupId);
     const provider = judgeCfg.provider || route?.provider || config.provider;
@@ -414,6 +444,11 @@ export function replyDecider(config: ImQQBotConfig, manager: SessionManager, log
         + `${dnd ? ' dnd=1' : ''}${images.length > 0 ? ` images=${images.length}` : ''}`,
       );
       ctx.stop('reply-desire:judge-low');
+      return;
+    }
+    if (isBusy?.(groupId) === true) {
+      logger.info(`reply-desire: busy skip post-judge group=${groupId} desire=${desire.toFixed(2)}`);
+      ctx.stop('reply-desire:busy');
       return;
     }
     tracker.noteBanter(groupId, msg.senderId, Date.now());

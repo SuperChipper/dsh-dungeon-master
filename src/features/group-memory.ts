@@ -223,19 +223,32 @@ export function readAllGroupMessages(appId: string, groupId: string): GroupMemor
   }
 }
 
-/** 读取最近 limit 条群记忆，排除指定 messageId（当前消息），按时间正序返回 */
+export type ExcludeMessageIds = string | readonly string[] | ReadonlySet<string>;
+
+function toExcludeSet(exclude: ExcludeMessageIds | undefined): ReadonlySet<string> | undefined {
+  if (exclude === undefined) return undefined;
+  if (typeof exclude === 'string') return exclude ? new Set([exclude]) : undefined;
+  if (exclude instanceof Set) return exclude.size > 0 ? exclude : undefined;
+  const set = new Set<string>();
+  for (const id of exclude) {
+    if (id) set.add(id);
+  }
+  return set.size > 0 ? set : undefined;
+}
+
+/** 读取最近 limit 条群记忆，排除指定 messageId（当前或本批合并消息），按时间正序返回 */
 export function readRecentGroupMessages(
   appId: string,
   groupId: string,
   limit: number,
-  excludeMessageId?: string,
+  excludeMessageId?: ExcludeMessageIds,
   options?: ReadGroupMessagesOptions,
 ): GroupMemoryEntry[] {
   return readGroupMessagesAfter(appId, groupId, limit, undefined, excludeMessageId, options);
 }
 
 /**
- * 读取 afterMessageId 之后的群记忆（最多 limit 条，按时间正序，排除当前消息）。
+ * 读取 afterMessageId 之后的群记忆（最多 limit 条，按时间正序，排除当前或本批已合并的消息）。
  * afterMessageId 缺省或在记忆里找不到时，退回最近 limit 条。
  */
 export function readGroupMessagesAfter(
@@ -243,16 +256,38 @@ export function readGroupMessagesAfter(
   groupId: string,
   limit: number,
   afterMessageId: string | undefined,
-  excludeMessageId?: string,
+  excludeMessageId?: ExcludeMessageIds,
   options?: ReadGroupMessagesOptions,
 ): GroupMemoryEntry[] {
   const all = readAllGroupMessages(appId, groupId);
   const cut = afterMessageId === undefined ? -1 : all.findIndex((e) => e.messageId === afterMessageId);
   const since = cut >= 0 ? all.slice(cut + 1) : all;
   const includeSelf = options?.includeSelf ?? true;
+  const excluded = toExcludeSet(excludeMessageId);
   return since
-    .filter((e) => e.messageId !== excludeMessageId && (includeSelf || !isBotMemoryEntry(e)))
+    .filter((e) => !(excluded?.has(e.messageId) ?? false) && (includeSelf || !isBotMemoryEntry(e)))
     .slice(-Math.max(0, limit));
+}
+
+/**
+ * 从候选 messageId 集合中返回群记忆里最晚落盘的那一条（保证历史游标始终单调推进到本轮实际看过的最高水位）。
+ */
+export function latestGroupMessageId(
+  appId: string,
+  groupId: string,
+  candidateIds: Iterable<string>,
+): string | undefined {
+  const candidates = new Set<string>();
+  for (const id of candidateIds) {
+    if (id) candidates.add(id);
+  }
+  if (candidates.size === 0) return undefined;
+  const all = readAllGroupMessages(appId, groupId);
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    const id = all[i]!.messageId;
+    if (candidates.has(id)) return id;
+  }
+  return undefined;
 }
 
 /**

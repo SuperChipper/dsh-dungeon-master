@@ -121,7 +121,7 @@ dnd:
 
 - **Built-in *"The Sunken Bell Abbey"***: Original 7-room level 1–3 adventure; place custom JSON modules in `<dnd.root>/adventures/` for hot reload (do not commit commercial modules).
 - **Zero overhead outside games**: Non-campaign chats never load `dnd_*` tools (~10k tokens saved); paused chats keep ledger/prep tools only.
-- **Guides**: **[Module Authoring Guide](./skills/dnd-module-authoring/guide.md)** (ZH) ｜ **[`dnd-rule-extension` Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[Long-Lived State Notes](./docs/dnd-long-lived-state.md)** (ZH)
+- **Guides**: **[Module Authoring Guide](./skills/dnd-module-authoring/guide.md)** (ZH) ｜ **[`dnd-rule-extension` Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[`dnd-combat-stats` Skill](./skills/dnd-combat-stats/SKILL.md)** (ZH) ｜ **[Long-Lived State Notes](./docs/dnd-long-lived-state.md)** (ZH)
 
 | Config Key | Default | Description |
 |------------|---------|-------------|
@@ -142,15 +142,15 @@ Configurable in the DSH Web **Plugins** settings panel:
 | 🎭 Personas | Per-chat `/persona` switching with isolated per-persona history, incremental handoffs, preserved source model, and `scripts/check-persona-handoff-host.mjs` codec check |
 | 🧠 Shared notes | Markdown memory library under `notes/` with BM25 recall, group-scoped `chat` notes, and owner `/bot-notes` inspection |
 | 😺 Stickers & Art | Emotion-based saving (`qqbot_save_sticker`), hash matching, [`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md), and [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) |
-| 🖼 Multimodal | Caption + media sending, native multimodal image input (when the main model supports image input), online TTS / configurable ASR, and whole-video keyframe review |
-| 🔧 Utilities | Optional Bilibili read-only tools, fanart fetcher, reverse image search, external sing service (all `enabled: false` by default), plus `/bot-cleanup` |
+| 🖼 Multimodal | Caption + media sending, native multimodal image input (when the main model supports image input), online TTS / configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting both local videos and Bilibili URLs/BVIDs/b23 links) |
+| 🔧 Utilities | Optional fanart fetcher, reverse image search, external sing service (all `enabled: false` by default), plus `/bot-cleanup` |
 | ⏰ Reliability | Scheduled-task migration on `/new` & persona switch, proactive retry queue, and `modelFailover` primary/backup failover |
 
 ### Permissions & Privacy
 
 - **Fail-closed defaults**: Empty `allowlist` blocks everyone; `/model`, `/preset`, `/persona`, and approvals require `ownerOpenid` / `adminOpenids`.
 - **Scoped chat tools (`toolAccess`, on by default)**: Restricted QQ groups have no shell or subagents; file access stays inside media, stickers, temp, and `toolAccess.readRoots`, always blocking `fileAccess.sensitivePaths`.
-- **Granular group grants**: `qqbot_access(capability="image_gen", action="grant")` issues 10-minute owner approval cards per group (`imageGen.allowedGroups`); Bilibili login/subtitles stay private-owner/admin only.
+- **Granular group grants**: `qqbot_access(capability="image_gen", action="grant")` issues 10-minute owner approval cards per group (`imageGen.allowedGroups`); Bilibili anti-rate-limit QR login (`qqbot_bili_auth`) stays private-owner/admin only.
 - **Privacy hygiene**: Keep secrets in profile configs/env vars, avoid storing private data in shared `notes/`, and never commit `media/`, `stickers/`, `notes/`, `dnd/`, or `tmp/`.
 
 ---

@@ -121,7 +121,7 @@ dnd:
 
 - **内置「沉钟修道院」**：原创 7 房间 1–3 级小地城；自定义模组 JSON 放入 `<dnd.root>/adventures/` 即可热重载生效（商业模组请勿提交至仓库）。
 - **仅开团可见**：未开团的 QQ 会话与私聊不挂载 `dnd_*` 工具（节省约上万 Token），停团期仅保留查账本与备团所需工具。
-- **相关文档**：**[模组编写指南](./skills/dnd-module-authoring/guide.md)** ｜ **[扩展规则 Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[状态长期化开发笔记](./docs/dnd-long-lived-state.md)**
+- **相关文档**：**[模组编写指南](./skills/dnd-module-authoring/guide.md)** ｜ **[扩展规则 Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[骰运与实战 DPS 统计 Skill](./skills/dnd-combat-stats/SKILL.md)** ｜ **[状态长期化开发笔记](./docs/dnd-long-lived-state.md)**
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
@@ -142,15 +142,15 @@ dnd:
 | 🎭 人设切换 | `/persona`（`/人设`）支持群聊/私聊独立切换与各自历史隔离，跨人格生成增量交接，保留实际选用模型；切换宿主后可用 `node scripts/check-persona-handoff-host.mjs` 离线校对编解码器 |
 | 🧠 共享记忆 | `notes/` Markdown 笔记按 BM25 自动召回，`chat` 作用域仅限本群，主人私聊可用 `/bot-notes` 巡检 |
 | 😺 表情与创作 | 情绪自动收藏（`qqbot_save_sticker`）、哈希匹配（`qqbot_match_sticker`）、[`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md) Q 版透明表情制作与 [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) 生图工作流 |
-| 🖼 多模态 | 图文同发（`caption`）、原生多模态读图（主模型支持图片输入时）、在线 TTS / 可配置 ASR 与整段视频关键帧理解 |
-| 🔧 实用工具 | B 站只读工具、同人图挑选、以图搜图、外部点歌工具（均可选且默认关闭 `enabled: false`），以及临时文件定期清理（`/bot-cleanup`） |
+| 🖼 多模态 | 图文同发（`caption`）、原生多模态读图（主模型支持图片输入时）、在线 TTS / 可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链） |
+| 🔧 实用工具 | 同人图挑选、以图搜图、外部点歌工具（均可选且默认关闭 `enabled: false`），以及临时文件定期清理（`/bot-cleanup`） |
 | ⏰ 定时与高可用 | `/new` 与人设切换自动迁移定时任务、群聊主动发送失败补发、`modelFailover` 主备模型自动故障转移 |
 
 ### 权限与隐私安全
 
 - **默认拒绝与特权隔离**：`allowlist` 为空时不开放访问（fail-closed）；`/model`、`/preset`、`/persona` 及审批卡片仅限 `ownerOpenid` / `adminOpenids`。
 - **会话工具隔离（`toolAccess`，默认开启）**：受限 QQ 群无终端与子代理权限，文件读写限制在媒体、表情库、临时目录与 `toolAccess.readRoots`，且始终拦截 `fileAccess.sensitivePaths`。
-- **按群精细授权**：生图可经 `qqbot_access(capability="image_gen", action="grant")` 发 10 分钟群审批卡单独授权，仅影响 `imageGen.allowedGroups`；B 站登录/字幕限主人或管理员私聊使用。
+- **按群精细授权**：生图可经 `qqbot_access(capability="image_gen", action="grant")` 发 10 分钟群审批卡单独授权，仅影响 `imageGen.allowedGroups`；B 站防限流扫码登录（`qqbot_bili_auth`）仅限主人或管理员私聊使用。
 - **隐私与仓洁**：凭据仅放配置/环境变量；`notes/` 跨会话共享召回，请勿记录个人隐私；`media/`、`stickers/`、`notes/`、`dnd/`、`tmp/` 均不入库。
 
 ---

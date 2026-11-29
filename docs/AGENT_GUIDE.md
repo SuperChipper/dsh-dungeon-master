@@ -161,6 +161,10 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ## 五、常见升级排障速查
 
+**未发布变更（视频理解接口统一与长片防超时）：**
+- `qqbot_describe_video` 统一为唯一视频读取与理解工具：直接支持本地路径与 B 站链接 / `b23.tv` 短链 / BV 号（短片整片缓存，长片/大体积片自动按需 HTTP Range 拉取目标时间窗与对应区间带时间戳字幕，不读评论），同时合并原 `qqbot_video_frames`（传入 `timestamps` 与可选 `crop` 即可截取原片高清帧）。单段内画面与 ASR 并行执行，多段长片具备 90s 软时间预算早停与 `analyzedEnd` 续看游标；媒体子进程调用统一改为回调版 `execFileAsync`，免疫外部补丁丢失 `util.promisify.custom`。
+- 移除冗余的 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与 `config.bili` 开关（统一由 `config.video.enabled` 控制）；保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录（对群聊与普通私聊自动隐藏）以减少 B 站游客态限流。旧 `cordis.patch.yml` 中的 `bili:` 字段可安全加载，保存一次设置会自动清理（`/bot-doctor` 也会提示）。
+
 **0.9.2+ 增量说明（`/learn` 与结构化笔记、`desire` 全灰区看图、空闲压缩规则升级）：** 无需迁移旧配置或旧笔记，升级后请重启一次 `dsh` 进程。
 - 包内已随 npm 提供 `skills/learn/SKILL.md`；如宿主尚未自动发现该 skill，可复制到目标工作区的 `.agents/skills/learn`（若已有自定义版本，先比对再合并）。主人可在 QQ 私聊或本地 DSH Web/Desktop 会话显式发送 `/learn` 审阅该 bot 的 QQ 经验草稿，确认后才写入或通过 `revise` 原地修订正式笔记（新节用「召回正文：」开头，另起一段「依据：」记录来源）。
 - `groupTriggerMode: "desire"` 默认直接启用灰区模型打分（无需单独勾选子开关），对话窗口内模型声明支持 `image` 时自动附带最新 2 张图参与打分；开团且 `dnd.interjections: true` 时改用极克制的「旁观 DM」专用提示词。

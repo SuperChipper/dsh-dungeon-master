@@ -19,9 +19,26 @@ export function attachmentProcessor(config: ImQQBotConfig, logger: Logger) {
       return;
     }
     const msg = ctx.message as { content?: string; attachments?: RawAttachment[] };
-    const quote = (ctx.state as { quote?: { text?: string; entry?: { content?: string }; attachments?: QuotedAttachment[] } }).quote;
-    const quoteAttachments = quote?.attachments;
-    const forwardImages = extractForwardImages(msg.content, quote?.text || quote?.entry?.content);
+    const state = ctx.state as {
+      quote?: { text?: string; entry?: { content?: string }; attachments?: QuotedAttachment[] };
+      mergedQuotes?: Array<{ quote?: { text?: string; entry?: { content?: string }; attachments?: QuotedAttachment[] } }>;
+    };
+    const quotes = state.mergedQuotes && state.mergedQuotes.length > 0
+      ? state.mergedQuotes
+        .map((item) => item.quote)
+        .filter((q): q is NonNullable<typeof q> => q !== undefined)
+      : (state.quote !== undefined ? [state.quote] : []);
+    const seenQuoteUrl = new Set<string>();
+    const quoteAttachments: QuotedAttachment[] = [];
+    for (const q of quotes) {
+      for (const att of q.attachments ?? []) {
+        const key = att.url || att.filename || '';
+        if (key && seenQuoteUrl.has(key)) continue;
+        if (key) seenQuoteUrl.add(key);
+        quoteAttachments.push(att);
+      }
+    }
+    const forwardImages = extractForwardImages(msg.content, ...quotes.map((q) => q.text || q.entry?.content));
 
     await Promise.all([
       downloadMediaAttachments(msg.attachments, config.media, logger, signal)

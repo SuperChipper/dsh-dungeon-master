@@ -1,10 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { QUOTE_MISSING_NOTE } from '../features/chat-record.ts';
 import type { ResolvedQuote } from '@tencent-connect/qqbot-nodejs';
-import { buildAgentBody, buildQuotePart, buildUserMessage, renderMediaLine, sanitizeNotesQuery } from './inbound.ts';
+import { buildAgentBody, buildQuotePart, buildQuotesPart, buildUserMessage, renderMediaLine, sanitizeNotesQuery } from './inbound.ts';
 import { resolveMediaRef } from '../media/media-ref-store.ts';
 import { extractExactTerms, EXACT_STRONG_SCORE } from '../features/exact-match.ts';
-import { quoteSenderFill } from '../gateway/middleware-setup.ts';
+import { mergeWithSenders, quoteSenderFill } from '../gateway/middleware-setup.ts';
+import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { makeSenderLabeler } from '../features/message-format.ts';
 import { SELF_SENDER_ID, SelfSentIndex } from './self-sent.ts';
 
@@ -178,5 +179,98 @@ describe('renderMediaLine', () => {
     expect(line).not.toContain('multimedia.nt.qq.com.cn');
     const ref = /^Image: (qqref:[0-9a-f]{10})/.exec(line)![1]!;
     expect(resolveMediaRef(ref)?.url).toBe(longUrl);
+  });
+});
+
+describe('mergeWithSenders 与多引用组装', () => {
+  function mkCtx(
+    id: string,
+    senderId: string,
+    senderName: string,
+    content: string,
+    extra?: {
+      timestamp?: string;
+      attachments?: Array<{ content_type: string; filename?: string; url?: string; size?: number }>;
+      mention?: { wasMentioned?: boolean; implicit?: boolean };
+      quote?: ResolvedQuote;
+      mentions?: Array<{ id: string; is_you?: boolean }>;
+      replyDesire?: { mode?: string };
+    },
+  ): MiddlewareContext {
+    return {
+      message: {
+        messageId: id,
+        senderId,
+        senderName,
+        content,
+        timestamp: extra?.timestamp ?? `2026-11-28T12:0${id.slice(-1)}:00Z`,
+        replyTarget: { scope: 'group', targetId: 'g1', msgId: id },
+        ...(extra?.attachments ? { attachments: extra.attachments } : {}),
+        ...(extra?.mentions ? { mentions: extra.mentions } : {}),
+      },
+      replyTarget: { scope: 'group', targetId: 'g1', msgId: id },
+      state: {
+        ...(extra?.mention ? { mention: extra.mention } : {}),
+        ...(extra?.quote ? { quote: extra.quote } : {}),
+        ...(extra?.replyDesire ? { replyDesire: extra.replyDesire } : {}),
+      },
+    } as unknown as MiddlewareContext;
+  }
+
+  it('纯图消息 + 另一人文字消息：以最新一条为 survivor、不串发送者、不丢图片且记录全部 mergedMessageIds', () => {
+    const imgAtt = { content_type: 'image/jpeg', filename: 'a.jpg', url: 'https://img/a.jpg', size: 120 };
+    const m1 = mkCtx('m1', 'u1', '甲', '', { attachments: [imgAtt], mention: { implicit: true }, replyDesire: { mode: 'sticker' } });
+    const m2 = mkCtx('m2', 'u2', '乙', '猫猫雷霆思考中', { mention: { wasMentioned: true } });
+
+    const merged = mergeWithSenders([m1, m2], label);
+    expect(merged).toBe(m2);
+    expect(merged.message.messageId).toBe('m2');
+    expect(merged.replyTarget.msgId).toBe('m2');
+    expect(merged.message.content).toBe('[甲 #U1] [图片]\n[乙 #U2] 猫猫雷霆思考中 (@you)');
+    expect(merged.state.senderTagged).toBe(true);
+    expect(merged.state.mergedSenders).toEqual(['u1', 'u2']);
+    expect(merged.state.mergedMessageIds).toEqual(['m1', 'm2']);
+    expect((merged.message as { attachments?: unknown[] }).attachments).toEqual([imgAtt]);
+    expect(merged.state.mention).toMatchObject({ wasMentioned: true, implicit: true, shouldAnswer: true });
+    // 含显式 @ / 混合文字时清除单条 sticker 风格提示，防止误导回复方式
+    expect(merged.state.replyDesire).toBeUndefined();
+  });
+
+  it('同人先文字后纯图：不丢后一条纯图附件，且保留前面消息的 @bot 标记与最新 msgId', () => {
+    const imgAtt = { content_type: 'image/png', filename: 'b.png', url: 'https://img/b.png', size: 99 };
+    const m1 = mkCtx('m1', 'u1', '甲', '帮我看下这张图', { mention: { wasMentioned: true }, mentions: [{ id: 'bot', is_you: true }] });
+    const m2 = mkCtx('m2', 'u1', '甲', '', { attachments: [imgAtt], mention: { implicit: true } });
+
+    const merged = mergeWithSenders([m1, m2], label);
+    expect(merged).toBe(m2);
+    expect(merged.message.content).toBe('帮我看下这张图');
+    expect(merged.state.senderTagged).toBeUndefined();
+    expect((merged.message as { attachments?: unknown[] }).attachments).toEqual([imgAtt]);
+    expect((merged.message as { mentions?: unknown[] }).mentions).toEqual([{ id: 'bot', is_you: true }]);
+    expect(merged.state.mention).toMatchObject({ wasMentioned: true, implicit: true });
+  });
+
+  it('排队批里非首条带引用、或多条带不同引用时均完整保留，同 refKey 自动去重', () => {
+    const q1: ResolvedQuote = { refKey: 'r1', source: 'store', text: '旧方案', entry: { messageId: 'x1', senderId: 'u3', senderName: '丙', content: '旧方案', timestamp: '' } };
+    const q2: ResolvedQuote = { refKey: 'r2', source: 'store', text: '新方案', entry: { messageId: 'x2', senderId: SELF_SENDER_ID, content: '新方案', timestamp: '' } };
+
+    // 只有第 2 条带引用
+    const singleQuote = mergeWithSenders([
+      mkCtx('m1', 'u1', '甲', '先问一句'),
+      mkCtx('m2', 'u2', '乙', '顺便加到白名单', { quote: q2 }),
+    ], label);
+    expect(singleQuote.state.quote).toBe(q2);
+    expect(singleQuote.state.mergedQuotes).toBeUndefined();
+
+    // 两条分别引用不同消息
+    const multiQuote = mergeWithSenders([
+      mkCtx('m1', 'u1', '甲', '改这个', { quote: q1 }),
+      mkCtx('m2', 'u2', '乙', '加这个', { quote: q2 }),
+      mkCtx('m3', 'u3', '丙', '同上', { quote: { refKey: 'r1', source: 'msg_elements', text: '旧方案' } }),
+    ], label);
+    expect(multiQuote.state.mergedQuotes).toHaveLength(2);
+    const rendered = buildQuotesPart(multiQuote.state as never, label, true);
+    expect(rendered).toContain('（[甲 #U1] 引用）\n[Quoted message from [丙 #U3]]\n旧方案\n[Quoted message ends]');
+    expect(rendered).toContain('（[乙 #U2] 引用）\n[Quoted message from 你自己]\n新方案\n[Quoted message ends]');
   });
 });

@@ -17,6 +17,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
 import type { ChatScope } from '../types.ts';
+import { isBiliVideoInput } from '../bili/url.ts';
 
 /** 终端类工具：命令字符串里可以读任何东西，受限会话一律不给 */
 export const SHELL_TOOLS: ReadonlySet<string> = new Set([
@@ -33,13 +34,14 @@ export const AGENT_TOOLS: ReadonlySet<string> = new Set([
 const PATH_TOOLS: Record<string, readonly string[]> = {
   read: ['file_path', 'path'],
   read_image: ['file_path', 'path'],
+  read_media: ['file_path', 'path'],
   write: ['file_path', 'path'],
   edit: ['file_path', 'path'],
   str_replace_editor: ['path'],
   glob: ['path', 'root', 'paths'],
   grep: ['path', 'root', 'paths'],
   qqbot_send_file: ['file_path'],
-  qqbot_video_frames: ['video'],
+  qqbot_describe_video: ['video'],
   qqbot_image_gen: ['images', 'mask', 'out_dir'],
 };
 
@@ -67,7 +69,7 @@ export interface ToolAccessGrants {
 const WRITE_TOOLS = new Set(['write', 'edit', 'str_replace_editor']);
 
 /** 纯只读文件工具：允许读取按会话动态放开的只读目录（如当前团模组目录） */
-const READ_ONLY_TOOLS = new Set(['read', 'read_image', 'grep', 'glob']);
+const READ_ONLY_TOOLS = new Set(['read', 'read_image', 'read_media', 'grep', 'glob']);
 
 export interface ToolGuardDeps {
   config: ImQQBotConfig;
@@ -189,9 +191,12 @@ export function createToolGuard(deps: ToolGuardDeps): (exec: GuardedExecution) =
     if (session === undefined) return undefined; // 本机会话
 
     const pathKeys = PATH_TOOLS[exec.name];
-    const paths = pathKeys === undefined
-      ? []
-      : pathArgs(exec.arguments, pathKeys).map((p) => canonical(resolve(deps.cwd, p)));
+    const rawPaths = pathKeys === undefined ? [] : pathArgs(exec.arguments, pathKeys);
+    // qqbot_describe_video 允许直接传 B 站视频链接/BV号/b23短链（非本机路径）；其余本地路径照常受目录与敏感路径约束
+    const localPaths = exec.name === 'qqbot_describe_video'
+      ? rawPaths.filter((p) => !isBiliVideoInput(p))
+      : rawPaths;
+    const paths = localPaths.map((p) => canonical(resolve(deps.cwd, p)));
     const fullAccess = deps.isFullAccess(session);
     if (sensitivePathsApply(deps.config, fullAccess) && paths.some((p) => sensitive.some((root) => isWithin(p, root)))) return DENY_SENSITIVE;
     const writeTargets = WRITE_TOOLS.has(exec.name)

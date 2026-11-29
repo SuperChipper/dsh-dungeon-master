@@ -4,7 +4,6 @@ import { fileURLToPath } from 'node:url';
 import { symbols, type Context } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BiliSchema,
   ConfigSchema,
   DND_COMBAT_AGENT_DEFAULTS,
   FanartSchema,
@@ -199,14 +198,12 @@ describe('plugin boundary invariants', () => {
   });
 
   it('公开发包默认配置保持去个人化且非核心扩展工具默认关闭', () => {
-    expect(BiliSchema(undefined).enabled).toBe(false);
     expect(FanartSchema({} as never).enabled).toBe(false);
     expect(ReverseImageSchema(undefined).enabled).toBe(false);
     expect(SingSchema(undefined).enabled).toBe(false);
 
     const fullDefaults = ConfigSchema({} as never);
     expect(fullDefaults.fanart.enabled).toBe(false);
-    expect(fullDefaults.bili?.enabled).toBe(false);
     expect(fullDefaults.reverseImage?.enabled).toBe(false);
     expect(fullDefaults.sing?.enabled).toBe(false);
 

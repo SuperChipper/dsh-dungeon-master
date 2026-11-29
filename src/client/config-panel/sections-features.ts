@@ -1,7 +1,6 @@
 import { createElement, Fragment, type ReactNode } from 'react';
 import { FieldRow, NumberRow, SwitchRow } from './controls.ts';
 import type {
-  BiliWire,
   ConfigWire,
   DndWire,
   FanartWire,
@@ -106,7 +105,6 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     ttftThresholdMs: 8000,
     notify: true,
   };
-  const bili: BiliWire = form.bili ?? { enabled: false };
   const reverseImage: ReverseImageWire = form.reverseImage ?? { enabled: false };
   const sing: SingWire = form.sing ?? { enabled: false, baseUrl: '' };
   const fanart: FanartWire = form.fanart ?? { enabled: false, proxy: '', poolDir: '' };
@@ -246,11 +244,6 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
 
     createElement('div', { className: 'imqb2-group-title' }, '扩展工具（默认关闭）'),
-    createElement(SwitchRow, {
-      label: '启用 B 站只读工具', checked: bili.enabled,
-      help: 'qqbot_bili / qqbot_bili_auth（搜索、视频信息、评论、字幕及主人私聊扫码）',
-      onChange: (v) => { patch('bili', { ...bili, enabled: v }); },
-    }),
     createElement(SwitchRow, {
       label: '启用以图搜图工具', checked: reverseImage.enabled,
       help: 'qqbot_reverse_image（trace.moe + SauceNAO，上传图片查出处）',

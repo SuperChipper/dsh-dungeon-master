@@ -16,6 +16,7 @@ const {
   clearGroupMemoryCache,
   extractSentMessageId,
   isBotMemoryEntry,
+  latestGroupMessageId,
   readAllGroupMessages,
   readGroupMessagesAfter,
   readRecentGroupMessages,
@@ -179,5 +180,20 @@ describe('group memory history cursor', () => {
     // 删除底层文件后读取返回空
     rmSync(memFile);
     expect(readAllGroupMessages('app', 'g1')).toEqual([]);
+  });
+
+  it('readGroupMessagesAfter 支持批量排除合并消息 ID，且 latestGroupMessageId 按真实落盘顺序返回最高水位', () => {
+    seed(6);
+    // 模拟本轮合并了 m2 与 m4，且 m5 是两者之后到达的普通群聊背景
+    const history = readGroupMessagesAfter('app', 'g1', 10, 'm1', ['m2', 'm4']);
+    expect(history.map((e) => e.messageId)).toEqual(['m3', 'm5', 'm6']);
+
+    // 游标应推进到本轮实际注入过的最晚一条（m6），下一轮不会重注 m3/m4/m5/m6
+    const watermark = latestGroupMessageId('app', 'g1', ['m2', 'm4', ...history.map((h) => h.messageId)]);
+    expect(watermark).toBe('m6');
+    expect(readGroupMessagesAfter('app', 'g1', 10, watermark, 'm7')).toEqual([]);
+
+    // 合并消息本身是最新一条时，水位落在最后一条合并消息上
+    expect(latestGroupMessageId('app', 'g1', ['m2', 'm4', 'm3'])).toBe('m4');
   });
 });

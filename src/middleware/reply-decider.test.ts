@@ -270,6 +270,65 @@ describe('replyDecider', () => {
       expect(await pending).toBe(false);
       expect(score).not.toHaveBeenCalled();
     });
+
+    it('群忙期间跳过未 @ 消息的打分，显式 @bot 照常放行；防抖/打分中途转忙同样丢弃过期候选', async () => {
+      let busy = true;
+      const { score, deps: d } = deps(0.95);
+      const runWithBusy = async (ctx: MiddlewareContext, curDeps: JudgeDeps = d): Promise<boolean> => {
+        let passed = false;
+        await replyDecider(judgeCfg, judgeManager, logger, curDeps, { isBusy: () => busy })(ctx, async () => { passed = true; });
+        return passed;
+      };
+
+      // 忙期间普通群聊、喊昵称均不调模型，直接 reply-desire:busy 跳过
+      const chatter = makeCtx('j-busy', 'u1', '小d 帮我看看这个');
+      expect(await runWithBusy(chatter.ctx)).toBe(false);
+      expect(chatter.stop).toHaveBeenCalledWith('reply-desire:busy');
+      expect(score).not.toHaveBeenCalled();
+
+      // 忙期间显式 @bot 必须照常放行进入 serialMerge（steer 或排队合并）
+      const mention = makeCtx('j-busy', 'u2', '显式叫你', true);
+      expect(await runWithBusy(mention.ctx)).toBe(true);
+
+      // 防抖期间由闲转忙：醒来后不再调用打分模型
+      busy = false;
+      const slowCfg = {
+        ...judgeCfg,
+        replyDesire: { ...judgeCfg.replyDesire, judge: { ...judgeConfig, debounceMs: 40 } },
+      } as unknown as ImQQBotConfig;
+      const d2 = deps(0.95);
+      const duringDebounce = makeCtx('j-busy-deb', 'u1', '有人在吗');
+      let debPassed = false;
+      const debTask = replyDecider(slowCfg, judgeManager, logger, d2.deps, { isBusy: () => busy })(
+        duringDebounce.ctx,
+        async () => { debPassed = true; },
+      );
+      busy = true;
+      await debTask;
+      expect(debPassed).toBe(false);
+      expect(duringDebounce.stop).toHaveBeenCalledWith('reply-desire:busy');
+      expect(d2.score).not.toHaveBeenCalled();
+
+      // 打分进行中由闲转忙：拿到高分后也丢弃，避免过期接话塞进队列
+      busy = false;
+      let releaseScore!: (v: number) => void;
+      const midJudgeDeps: JudgeDeps = {
+        judge: { score: vi.fn(() => new Promise<number>((r) => { releaseScore = r; })) },
+        queue: new JudgeQueue(() => judgeConfig),
+      };
+      const mid = makeCtx('j-busy-mid', 'u1', '我有个想法');
+      let midPassed = false;
+      const midTask = replyDecider(judgeCfg, judgeManager, logger, midJudgeDeps, { isBusy: () => busy })(
+        mid.ctx,
+        async () => { midPassed = true; },
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      busy = true;
+      releaseScore(0.95);
+      await midTask;
+      expect(midPassed).toBe(false);
+      expect(mid.stop).toHaveBeenCalledWith('reply-desire:busy');
+    });
   });
 
   it('群友发 bot 自带的表情包：没刚说过话也接，按收藏比对文件名（内容 MD5）', async () => {

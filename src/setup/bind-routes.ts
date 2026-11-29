@@ -28,7 +28,6 @@ import { parsePersona, PERSONA_FILE_RE, resolvePersonasDir } from '../features/p
 import {
   AccessControlSchema,
   AsrSchema,
-  BiliSchema,
   CleanupSchema,
   DndSchema,
   FanartSchema,
@@ -168,7 +167,7 @@ const EDITABLE_CONFIG_KEYS = new Set([
   'steerWindowMs', 'processingTimeoutMs', 'askTimeoutMs',
   'tmpDir', 'tmpTtlHours', 'tmpMaxTotalMB',
   'access', 'fileAccess', 'stickers', 'personas', 'notes', 'toolAccess', 'modelFailover',
-  'media', 'vision', 'asr', 'video', 'imageGen', 'sendFile', 'speak', 'cleanup', 'bili', 'sing', 'reverseImage', 'fanart', 'dnd',
+  'media', 'vision', 'asr', 'video', 'imageGen', 'sendFile', 'speak', 'cleanup', 'sing', 'reverseImage', 'fanart', 'dnd',
 ]);
 
 /** 白名单键的子 Schema（服务端校验：客户端校验仅为体验，安全边界在宿主） */
@@ -241,7 +240,6 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
   sendFile: (v) => SendFileSchema(v as never),
   speak: (v) => SpeakSchema(v as never),
   cleanup: (v) => CleanupSchema(v as never),
-  bili: (v) => BiliSchema(v as never),
   sing: (v) => SingSchema(v as never),
   reverseImage: (v) => ReverseImageSchema(v as never),
   fanart: (v) => FanartSchema(v as never),

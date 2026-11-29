@@ -213,11 +213,6 @@ export interface CleanupWire {
   dryRun: boolean;
 }
 
-/** B 站只读工具（与 src/config.ts 的 BiliConfig 对应） */
-export interface BiliWire {
-  enabled: boolean;
-}
-
 /** 点歌工具（与 src/config.ts 的 SingConfig 对应） */
 export interface SingWire {
   enabled: boolean;
@@ -314,7 +309,6 @@ export type ConfigWire = {
   sendFile?: SendFileWire;
   speak?: SpeakWire;
   cleanup?: CleanupWire;
-  bili?: BiliWire;
   sing?: SingWire;
   reverseImage?: ReverseImageWire;
   fanart?: FanartWire;
@@ -541,14 +535,13 @@ export function summarizeMediaDrawer(form: ConfigWire): string {
 /** 折叠抽屉徽标：共享笔记、上游监测与扩展工具 */
 export function summarizeExtrasDrawer(form: ConfigWire): string {
   const extCount = [
-    form.bili?.enabled,
     form.reverseImage?.enabled,
     form.sing?.enabled,
     form.fanart?.enabled,
   ].filter(Boolean).length;
   const failoverEnabled = form.modelFailover?.enabled === true;
   if (extCount === 0 && !failoverEnabled) {
-    return '笔记 · 故障切换 · B站/搜图/点歌';
+    return '笔记 · 故障切换 · 搜图/以图搜图/点歌';
   }
   const parts = [form.notes?.enabled !== false ? '笔记已开' : '笔记已关'];
   if (failoverEnabled) parts.push('故障切换已开');

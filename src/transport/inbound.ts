@@ -10,7 +10,7 @@ import { inboundOperations } from '../notes/operation-recall.ts';
  * - Layer 5: agentBody（history + base 拼合）
  */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionManager } from '../session/index.ts';
 import type { ImQQBotConfig } from '../config.ts';
@@ -24,6 +24,7 @@ import {
 import { clearGroupHistory } from '../features/history-store.ts';
 import {
   isBotMemoryEntry,
+  latestGroupMessageId,
   readGroupMessagesAfter,
   readHistoryCursor,
   writeHistoryCursor,
@@ -38,6 +39,7 @@ import {
 import { createForwardTagger, type ForwardImage, type TaggedForwardImage } from '../media/forward-images.ts';
 import { registerMediaRef, shortenQqMediaUrls } from '../media/media-ref-store.ts';
 import { ASR_OFFLINE_HINT } from '../media/asr.ts';
+import { nativeMediaKindForPath, type NativeMediaLimits } from '../media/native-media.ts';
 import { buildGifSheetNote, countGifFrames, isGifBytes, makeGifSheet, type GifSheet } from '../media/gif-sheet.ts';
 import { formatMessageTime, makeSenderLabeler, MENTION_MARK, quoteHeader, type SenderLabeler } from '../features/message-format.ts';
 import { SELF_SENDER_ID } from './self-sent.ts';
@@ -86,8 +88,16 @@ interface MentionState {
   implicit?: boolean;
 }
 
+interface MergedQuoteEntry {
+  quote: ResolvedQuote;
+  senderId: string;
+  senderName?: string;
+}
+
 interface MiddlewareState {
   quote?: ResolvedQuote;
+  /** 多条排队消息携带不同引用时按顺序保留的全部引用（见 mergeWithSenders） */
+  mergedQuotes?: MergedQuoteEntry[];
   history?: HistoryEntry[];
   envelope?: string;
   mention?: MentionState;
@@ -98,9 +108,18 @@ interface MiddlewareState {
   forwardImages?: ForwardImage[];
   /** concurrencyGuard 合并多条消息时的全部发送者（见 mergeWithSenders） */
   mergedSenders?: string[];
+  /** concurrencyGuard 合并多条消息时的全部 messageId，用于去重群历史与推进游标 */
+  mergedMessageIds?: string[];
   /** mergeWithSenders 已经给每行加了发送者标签和 (@you)，组装时不再整体加 */
   senderTagged?: boolean;
   [key: string]: unknown;
+}
+
+function stateQuotesOf(state: Pick<MiddlewareState, 'quote' | 'mergedQuotes'>): ResolvedQuote[] {
+  if (state.mergedQuotes && state.mergedQuotes.length > 0) {
+    return state.mergedQuotes.map((item) => item.quote);
+  }
+  return state.quote !== undefined ? [state.quote] : [];
 }
 
 // ── 主处理函数 ──
@@ -141,8 +160,10 @@ export async function handleInbound(
   const cursorMessageId = cursor !== undefined && cursor.sessionId === historySessionId
     ? cursor.messageId
     : undefined;
+  const excludedMessageIds = [msg.messageId, ...(mwState.mergedMessageIds ?? [])]
+    .filter((id): id is string => typeof id === 'string' && id !== '');
   const history: HistoryEntry[] | undefined = isGroupTrigger
-    ? readGroupMessagesAfter(config.appId, peerId, config.historyLimit, cursorMessageId, msg.messageId, {
+    ? readGroupMessagesAfter(config.appId, peerId, config.historyLimit, cursorMessageId, excludedMessageIds, {
       includeSelf: cursorMessageId === undefined,
     })
     : mwState.history;
@@ -158,11 +179,19 @@ export async function handleInbound(
   // ── 合并转发里的图片：附件行改写成 [图片#n: 路径]，编号接在历史图片后面 ──
   const forward = createForwardTagger(mwState.forwardImages, historyImages.length);
   const bodyMsg: ProcessedMessage = { ...msg, content: renderChatRecord(forward.rewrite(msg.content ?? '')) };
-  const quoteText = mwState.quote?.text || mwState.quote?.entry?.content;
-  const bodyState: MiddlewareState = quoteText
-    ? { ...mwState, quote: { ...mwState.quote, text: forward.rewrite(quoteText) } }
-    : mwState;
+  const rewriteQuote = (quote: ResolvedQuote): ResolvedQuote => {
+    const raw = quote.text || quote.entry?.content;
+    return raw ? { ...quote, text: forward.rewrite(raw) } : quote;
+  };
+  const bodyState: MiddlewareState = {
+    ...mwState,
+    ...(mwState.quote !== undefined ? { quote: rewriteQuote(mwState.quote) } : {}),
+    ...(mwState.mergedQuotes !== undefined
+      ? { mergedQuotes: mwState.mergedQuotes.map((item) => ({ ...item, quote: rewriteQuote(item.quote) })) }
+      : {}),
+  };
   const forwardImages = forward.tagged;
+  const quoteText = mwState.quote?.text || mwState.quote?.entry?.content;
   // 「仅 @ + 上下文」模式目前只见过渲染后的文本，留一份原始事件用来核对拆分对不对
   if (quoteText && splitQuote(quoteText).context !== undefined) {
     const elements = JSON.stringify((msg as { msgElements?: unknown }).msgElements ?? null).replace(/https?:[^"\s]+/g, '<url>');
@@ -215,17 +244,17 @@ export async function handleInbound(
 
   // ── 构建 UserMessage → followup ──
   let text = steered ? agentBody : (manager.combatAgents?.decorateInboundText(record, agentBody) ?? agentBody);
+  const header = (record.agent as unknown as {
+    session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } };
+  }).session?.requestHeader?.()?.config;
+  const activeProvider = header?.provider ?? config.provider ?? '';
+  const activeModel = header?.model ?? config.model ?? '';
   let nativeImages = false;
   if (config.vision.native) {
     // 旧会话可能仍是 text-only 路由；按会话实际 requestHeader 判断，不能只看全局 config。
-    const header = (record.agent as unknown as {
-      session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } };
-    }).session?.requestHeader?.()?.config;
-    const provider = header?.provider ?? config.provider ?? '';
-    const model = header?.model ?? config.model ?? '';
-    nativeImages = await manager.supportsImageInput(provider, model);
+    nativeImages = await manager.supportsImageInput(activeProvider, activeModel);
     if (!nativeImages) {
-      text += `\n[图片未原生注入：当前会话模型 ${provider}/${model} 不支持 image 输入；需要看图请调用 qqbot_describe_image。]`;
+      text += `\n[图片未原生注入：当前会话模型 ${activeProvider}/${activeModel} 不支持 image 输入；需要看图请调用 qqbot_describe_image。]`;
     }
   }
   const content: ContentBlock[] = [{ type: 'text' as const, text }];
@@ -238,7 +267,10 @@ export async function handleInbound(
     // 历史图片只在当前消息像是在说图时才原生附上：否则模型会去点评一屏历史图，
     // 忽略真正触发它的那句话。没附上的仍在历史文本里留路径，需要时自己看。
     const attachHistory = wantsHistoryImages(
-      [msg.content ?? '', mwState.quote?.text ?? mwState.quote?.entry?.content ?? ''].join('\n'),
+      [
+        msg.content ?? '',
+        ...stateQuotesOf(mwState).map((q) => q.text ?? q.entry?.content ?? ''),
+      ].join('\n'),
       [...(mwState.downloadedFiles ?? []), ...(mwState.downloadedQuoteFiles ?? [])].some((file) => file.contentType === 'image'),
     );
     const hasNativeImage = (attachHistory && historyImages.some((image) => image.localPath !== undefined))
@@ -299,6 +331,65 @@ export async function handleInbound(
     }
   }
 
+  // 原生读音视频：当主模型路由声明 video/audio 输入（如 Google Gemini）时，
+  // 直接把 QQ 下载到本地的音频/视频作为 FileBlock 交给模型，省去额外转述/转写调用；
+  // 超过路由上限（如代理路由 >15 MiB）的视频留给 qqbot_describe_video 压缩/分段处理。
+  const mediaCandidates = [
+    ...(mwState.downloadedFiles ?? []),
+    ...(mwState.downloadedQuoteFiles ?? []),
+  ].filter((file) => file.contentType !== 'image');
+  if (mediaCandidates.length > 0 && activeProvider && activeModel && typeof manager.nativeMediaLimits === 'function') {
+    const seenMedia = new Set<string>();
+    let videoLimitsPromise: Promise<NativeMediaLimits | undefined> | undefined;
+    let audioLimitsPromise: Promise<NativeMediaLimits | undefined> | undefined;
+    const getVideoLimits = () => (videoLimitsPromise ??= manager.nativeMediaLimits(activeProvider, activeModel, 'video'));
+    const getAudioLimits = () => (audioLimitsPromise ??= manager.nativeMediaLimits(activeProvider, activeModel, 'audio'));
+    const nativeMediaBlocks: ContentBlock[] = [];
+    let attachedVideos = 0;
+    let attachedAudios = 0;
+    let oversizedVideoLimitMb: number | undefined;
+
+    for (const file of mediaCandidates) {
+      if (seenMedia.has(file.localPath)) continue;
+      seenMedia.add(file.localPath);
+      const kind = file.contentType === 'video' ? 'video' : nativeMediaKindForPath(file.localPath);
+      if (kind === undefined) continue;
+      const limits = kind === 'video' ? await getVideoLimits() : await getAudioLimits();
+      if (limits === undefined) continue;
+      const fileStat = await stat(file.localPath).catch(() => undefined);
+      if (fileStat === undefined || !fileStat.isFile() || fileStat.size <= 0) continue;
+      if (fileStat.size > limits.maxBytes) {
+        if (kind === 'video') oversizedVideoLimitMb = Math.max(1, Math.round(limits.maxBytes / (1024 * 1024)));
+        continue;
+      }
+      const block = await manager.createNativeMediaBlock(file.localPath, limits.maxBytes);
+      if (block === undefined) continue;
+      nativeMediaBlocks.push(block);
+      if (kind === 'video') attachedVideos++;
+      else attachedAudios++;
+    }
+
+    if (attachedVideos > 0) {
+      content.push({
+        type: 'text' as const,
+        text: '[视频已原生附上（含原音轨），可直接看画面和听声音，不用调用 qqbot_describe_video。]',
+      });
+    }
+    if (attachedAudios > 0) {
+      content.push({
+        type: 'text' as const,
+        text: '[音频已原生附上，可直接听原声，不用调用 qqbot_transcribe。]',
+      });
+    }
+    if (oversizedVideoLimitMb !== undefined) {
+      content.push({
+        type: 'text' as const,
+        text: `[部分视频超过当前路由 ${oversizedVideoLimitMb} MB 原生直传上限，请调用 qqbot_describe_video 查看。]`,
+      });
+    }
+    content.push(...nativeMediaBlocks);
+  }
+
   const message = createUserMessage({
     content,
     source: { kind: 'user' as const },
@@ -344,7 +435,12 @@ export async function handleInbound(
           clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
         }
         if (isGroupTrigger) {
-          writeHistoryCursor(config.appId, peerId, { sessionId: historySessionId ?? record.sessionId, messageId: msg.messageId });
+          const cursorCandidates = [
+            ...excludedMessageIds,
+            ...(history ?? []).map((h) => h.messageId),
+          ];
+          const nextCursorId = latestGroupMessageId(config.appId, peerId, cursorCandidates) ?? msg.messageId;
+          writeHistoryCursor(config.appId, peerId, { sessionId: historySessionId ?? record.sessionId, messageId: nextCursorId });
         }
       },
       { slot: turnSlot, tracker: manager.turnSteer },
@@ -387,7 +483,7 @@ async function assembleAgentBody(
 
   if (isEmptyMessage(userContent, msg.attachments, isGroup, wasMentioned)) return null;
 
-  const quotePart = buildQuotePart(state.quote, label);
+  const quotePart = buildQuotesPart(state, label, isGroup);
   const userMessage = buildUserMessage(userContent, quotePart, {
     tag: isGroup ? label(msg.senderId, msg.senderName) : '',
     isGroup,
@@ -426,9 +522,13 @@ async function assembleAgentBody(
 /** 构造共享笔记自动召回的检索 query（仅含当前正文与真正被引用的原文，剥除平台组装伪影） */
 export function buildNotesQuery(msg: ProcessedMessage, state: MiddlewareState): string {
   const userContent = buildUserContent(msg, state);
-  const rawQuote = state.quote?.text || state.quote?.entry?.content || '';
-  const quotedForNotes = rawQuote ? (splitQuote(rawQuote).quote ?? state.quote?.entry?.content ?? '') : '';
-  return sanitizeNotesQuery([userContent, quotedForNotes].filter(Boolean).join('\n'));
+  const quotedParts = stateQuotesOf(state)
+    .map((q) => {
+      const rawQuote = q.text || q.entry?.content || '';
+      return rawQuote ? (splitQuote(rawQuote).quote ?? q.entry?.content ?? '') : '';
+    })
+    .filter(Boolean);
+  return sanitizeNotesQuery([userContent, ...quotedParts].filter(Boolean).join('\n'));
 }
 
 /** 笔记检索查询里需要剥掉的平台/组装伪影（本地路径、合并标签、占位符等），防止误触发精确匹配强命中 */
@@ -557,7 +657,7 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState): string
   }
 
   // 附件类型标签（媒体路径由 buildDynamicCtx 提供，这里只提示「带了什么」）
-  const attachmentTags = buildAttachmentTags(msg.attachments);
+  const attachmentTags = buildAttachmentTags(msg.attachments, state.senderTagged === true ? text : undefined);
   if (attachmentTags) {
     parts.push(attachmentTags);
   }
@@ -583,6 +683,29 @@ export function buildQuotePart(quote: ResolvedQuote | undefined, label: SenderLa
     ? `[Platform context begins]\n${shortenQqMediaUrls(context)}\n[Platform context ends]\n`
     : '';
   return `${contextPart}${quoteHeader(from)}\n${quoteText}\n[Quoted message ends]\n`;
+}
+
+/** 多条合并消息携带多条不同引用时，按顺序渲染全部引用块；单条引用退回 buildQuotePart */
+export function buildQuotesPart(
+  state: Pick<MiddlewareState, 'quote' | 'mergedQuotes' | 'senderTagged'>,
+  label: SenderLabeler,
+  isGroup: boolean,
+): string {
+  const merged = state.mergedQuotes;
+  if (!merged || merged.length <= 1) {
+    return buildQuotePart(state.quote, label);
+  }
+  const blocks: string[] = [];
+  for (const item of merged) {
+    const rendered = buildQuotePart(item.quote, label);
+    if (!rendered) continue;
+    if (isGroup && state.senderTagged === true) {
+      blocks.push(`（${label(item.senderId, item.senderName)} 引用）\n${rendered}`);
+    } else {
+      blocks.push(rendered);
+    }
+  }
+  return blocks.join('');
 }
 
 interface CurrentSender {
@@ -653,9 +776,18 @@ function buildDynamicCtx(msg: ProcessedMessage, state: MiddlewareState): string 
     }
   }
 
-  // 引用消息的附件（独立于当前消息媒体，不受上一步为空影响）
-  const quoteAttachments = state.quote?.attachments;
-  if (quoteAttachments && quoteAttachments.length > 0) {
+  // 引用消息的附件（独立于当前消息媒体，不受上一步为空影响；支持合并批次中的多条引用）
+  const seenQuoteAtt = new Set<string>();
+  const quoteAttachments: QuotedAttachment[] = [];
+  for (const q of stateQuotesOf(state)) {
+    for (const qa of q.attachments ?? []) {
+      const key = qa.url || qa.filename || '';
+      if (key && seenQuoteAtt.has(key)) continue;
+      if (key) seenQuoteAtt.add(key);
+      quoteAttachments.push(qa);
+    }
+  }
+  if (quoteAttachments.length > 0) {
     const downloadedQuote = new Map((state.downloadedQuoteFiles ?? []).map(d => [d.filename, d]));
     lines.push('[Reference attachments]');
     for (const qa of quoteAttachments) {
@@ -816,7 +948,7 @@ function extractVoiceTexts(
  * 附件类型标签（Layer 1 用户消息主体里的轻量提示）。
  * 只标注「带了什么类型的附件」，去重；媒体本地路径在 buildDynamicCtx 提供。
  */
-function buildAttachmentTags(attachments?: RawAttachment[]): string {
+function buildAttachmentTags(attachments?: RawAttachment[], alreadyInText?: string): string {
   if (!attachments || attachments.length === 0) return '';
 
   const labels: Record<string, string> = {
@@ -833,7 +965,7 @@ function buildAttachmentTags(attachments?: RawAttachment[]): string {
     if (kind === 'voice' || seen.has(kind)) continue;
     seen.add(kind);
     const label = labels[kind];
-    if (label) tags.push(label);
+    if (label && !(alreadyInText?.includes(label) ?? false)) tags.push(label);
   }
 
   return tags.join(' ');

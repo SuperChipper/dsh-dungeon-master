@@ -79,10 +79,18 @@ describe('createToolGuard', () => {
     expect(guard({ name: 'read', arguments: { file_path: join(media, 'a.png') }, agent })).toBeUndefined();
     expect(guard({ name: 'read', arguments: { file_path: join(cwd, '.env') }, agent })).toMatch(/不在允许范围/);
     expect(guard({ name: 'read', arguments: { file_path: 'media/../.env' }, agent })).toMatch(/不在允许范围/);
+    expect(guard({ name: 'read_media', arguments: { file_path: join(media, 'clip.mp4') }, agent })).toBeUndefined();
+    expect(guard({ name: 'read_media', arguments: { file_path: join(cwd, 'private.mp4') }, agent })).toMatch(/不在允许范围/);
+    expect(guard({ name: 'read_media', arguments: { file_path: 'media/../private.mp4' }, agent })).toMatch(/不在允许范围/);
     expect(guard({ name: 'write', arguments: { file_path: join(cwd, 'x.txt'), content: '' }, agent })).toMatch(/不在允许范围/);
     expect(guard({ name: 'qqbot_send_file', arguments: { file_path: join(cwd, '.env') }, agent })).toMatch(/不在允许范围/);
-    expect(guard({ name: 'qqbot_video_frames', arguments: { video: join(media, 'clip.mp4'), timestamps: [0] }, agent })).toBeUndefined();
-    expect(guard({ name: 'qqbot_video_frames', arguments: { video: join(cwd, 'private.mp4'), timestamps: [0] }, agent })).toMatch(/不在允许范围/);
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: join(media, 'clip.mp4') }, agent })).toBeUndefined();
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: join(media, 'clip.mp4'), timestamps: [0] }, agent })).toBeUndefined();
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: join(cwd, 'private.mp4'), timestamps: [0] }, agent })).toMatch(/不在允许范围/);
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: join(cwd, 'BV1qbn16kEFh.mp4') }, agent })).toMatch(/不在允许范围/);
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: 'BV1qbn16kEFh' }, agent })).toBeUndefined();
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: 'https://www.bilibili.com/video/BV1qbn16kEFh/?p=2' }, agent })).toBeUndefined();
+    expect(guard({ name: 'qqbot_describe_video', arguments: { video: 'https://b23.tv/abc1234' }, agent })).toBeUndefined();
     expect(guard({ name: 'qqbot_image_gen', arguments: { prompt: 'hi', images: [join(media, 'a.png')] }, agent })).toBeUndefined();
     expect(guard({ name: 'qqbot_image_gen', arguments: { prompt: 'hi', images: [join(cwd, '.env')] }, agent })).toMatch(/不在允许范围/);
     expect(guard({ name: 'qqbot_image_gen', arguments: { prompt: 'hi', out_dir: cwd }, agent })).toMatch(/不在允许范围/);
@@ -188,7 +196,7 @@ describe('createToolGuard', () => {
       { name: 'qqbot_send_file', arguments: { file_path: join(toa, 'text-zh', 'ch1.md') } },
       { name: 'qqbot_image_gen', arguments: { prompt: 'x', images: [join(toa, 'img', 'map.png')] } },
       { name: 'qqbot_image_gen', arguments: { prompt: 'x', out_dir: toa } },
-      { name: 'qqbot_video_frames', arguments: { video: join(toa, 'clip.mp4'), timestamps: [0] } },
+      { name: 'qqbot_describe_video', arguments: { video: join(toa, 'clip.mp4'), timestamps: [0] } },
     ]) {
       const denied = guard({ ...call, agent: withCampaign });
       expect(denied).toMatch(/只读/);

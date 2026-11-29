@@ -16,7 +16,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { installModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
-import type { ImageBlock } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import {
@@ -30,6 +30,14 @@ import {
   tryReadSessionEvents,
 } from '../host-adapter/index.ts';
 import { loadNativeImageBlock, type AttachmentStoreLike } from '../media/native-image.ts';
+import {
+  resolveNativeMediaLimits,
+  saveLocalFileAttachment,
+  toFileContentBlock,
+  type FileAttachmentStoreLike,
+  type NativeMediaLimits,
+  type NativeMediaLlmLike,
+} from '../media/native-media.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
 import type { ModelRoute, ModelEntry } from '../model/types.ts';
 import { IdleEvictor } from './idle-evictor.ts';
@@ -1147,6 +1155,25 @@ export class SessionManager {
     return this.combatAgents?.current(key) ?? this.sessions.get(key);
   }
 
+  /** 返回该 peer 当前正在运行回合的 agent（含战斗子代理及队列外直接唤醒的 live agent），空闲返回 undefined */
+  getRunningAgent(scope: ChatScope, peerId: string): DshAgent | undefined {
+    const key = this.sessionKey(scope, peerId);
+    const candidates: Array<DshAgent | undefined> = [
+      this.combatAgents?.current(key)?.agent,
+      this.sessions.get(key)?.agent,
+      this.agents.get?.(this.sessionIdFor(scope, peerId)),
+    ];
+    for (const agent of candidates) {
+      if (agent !== undefined && agent.status === 'running') return agent;
+    }
+    return undefined;
+  }
+
+  /** 该 peer 当前是否存在正在运行的回合（供入站合并与群忙期门控检查） */
+  isPeerBusy(scope: ChatScope, peerId: string): boolean {
+    return this.getRunningAgent(scope, peerId) !== undefined;
+  }
+
   /** 仅 QQ 入站和跑团按钮走战斗路由，普通 /model 等设置仍作用于主会话。 */
   async routeDndRecord(record: SessionRecord): Promise<SessionRecord> {
     const main = this.sessions.get(record.sessionKey) ?? record;
@@ -1482,6 +1509,32 @@ export class SessionManager {
       return info.inputModalities?.includes('image') ?? false;
     } catch {
       return false;
+    }
+  }
+
+  /** 当前 provider/model 是否原生支持 audio/video 输入，并返回路由允许的字节上限 */
+  async nativeMediaLimits(
+    provider: string,
+    model: string,
+    kind: 'audio' | 'video',
+  ): Promise<NativeMediaLimits | undefined> {
+    const llm = this.ctx.get('llm') as NativeMediaLlmLike | undefined;
+    return resolveNativeMediaLimits(llm, provider, model, kind);
+  }
+
+  /** 原生读音视频：把本地音频/视频提交为持久化 FileBlock，失败或超限时返回 undefined 回退文本路径 */
+  async createNativeMediaBlock(path: string, maxBytes: number): Promise<ContentBlock | undefined> {
+    const attachments = this.ctx.get('attachments') as FileAttachmentStoreLike | undefined;
+    if (attachments === undefined) return undefined;
+    try {
+      const ref = await saveLocalFileAttachment(attachments, path, {
+        maxBytes,
+        verifySignature: true,
+      });
+      return ref === undefined ? undefined : toFileContentBlock(ref);
+    } catch (err) {
+      this.logger.warn(`im-qqbot: 原生音视频附件创建失败，回退到本地路径: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
     }
   }
 
