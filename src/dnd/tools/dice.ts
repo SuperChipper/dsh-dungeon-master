@@ -355,12 +355,13 @@ export function registerDiceTools(kit: ToolKit): void {
       if (args.dm_override === true && str(args.declared_by) === undefined) {
         throw new Error('dnd_check: dm_override 还要给 declared_by（提出委托的玩家编号，如 U4），并在回复里写明是谁委托的');
       }
-      const actOptions = () => ({
+      const actOptions = (combatOnly = false) => ({
         declaredBy: memberId(exec, args.declared_by, 'declared_by'),
         reaction: args.reaction === true,
         dmOverride: args.dm_override === true,
         recentSenders: sendersOf(exec),
         ignoreStateMods: args.ignore_state_mods === true,
+        combatOnly,
       });
       // 挂起的条件在掷骰前查完：查不过就什么都没掷，不会「掷完报错、重来一次换个点数」
       const wantHold = args.hold === true || args.hold_for !== undefined;
@@ -378,7 +379,7 @@ export function registerDiceTools(kit: ToolKit): void {
         const source = findCharacter(c, String(args.character ?? ''));
         if (source !== undefined) {
           if (args.reaction === true && c.initiative !== undefined) c.initiative.rebrief = true;
-          assertCanAct(c, source, actOptions());
+          assertCanAct(c, source, actOptions(true));
           if (args.use_reaction === true) {
             assertDeclaredByOwner(source, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
             spendReaction(c, source.name);
@@ -406,7 +407,7 @@ export function registerDiceTools(kit: ToolKit): void {
       if (type !== 'save' && type !== 'death') {
         // 打断回合顺序的反应/借机攻击之后，下一个 PC 回合重新给完整的停手提示
         if (args.reaction === true && c.initiative !== undefined) c.initiative.rebrief = true;
-        assertCanAct(c, ch, actOptions());
+        assertCanAct(c, ch, actOptions(type === 'attack'));
       }
       if (type === 'attack') {
         const state = c.initiative;
@@ -701,7 +702,7 @@ export function registerDiceTools(kit: ToolKit): void {
               : '';
             pushCombatLedger(c, `${ch.name}${label !== undefined ? `（${label}）` : ''}→${target.name}：${roll.detail}${spiritNote}${extraNote}${stateSuffix} → ${verdictText}，伤害 ${dmg.detail}${curseNote}${riderLedger}`, id);
             lines.push(`伤害 ${dmg.detail}${curseNote}${defense !== undefined ? `，${DEFENSE_NAMES[defense]} → ${amount}` : ''}`);
-            const settlement = settleAttackDamage(c, ch.name, target.name, dmg.total, effectiveCrit, damageType, defense, onHit, service.roller, rolledRiders);
+            const settlement = settleAttackDamage(c, ch.name, target.name, dmg.total, effectiveCrit, damageType, defense, onHit, service.roller, rolledRiders, globalEffects);
             settledDamage = settlement.damage;
             needsConcentrationSave = settlement.needsConcentrationSave;
             lines.push(...settlement.lines);
@@ -1095,7 +1096,7 @@ export function registerDiceTools(kit: ToolKit): void {
             : computeDefenseStateMod(ch, str(values.damage_type), explicitDef, c, globalEffects);
           const amount = saveDamage(damage, false, 'half', defMod.defense);
           const reasonNote = defMod.reason !== undefined ? `（${defMod.reason} → ${amount}）` : '';
-          details.push(`${hpLine(applyDamage(c, ch.name, amount, { crit: args.crit === true, damageType: str(values.damage_type), roller: service.roller }))}${reasonNote}`);
+          details.push(`${hpLine(applyDamage(c, ch.name, amount, { crit: args.crit === true, damageType: str(values.damage_type), roller: service.roller, globalEffects }))}${reasonNote}`);
         }
         if (healing !== undefined && healing > 0) {
           const healNotes: string[] = [];

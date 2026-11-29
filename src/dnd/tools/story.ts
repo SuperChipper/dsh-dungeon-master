@@ -10,6 +10,15 @@ addEntry,
 closeEntry,
 formatEntry
 } from '../chronicle.ts';
+import {
+CLOCK_CADENCES,
+type ClockCadence,
+activeClocks,
+addClock,
+formatClock,
+removeClock,
+tickClock,
+} from '../clocks.ts';
 import { HOOK_TIERS,type HookResponse,addHook,closeHook,hookHint,hookLine,planHook,updateHook,useHook } from '../hooks.ts';
 import { lookupModuleSource } from '../source-lookup.ts';
 import {
@@ -254,6 +263,64 @@ export function registerStoryTools(kit: ToolKit): void {
         }
         throw new Error(`dnd_hook 不认识的 action: ${action}`);
       });
+    },
+  );
+
+  register(
+    'dnd_clock',
+    'DM-only world / faction clocks stored in the campaign and auto-settled by dnd_rest (works while active or paused, never shown in player status). '
+    + 'Use for traps that reset at dawn, dungeon factions shifting guards during rests, or day-based countdowns/curses. '
+    + 'add: register a clock (cadence: long_rest default / short_rest / any_rest / manual; ticks default 1; repeat=true auto-resets after firing). '
+    + 'tick: manually advance a clock by `steps` (default 1). list: show active clocks (include_closed=true for all). remove: delete a clock by id or name.',
+    {
+      action: { type: 'string', enum: ['add', 'tick', 'list', 'remove'] },
+      id: { type: 'integer', description: 'Clock id (for tick/remove).' },
+      name: { type: 'string', description: 'Clock name (required for add; optional lookup key for tick/remove).' },
+      effect: { type: 'string', description: 'For add: DM-only consequence/event when the clock fires.' },
+      ticks: { type: 'integer', minimum: 1, description: 'For add: total ticks before firing (default 1).' },
+      cadence: { type: 'string', enum: [...CLOCK_CADENCES], description: 'For add: long_rest (default), short_rest, any_rest, or manual.' },
+      repeat: { type: 'boolean', description: 'For add: true to auto-reset remaining=ticks after each trigger (e.g. daily dawn reset).' },
+      steps: { type: 'integer', minimum: 1, description: 'For tick: ticks to advance (default 1).' },
+      include_closed: { type: 'boolean', description: 'For list: include closed one-shot clocks.' },
+    },
+    ['action'],
+    (args, exec) => {
+      const action = String(args.action ?? '');
+      if (action === 'list') {
+        const key = recordOf(exec).sessionKey;
+        const found = service.active(key) ?? service.saved(key);
+        if (found === undefined) throw new Error('这个群没有团档');
+        const list = args.include_closed === true ? (found.campaign.clocks ?? []) : activeClocks(found.campaign);
+        if (list.length === 0) return '当前没有世界/派系时钟。';
+        return `【DM · 世界/派系时钟】\n${list.map((ck) => `- ${formatClock(ck)}`).join('\n')}`;
+      }
+      return mutate(exec, (c) => {
+        if (action === 'add') {
+          const rawCadence = str(args.cadence);
+          if (rawCadence !== undefined && !CLOCK_CADENCES.includes(rawCadence as ClockCadence)) {
+            throw new Error(`dnd_clock add 不认识的 cadence: ${rawCadence}（可用：${CLOCK_CADENCES.join('/')}）`);
+          }
+          const clock = addClock(c, {
+            name: String(args.name ?? ''),
+            effect: String(args.effect ?? ''),
+            ...(int(args.ticks) !== undefined ? { ticks: int(args.ticks)! } : {}),
+            ...(rawCadence !== undefined ? { cadence: rawCadence as ClockCadence } : {}),
+            repeat: args.repeat === true,
+          });
+          return `已登记世界时钟：${formatClock(clock)}`;
+        }
+        const ref = int(args.id) ?? str(args.name);
+        if (ref === undefined) throw new Error(`dnd_clock ${action} 需要提供 id 或 name`);
+        if (action === 'tick') {
+          const res = tickClock(c, ref, int(args.steps) ?? 1);
+          return res.lines.join('\n');
+        }
+        if (action === 'remove') {
+          const removed = removeClock(c, ref);
+          return `已移除世界时钟：#${removed.id}「${removed.name}」`;
+        }
+        throw new Error(`dnd_clock 不认识的 action: ${action}`);
+      }, { allowPaused: true });
     },
   );
 }

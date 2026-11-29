@@ -520,6 +520,29 @@ export function effectiveMaxHp(ch: Character): number {
   return exhaustionLevel(ch) >= 4 ? Math.max(1, Math.floor(ch.maxHp / 2)) : ch.maxHp;
 }
 
+/** 校验 defenseMod 是否生效（无 whileAlive 时恒生效；绑定护盾节点时须场上存在任一存活匹配节点） */
+export function isDefenseModActive(
+  dm: { whileAlive?: readonly string[] } | undefined,
+  c?: Campaign,
+  target?: Character,
+): boolean {
+  if (dm === undefined) return false;
+  const nodes = dm.whileAlive;
+  if (nodes === undefined || nodes.length === 0) return true;
+  if (c === undefined) return false;
+  const targetRoom = target === undefined ? undefined : (target.room ?? c.currentRoom);
+  return c.characters.some((ch) => {
+    if (target !== undefined && ch.name === target.name) return false;
+    if (ch.hp <= 0 || ch.conditions.includes('死亡') || ch.absent === true) return false;
+    if (targetRoom !== undefined) {
+      const chRoom = ch.kind === 'monster' ? ch.room : (ch.room ?? c.currentRoom);
+      const inFight = c.initiative?.order.some((e) => e.name === ch.name) === true;
+      if (!inFight && chRoom !== undefined && chRoom !== targetRoom) return false;
+    }
+    return nodes.some((pattern) => ch.name === pattern || ch.name.startsWith(pattern));
+  });
+}
+
 /** 结构化状态与扩展被动提供的 AC 加值（护盾信仰 +2、加速术 +2、显式 acBonus，及自定义 defenseMod.acBonus） */
 export function stateAcBonus(ch: Character, c?: Campaign, globalEffects?: Record<string, CustomEffectDef>): number {
   let bonus = 0;
@@ -540,6 +563,7 @@ export function stateAcBonus(ch: Character, c?: Campaign, globalEffects?: Record
   const ctx = buildFormulaContext(ch);
   for (const { def } of activeEffectDefsFor(ch, c?.customEffects, globalEffects)) {
     if (counted.has(def.name) || def.defenseMod?.acBonus === undefined) continue;
+    if (!isDefenseModActive(def.defenseMod, c, ch)) continue;
     bonus += evalIntFormula(def.defenseMod.acBonus, ctx);
   }
   return bonus;
@@ -1541,6 +1565,7 @@ export function computeAttackStateMods(
   }
 
   for (const { def } of activeEffectDefsFor(target, c.customEffects, options.globalEffects)) {
+    if (!isDefenseModActive(def.defenseMod, c, target)) continue;
     const adv = def.defenseMod?.attackerAdvantage;
     if (adv === 'advantage') advReasons.push(`目标${def.name}(优)`);
     if (adv === 'disadvantage') disadvReasons.push(`目标${def.name}(劣)`);
@@ -2039,7 +2064,7 @@ export function computeDefenseStateMod(
   let vulnReason: string | undefined;
   for (const { def } of activeEffectDefsFor(target, c?.customEffects, globalEffects)) {
     const dm = def.defenseMod;
-    if (dm === undefined) continue;
+    if (dm === undefined || !isDefenseModActive(dm, c, target)) continue;
     if (matchesDamageType(damageType, dm.immune)) immuneReason ??= `${def.name}(${damageType ?? ''}免疫)`;
     if (matchesDamageType(damageType, dm.resistant)) resistReason ??= `${def.name}(${damageType ?? ''}抗性)`;
     if (matchesDamageType(damageType, dm.vulnerable)) vulnReason ??= `${def.name}(${damageType ?? ''}易伤)`;

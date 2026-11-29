@@ -22,10 +22,11 @@ import {
   findNpc,
   findQuest,
   findSite,
+  roomGraph,
   siteOfRoom,
 } from './adventure.ts';
 import { type Campaign, type Character, type CharacterInput, woundLabel } from './campaign.ts';
-import { type DungeonMonster, type DungeonRoom, normalizeMonsterResources } from './dungeon.ts';
+import { type DungeonMonster, type DungeonRoom, exitsOf, findRoom, normalizeMonsterResources } from './dungeon.ts';
 import { pcsWithoutHooks } from './hooks.ts';
 
 export interface NpcState {
@@ -646,4 +647,51 @@ export function leadsCard(c: Campaign, adv: Adventure): string {
     const to = Object.entries(l.points).map(([k, v]) => `${k}:${v}`).join(' ');
     return `- [${known ? (resolved ? '已解决' : '已知') : '未知'}] ${l.id} → ${to}：${l.text}`;
   }).join('\n');
+}
+
+/**
+ * 开战/战斗交接用的周遭动态上下文（仅 DM 可见，不含 AC/HP/DC）：
+ * 1) 当前房间未触发的可能事件（pendingTriggers）；
+ * 2) 相邻房间中尚未清空的活物守卫（已建卡存活怪物、未探索预设遭遇名与数量、活着的具名 NPC）。
+ * 让主 DM 与专用战斗代理都知道周围有哪些潜在增援，可按轮次用 dnd_initiative alert/reinforce 调度。
+ */
+export function combatSurroundingContext(c: Campaign, adv: Adventure, roomId: string): string {
+  const graph = roomGraph(adv);
+  const lines: string[] = [];
+
+  const pending = pendingTriggers(c, adv, roomId);
+  if (pending.length > 0) {
+    lines.push(`- 本房待触发事件（吻合时用 dnd_initiative action="reinforce" trigger="<id>" 或 dnd_story trigger）：${pending.map((t) => `${t.id}（${t.when}）`).join('；')}`);
+  }
+
+  const seenNeighbors = new Set<string>();
+  for (const exit of exitsOf(graph, roomId)) {
+    if (seenNeighbors.has(exit.to)) continue;
+    seenNeighbors.add(exit.to);
+    const adj = findRoom(graph, exit.to);
+    if (adj === undefined) continue;
+    const parts: string[] = [];
+    const liveMonsters = c.characters.filter(
+      (ch) => ch.kind === 'monster' && ch.room === adj.id && ch.hp > 0 && !ch.conditions.includes('死亡'),
+    );
+    if (liveMonsters.length > 0) {
+      parts.push(`存活怪物：${liveMonsters.map((m) => m.name).join('、')}`);
+    } else if (!c.spawned.includes(adj.id) && (adj.encounter?.length ?? 0) > 0) {
+      parts.push(`未刷出遭遇：${adj.encounter!.map((m) => (m.count > 1 ? `${m.name}×${m.count}` : m.name)).join('、')}`);
+    }
+    const adjNpcs = npcsIn(c, adv, adj.id).filter((n) => npcCharacter(c, n.id) === undefined);
+    if (adjNpcs.length > 0) {
+      parts.push(`NPC：${adjNpcs.map((n) => `${n.name}(${ATTITUDE_NAMES[npcAttitude(c, n)]})`).join('、')}`);
+    }
+    if (parts.length > 0) {
+      const hiddenTag = exit.hidden === true ? '[暗门]' : '';
+      lines.push(`- 邻室「${adj.name}」(${adj.id}，经「${exit.label}」${hiddenTag})：${parts.join('；')}`);
+    }
+  }
+
+  if (lines.length === 0) return '';
+  return [
+    '【DM · 本房待触发事件与邻室守卫（仅作动静/增援参考，勿剧透；设轮次提醒用 dnd_initiative alert，确认增援用 reinforce）】',
+    ...lines,
+  ].join('\n');
 }

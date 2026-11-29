@@ -69,7 +69,7 @@ npx @deepseek-ai/dsh --profile qqbot
   - **反应窗口**：支持借机攻击、护盾术、法术反制（含 60 尺自动挂起与 `DC = 10 + 环阶` 检定）、尖刻言语等，凭按钮或明确宣告生成的一次性 `authorization` 结算。
   - **状态、被动与光环**：覆盖 PHB 主要状态与力竭、可转移专注（`脆弱诅咒` / `猎人印记` 击杀与跨短休保留）、条件被动（巨兽杀手、偷袭、凶蛮攻击等）、圣武士/牧师光环与生命领域加成，并附敌方施法「DM 战术提醒」。
   - **战场空间与批量结算**：一格 5 尺 Dijkstra 寻路、`z` 轴飞行与坠落、持续危害区域、多段命中 `attacks` 与命中后 `on_hit`。开战阵型可选 5 / 10 / 15 尺目标间距，也可单独修正一名角色的位置。
-  - **可扩展规则（`dnd_rule`）**：支持按 `campaign` / `global` 作用域热注册自定义攻击、附伤、抗性、豁免修正、持续状态的解除规则、光环与治疗公式。 [扩展规则指南](./skills/dnd-rule-extension/SKILL.md)
+  - **可扩展规则（`dnd_rule`）**：支持按 `campaign` / `global` 作用域热注册自定义攻击、附伤、抗性（含 `while_alive` 场景护盾节点绑定）、豁免修正、持续状态解除规则、光环、治疗公式与 Boss 神话转阶段（`phase_shift`）。 [扩展规则指南](./skills/dnd-rule-extension/SKILL.md)
 - **状态长期化与回滚**：完整团档落盘为 JSON，保留 40 步细粒度历史快照与独立命名的里程碑检查点（开团基线、开战前、跨场景前自动留档，也可随时手动命名）；支持通过 `dnd_undo`（含停团期）或 `/dnd checkpoint`、`/dnd undo` 按检查点、步数或 `#R` 骰号一键回滚；`/dnd end` 通过状态机原子保存交接、清理实时战斗态并内部唤醒 DM 准备下场内容；`PromptLatch` 支持持久化跨重启复用，`DndSnapshotGate` 采用“同轮锁死、跨轮首步穿透”节流，避免重载或同轮多次工具调用击穿缓存。
 
 ### 常用命令
@@ -111,10 +111,10 @@ dnd:
 | 类别 | 工具 | 核心职责 |
 |------|------|----------|
 | 掷骰 | `dnd_roll` / `dnd_check` / `dnd_apply` | 骰子表达式、检定/攻击/群体豁免（含 `attacks` / `on_hit` / `bonus_dice`）、批量伤害治疗与反应结算 |
-| 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显与 `append_notes`/`remove_notes` 增量备注）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪、法术位/专长次数管理、`transfer` 转移专注、短休/长休 |
-| 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（安全无 `eval` 公式求值） |
-| 战斗 | `dnd_initiative` / `dnd_position` | 先攻推进与演练模式（`rehearsal`）、摆位/换位（`swap`）/寻路移动、3D 高度、`area` 覆盖、持续区域 `zone` |
-| 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节与暗门）、地图推送、互斥触发器与施法者 `spellbook`/`escort` 刷怪、受控原书检索（`source` 限流 3000 字）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`） |
+| 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显与 `append_notes`/`remove_notes` 增量备注）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪、法术位/专长次数管理、`transfer` 转移专注、短休/长休（联动世界时钟自动结算） |
+| 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（含 `defense_mod.while_alive` 节点护盾与 `phase_shift` Boss 神话转阶段，安全无 `eval` 公式求值） |
+| 战斗 | `dnd_initiative` / `dnd_position` | 先攻推进与演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/换位（`swap`）/寻路移动、3D 高度、`area` 覆盖、持续区域 `zone` |
+| 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节与暗门）、地图推送、互斥触发器与施法者 `spellbook`/`escort` 刷怪、受控原书检索（`source` 限流 3000 字）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、世界/派系时钟（绑定休息推进） |
 | 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览）、停团收尾、5e SRD 查询 |
 
 ### 模组、配置与延伸阅读

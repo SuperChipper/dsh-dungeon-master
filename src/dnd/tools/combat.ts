@@ -2,11 +2,13 @@
 import { roomGraph } from '../adventure.ts';
 import {
 type PendingSpell,
-assertCanAct,assertDeclaredByOwner,assertNoPending,
-assertCanEndTurn,effectiveControllerId,endInitiative,findCharacter,gotoTurn,fightRooms,
-joinInitiative,isDmDelegated,nextTurn,skipSurprised,requireCharacter,
+addRoundAlert,assertCanAct,assertDeclaredByOwner,assertNoPending,
+assertCanEndTurn,clearReadiedAction,effectiveControllerId,endInitiative,findCharacter,gotoTurn,fightRooms,
+inInitiative,isOut,joinInitiative,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
+resumeInitiative,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
 requireInitiative,startInitiative,spendReaction,useResource
 } from '../campaign.ts';
+import { combatSurroundingContext, fireTrigger } from '../story.ts';
 import { combatParticipantCard } from '../combat-context.ts';
 import { assertTurnActionAllowed, ensureTurnState, hasCondition, recordTurnSpellCast } from '../conditions.ts';
 import { settleOngoingSaves } from '../save-effect.ts';
@@ -59,12 +61,38 @@ export function registerCombatTools(kit: ToolKit): void {
     + 'join: add late arrivals (teammates who caught up, newly spawned monsters) to the running fight: rolls '
     + 'initiative only for `participants` and slots them in, keeping the round and everyone else\'s order; never '
     + 'end+start just to add someone. '
+    + 'reinforce: pull reinforcements from an adjacent room (`from_room`, auto-spawning an unvisited room\'s module encounter so it will not double-spawn later) or fire a module room trigger (`trigger`), move them into the fight room, and join initiative atomically. '
+    + 'alert: add (`at_round`, `text`, optional `from_room`), remove (`remove_alert_id`), or list DM-only round reminders fired automatically when a new round begins. '
+    + 'pause / resume: suspend combat for mid-fight parley, hostage threats or fake surrenders without losing initiative order, positions, zones or buffs (non-attack skill/ability checks are unlocked and turn buttons pause; call `resume` before attacks/moves or `end` if settled). '
+    + 'ready: record a 5e Ready Action (`name`, `trigger`, `ready_action`; or `clear_ready=true`), automatically expiring at the start of that creature\'s next turn. '
     + 'goto: fix the pointer when it disagrees with the story (name, optional round). end: leave combat and clear '
     + 'defeated monsters. status: show the order.',
     {
-      action: { type: 'string', enum: ['start', 'join', 'next', 'goto', 'end', 'status'] },
-      participants: { type: 'array', items: { type: 'string' }, description: 'Optional for start; required for join.' },
-      room: { type: 'string', description: 'For start: room id where the fight happens (default: the party\'s main room).' },
+      action: { type: 'string', enum: ['start', 'join', 'reinforce', 'alert', 'pause', 'resume', 'ready', 'next', 'goto', 'end', 'status'] },
+      participants: { type: 'array', items: { type: 'string' }, description: 'Optional for start or reinforce(from_room); required for join.' },
+      room: { type: 'string', description: 'For start or reinforce: room id where the fight happens (default: the party\'s main room / current fight room).' },
+      from_room: { type: 'string', description: 'For reinforce or alert: adjacent/source room id or name whose guards reinforce the fight.' },
+      trigger: { type: 'string', description: 'For reinforce: module trigger id to fire and join its spawned monsters; for ready: trigger condition text (e.g. "敌人再前进一步").' },
+      ready_action: { type: 'string', description: 'For ready: readied action description (e.g. "挟持割喉" or "发射火焰箭").' },
+      clear_ready: { type: 'boolean', description: 'For ready: clear the stored readied action for `name`.' },
+      reason: { type: 'string', description: 'For pause: short reason for mid-combat parley/standoff (e.g. "头目挟持人质喊话谈判").' },
+      alerts: {
+        type: 'array',
+        description: 'For start: preset DM-only round alerts fired automatically when that round begins.',
+        items: {
+          type: 'object',
+          properties: {
+            at_round: { type: 'integer', minimum: 1 },
+            text: { type: 'string' },
+            from_room: { type: 'string' },
+          },
+          required: ['at_round', 'text'],
+          additionalProperties: false,
+        },
+      },
+      at_round: { type: 'integer', minimum: 1, description: 'For alert: round number when the reminder fires.' },
+      text: { type: 'string', description: 'For alert: DM-only reminder text.' },
+      remove_alert_id: { type: 'integer', minimum: 1, description: 'For alert: remove an existing round alert by id.' },
       bonus: {
         type: 'object',
         additionalProperties: { type: 'string' },
@@ -116,10 +144,25 @@ export function registerCombatTools(kit: ToolKit): void {
           }
         }
         const tempMonsters = strList(args.temporary_monsters);
+        const startAlerts: Array<{ atRound: number; text: string; fromRoom?: string }> = [];
+        if (Array.isArray(args.alerts)) {
+          for (const raw of args.alerts) {
+            if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
+            const o = raw as Record<string, unknown>;
+            const atRound = int(o.at_round ?? o.atRound);
+            const text = str(o.text);
+            const fromRoomRaw = str(o.from_room ?? o.fromRoom);
+            const fromRoom = fromRoomRaw === undefined ? undefined : (resolveRoom(roomGraph(adventure), fromRoomRaw)?.id ?? fromRoomRaw);
+            if (atRound !== undefined && atRound >= 1 && text !== undefined) {
+              startAlerts.push({ atRound, text, ...(fromRoom !== undefined ? { fromRoom } : {}) });
+            }
+          }
+        }
         const rolls = startInitiative(c, service.roller, strList(args.participants), room, initiativeBonusArg(args.bonus), surprised, {
           rehearsal: args.rehearsal === true,
           ...(Object.keys(rehearsalHp).length > 0 ? { rehearsalHp } : {}),
           ...(tempMonsters !== undefined ? { temporaryMonsters: tempMonsters } : {}),
+          ...(startAlerts.length > 0 ? { alerts: startAlerts } : {}),
         });
         const { skipped } = skipSurprised(c);
         const state = requireInitiative(c);
@@ -135,11 +178,16 @@ export function registerCombatTools(kit: ToolKit): void {
             + (skipped.length > 0 ? `已跳过：${skipped.join('、')}。` : '');
         const away = positionNote(c, adventure, rolls.map((r) => r.name), new Set([room ?? c.currentRoom]));
         const field = battlemapHint(c, adventure, room ?? c.currentRoom);
+        const surrounding = state.rehearsal === true ? '' : combatSurroundingContext(c, adventure, room ?? c.currentRoom);
+        const surroundingNote = surrounding ? `\n${surrounding}` : '';
+        const alertsNote = state.roundAlerts?.length
+          ? `\n【DM · 已登记轮次提醒】${state.roundAlerts.map((a) => `#${a.id}[第${a.atRound}轮] ${a.text}`).join('；')}`
+          : '';
         const delegated = deps.onCombatStart?.(recordOf(exec), field) === true;
         if (!delegated) turnChanged();
         const unused = Object.keys(initiativeBonusArg(args.bonus)).filter((n) => !rolls.some((r) => r.name === n));
         const warn = unused.length > 0 ? `\n【DM】bonus 里这几个名字不在参战者里，没算进去：${unused.join('、')}` : '';
-        return `先攻：\n${rolls.map((r, i) => `${i + 1}. ${r.name} ${r.detail}`).join('\n')}\n${delegated ? '【战斗委派】回复只叙述开场并停下。回复结束后战斗代理自动接手场地图、摆位和当前回合；不要再用主 DM 结算攻击或 next。' : field}${rehearsalNote}${surpriseNote}${effectsNote}\n第 ${state.round} 轮，${delegated ? `当前 ${state.order[state.turn]!.name}` : combatTurnPrompt(c, state.order[state.turn]!.name, { recentSenders: sendersOf(exec), globalEffects: service.globalEffects() })}${away}${warn}`;
+        return `先攻：\n${rolls.map((r, i) => `${i + 1}. ${r.name} ${r.detail}`).join('\n')}\n${delegated ? '【战斗委派】回复只叙述开场并停下。回复结束后战斗代理自动接手场地图、摆位和当前回合；不要再用主 DM 结算攻击或 next。' : field}${rehearsalNote}${surpriseNote}${effectsNote}${surroundingNote}${alertsNote}\n第 ${state.round} 轮，${delegated ? `当前 ${state.order[state.turn]!.name}` : combatTurnPrompt(c, state.order[state.turn]!.name, { recentSenders: sendersOf(exec), globalEffects: service.globalEffects() })}${away}${warn}`;
       }
       if (action === 'join') {
         assertNoPending(c, '加入战斗');
@@ -185,15 +233,135 @@ export function registerCombatTools(kit: ToolKit): void {
           + warn
           + hydratedCards;
       }
+      if (action === 'reinforce') {
+        assertNoPending(c, '拉入增援');
+        requireInitiative(c);
+        const graph = roomGraph(adventure);
+        const dstArg = str(args.room);
+        const dstRoom = dstArg === undefined ? fightRoom(c) : resolveRoom(graph, dstArg)?.id;
+        if (dstRoom === undefined) throw new Error(`没有这个房间: ${dstArg}`);
+        const dstName = findRoom(graph, dstRoom)?.name ?? dstRoom;
+        const trigId = str(args.trigger);
+        const fromArg = str(args.from_room);
+        if (trigId === undefined && fromArg === undefined) {
+          throw new Error('dnd_initiative reinforce 需要传 from_room（来源房间 id/名）或 trigger（模组事件 id）');
+        }
+        const bonusMap = initiativeBonusArg(args.bonus);
+        const prefixLines: string[] = [];
+        let joiningNames: string[] = [];
+
+        if (trigId !== undefined) {
+          const trigRes = fireTrigger(c, adventure, trigId);
+          for (const line of trigRes.lines) {
+            pushLog(c, line);
+            prefixLines.push(line);
+          }
+          if (trigRes.spawn.length > 0) {
+            const made = spawnMonsters(c, dstRoom, trigRes.spawn);
+            joiningNames = made.map((m) => m.name);
+          }
+        }
+        if (fromArg !== undefined) {
+          const srcRoom = resolveRoom(graph, fromArg);
+          if (srcRoom === undefined) throw new Error(`没有这个房间: ${fromArg}`);
+          if (!c.spawned.includes(srcRoom.id) && (srcRoom.encounter?.length ?? 0) > 0) {
+            spawnEncounter(c, srcRoom);
+          }
+          const available = c.characters.filter(
+            (ch) => ch.kind === 'monster' && ch.room === srcRoom.id && !isOut(ch) && !inInitiative(c, ch.name),
+          );
+          const wanted = strList(args.participants);
+          const selected = wanted === undefined || wanted.length === 0
+            ? available
+            : available.filter((ch) => wanted.some((w) => ch.name === w || ch.name.startsWith(w)));
+          if (selected.length === 0) {
+            const availNames = available.map((m) => m.name).join('、') || '（无）';
+            throw new Error(`「${srcRoom.name}」(${srcRoom.id}) 没有可调入的存活怪物（当前可用：${availNames}）`);
+          }
+          for (const ch of selected) ch.room = dstRoom;
+          joiningNames = [...new Set([...joiningNames, ...selected.map((m) => m.name)])];
+          const moveNote = `跨房间增援（${srcRoom.name} → ${dstName}）：${selected.map((m) => m.name).join('、')}`;
+          pushLog(c, moveNote);
+          prefixLines.push(moveNote);
+        }
+
+        if (joiningNames.length === 0) {
+          return prefixLines.join('\n') || '事件已触发，没有新增参战单位。';
+        }
+        const rolls = joinInitiative(c, joiningNames, service.roller, bonusMap);
+        const state = requireInitiative(c);
+        const current = state.order[state.turn]?.name;
+        const joinedSet = new Set(rolls.map((r) => r.name));
+        const thisRoundNames = state.order.slice(state.turn + 1).filter((e) => joinedSet.has(e.name)).map((e) => e.name);
+        const nextRoundNames = state.order.slice(0, state.turn).filter((e) => joinedSet.has(e.name)).map((e) => e.name);
+        const turnTiming = current === undefined
+          ? '调用 dnd_initiative next 轮到下一位。'
+          : [
+            `仍是 ${current} 的回合。`,
+            ...(thisRoundNames.length > 0 ? [`排在 ${current} 后面的 ${thisRoundNames.join('、')} 本轮稍后就能行动；`] : []),
+            ...(nextRoundNames.length > 0 ? [`排在 ${current} 前面的 ${nextRoundNames.join('、')} 本轮已错过顺位，下一轮才轮到主动回合（从现在起可触发反应与借机）。`] : []),
+          ].join('');
+        return [
+          ...prefixLines,
+          `增援加入先攻：${rolls.map((r) => `${r.name} ${r.detail}`).join('；')}`,
+          `第 ${state.round} 轮：${orderLine(c)}`,
+          turnTiming,
+          ...(unplaced(c).length > 0 ? [`【站位】还没摆位：${unplaced(c).join('、')}，请用 dnd_position set（可传 near="对应门名"）。`] : []),
+        ].join('\n');
+      }
+      if (action === 'alert') {
+        const state = requireInitiative(c);
+        const removeId = int(args.remove_alert_id);
+        if (removeId !== undefined) {
+          const ok = removeRoundAlert(c, removeId);
+          if (!ok) throw new Error(`找不到轮次提醒 #${removeId}`);
+          return `已移除轮次提醒 #${removeId}。`;
+        }
+        const atRound = int(args.at_round);
+        const text = str(args.text);
+        if (atRound !== undefined || text !== undefined) {
+          if (atRound === undefined || text === undefined) throw new Error('dnd_initiative alert 新增提醒需要同时提供 at_round 和 text');
+          const fromRaw = str(args.from_room);
+          const fromRoom = fromRaw === undefined ? undefined : (resolveRoom(roomGraph(adventure), fromRaw)?.id ?? fromRaw);
+          const created = addRoundAlert(c, { atRound, text, ...(fromRoom !== undefined ? { fromRoom } : {}) });
+          return `已登记轮次提醒 #${created.id}（第 ${created.atRound} 轮开始时提醒 DM）：${created.text}${created.fromRoom !== undefined ? `（来源房间：${created.fromRoom}）` : ''}`;
+        }
+        const list = state.roundAlerts ?? [];
+        if (list.length === 0) return '当前战斗没有轮次提醒。';
+        return `【DM · 本场轮次提醒】\n${list.map((a) => `- #${a.id} [第${a.atRound}轮${a.fired === true ? '·已触发' : ''}] ${a.text}${a.fromRoom !== undefined ? `（来源：${a.fromRoom}）` : ''}`).join('\n')}`;
+      }
+      if (action === 'pause') {
+        const paused = pauseInitiative(c, str(args.reason));
+        return `战斗已暂歇（${paused.reason}）：先攻顺位、站位、持续区域与状态全部保留，回合按钮已暂停。\n`
+          + '期间任何角色可直接做游说/威吓/洞悉/察觉等检定（不再受当前回合锁限制）；发动攻击、战术移动或推进回合前请先 dnd_initiative action="resume"，若谈判直接收场请用 action="end"。';
+      }
+      if (action === 'resume') {
+        const current = resumeInitiative(c);
+        const state = requireInitiative(c);
+        turnChanged();
+        return `战斗恢复：第 ${state.round} 轮，${combatTurnPrompt(c, current.name, { recentSenders: sendersOf(exec), force: true, globalEffects: service.globalEffects() })}`;
+      }
+      if (action === 'ready') {
+        requireInitiative(c);
+        const actorName = str(args.name);
+        if (actorName === undefined) throw new Error('dnd_initiative ready 需要传 name（角色名）');
+        if (args.clear_ready === true) {
+          const ok = clearReadiedAction(c, actorName);
+          return ok ? `已清除 ${actorName} 的预备动作。` : `${actorName} 当前没有登记预备动作。`;
+        }
+        const entry = setReadiedAction(c, actorName, String(args.trigger ?? ''), String(args.ready_action ?? ''));
+        return `已登记预备动作：${entry.actor}（当「${entry.trigger}」→ ${entry.action}；触发时消耗反应，否则持续到其下回合开始自动过期）。`;
+      }
       if (action === 'next') {
         assertCanEndTurn(c, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true });
-        const { round, current, newRound, skipped, expired, hazardNotes } = nextTurn(c, service.roller, service.globalEffects());
+        const { round, current, newRound, skipped, expired, hazardNotes, roundAlerts } = nextTurn(c, service.roller, service.globalEffects());
         turnChanged();
         const skippedNote = skipped.length > 0 ? `受惊跳过：${skipped.join('、')}（这一回合什么都做不了，回复里一句带过）。\n` : '';
         const expiredNote = expired.length > 0 ? `【状态/区域到期】${expired.join('；')}\n` : '';
+        const alertBlock = roundAlerts.length > 0 ? `【DM · 第 ${round} 轮战场提醒（勿直接剧透，按剧情推进）】\n${roundAlerts.map((a) => `- ${a}`).join('\n')}\n` : '';
         const hazardBlock = hazardNotes.length > 0 ? `【回合切换自动结算（回复里照实播报掷骰过程）】\n${hazardNotes.map((h) => `- ${h}`).join('\n')}\n` : '';
         // 新一轮把顺序带上，DM 照着列给玩家，不用守则里再交代
-        return `${skippedNote}${expiredNote}${hazardBlock}${newRound ? `进入第 ${round} 轮（回复里把这一轮的顺序列一遍）：${orderLine(c)}\n` : ''}${combatTurnPrompt(c, current.name, { recentSenders: sendersOf(exec), globalEffects: service.globalEffects() })}`;
+        return `${skippedNote}${expiredNote}${alertBlock}${hazardBlock}${newRound ? `进入第 ${round} 轮（回复里把这一轮的顺序列一遍）：${orderLine(c)}\n` : ''}${combatTurnPrompt(c, current.name, { recentSenders: sendersOf(exec), globalEffects: service.globalEffects() })}`;
       }
       if (action === 'goto') {
         const entry = gotoTurn(c, String(args.name ?? ''), int(args.round));
@@ -436,6 +604,9 @@ export function registerCombatTools(kit: ToolKit): void {
       }
       if (action === 'zone') {
         assertNoPending(c, '放置持续区域');
+        if (c.initiative?.paused !== undefined) {
+          throw new Error(`当前战斗处于暂停交涉状态（${c.initiative.paused.reason}），施放持续区域前请先调用 dnd_initiative action="resume" 恢复先攻。`);
+        }
         const zoneName = str(args.name);
         if (zoneName === undefined) throw new Error('dnd_position zone 要给 name（如 "黑暗术"、"毒雾"、"蛛网术"）');
         const casterName = str(args.caster);
@@ -590,6 +761,7 @@ export function registerCombatTools(kit: ToolKit): void {
           dmOverride: args.dm_override === true,
           recentSenders: sendersOf(exec),
           ignoreStateMods: args.ignore_state_mods === true,
+          combatOnly: true,
         });
         if (args.reaction === true) requireInitiative(c).rebrief = true;
         if (args.use_reaction === true) {

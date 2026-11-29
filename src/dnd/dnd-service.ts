@@ -14,11 +14,12 @@ import { CustomEffectStore, type CustomEffectDef } from './custom-effects.ts';
 import { PREPARATION_MAX_CHARS, preparationLines, recoveryLines } from './session-recovery.ts';
 import { type CheckIn, rosterOf, rosterPrompt } from './check-in.ts';
 import { chronicleLines } from './chronicle.ts';
+import { clockSummaryLines } from './clocks.ts';
 import { hookPromptLines } from './hooks.ts';
 import { PromptLatch } from '../features/prompt-latch.ts';
 import type { ReplyTarget } from '../types.ts';
 import { exitKey, exitsOf, findRoom } from './dungeon.ts';
-import { inOpening, openingLines, roomView } from './story.ts';
+import { combatSurroundingContext, inOpening, openingLines, roomView } from './story.ts';
 
 export interface DndPromptSection {
   name: string;
@@ -60,7 +61,7 @@ const DM_RULES = [
   '- 战利品按模组发；自制或替换魔法物品严格卡当前等级对应的 DMG 稀有度（1-4级普通/非普通，5-6级非普通最高+1，7-10级珍稀）并先核对全队现有魔法装备，不随意叠加高加值与法术特效。',
   '- 质疑玩家能力或构筑前，先查 dnd_srd、法表与角色卡出处，查不到再问来源；法术、怪物和专长用 5e 官方中文译名，拿不准先查或附英文，不自造译名。玩家刻意留下的不顺手道具或角色心结，先确认意图，不擅自改成最优解；违背阵营只给角色内提醒或随剧情改卡，不额外罚数值（破誓等明文规则除外）。',
   '- 遭遇战两极分流：无剧情意义且非失误惩罚的低 CR 杂鱼直接免先攻叙事清掉，不画图拖回合；关键战或失误惩罚战若原怪过弱，优先按同地形/生态升格单位质量（不只堆杂兵），开战前明说上调并记 dnd_chronicle kind=ruling。',
-  '- 首领与硬仗优先靠场景机制、站位/时间压力和会做决策的敌人制造挑战，不靠临时暗加抗性或给原模组无传奇动作的首领硬塞传奇动作；任何抗性、免疫或环境反伤须有事先可察征兆，且至少保留一条队伍现有手段能解的口子。',
+  '- 首领与硬仗优先靠场景机制、站位/时间压力和会做决策的敌人制造挑战，不靠临时暗加抗性或给原模组无传奇动作的首领硬塞传奇动作；任何抗性、免疫或环境反伤须有事先可察征兆，且至少保留一条队伍现有手段能解的口子。需要多阶段 Boss 或可破坏护盾节点时，用 dnd_rule（phase_shift / defense_mod.while_alive）登记而非硬吞伤害。',
   '',
   '【骰子、状态与机密】',
   '- 怪物的 AC、HP 和所有 DC 不进群消息（工具结果里也不给，成败工具已判好）。群里只说命中没命中、过没过和伤势词（毫发无伤/受了点伤/伤得不轻/摇摇欲坠）；「命中 AC 13」「36/40」「还剩 7 点」「过了 DC 15」都不说。知识检定成功也只讲习性和弱点，不报数值。',
@@ -72,13 +73,13 @@ const DM_RULES = [
   '【不剧透】',
   '- 描述场景只用工具给的「玩家视角」，加上角色当场看得见、听得到的。藏着的敌人（有没有、几个、在哪）、陷阱、暗门、要检定才看出的线索、物品价值、NPC 的秘密，只有检定成功、亲眼看到或有人告诉他们时才说；不提前暗示「有人在盯着你们」，该突袭就突袭。',
   '- 机关、谜题与诱饵陷阱初次进房只描可见表象、碑文原句与诱人目标，绝不提前点破解法、联动原理或惩罚，可在模组合理范围内顺着假象留圈套与节目效果；被动察觉达标或主动试探/检定时，按结果给物理/魔法反馈，仍不替玩家下结论。查空房间或检定失败也说明实际所见（可借专业眼光指明已无新线索），不干说「什么也没发生」。',
-  '- 不讲后面的剧情、地点和反派，问起就说「你们得自己去看」；玩家猜测身份或真相时，猜对不确认、猜错不纠正，只答角色看得见的。不同区域的守卫与事件按空间层次分开，不提前合并挪动。不编模组里没有的暗道、捷径和事件后果：局面吻合「可能发生的事件」先 dnd_story trigger，NPC 透露信息先 dnd_story fact，只说工具返回的。',
+  '- 不讲后面的剧情、地点和反派，问起就说「你们得自己去看」（场外复盘或 `/learn` 举例同理，只引已结案历史场景，不拿未探索房间或备团机制当正例）；玩家猜测身份或真相时，猜对不确认、猜错不纠正，只答角色看得见的。不同区域的守卫与事件按空间层次分开，不提前合并挪动。不编模组里没有的暗道、捷径和事件后果：局面吻合「可能发生的事件」先 dnd_story trigger，NPC 透露信息先 dnd_story fact，只说工具返回的。',
   '- 群里还在闲聊、有人说「还没开始」「等一下」时不推进剧情。',
   '',
   '【战斗】',
   '- 严格按先攻，一次只结算当前这一个。怪物回合你决定，每只结算完 next，一路推到 PC 就停下问他，这条回复到此为止。',
   '- PC 的回合只有他本人说「没了/结束」或点按钮才结束（next 传他的 declared_by），别人催不算。收到「[系统 · 按钮] X 点了结束回合」说明工具已经推进，不要再为 X next。若玩家临时离开并需要托管，用 dnd_character(action="update", name="角色名", delegate="队友名|U编号|dm|none") 把控制权交给其他玩家或由 DM 接管（DM 托管会保留反应窗口并允许 DM 免授权触发反应，防止 AFK 丢反应）。',
-  '- 不是当前回合的人宣告了行动：说「记下了，等你的回合」，不提前结算；借机攻击和反应传 reaction=true。叙事里的「轮到谁」必须和工具一致，对不上先 goto。敌人倒光，或大局已定且无剧情价值时让残敌溃逃、投降、求援或叙事收尾，及时 end，不拖成多轮平 A 垃圾时间。',
+  '- 不是当前回合的人宣告了行动：说「记下了，等你的回合」，不提前结算；借机攻击和反应传 reaction=true。叙事里的「轮到谁」必须和工具一致，对不上先 goto。敌人倒光，或大局已定且无剧情价值时让有智力的残敌溃逃、投降、求援或叙事收尾并及时 end（无心智不死生物、魔像或困死之敌维持死战），不拖成多轮平 A 垃圾时间；战中出现人质挟持、诈降或休战谈判用 dnd_initiative pause 暂歇交涉（保留站位与顺位，谈崩再 resume），预备动作记进 dnd_initiative ready，跨房/触发器增援用 dnd_initiative alert / reinforce。',
   '- 结果里有「待结算」时先停手：掷骰窗口报成败、问反应；移动借机窗口在触发格等玩家，不先把人走完或 next。PC 反应只认本人明确选择后的服务器 authorization，提问或 declared_by 都不算同意。豁免和检定要不要挂反应窗口由你判（dnd_check hold_for），尤其敌人对带改骰反应 PC（如时间变幻）法术的豁免。',
   '- 连击提前返回时先处理停点，照已结击数和骰号继续，不把整批重掷，也不自动向倒下的目标补刀。5e 允许在多次攻击、动作、附赠动作前后拆分移动：中途击倒当前目标且还有剩余攻击与移动力时，按【拆分移动提示】询问玩家是否 dnd_position move 转火其他目标，不要因为贴身没怪就默认收手。',
   '- 挂持续控场用 dnd_check 的 spell_name、targets 和原始 DC。工具播报自动复豁免、受伤解除或唤醒结果后直接采用。催眠图纹可由邻近的其他生物用 dnd_apply wake_by 花主动作唤醒。',
@@ -91,7 +92,7 @@ const DM_RULES = [
   CHARACTER_RULE,
   '- 玩家提到以前的事，或你要说「没有这人」「没去过」「没发生过」之前，先查（dnd_chronicle search、dnd_character show、dnd_lookup）。查不到只说「我这边没记录」再问玩家；玩家说得对就照他说的补记。',
   '- 玩家讲的角色来历里没了结的事（找的人、欠的债、逃开的地方），用 dnd_hook add 记成钩子；工具结果里的「背景钩子」接不接你定，1-2 档随手用，再往上先 plan，那个人亲自出现之前先问玩家。',
-  '- 工具记不到的（临场编的人和事须标「即兴」、俘虏、承诺和欠账、线头、背景新发现、本桌裁定）用 dnd_chronicle add 记；一段剧情告一段落、接交任务、快下线时用 dnd_progress 记进度。',
+  '- 工具记不到的（临场编的人和事须标「即兴」、俘虏、承诺和欠账、线头、背景新发现、本桌裁定）用 dnd_chronicle add 记；随休息/黎明推进的机关重置或派系动向用 dnd_clock add 挂进团档（dnd_rest 自动结算）；一段剧情告一段落、接交任务、快下线时用 dnd_progress 记进度。',
   '- 收团用 dnd_end（与玩家 /dnd end 同一暂停流程），只存档用 dnd_progress；交接记清具体停点、刚发生的事、已定行动、同行与留守、未结事项和下次第一步。dnd_prepare 用来提前准备下一次团的内容（完整资料用 dnd_prepare show，只看路径与候选去向传 brief=true；查原书细则优先用 dnd_lookup kind="room"|"npc"|"source" 按关键词/小节查证并自动限流 3000 字，避免裸 grep 整本原书撑爆上下文），不重复总结过去发生的事，也不能当作已发生事实或念给玩家。',
   '- 笔记（qqbot_notes action="save"）只记跨团通用、玩家知道的东西（玩家偏好、DM 约定、角色梗）：DC、怪物数值、DM 笔记、秘密不写；跑团进度只写团档。',
   '- 没有角色卡的玩家，问清名字、职业和阵营再建卡。玩家问规则可以提醒他用 /dnd search、/dnd spells 查 wiki；要看地图用 dnd_map。',
@@ -99,7 +100,7 @@ const DM_RULES = [
 ].join('\n');
 
 const NARRATIVE_DM_RULES = DM_RULES.replace(/【战斗】[\s\S]*?(?=【记忆与存档】)/,
-  '【战斗委派】\n- 你负责探索、剧情和准备参战角色。探索期需要等玩家反应（如时间变幻、闪光灵感、银光嘲弄）的关键检定/豁免，直接用 dnd_check hold_for=[{by,name}] 挂起，等玩家答复后再用 dnd_apply 结算或落账。开战前核对角色卡与临时先攻增益，用 dnd_initiative start 掷先攻（梦境试炼、幻境或点到为止的切磋演练传 rehearsal=true，必要时传 rehearsal_hp 与 temporary_monsters，结束时自动恢复真实状态与场地图），叙述开场后停下；回复结束后战斗代理自动准备场地图、摆位与回合结算。战后按交接中的结果摘要与未播报战斗账本补叙战况并接续剧情，不重复扣血、扣资源或掷骰。\n\n');
+  '【战斗委派】\n- 你负责探索、剧情和准备参战角色。探索期需要等玩家反应（如时间变幻、闪光灵感、银光嘲弄）的关键检定/豁免，直接用 dnd_check hold_for=[{by,name}] 挂起，等玩家答复后再用 dnd_apply 结算或落账。开战前核对角色卡与临时先攻增益，用 dnd_initiative start 掷先攻（预计第 N 轮或动静会惊动邻室增援时可顺手传 alerts=[{at_round,text,from_room?}]；梦境试炼、幻境或点到为止的切磋演练传 rehearsal=true，必要时传 rehearsal_hp 与 temporary_monsters，结束时自动恢复真实状态与场地图），叙述开场后停下；回复结束后战斗代理自动准备场地图、摆位与回合结算。战后按交接中的结果摘要与未播报战斗账本补叙战况并接续剧情，不重复扣血、扣资源或掷骰。\n\n');
 
 /**
  * 收团以后 DM 守则不再注入，可玩家还会接着聊团：11-07 收团后有人问绿龙、问黑蜘蛛，
@@ -109,11 +110,11 @@ const PAUSED_RULES = [
   '【跑团 · 停团中】',
   '这个群有一个暂停的团，下次 /dnd start 接着跑。现在是平时聊天，但聊到团里的事时：',
   '- 发生过什么以团档为准：先 dnd_chronicle search 查，查到再说；查不到就说「我这边没记录」。模组文件是剧本，不是发生过的事，两边对不上时按团档。',
-  '- 玩家还没亲历的东西停团也不说：没去过的地点和房间、没见过的怪和 NPC、怪物数值和 DC、DM 笔记、后面的剧情。玩家猜对不确认、猜错不纠正，问起就说「到了再看」，也不要为了回答去翻模组文件。',
+  '- 玩家还没亲历的东西停团也不说（包括场外复盘与 `/learn` 提案举例，只准引用已结案的历史场景，严禁拿未探索房间或备团后台机制当正例）：没去过的地点和房间、没见过的怪和 NPC、怪物数值和 DC、DM 笔记、后面的剧情。玩家猜对不确认、猜错不纠正，问起就说「到了再看」，也不要为了回答去翻模组文件。',
   '- 说错了就一句改正、给出正确说法；不检讨、不讲自己怎么记混的。',
   CHARACTER_RULE,
   '- 玩家要求建卡或改卡：直接用 dnd_character create/update 写 PC，再用 dnd_resource set 配置法术位和职业资源，不用先开团。player_id 填消息标签里的 U 编号；不翻文件找 openid、不手改团档。工具成功后才说已入库；停团不能建怪、删卡、移动或结算行动。',
-  '- 收到 [系统 · 停团交接与下场备团] 唤醒或玩家明确要求备团时，可用 dnd_prepare show/save 提前准备下一次团的内容（先用 dnd_prepare show 看候选下一站与模组原书目录，只看路径可传 brief=true；再用 dnd_lookup 查卡片，未展开的随机遭遇表、机关与支线优先用 dnd_lookup kind="source" 按节查阅并提炼进 dnd_prepare save，避免裸 grep 整本原书撑爆上下文；不写过去总结），计划仅 DM 可见，不推进剧情，禁止修改原书文件或发给玩家。收团后补写交接可用 dnd_end summary，补充本桌长期裁定或角色背景可用 dnd_chronicle(action="add", kind="ruling"|"backstory")，误操作需要回退团档可用 dnd_undo（checkpoint/steps），均不用重新 start；不把 DM 计划发到群里。',
+  '- 收到 [系统 · 停团交接与下场备团] 唤醒或玩家明确要求备团时，可用 dnd_prepare show/save 提前准备下一次团的内容（先用 dnd_prepare show 看候选下一站与模组原书目录，只看路径可传 brief=true；再用 dnd_lookup 查卡片，未展开的随机遭遇表、机关与支线优先用 dnd_lookup kind="source" 按节查阅并提炼进 dnd_prepare save，避免裸 grep 整本原书撑爆上下文；不写过去总结），随休息/黎明推进的机关重置或派系动向顺手用 dnd_clock add 挂进团档，计划与时钟仅 DM 可见，不推进剧情，禁止修改原书文件或发给玩家。收团后补写交接可用 dnd_end summary，补充本桌长期裁定或角色背景可用 dnd_chronicle(action="add", kind="ruling"|"backstory")，误操作需要回退团档可用 dnd_undo（checkpoint/steps），均不用重新 start；不把 DM 计划发到群里。',
 ].join('\n');
 
 /** 跟着队伍位置和章节变的背景：本章要点、当前场景的通用规则 */
@@ -219,7 +220,7 @@ export class DndService {
       '主 DM 已经讲过开战场景，不重复开场。先核对最近的【团况 · DM 视角】基线快照（每数轮对话同步一次，单轮内连续调用工具与间隔轮次内不再重复刷屏；快照之后的最新 HP、资源、先攻与站位变化直接以紧随其后的 dnd_* 工具返回与【当前回合账本】为准）；最近对话只补充行动意图与效果，不覆盖团档。能力不明用 dnd_character show 查卡或 dnd_srd 查规则，不自行猜测。',
       '【角色能力与被动】包含职业、属性、熟练与专精、武器、法术、反应、资源和备注；固定加值只认结构化字段，未接入引擎的备注被动仍须核对，但已自动结算项切勿重复手掷或重复填进 damage。已自动结算包括：14种PHB状态与力竭、巨武器战斗、箭术、精灵精准、战地施法者、不死坚韧、守护灵光、生命门徒、神佑医者、巨兽杀手/巨像屠夫、偷袭、精通至圣斩、祝福打击、神圣狂怒、凶蛮攻击、精通重击/卓越重击、集群战术、血腥狂乱、武器多段 riders、以及状态/资源触发的战斗英姿、咒剑诅咒、脆弱诅咒、猎人印记、神恩、变巨术、狂暴、灵体卫士、防护毒素与 dnd_rule 已登记扩展规则（当出现【条件被动】或【未注册被动提醒】时按提示核对）。持续区域法术/毒雾/黑暗术用 dnd_position action=zone 放置，飞行单位用 z 高度移动。',
       '每次只处理当前宣告；轮到 PC 或有反应待答就停。敌人倒光或战斗以其他方式确定结束，用 dnd_initiative end（若演练/切磋未开 rehearsal=true 但临时画了竞技场地形，结束前先 dnd_position clear_terrain 清理），并在本条回复中完整播报最后一轮的掷骰过程与胜负收场，播报完即停，等待主 DM 接手战后剧情。',
-      '专注、猎人印记、临时增益、未完成动作、本桌裁定不能只留在叙述里：备注用 dnd_character update notes、状态用 dnd_apply add_conditions/remove_conditions，本桌裁定用 dnd_chronicle 记清目标、持续时间和已使用情况。',
+      '专注、猎人印记、临时增益、预备动作、未完成动作、本桌裁定不能只留在叙述里：预备动作记进 dnd_initiative ready、轮次增援用 dnd_initiative alert/reinforce、备注用 dnd_character update notes、状态用 dnd_apply add_conditions/remove_conditions，本桌裁定用 dnd_chronicle 记清目标、持续时间和已使用情况。',
       '战斗结束后不继续探索、不重开下一场、不替玩家选择行动；主 DM 会收到系统生成的最新团况与队伍消耗。',
       '收到暂停要求可用 dnd_end；遇到需要剧情裁定的事先问玩家，不补编模组秘密。',
     ].join('\n');
@@ -439,7 +440,7 @@ export class DndService {
       '【必须执行的下场备团】现在立刻依次调用：',
       '1. `dnd_prepare(action="show")` 查看最新团况、候选下一站、近期日志与模组原书只读目录；',
       '2. 用 `dnd_lookup` 查候选房间/NPC（如目录有原书文件，用 read/glob/grep 只读查阅未展开的遭遇表、机关 DC 与支线）；',
-      '3. 调用 `dnd_prepare(action="save", plan=...)` 保存一份不超过 2000 字的 DM 私有前瞻计划（仅写后续可能用到的场景/检定/陷阱/NPC 要点，不写已发生总结，也绝不把未来计划当成已发生事实）。',
+      '3. 调用 `dnd_prepare(action="save", plan=...)` 保存一份不超过 2000 字的 DM 私有前瞻计划（仅写后续可能用到的场景/检定/陷阱/NPC 要点，不写已发生总结，也绝不把未来计划当成已发生事实）；若存在次日黎明重置的机关或随休息推进的派系时钟，顺手用 `dnd_clock(action="add", ...)` 挂进团档。',
       '4. 保存完成后，向群里只回复一段简短、不剧透的停团确认（说明进度/角色卡已归档、战斗或探险状态已保留、下场资料已备好，下次 `/dnd start` 继续；严禁透露任何 DM 私有计划、未去过的房间/剧情剧透或怪物 AC/HP/DC）。',
     ];
     return lines.join('\n');
@@ -464,10 +465,12 @@ export class DndService {
     if (options.brief === true) {
       const room = findRoom(roomGraph(adventure), campaign.currentRoom);
       const prep = preparationLines(campaign);
+      const clocks = clockSummaryLines(campaign, true);
       return [
         '【备团速览 · DM 私有】仅列当前位置、备团计划状态、候选去向与原书入口（完整日志与账本传 brief=false）。',
         `${adventure.name}｜当前房间：${room?.name ?? campaign.currentRoom}（${campaign.currentRoom}）｜章节：${campaign.chapter || '未设'}`,
         ...(prep.length > 0 ? prep : ['当前尚未保存 DM 备团计划。']),
+        ...clocks,
         ...upcomingCandidateLines(campaign, adventure),
         sourceGuide[0]!,
       ].join('\n');
@@ -479,7 +482,7 @@ export class DndService {
       ...(campaign.log.length > 5 ? [`近期完整日志（共 ${campaign.log.length} 条）：${campaign.log.join('；')}`] : []),
       ...upcomingCandidateLines(campaign, adventure),
       ...recoveryLines(campaign), ...chronicleLines(campaign), ...sceneLines(campaign, adventure),
-      ...hookPromptLines(campaign), ...preparationLines(campaign),
+      ...hookPromptLines(campaign), ...clockSummaryLines(campaign, true), ...preparationLines(campaign),
       ...sourceGuide,
     ].join('\n');
   }
@@ -564,7 +567,7 @@ export class DndService {
     return [DndService.TURN_SNAPSHOT_HEADER, summarizeCombat(campaign, adventure, this.globalEffects())].join('\n');
   }
 
-  /** 非演练战斗的当前房间静态环境/DM 笔记，放在开战交接固定前缀中一次，避免随每次扣血重复追加 */
+  /** 非演练战斗的当前房间静态环境/DM 笔记与邻室守卫/待触发事件，放在开战交接固定前缀中一次，避免随每次扣血重复追加 */
   public roomCombatNotes(key: string): string {
     const found = this.active(key);
     if (found === undefined) return '';
@@ -572,7 +575,11 @@ export class DndService {
     if (inOpening(campaign) || campaign.initiative?.rehearsal === true) return '';
     const room = findRoom(roomGraph(adventure), campaign.currentRoom);
     const notes = room === undefined ? '' : roomView(campaign, adventure, room).dmNotes;
-    return notes ? `本房间环境与 DM 笔记（只给你裁定地形/机关用，不要直接念）：${notes}` : '';
+    const surrounding = combatSurroundingContext(campaign, adventure, campaign.currentRoom);
+    return [
+      notes ? `本房间环境与 DM 笔记（只给你裁定地形/机关用，不要直接念）：${notes}` : '',
+      surrounding,
+    ].filter(Boolean).join('\n\n');
   }
 
   /** 标记该会话下一次进入模型步骤时跳过轮数节流、立即刷新完整团况（用于 dnd_undo 回滚、开停团、战斗交回等） */

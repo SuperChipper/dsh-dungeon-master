@@ -73,6 +73,7 @@ function formatEffectHooks(def: CustomEffectDef): string {
       d.resistant?.length ? `抗性:${d.resistant.join('/')}` : '',
       d.immune?.length ? `免疫:${d.immune.join('/')}` : '',
       d.vulnerable?.length ? `易伤:${d.vulnerable.join('/')}` : '',
+      d.whileAlive?.length ? `绑节点:[${d.whileAlive.join('/')}]` : '',
     ].filter(Boolean).join('，');
     if (sub) parts.push(`防御(${sub})`);
   }
@@ -108,6 +109,18 @@ function formatEffectHooks(def: CustomEffectDef): string {
     ].filter(Boolean).join('，');
     if (sub) parts.push(`治疗(${sub})`);
   }
+  if (def.phaseShift) {
+    const p = def.phaseShift;
+    const sub = [
+      (p.trigger ?? 'zero_hp') === 'zero_hp' ? '归零神话转阶段' : '半血触发',
+      p.restoreHpFormula ? `恢复=${p.restoreHpFormula}` : ((p.trigger ?? 'zero_hp') === 'zero_hp' ? '满血转阶段' : ''),
+      p.tempHpFormula ? `临时HP+${p.tempHpFormula}` : '',
+      p.clearConditions === true ? '清负面' : (p.clearConditions === false ? '留状态' : ''),
+      p.addStates?.length ? `挂[${p.addStates.join('/')}]` : '',
+      p.uses !== undefined && p.uses > 1 ? `至多${p.uses}次` : '',
+    ].filter(Boolean).join('·');
+    parts.push(`转阶段(${sub})`);
+  }
   return `${def.name}${def.aliases?.length ? `（别名：${def.aliases.join('、')}）` : ''}：${parts.join('；')}${def.description ? ` —— ${def.description}` : ''}`;
 }
 
@@ -138,7 +151,7 @@ export function registerRuleTools(kit: ToolKit): void {
       },
       defense_mod: {
         type: 'object',
-        description: '防御与抗性修正：{ac_bonus, resistant: ["毒素"], immune: [...], vulnerable: [...], attacker_advantage}',
+        description: '防御与抗性修正：{ac_bonus, resistant: ["毒素"], immune: [...], vulnerable: [...], attacker_advantage, while_alive: ["护盾符石"]}（传 while_alive 时，仅当同场存在任一匹配的存活节点卡时生效，节点全毁后自动解除）',
       },
       save_mod: {
         type: 'object',
@@ -170,6 +183,10 @@ export function registerRuleTools(kit: ToolKit): void {
       heal_mod: {
         type: 'object',
         description: '治疗增强：{bonus_formula, self_heal_on_other_formula, pool_formula, cap_at_half_max_hp}',
+      },
+      phase_shift: {
+        type: 'object',
+        description: 'Boss 神话特性/转阶段：{trigger: "zero_hp"|"half_hp", restore_hp_formula, temp_hp_formula, clear_conditions, add_states, uses, note}。zero_hp 为 5e 神话转阶段（归零不死、清负面并换新血条），half_hp 在首次跌破半血时挂载状态/临时护盾而不吞伤害。',
       },
     },
     ['action'],

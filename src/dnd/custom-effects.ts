@@ -93,6 +93,25 @@ export interface DefenseModHook {
   vulnerable?: string[];
   /** 攻击者对该目标攻击时的优劣势 */
   attackerAdvantage?: 'advantage' | 'disadvantage';
+  /** 场景护盾节点绑定：仅当场上存在任一匹配名称（精确或前缀匹配，如 "护盾符石" 匹配 "护盾符石1"）且仍存活的生物/节点卡时生效，全毁后自动解除 */
+  whileAlive?: string[];
+}
+
+export interface PhaseShiftHook {
+  /** 触发时机：'zero_hp'（5e 神话特性：归零不死，直接转二阶段新血条，默认）或 'half_hp'（首次跌至半血及以下触发状态/临时 HP，不吞伤害） */
+  trigger?: 'zero_hp' | 'half_hp';
+  /** 转阶段恢复到的 HP 公式（如 "max_hp"、"45"、"floor(max_hp * 0.8)"；zero_hp 默认 "max_hp"） */
+  restoreHpFormula?: string;
+  /** 转阶段获得的临时 HP 公式（如 "20"） */
+  tempHpFormula?: string;
+  /** 转阶段是否清除目标身上的负面状态（zero_hp 默认 true，half_hp 默认 false） */
+  clearConditions?: boolean;
+  /** 转阶段时自动挂载到自身的状态/规则名（如 ["炽炎二阶段"]） */
+  addStates?: string[];
+  /** 最多触发次数（默认 1） */
+  uses?: number;
+  /** 转阶段演出/机制提示（仅 DM 可见） */
+  note?: string;
 }
 
 export interface SaveModHook {
@@ -175,6 +194,7 @@ export interface CustomEffectDef {
   saveMod?: SaveModHook;
   aura?: AuraHook;
   healMod?: HealModHook;
+  phaseShift?: PhaseShiftHook;
 }
 
 export const BUILTIN_EFFECTS: Readonly<Record<string, CustomEffectDef>> = {
@@ -646,12 +666,14 @@ export function parseCustomEffectDef(raw: unknown): CustomEffectDef {
     const vulnerable = strArr(rawDef.vulnerable);
     const advRaw = rawDef.attackerAdvantage ?? rawDef.attacker_advantage;
     const attackerAdvantage = advRaw === 'advantage' || advRaw === 'disadvantage' ? advRaw : undefined;
+    const whileAlive = strArr(rawDef.whileAlive ?? rawDef.while_alive);
     def.defenseMod = {
       ...(acBonus !== undefined ? { acBonus } : {}),
       ...(resistant ? { resistant } : {}),
       ...(immune ? { immune } : {}),
       ...(vulnerable ? { vulnerable } : {}),
       ...(attackerAdvantage ? { attackerAdvantage } : {}),
+      ...(whileAlive ? { whileAlive } : {}),
     };
   }
 
@@ -761,11 +783,45 @@ export function parseCustomEffectDef(raw: unknown): CustomEffectDef {
     };
   }
 
+  const rawPhase = (o.phaseShift ?? o.phase_shift) as Record<string, unknown> | undefined;
+  if (rawPhase !== undefined && rawPhase !== null && typeof rawPhase === 'object') {
+    const trigRaw = rawPhase.trigger;
+    const trigger = trigRaw === undefined || trigRaw === 'zero_hp' ? 'zero_hp'
+      : (trigRaw === 'half_hp' ? 'half_hp' : undefined);
+    if (trigger === undefined) throw new Error('phase_shift.trigger 只能是 "zero_hp" 或 "half_hp"');
+    const restoreRaw = rawPhase.restoreHpFormula ?? rawPhase.restore_hp_formula;
+    const restoreHpFormula = typeof restoreRaw === 'number' && Number.isFinite(restoreRaw)
+      ? String(Math.trunc(restoreRaw))
+      : (typeof restoreRaw === 'string' && restoreRaw.trim().length > 0 ? restoreRaw.trim() : undefined);
+    checkFormula(restoreHpFormula, 'phase_shift.restore_hp_formula');
+    const tempRaw = rawPhase.tempHpFormula ?? rawPhase.temp_hp_formula;
+    const tempHpFormula = typeof tempRaw === 'number' && Number.isFinite(tempRaw)
+      ? String(Math.trunc(tempRaw))
+      : (typeof tempRaw === 'string' && tempRaw.trim().length > 0 ? tempRaw.trim() : undefined);
+    checkFormula(tempHpFormula, 'phase_shift.temp_hp_formula');
+    const clearRaw = rawPhase.clearConditions ?? rawPhase.clear_conditions;
+    const clearConditions = typeof clearRaw === 'boolean' ? clearRaw : undefined;
+    const addStates = strArr(rawPhase.addStates ?? rawPhase.add_states);
+    const usesRaw = rawPhase.uses;
+    const uses = typeof usesRaw === 'number' && Number.isInteger(usesRaw) && usesRaw >= 1 && usesRaw <= 10 ? usesRaw : undefined;
+    if (usesRaw !== undefined && uses === undefined) throw new Error('phase_shift.uses 须为 1-10 的整数');
+    const note = typeof rawPhase.note === 'string' && rawPhase.note.trim().length > 0 ? rawPhase.note.trim().slice(0, 200) : undefined;
+    def.phaseShift = {
+      trigger,
+      ...(restoreHpFormula !== undefined ? { restoreHpFormula } : {}),
+      ...(tempHpFormula !== undefined ? { tempHpFormula } : {}),
+      ...(clearConditions !== undefined ? { clearConditions } : {}),
+      ...(addStates ? { addStates } : {}),
+      ...(uses !== undefined ? { uses } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+  }
+
   const hasAnyHook = def.attackMod !== undefined || def.hitRider !== undefined || def.defenseMod !== undefined
     || def.saveMod !== undefined || def.aura !== undefined || def.healMod !== undefined || def.ongoing !== undefined
-    || def.concentration === true || def.transferable === true;
+    || def.phaseShift !== undefined || def.concentration === true || def.transferable === true;
   if (!hasAnyHook) {
-    throw new Error('规则定义至少需要包含一个效果钩子（attack_mod / hit_rider / defense_mod / save_mod / aura / heal_mod / ongoing / concentration / transferable）');
+    throw new Error('规则定义至少需要包含一个效果钩子（attack_mod / hit_rider / defense_mod / save_mod / aura / heal_mod / ongoing / phase_shift / concentration / transferable）');
   }
   return def;
 }

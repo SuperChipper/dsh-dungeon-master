@@ -399,7 +399,7 @@ function applyZoneToCharacter(
     const rolled = rollExpression(expr, roller);
     const defMod = computeDefenseStateMod(target, zone.damageType, undefined, c, globalEffects);
     const finalDmg = saveDamage(rolled.total, false, 'half', defMod.defense);
-    const change = finalDmg > 0 ? applyDamage(c, target.name, finalDmg, { damageType: zone.damageType, roller }) : undefined;
+    const change = finalDmg > 0 ? applyDamage(c, target.name, finalDmg, { damageType: zone.damageType, roller, globalEffects }) : undefined;
     const stepNote = stepMultiplier > 1 ? `（区域内移动 ${stepMultiplier * 5} 尺）` : '';
     const line = `【区域·${zone.name}（${timingLabel}）】${stepNote}${target.name} 受伤害 ${rolled.detail}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]}→${finalDmg}）` : ''} ${zone.damageType ?? ''}${change ? `；${formatHpBrief(change)}` : ''}`;
     pushCombatLedger(c, line);

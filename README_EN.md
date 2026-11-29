@@ -69,7 +69,7 @@ No preset switch or separate session is needed: active campaigns inject compact 
   - **Reaction windows**: Opportunity Attacks, `Shield`, `Counterspell` (auto-hold within 60 ft with deterministic `DC = 10 + spell level` checks), `Vicious Mockery`, and one-use button/verbal `authorization` tokens.
   - **Passives, auras & conditions**: Covers PHB conditions & exhaustion, transferable concentration (`Hex` / `Hunter's Mark` retained across kills and short rests), conditional passives (Colossus Slayer, Sneak Attack, Brutal Critical, etc.), Paladin/Cleric auras, Life Domain bonuses, and DM-only tactical caster hints.
   - **Spatial combat & batching**: 5-ft Dijkstra pathfinding, flight altitude and falls, persistent hazards, same-turn multi-attack `attacks`, and post-reaction `on_hit` spending. Opening formations support 5, 10, or 15 feet of preferred spacing and individual position corrections.
-  - **Hot-registered custom rules (`dnd_rule`)**: Add campaign or global rules for attacks, riders, defenses, save modifiers, ongoing effects, auras, and healing. [Rule extension guide](./skills/dnd-rule-extension/SKILL.md)
+  - **Hot-registered custom rules (`dnd_rule`)**: Add campaign or global rules for attacks, riders, defenses (including living-node `while_alive` shields), save modifiers, ongoing effects, auras, healing, and Mythic/bloodied `phase_shift` Boss transitions. [Rule extension guide](./skills/dnd-rule-extension/SKILL.md)
 - **Durable state & checkpoints**: Saves live as JSON with 40-step fine-grained rollback history plus dedicated milestone checkpoints (auto-saved on resume, combat start, and cross-site travel, or named manually via `dnd_undo` / `/dnd checkpoint` and restored in one step via `dnd_undo` / `/dnd undo`, even while paused); `/dnd end` runs an atomic pause + DM prep handoff state machine; persistent `PromptLatch` and `DndSnapshotGate` preserve KV cache across restarts and within multi-step turns.
 
 ### Common Commands
@@ -111,10 +111,10 @@ dnd:
 | Group | Tools | Purpose |
 |-------|-------|---------|
 | Dice | `dnd_roll`, `dnd_check`, `dnd_apply` | Dice expressions, checks/attacks/group saves (`attacks`, `on_hit`, `bonus_dice`), batch damage/healing & reactions |
-| Characters | `dnd_character`, `dnd_resource`, `dnd_rest` | Sheet CRUD (compact update diffs & incremental `append_notes`/`remove_notes`), player binding, `delegate`, NPC `companion_status` (`following`/`stationed`/`retired`), SRD monsters, slots/uses, zero-cost `transfer`, short/long rests |
-| Rules | `dnd_rule` | Hot-register/manage `campaign` or `global` custom combat hooks with no-`eval` formulas |
-| Combat | `dnd_initiative`, `dnd_position` | Initiative control & `rehearsal` sandbox, grid layout, `swap`, Dijkstra movement, 3D `z`, `area`, persistent `zone` |
-| Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync & secret doors), map pushing, mutex triggers & caster `spellbook`/`escort` spawns, bounded `source` reader (3k-char cap), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds) |
+| Characters | `dnd_character`, `dnd_resource`, `dnd_rest` | Sheet CRUD (compact update diffs & incremental `append_notes`/`remove_notes`), player binding, `delegate`, NPC `companion_status` (`following`/`stationed`/`retired`), SRD monsters, slots/uses, zero-cost `transfer`, short/long rests (with automatic world-clock settlement) |
+| Rules | `dnd_rule` | Hot-register/manage `campaign` or `global` custom combat hooks (including `defense_mod.while_alive` node shields & `phase_shift` Boss phases) with no-`eval` formulas |
+| Combat | `dnd_initiative`, `dnd_position` | Initiative control & `rehearsal` sandbox, cross-room/trigger `reinforce`, round `alert` reminders, mid-combat parley `pause`/`resume`, `ready` actions, grid layout, `swap`, Dijkstra movement, 3D `z`, `area`, persistent `zone` |
+| Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle`, `dnd_clock` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync & secret doors), map pushing, mutex triggers & caster `spellbook`/`escort` spawns, bounded `source` reader (3k-char cap), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds), DM-only world/faction clocks |
 | Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief` overview), atomic end/pause, 5e SRD queries |
 
 ### Modules, Config & Docs

@@ -121,11 +121,12 @@ export function buildCheckInKeyboard(): InlineKeyboard {
   };
 }
 
-/** 当前回合的 PC（活着、有意识；DM 托管中时不发玩家「结束回合」按钮）；不是 PC 回合时返回 undefined */
+/** 当前回合的 PC（活着、有意识；DM 托管中或交涉暂歇时不发玩家「结束回合」按钮）；不是 PC 回合时返回 undefined */
 function currentPc(c: Campaign): { name: string; player?: string; round: number; turn: number } | undefined {
   const state = c.initiative;
-  const entry = state?.order[state.turn];
-  if (state === undefined || entry === undefined) return undefined;
+  if (state === undefined || state.paused !== undefined) return undefined;
+  const entry = state.order[state.turn];
+  if (entry === undefined) return undefined;
   const ch = findCharacter(c, entry.name);
   if (ch === undefined || ch.kind !== 'pc' || isDmDelegated(ch) || ch.hp === 0 || ch.conditions.includes('死亡')) return undefined;
   const player = ch.delegated?.mode === 'player'
@@ -600,19 +601,20 @@ export class DndTurnButtons {
     if (reactionWindow(found.campaign) !== undefined) return ACK.failed;
 
     const next = this.service.store.update(key, (c) => {
-      const { round, current, newRound, skipped, expired, hazardNotes } = nextTurn(c, this.service.roller, this.service.globalEffects());
-      return { round, newRound, skipped, expired, hazardNotes, prompt: combatTurnPrompt(c, current.name, { globalEffects: this.service.globalEffects() }) };
+      const { round, current, newRound, skipped, expired, hazardNotes, roundAlerts } = nextTurn(c, this.service.roller, this.service.globalEffects());
+      return { round, newRound, skipped, expired, hazardNotes, roundAlerts, prompt: combatTurnPrompt(c, current.name, { globalEffects: this.service.globalEffects() }) };
     }, `按钮 结束回合 ${pc.name}`);
     this.service.recordAgentToolSync?.(key);
     this.logger.info(`im-qqbot: 跑团按钮结束回合 key=${key} ${pc.name} by=${clicker ?? '?'}`);
 
     if (record !== undefined) {
       const expiredText = next.expired.length > 0 ? `【状态/区域到期】${next.expired.join('；')}\n` : '';
+      const alertText = next.roundAlerts.length > 0 ? `【DM · 第 ${next.round} 轮战场提醒（勿剧透，按剧情推进）】\n${next.roundAlerts.map((a) => `- ${a}`).join('\n')}\n` : '';
       const hazardText = next.hazardNotes.length > 0 ? `【回合切换自动结算（回复里照实播报掷骰过程）】\n${next.hazardNotes.map((h) => `- ${h}`).join('\n')}\n` : '';
       const text = `[系统 · 按钮] ${pc.name}${pc.player !== undefined ? `〈${pc.player}〉` : ''} 点了「结束回合」，`
         + `先攻已由工具推进（不要再为 ${pc.name} 调用 dnd_initiative next）。`
         + `${next.skipped.length > 0 ? `受惊跳过：${next.skipped.join('、')}。` : ''}`
-        + `${expiredText}${hazardText}${next.newRound ? `进入第 ${next.round} 轮。` : ''}${next.prompt}`;
+        + `${expiredText}${alertText}${hazardText}${next.newRound ? `进入第 ${next.round} 轮。` : ''}${next.prompt}`;
       this.notifyDm(record, text);
       if (this.manager.combatAgents === undefined) this.schedule(record);
     }

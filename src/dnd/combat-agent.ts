@@ -19,7 +19,7 @@ import { isAutoSteerTurnEnd } from '../transport/turn-steer.ts';
 /** 不继承终端、文件、任意委派或剧情推进能力，群权限不因战斗委派扩大。 */
 export const COMBAT_TOOLS = [
   'dnd_roll', 'dnd_check', 'dnd_apply', 'dnd_initiative', 'dnd_position', 'dnd_move', 'dnd_map',
-  'dnd_lookup', 'dnd_srd', 'dnd_resource', 'dnd_character', 'dnd_undo', 'dnd_chronicle', 'dnd_end', 'dnd_rule',
+  'dnd_lookup', 'dnd_srd', 'dnd_resource', 'dnd_character', 'dnd_undo', 'dnd_chronicle', 'dnd_clock', 'dnd_end', 'dnd_rule',
 ] as const;
 
 interface Usage {

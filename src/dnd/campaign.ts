@@ -12,7 +12,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { parseProgress } from './progress-patch.ts';
 import { rollD20, rollExpression, type Roller, cryptoRoller } from './dice.ts';
+import { type CampaignClock, clockSummaryLines } from './clocks.ts';
 import type { ChronicleEntry } from './chronicle.ts';
+import { buildFormulaContext, evalIntFormula } from './formula.ts';
 import type { CardSpell } from './spell-links.ts';
 import type { BackstoryHook } from './hooks.ts';
 import { type Adventure, type QuestStatus, type Site, findSite, isHub, roomGraph, siteOfRoom } from './adventure.ts';
@@ -38,6 +40,7 @@ import {
   INCAPACITATING_CONDITIONS,
   ZERO_SPEED_CONDITIONS,
   actionRestriction,
+  activeEffectDefsFor,
   breakConcentration,
   computeDefenseStateMod,
   concentratingOn,
@@ -140,6 +143,8 @@ export interface Character {
   deathSaves?: { successes: number; failures: number };
   /** 工具会自动处理的特性，如「不死坚韧」 */
   traits?: string[];
+  /** 已触发过的 Boss 转阶段/神话特性计数（规则名 → 已触发次数） */
+  phaseTriggers?: Record<string, number>;
   /** 有次数的资源：法术位、圣疗池、诗人激励、职业特性 */
   resources?: Record<string, Resource>;
   /** 生命骰（如 d10）与已用数量；总数 = 等级 */
@@ -530,6 +535,28 @@ export interface LastCombatSummary {
   ledger: CombatLedgerEntry[];
 }
 
+export interface CombatRoundAlert {
+  id: number;
+  /** 第几轮开始时提醒（>= 1） */
+  atRound: number;
+  /** 仅 DM 可见的战场/增援提醒 */
+  text: string;
+  /** 可选关联邻室 id */
+  fromRoom?: string;
+  fired?: boolean;
+}
+
+export interface CombatPauseState {
+  reason: string;
+  at: number;
+}
+
+export interface ReadiedAction {
+  actor: string;
+  trigger: string;
+  action: string;
+}
+
 export interface InitiativeState {
   battleId?: string;
   round: number;
@@ -580,6 +607,12 @@ export interface InitiativeState {
   /** 梦境/幻境/切磋演练模式：战后自动恢复战前角色状态与房间场地图 */
   rehearsal?: boolean;
   rehearsalSnapshot?: RehearsalSnapshot;
+  /** 按轮次触发的 DM 私有战场/增援提醒（如第 3 轮邻室守卫增援） */
+  roundAlerts?: CombatRoundAlert[];
+  /** 战中暂停/交涉态（人质挟持、休战谈判、诈降）：保留站位、区域与顺位，暂停回合锁与回合按钮 */
+  paused?: CombatPauseState;
+  /** 战斗中登记的预备动作（Ready Action），持续到该角色下个回合开始时自动过期 */
+  readied?: ReadiedAction[];
 }
 
 export interface CampaignSummary {
@@ -664,6 +697,8 @@ export interface Campaign {
   hexbladeCurses?: HexbladeCurse[];
   /** 本战役注册的扩展/村规效果表（优先于全局 custom-effects.json） */
   customEffects?: Record<string, CustomEffectDef>;
+  /** 世界/派系时钟（绑定短休/长休/手动推进，仅 DM 可见，随 undo 回滚） */
+  clocks?: CampaignClock[];
   /** 最近一场结束战斗的结构化摘要与账本（仅用于战后交接，不计入剧情哈希） */
   lastCombat?: LastCombatSummary;
 }
@@ -968,13 +1003,33 @@ export interface DamageOptions {
   /** 伤害类型，如 光耀 */
   damageType?: string;
   roller?: Roller;
+  /** 全局扩展规则表（用于检查全局注册的 Boss 神话/转阶段 phaseShift 钩子） */
+  globalEffects?: Record<string, CustomEffectDef>;
 }
 
 export const UNDEAD_FORTITUDE = '不死坚韧';
 
+const PHASE_CLEAR_DEBUFFS: ReadonlySet<string> = new Set([
+  '倒地', '束缚', '擒抱', '麻痹', '中毒', '目盲', '耳聋', '恐慌', '魅惑', '石化', '震慑', '迟缓术', '失能', '昏迷', '妖火', '灾祸术',
+]);
+
+function applyPhaseShiftCleanup(c: Campaign, ch: Character): void {
+  for (const eff of ongoingEffects(ch)) {
+    removeOngoingEffect(c, ch, eff.id);
+  }
+  if (ch.activeStates !== undefined) {
+    const kept = ch.activeStates.filter((s) => s.source === ch.name && !PHASE_CLEAR_DEBUFFS.has(normalizeCondition(s.name)));
+    if (kept.length > 0) ch.activeStates = kept;
+    else delete ch.activeStates;
+  }
+  const activeNames = new Set((ch.activeStates ?? []).map((s) => normalizeCondition(s.name)));
+  ch.conditions = ch.conditions.filter((cond) => !PHASE_CLEAR_DEBUFFS.has(normalizeCondition(cond)) || activeNames.has(normalizeCondition(cond)));
+}
+
 /**
  * 伤害：先扣临时 HP；怪物到 0 死亡，PC 到 0 昏迷，溢出伤害 ≥ 最大 HP 即死。
  * 有「不死坚韧」的怪物被打到 0 时（非光耀、非重击）自动过体质豁免 DC 5+伤害，成功留 1 HP。
+ * 若挂载了 dnd_rule 的 phaseShift（神话二阶段/半血转阶段），按配置触发并记次。
  */
 export function applyDamage(c: Campaign, name: string, amount: number, options: DamageOptions = {}): HpChange {
   const ch = requireCharacter(c, name);
@@ -992,6 +1047,61 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
       if (!effect.endOnDamage) continue;
       removeOngoingEffect(c, ch, effect.id);
       events.push(`受伤解除「${effect.name}」`);
+    }
+  }
+  // Boss 神话特性 / 半血转阶段钩子（zero_hp 在死亡与不死坚韧前拦截，half_hp 在首次跨过半血时触发，不吞伤害）
+  if (rest > 0 && before > 0) {
+    const effHalf = Math.floor(effectiveMaxHp(ch) / 2);
+    for (const { def } of activeEffectDefsFor(ch, c.customEffects, options.globalEffects)) {
+      const ps = def.phaseShift;
+      if (ps === undefined) continue;
+      const used = ch.phaseTriggers?.[def.name] ?? 0;
+      const maxUses = ps.uses ?? 1;
+      if (used >= maxUses) continue;
+      const trigger = ps.trigger ?? 'zero_hp';
+      const hitZero = trigger === 'zero_hp' && ch.hp === 0;
+      const hitHalf = trigger === 'half_hp' && before > effHalf && ch.hp <= effHalf && ch.hp > 0;
+      if (!hitZero && !hitHalf) continue;
+
+      (ch.phaseTriggers ??= {})[def.name] = used + 1;
+      const ctx = buildFormulaContext(ch);
+      const phaseParts: string[] = [];
+      const shouldClear = ps.clearConditions ?? (trigger === 'zero_hp');
+      if (shouldClear) {
+        applyPhaseShiftCleanup(c, ch);
+        phaseParts.push('清除负面状态');
+      }
+      if (hitZero) {
+        const nextHp = Math.max(1, evalIntFormula(ps.restoreHpFormula ?? 'max_hp', ctx));
+        if (nextHp > ch.maxHp) ch.maxHp = nextHp;
+        ch.hp = nextHp;
+        phaseParts.push('二阶段觉醒');
+      } else if (ps.restoreHpFormula !== undefined) {
+        const nextHp = Math.max(1, evalIntFormula(ps.restoreHpFormula, ctx));
+        if (nextHp > ch.maxHp) ch.maxHp = nextHp;
+        if (nextHp > ch.hp) {
+          ch.hp = nextHp;
+          phaseParts.push('恢复生命');
+        }
+      }
+      if (ps.tempHpFormula !== undefined) {
+        const tempGain = Math.max(0, evalIntFormula(ps.tempHpFormula, ctx));
+        if (tempGain > 0) {
+          ch.tempHp = Math.max(ch.tempHp, tempGain);
+          phaseParts.push(`获得临时护盾`);
+        }
+      }
+      if (ps.addStates !== undefined && ps.addStates.length > 0) {
+        for (const stName of ps.addStates) {
+          upsertActiveState(c, ch, { name: stName, source: ch.name }, { replaceConcentration: false, globalEffects: options.globalEffects });
+        }
+        phaseParts.push(`挂载[${ps.addStates.join('、')}]`);
+      }
+      const label = trigger === 'zero_hp' ? `神话转阶段「${def.name}」` : `半血转阶段「${def.name}」`;
+      const detail = phaseParts.length > 0 ? `（${phaseParts.join('、')}）` : '';
+      const note = ps.note ? `：${ps.note}` : '';
+      events.push(`${label}${detail}${note}`);
+      if (hitZero) break;
     }
   }
   if (ch.hp === 0 && before > 0 && rest > 0 && ch.kind !== 'pc' && ch.traits?.includes(UNDEAD_FORTITUDE)
@@ -1138,7 +1248,7 @@ export function checkAirborneCrash(
 
   let dmgTail = `${rolled.detail}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]}→${finalDmg}）` : ''} 钝击`;
   if (finalDmg > 0) {
-    const change = applyDamage(c, ch.name, finalDmg, { damageType: '钝击', roller });
+    const change = applyDamage(c, ch.name, finalDmg, { damageType: '钝击', roller, globalEffects });
     const trail = ch.kind === 'monster' ? (change.wound ?? woundLabel(ch)) : `HP ${change.before}→${change.after}/${change.maxHp}`;
     dmgTail += `（${trail}）`;
     if (!ch.conditions.includes('死亡') && !hasCondition(ch, '倒地')) {
@@ -1621,6 +1731,8 @@ export interface StartInitiativeOptions {
   rehearsalHp?: Record<string, number>;
   /** 演练专用临时怪物名单（结束时自动移除角色卡） */
   temporaryMonsters?: string[];
+  /** 预设按轮次触发的 DM 私有战场/增援提醒 */
+  alerts?: Array<{ atRound: number; text: string; fromRoom?: string }>;
 }
 
 export function startInitiative(
@@ -1674,6 +1786,18 @@ export function startInitiative(
     };
   });
   rolls.sort((a, b) => b.init - a.init || b.tiebreak - a.tiebreak);
+  const parsedAlerts: CombatRoundAlert[] = [];
+  for (const raw of options.alerts ?? []) {
+    const atRound = Math.trunc(raw.atRound);
+    const text = raw.text.trim().slice(0, 240);
+    if (!Number.isFinite(atRound) || atRound < 1 || text.length === 0) continue;
+    parsedAlerts.push({
+      id: parsedAlerts.length + 1,
+      atRound,
+      text,
+      ...(raw.fromRoom !== undefined && raw.fromRoom.trim().length > 0 ? { fromRoom: raw.fromRoom.trim() } : {}),
+    });
+  }
   c.initiative = {
     battleId: randomUUID(),
     round: 1,
@@ -1682,6 +1806,7 @@ export function startInitiative(
     allParticipants: rolls.map(({ name }) => name),
     ...(rolls[0] !== undefined ? { turnState: { actor: rolls[0].name, attacks: 0 } } : {}),
     ...(rehearsal ? { rehearsal: true, rehearsalSnapshot } : {}),
+    ...(parsedAlerts.length > 0 ? { roundAlerts: parsedAlerts } : {}),
   };
   if (surprised.length > 0) c.initiative.surprised = surprised;
   if (!rehearsal) c.begun = true;
@@ -1889,6 +2014,87 @@ export function requireInitiative(c: Campaign): InitiativeState {
   return c.initiative;
 }
 
+/** 战中暂停进入交涉/人质对峙态：保留先攻顺序、站位、持续区域与状态，释放非攻击类检定锁并暂停回合按钮 */
+export function pauseInitiative(c: Campaign, reason?: string, now = Date.now()): CombatPauseState {
+  assertNoPending(c, '暂停战斗进入交涉');
+  const state = requireInitiative(c);
+  const text = (reason?.trim() || '战中交涉/对峙').slice(0, 160);
+  state.paused = { reason: text, at: now };
+  pushLog(c, `战斗暂歇（${text}）`);
+  return state.paused;
+}
+
+/** 从交涉暂停态恢复战斗先攻 */
+export function resumeInitiative(c: Campaign): InitiativeEntry {
+  const state = requireInitiative(c);
+  if (state.paused === undefined) throw new Error('当前战斗并未处于暂停交涉状态');
+  delete state.paused;
+  state.rebrief = true;
+  const current = state.order[state.turn];
+  if (current === undefined) throw new Error('先攻表为空，无法恢复战斗');
+  pushLog(c, `恢复战斗（第 ${state.round} 轮，${current.name}）`);
+  return current;
+}
+
+/** 登记或覆盖战斗中角色的预备动作（Ready Action），持续到该角色下个回合开始 */
+export function setReadiedAction(c: Campaign, actorName: string, trigger: string, action: string): ReadiedAction {
+  const state = requireInitiative(c);
+  const ch = requireCharacter(c, actorName);
+  if (isOut(ch)) throw new Error(`${ch.name} 已经倒下，不能登记预备动作`);
+  const trig = trigger.trim().slice(0, 160);
+  const act = action.trim().slice(0, 160);
+  if (trig.length === 0 || act.length === 0) throw new Error('预备动作需要提供 trigger（触发条件）和 ready_action（触发动作）');
+  const list = (state.readied ?? []).filter((r) => r.actor !== ch.name);
+  const entry: ReadiedAction = { actor: ch.name, trigger: trig, action: act };
+  list.push(entry);
+  state.readied = list;
+  pushLog(c, `${ch.name} 预备动作：当「${trig}」→ ${act}`);
+  return entry;
+}
+
+/** 清除角色的预备动作（已触发或主动取消） */
+export function clearReadiedAction(c: Campaign, actorName: string): boolean {
+  const state = requireInitiative(c);
+  const ch = findCharacter(c, actorName);
+  const target = ch?.name ?? actorName.trim();
+  const before = state.readied?.length ?? 0;
+  if (before === 0) return false;
+  state.readied = state.readied!.filter((r) => r.actor !== target);
+  if (state.readied.length === 0) delete state.readied;
+  return true;
+}
+
+/** 战中新增一条按轮次触发的 DM 私有战场/增援提醒 */
+export function addRoundAlert(c: Campaign, input: { atRound: number; text: string; fromRoom?: string }): CombatRoundAlert {
+  const state = requireInitiative(c);
+  const atRound = Math.trunc(input.atRound);
+  const text = input.text.trim().slice(0, 240);
+  if (!Number.isFinite(atRound) || atRound < 1) throw new Error('at_round 必须是 >= 1 的整数轮次');
+  if (text.length === 0) throw new Error('战场提醒 text 不能为空');
+  const list = state.roundAlerts ?? [];
+  const alert: CombatRoundAlert = {
+    id: (list.at(-1)?.id ?? 0) + 1,
+    atRound,
+    text,
+    ...(input.fromRoom !== undefined && input.fromRoom.trim().length > 0 ? { fromRoom: input.fromRoom.trim() } : {}),
+  };
+  list.push(alert);
+  state.roundAlerts = list;
+  return alert;
+}
+
+/** 删除一条战中轮次提醒 */
+export function removeRoundAlert(c: Campaign, id: number): boolean {
+  const state = requireInitiative(c);
+  const list = state.roundAlerts;
+  if (list === undefined) return false;
+  const next = list.filter((a) => a.id !== id);
+  if (next.length === list.length) return false;
+  if (next.length === 0) delete state.roundAlerts;
+  else state.roundAlerts = next;
+  return true;
+}
+
 /** 有待结算的骰子时拒绝往下走：只靠提醒拦不住，模型常把一只怪的回合一口气结算完 */
 export function assertNoPending(c: Campaign, what: string): void {
   const p = reactionWindow(c);
@@ -1914,13 +2120,24 @@ export function nextTurn(
   skipped: string[];
   expired: string[];
   hazardNotes: string[];
+  roundAlerts: string[];
 } {
   assertNoPending(c, '推进回合');
   const state = requireInitiative(c);
+  if (state.paused !== undefined) {
+    throw new Error(`当前战斗处于暂停交涉状态（${state.paused.reason}），推进回合前请先调用 dnd_initiative action="resume" 恢复先攻（或谈拢收场用 action="end"）`);
+  }
   let prevActor = state.order[state.turn]?.name;
   for (const entry of [...state.order]) {
     const ch = findCharacter(c, entry.name);
     if (ch === undefined || isOut(ch)) removeFromInitiative(state, entry.name);
+  }
+  if (state.readied !== undefined) {
+    state.readied = state.readied.filter((r) => {
+      const ch = findCharacter(c, r.actor);
+      return ch !== undefined && !isOut(ch) && !isIncapacitated(ch) && state.order.some((e) => e.name === r.actor);
+    });
+    if (state.readied.length === 0) delete state.readied;
   }
   if (state.order.length === 0) throw new Error('先攻表里已经没有能行动的角色，用 dnd_initiative end 结束战斗');
   delete state.moved;
@@ -1934,14 +2151,31 @@ export function nextTurn(
   const allSkipped: string[] = [];
   const allExpired: string[] = [];
   const allHazards = settleOngoingSaves(c, prevActor, 'target_turn_end', roller, globalEffects);
+  const firedAlerts: string[] = [];
+  const collectAlerts = (): void => {
+    if (state.roundAlerts === undefined) return;
+    for (const alert of state.roundAlerts) {
+      if (alert.fired === true || alert.atRound > state.round) continue;
+      alert.fired = true;
+      const roomTag = alert.fromRoom !== undefined ? `（来源房间：${alert.fromRoom}）` : '';
+      firedAlerts.push(`#${alert.id} [第${alert.atRound}轮] ${alert.text}${roomTag}`);
+      pushLog(c, `第 ${state.round} 轮战场提醒触发：${alert.text}`);
+    }
+  };
   let newRound = false;
   const maxHops = Math.max(1, state.order.length + 1);
 
   for (let hop = 0; hop < maxHops; hop++) {
-    if (stepTurn(state)) newRound = true;
+    if (stepTurn(state)) {
+      newRound = true;
+      collectAlerts();
+    }
     const skippedRound = state.round;
     const skip = skipSurprised(c);
-    newRound ||= skip.newRound;
+    if (skip.newRound) {
+      newRound = true;
+      collectAlerts();
+    }
     allSkipped.push(...skip.skipped);
     for (const actor of skip.skipped) {
       allHazards.push(...settleOngoingSaves(c, actor, 'target_turn_start', roller, globalEffects, skippedRound));
@@ -1954,6 +2188,14 @@ export function nextTurn(
       state.reacted = state.reacted.filter((n) => n !== current.name);
       if (state.reacted.length === 0) delete state.reacted;
     }
+    if (state.readied !== undefined) {
+      const ownReady = state.readied.find((r) => r.actor === current.name);
+      if (ownReady !== undefined) {
+        state.readied = state.readied.filter((r) => r.actor !== current.name);
+        if (state.readied.length === 0) delete state.readied;
+        allExpired.push(`${current.name} 的预备动作已到期（${ownReady.action}）`);
+      }
+    }
     const expired = tickActiveStatesOnTurnChange(c, prevActor, current.name);
     for (const line of expired) pushLog(c, line);
     allExpired.push(...expired);
@@ -1964,7 +2206,7 @@ export function nextTurn(
 
     const curCh = findCharacter(c, current.name);
     if (curCh !== undefined && !isOut(curCh)) {
-      return { round: state.round, current, newRound, skipped: allSkipped, expired: allExpired, hazardNotes: allHazards };
+      return { round: state.round, current, newRound, skipped: allSkipped, expired: allExpired, hazardNotes: allHazards, roundAlerts: firedAlerts };
     }
     // 当前行动者在回合开始时被光环/持续地形直接击杀：移出先攻表并顺延到下一名存活角色
     prevActor = undefined;
@@ -1972,7 +2214,7 @@ export function nextTurn(
     if (state.order.length === 0) break;
   }
   const fallback = state.order[Math.max(0, state.turn)] ?? { name: '（全灭）', init: 0 };
-  return { round: state.round, current: fallback, newRound, skipped: allSkipped, expired: allExpired, hazardNotes: allHazards };
+  return { round: state.round, current: fallback, newRound, skipped: allSkipped, expired: allExpired, hazardNotes: allHazards, roundAlerts: firedAlerts };
 }
 
 export interface EndInitiativeResult {
@@ -2496,6 +2738,8 @@ export interface ActOptions {
   dmOverride?: boolean;
   /** 特例豁免结构化状态的硬拦截（如自由行动戒指、特殊专长） */
   ignoreStateMods?: boolean;
+  /** 仅战斗态允许的战术动作（攻击、战术移动、区域施法）：战中暂停交涉时禁止执行，需先 resume */
+  combatOnly?: boolean;
   /**
    * 最近真正给 bot 发过消息的人。传入时 declaredBy 必须在里面：
    * 模型照抄角色卡上的 openid 也冒充不了没说话的玩家。
@@ -2541,6 +2785,14 @@ export function assertCanAct(c: Campaign, ch: Character, options: ActOptions = {
   if (options.dmOverride !== true) assertDeclaredByOwner(ch, options, '行动');
   const state = c.initiative;
   if (state === undefined) return;
+  if (state.paused !== undefined) {
+    if (options.combatOnly === true) {
+      throw new Error(
+        `当前战斗处于暂停交涉状态（${state.paused.reason}），执行攻击/战术移动/战斗施法前请先调用 dnd_initiative action="resume" 恢复先攻（或谈判结束后用 action="end" 收场）。`,
+      );
+    }
+    return;
+  }
   const current = state.order[state.turn];
   if (current !== undefined && current.name !== ch.name) {
     if (!inInitiative(c, ch.name)) {
@@ -3082,9 +3334,16 @@ export function summarize(c: Campaign, adv: Adventure): string {
   if (c.initiative !== undefined) {
     const s = c.initiative;
     const order = s.order.map((e, i) => (i === s.turn ? `▶${e.name}(${e.init})` : `${e.name}(${e.init})`)).join(' > ');
-    lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}战斗第 ${s.round} 轮：${order}`);
+    lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}${s.paused !== undefined ? `【交涉暂歇：${s.paused.reason}（保留站位与顺位；恢复先攻用 resume，收场用 end）】` : ''}战斗第 ${s.round} 轮：${order}`);
     lines.push(...battleLines(c, (id) => findRoom(graph, id)?.name ?? id));
     lines.push(...ongoingSummary(c));
+    if (s.readied?.length) {
+      lines.push(`预备动作（DM）：${s.readied.map((r) => `${r.actor}（当「${r.trigger}」→ ${r.action}）`).join('；')}`);
+    }
+    const pendingAlerts = (s.roundAlerts ?? []).filter((a) => a.fired !== true);
+    if (pendingAlerts.length > 0) {
+      lines.push(`待触发轮次提醒（DM）：${pendingAlerts.map((a) => `#${a.id}[第${a.atRound}轮] ${a.text}`).join('；')}`);
+    }
     if (s.reacted?.length) lines.push(`已用反应：${s.reacted.join('、')}`);
     if (s.fightingSpirit?.length) lines.push(`战斗英姿生效：${s.fightingSpirit.join('、')}（本回合武器攻击自动具优势）`);
     if (c.hexbladeCurses?.length) {
@@ -3105,6 +3364,7 @@ export function summarize(c: Campaign, adv: Adventure): string {
   } else if (c.pending !== undefined) {
     lines.push(pendingSummaryLine(c.pending));
   }
+  lines.push(...clockSummaryLines(c));
   lines.push(...storySummaryLines(c, adv, occupied));
   if (c.log.length > 0) lines.push(`最近：${c.log.slice(-SUMMARY_LOG_LINES).join('；')}`);
   return lines.join('\n');
@@ -3156,9 +3416,16 @@ export function summarizeCombat(
 
   if (s !== undefined) {
     const order = s.order.map((e, i) => (i === s.turn ? `▶${e.name}(${e.init})` : `${e.name}(${e.init})`)).join(' > ');
-    lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}战斗第 ${s.round} 轮：${order}`);
+    lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}${s.paused !== undefined ? `【交涉暂歇：${s.paused.reason}（保留站位与顺位；恢复先攻用 resume，收场用 end）】` : ''}战斗第 ${s.round} 轮：${order}`);
     lines.push(...battleLines(c, (id) => findRoom(graph, id)?.name ?? id));
     lines.push(...ongoingSummary(c));
+    if (s.readied?.length) {
+      lines.push(`预备动作（DM）：${s.readied.map((r) => `${r.actor}（当「${r.trigger}」→ ${r.action}）`).join('；')}`);
+    }
+    const pendingAlerts = (s.roundAlerts ?? []).filter((a) => a.fired !== true);
+    if (pendingAlerts.length > 0) {
+      lines.push(`待触发轮次提醒（DM）：${pendingAlerts.map((a) => `#${a.id}[第${a.atRound}轮] ${a.text}`).join('；')}`);
+    }
     if (s.reacted?.length) lines.push(`已用反应：${s.reacted.join('、')}`);
     if (s.fightingSpirit?.length) lines.push(`战斗英姿生效：${s.fightingSpirit.join('、')}（本回合武器攻击自动具优势）`);
     if (c.hexbladeCurses?.length) {
@@ -3204,6 +3471,7 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
       lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
     }
     lines.push(`⚔ 第 ${s.round} 轮：${s.order.map((e, i) => (i === s.turn ? `▶${e.name}` : e.name)).join(' → ')}`);
+    if (s.paused !== undefined) lines.push(`⏸ 交涉暂歇：${s.paused.reason}（保留站位与顺位）`);
     if (s.pending !== undefined) lines.push(`⏳ ${describePending(s.pending)}还没结算，等反应`);
     if (s.movement !== undefined) lines.push(`⏳ ${s.movement.swapWith !== undefined ? `${s.movement.target} 请求与 ${s.movement.swapWith} 交换站位` : `${s.movement.target} 暂停移动，等借机反应`}`);
     return lines.join('\n');
@@ -3242,6 +3510,7 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
   );
   if (foes.length > 0) lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
   lines.push(`⚔ 第 ${s.round} 轮：${s.order.map((e, i) => (i === s.turn ? `▶${e.name}` : e.name)).join(' → ')}`);
+  if (s.paused !== undefined) lines.push(`⏸ 交涉暂歇：${s.paused.reason}（保留站位与顺位）`);
   // 藏起来的怪只是位置保密：名字已经在先攻表里了
   const visible = (ch: Character): boolean => !hiddenFromPlayers(ch);
   const roomName = (id: string): string => findRoom(graph, id)?.name ?? id;

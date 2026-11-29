@@ -24,6 +24,7 @@ import { inferSpellSaveDc } from '../zones.ts';
 import { resolveSrdQuery,zhTable } from '../srd-lookup.ts';
 import { type CardSpell,mergeSpells,resolveSpells } from '../spell-links.ts';
 import { hookHint } from '../hooks.ts';
+import { advanceClocksOnRest } from '../clocks.ts';
 import { assertCombatExit, canReact } from '../battlefield.ts';
 import { eligibleSpellReactors, holdNotice, hostileSpellcasterHints } from '../pending-attack.ts';
 import {
@@ -1086,7 +1087,9 @@ export function registerCharacterTools(kit: ToolKit): void {
         throw new Error('dnd_rest: 长休自动回满生命，不能传 hit_dice（花生命骰回血仅限短休 kind="short"）');
       }
       const results = rest(c, rawKind, strList(args.characters), spend, service.roller);
-      return `${rawKind === 'long' ? '长休' : '短休'}完成：\n${results.map((r) => `${r.name}：${r.lines.join('，') || '无变化'}`).join('\n')}`;
+      const clockRes = advanceClocksOnRest(c, rawKind);
+      const body = `${rawKind === 'long' ? '长休' : '短休'}完成：\n${results.map((r) => `${r.name}：${r.lines.join('，') || '无变化'}`).join('\n')}`;
+      return clockRes.lines.length > 0 ? `${body}\n${clockRes.lines.join('\n')}` : body;
     }),
   );
 }

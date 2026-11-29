@@ -232,7 +232,7 @@ export function applySaveEffect(c: Campaign, saves: readonly RolledSave[], input
     if (s.defense !== undefined) out.defense = s.defense;
     if (input.damage !== undefined) {
       out.damage = saveDamage(input.damage, saved, input.onSave ?? 'half', s.defense);
-      if (out.damage > 0) out.change = applyDamage(c, s.name, out.damage, { damageType: input.damageType, roller: input.roller });
+      if (out.damage > 0) out.change = applyDamage(c, s.name, out.damage, { damageType: input.damageType, roller: input.roller, globalEffects: input.globalEffects });
     }
     const conditions = saved ? [] : (input.onFail ?? []);
     if (conditions.length > 0 && !requireCharacter(c, s.name).conditions.includes('死亡')) {

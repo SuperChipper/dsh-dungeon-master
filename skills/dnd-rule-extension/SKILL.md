@@ -56,11 +56,12 @@ metadata:
 | :--- | :--- | :--- |
 | `attack_mod` | `to_hit_formula`, `bonus_dice`, `advantage`, `crit_on` (18–20), `weapon_only`, `melee_only`, `ranged_only`, `target_below_max_hp`, `target_half_hp`, `target_conditions`, `ally_adjacent_to_target`, `first_round_only`, `requires_states` | 战斗姿态、命中图腾、扩展重击区间（19–20）、集群战术、血腥狂乱 |
 | `hit_rider` | `damage_dice`, `scaling_dice` (`{count_formula, sides}`), `weapon_die`, `bonus_formula`, `damage_type`（如 `"闪电"` 或 `"武器同型"`）, `marked_target_only`, `weapon_only`, `melee_only`, `ranged_only`, `finesse_or_ranged_only`, `str_attack_only`, `advantage_only`, `no_disadvantage`, `target_below_max_hp`, `target_half_hp`, `target_conditions`, `ally_adjacent_to_target`, `advantage_or_ally_adjacent`, `first_round_only`, `crit_only`, `own_turn_only`, `requires_states`, `once_per_turn` | 元素附伤、巨兽杀手/巨像屠夫（`target_below_max_hp` + `once_per_turn`）、偷袭（`scaling_dice` + `advantage_or_ally_adjacent`）、凶蛮攻击（`weapon_die` + `crit_only`）、优势触发附伤（`advantage_only`）、印记类锁定附伤（`marked_target_only`） |
-| `defense_mod` | `ac_bonus`（整数或公式）, `resistant`, `immune`, `vulnerable`, `attacker_advantage` | 护甲增益、元素抗性/免疫（如 `["闪电", "雷鸣"]` 或 `["*"]`） |
+| `defense_mod` | `ac_bonus`（整数或公式）, `resistant`, `immune`, `vulnerable`, `attacker_advantage`, `while_alive`（护盾节点名或前缀列表） | 护甲增益、元素抗性/免疫（如 `["闪电", "雷鸣"]` 或 `["*"]`）、绑定场景符石/祭坛节点的 Boss 护盾（节点全毁自动失效） |
 | `save_mod` | `abilities`（`["con", "wis"]` 或 `"all"`）, `bonus_formula`, `bonus_dice`, `advantage`, `vs_tags`（如 `["concentration", "毒素"]`） | 专注豁免优势、特定伤害/状态豁免加成 |
 | `ongoing` | `conditions`、`requires_condition`、`repeat_save:{timing,ability}`、`end_on_damage`、`wake_as_action`、`zero_speed` | 指定目标的回合开始/结束复豁免、受伤解控、用动作唤醒、速度归零 |
 | `aura` | `radius`, `radius_at_18`, `target`（`"allies"`/`"enemies"`/`"all"`）, `include_self`, `save_bonus_formula`, `slow_factor`, `hazard`（`{damage_dice, upcast_per_slot, base_slot, damage_type, save_ability, half_on_save}`） | 圣武士/魔兽光环、萨满图腾光环、持续伤害减速光环 |
 | `heal_mod` | `bonus_formula`, `self_heal_on_other_formula`, `pool_formula`, `cap_at_half_max_hp` | 治疗量加成、治疗他人自愈、固定治疗池 |
+| `phase_shift` | `trigger`（`"zero_hp"`/`"half_hp"`）, `restore_hp_formula`, `temp_hp_formula`, `clear_conditions`, `add_states`, `uses`, `note` | 5e 神话特性（归零不死、清负面并换二阶段血条）或首次跌破半血时挂载狂怒状态与临时护盾（不吞玩家爆发伤害） |
 
 ### 第 4 步：常用注册示例
 

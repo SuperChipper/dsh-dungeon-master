@@ -161,7 +161,8 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ## 五、常见升级排障速查
 
-**未发布变更（视频理解接口统一与长片防超时）：**
+**未发布变更（视频理解接口统一、长片防超时与 D&D 动态生态增强）：**
+- 新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），并为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；所有新字段均为可选，完全向后兼容旧团档，无需数据迁移。
 - `qqbot_describe_video` 统一为唯一视频读取与理解工具：直接支持本地路径与 B 站链接 / `b23.tv` 短链 / BV 号（短片整片缓存，长片/大体积片自动按需 HTTP Range 拉取目标时间窗与对应区间带时间戳字幕，不读评论），同时合并原 `qqbot_video_frames`（传入 `timestamps` 与可选 `crop` 即可截取原片高清帧）。单段内画面与 ASR 并行执行，多段长片具备 90s 软时间预算早停与 `analyzedEnd` 续看游标；媒体子进程调用统一改为回调版 `execFileAsync`，免疫外部补丁丢失 `util.promisify.custom`。
 - 移除冗余的 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与 `config.bili` 开关（统一由 `config.video.enabled` 控制）；保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录（对群聊与普通私聊自动隐藏）以减少 B 站游客态限流。旧 `cordis.patch.yml` 中的 `bili:` 字段可安全加载，保存一次设置会自动清理（`/bot-doctor` 也会提示）。
 

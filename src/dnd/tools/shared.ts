@@ -236,8 +236,16 @@ export function rollAttackDamage(ch: Character, weapon: Weapon | undefined, expr
 }
 
 /** 把攻击伤害记到目标身上；倒地的 PC 被重击记两次死亡豁免失败（applyDamage 已记一次） */
-export function applyAttackDamage(c: Campaign, targetName: string, amount: number, crit: boolean, damageType: string | undefined, roller: Roller): HpChange {
-  const change = applyDamage(c, targetName, amount, { crit, damageType, roller });
+export function applyAttackDamage(
+  c: Campaign,
+  targetName: string,
+  amount: number,
+  crit: boolean,
+  damageType: string | undefined,
+  roller: Roller,
+  globalEffects?: Record<string, CustomEffectDef>,
+): HpChange {
+  const change = applyDamage(c, targetName, amount, { crit, damageType, roller, globalEffects });
   const target = requireCharacter(c, targetName);
   if (crit && change.before === 0 && target.kind === 'pc' && !target.conditions.includes('死亡')) {
     change.events.push(...recordDeathFailures(c, target.name, 1));
@@ -304,6 +312,7 @@ export function settleAttackDamage(
   onHit: OnHitEffect | undefined,
   roller: Roller,
   riders: readonly PendingRider[] = [],
+  globalEffects?: Record<string, CustomEffectDef>,
 ): { lines: string[]; damage: number; needsConcentrationSave: boolean } {
   let amount = saveDamage(raw, false, 'half', defense);
   let type = amount > 0 ? damageType : undefined;
@@ -337,7 +346,7 @@ export function settleAttackDamage(
       lines.push(`${onHit.name} ${extra.detail} ${onHit.damageType}${onHit.defense !== undefined ? `，${DEFENSE_NAMES[onHit.defense]} → ${added}` : ''}；用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`);
     }
   }
-  const change = applyAttackDamage(c, target, amount, crit, type, roller);
+  const change = applyAttackDamage(c, target, amount, crit, type, roller, globalEffects);
   lines.push(hpLine(change));
   return { lines, damage: amount, needsConcentrationSave: change.concentrationDc !== undefined };
 }
@@ -1686,7 +1695,7 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
           const tCh = findCharacter(c, entryItem.name);
           if (tCh === undefined || tCh.conditions.includes('死亡')) continue;
           const finalDmg = saveDamage(entryItem.damage, false, 'half', entryItem.defense);
-          const change = applyDamage(c, tCh.name, finalDmg, { damageType: mm.damageType, roller: service.roller });
+          const change = applyDamage(c, tCh.name, finalDmg, { damageType: mm.damageType, roller: service.roller, globalEffects: service.globalEffects() });
           lines.push(`${hpLine(change)}${entryItem.defense !== undefined ? `（${DEFENSE_NAMES[entryItem.defense]}）` : ''}`);
           appliedSummary.push(`${tCh.name}受${finalDmg}`);
         }
@@ -1704,7 +1713,7 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       const settledRiders = (p.riders ?? []).filter((r) => !r.critOnly || effectiveCrit);
       pushCombatLedger(c, `${p.attacker}→${p.target} 落账：受 ${amount}${settledRiders.length > 0 ? ` + 附伤(${settledRiders.map((r) => `${r.label}`).join('+')})` : ''}${usedNote}`, p.seq);
       lines.push(`${p.attacker}→${p.target} 落账：${p.defense !== undefined ? `${DEFENSE_NAMES[p.defense]} ` : ''}受 ${amount}`);
-      lines.push(...settleAttackDamage(c, p.attacker, p.target, raw, effectiveCrit, p.damageType, p.defense, p.onHit, service.roller, p.riders ?? []).lines);
+      lines.push(...settleAttackDamage(c, p.attacker, p.target, raw, effectiveCrit, p.damageType, p.defense, p.onHit, service.roller, p.riders ?? [], service.globalEffects()).lines);
     } else {
       const effectiveCrit = p.crit || p.autoCritOnHit === true;
       lines.push(`${p.attacker}→${p.target} 落账：命中${effectiveCrit ? '（重击）' : ''}，用 dnd_roll 掷伤害再 dnd_apply 扣血。`);

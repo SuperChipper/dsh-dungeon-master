@@ -10,6 +10,10 @@
 
 ### 变更与优化
 
+- **D&D 动态地下城生态与 Boss 机制增强**：
+  - 新增 `dnd_clock` 工具（开团与停团期均可用，永不泄露到玩家状态），支持登记绑定 `long_rest` / `short_rest` / `any_rest` / `manual` 节奏的一次性或循环世界/派系时钟，并在 `dnd_rest` 结算时自动推进与在工具返回值提醒 DM，随 `dnd_undo` 原子回滚；
+  - `dnd_initiative` 新增开战与战斗代理交接时的邻室守卫/待触发事件上下文（不含 AC/HP/DC）、按轮次自动触发的 DM 私有战场提醒（`start` 的 `alerts` 与战中 `alert`）、一键跨房间/模组触发器增援（`reinforce`，自动处理未探索邻室刷怪防重刷）、战中交涉暂停/恢复（`pause`/`resume`，保留站位、顺位与区域、暂停回合按钮并开放非攻击类交涉检定），以及 5e 预备动作登记与到期清理（`ready`）；
+  - `dnd_rule` 新增场景护盾节点绑定（`defense_mod.while_alive`，场上存活匹配节点全毁后自动解除抗性/AC 加值）与 Boss 神话/半血转阶段（`phase_shift`，归零自动清负面换二阶段血条或首次跨半血挂载状态与临时护盾，不吞伤害）。
 - **随包附带 D&D 骰运统计、实战 DPS 账本与理论 DPR 计算器 Skill（`dnd-combat-stats`）**：随 npm 包提供 `skills/dnd-combat-stats/`（含 `SKILL.md`、多帧 `.jsonl.zstd` 会话日志自动解压去重脚本 `scripts/extract_rolls.mjs` 与统计绘图 CLI `scripts/dnd_stats.py`），支持全战役/分章节 d20 骰运分布与二项/正态假设检验（天然 1 率、区骰率 `≤5`）、全队累计造成伤害/单发最高爆发/命中率/重击率/承伤排行榜，以及任意 Build 在优势/劣势/精灵精准、GWM `-5/+10`、巨武器战斗与祝福术下的期望 DPR 与临界 AC 曲线看板生成。
 
 - **统一视频理解接口（`qqbot_describe_video`）**：收口冗余视频与 B 站工具，将本地视频分段理解、B 站视频读取（支持 BV 号 / 完整链接 / `b23.tv` 短链、自动缓存与可选字幕，不再提供评论读取与搜索）以及原 `qqbot_video_frames` 高清抽帧复查（`timestamps` / `crop`）合并为唯一视频工具 `qqbot_describe_video`；移除 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立 `config.bili` 开关（统一由 `config.video` 控制，旧配置中残留的 `bili` 键在保存设置时自动清理，`/bot-doctor` 同步提示）；保留仅主人/管理员私聊可见的 `qqbot_bili_auth` 扫码登录并在拉取 B 站视频时优先复用登录态 + `buvid3` 降低风控限流。
