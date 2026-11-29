@@ -59,7 +59,7 @@
 | 冒险钩子 | `hook` |
 | 章节、本章目标 | `chapters[].goal` / `dmGuide` |
 | 地图上的一个地点 | `sites[]` |
-| General Features（光照、声音、地形） | `site.features` |
+| General Features（光照、声音、地形、休息/黎明生态时钟） | `site.features`（涉及黎明重置/派系换防时顺手标 `dnd_clock` 建议节奏） |
 | 书里的玩家版地图（无编号、无暗门标记） | `site.maps` |
 | 编号区域 | `rooms[]` |
 | 区域的战斗方格图（墙、门、柱子、碎石、水渠） | `room.battlemap` |
@@ -200,8 +200,9 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
   "set": ["guards-alerted"], "requires": "...", "mutex": ["hall-sneak-clear"], "leads": [], "spawn": [], "once": true }
 ```
 
-- `when` 是自然语言，**由 DM（模型）判断**局面吻合时调用 `dnd_story trigger`；当前房间没触发的事件会列在团况里。
+- `when` 是自然语言，**由 DM（模型）判断**局面吻合时调用 `dnd_story trigger`（战斗中含增援可直接用 `dnd_initiative action="reinforce" trigger="<id>"`）；当前房间没触发的事件会列在团况与开战交接里。
 - `then` 是发生了什么（DM 视角）；`set` / `clear` 改 flag；`leads` 给线索；`spawn` 在这个房间追加怪物（援兵）。
+- **邻室驻军增援 vs `trigger.spawn`（防双刷）**：如果援兵本身就是相邻房间 `encounter` 里已写好的守卫，**不要**再在当前房间的 `trigger.spawn` 里复制同一批怪（否则打完援兵进隔壁会再刷一遍）；留在本房 `dmNotes` 或无 `spawn` 的 `trigger` 里注明「第 N 轮 / 巨响用 `dnd_initiative reinforce from_room=<邻室id>` 调入」，引擎会自动标记该邻室已刷出并防重刷。只有不属于任何已建模房间驻军的外部巡逻队或召唤物，才写进 `trigger.spawn`。
 - `mutex`：同一房间里互斥的机关/分支结果（如「沙漏流完二门沉下开启」与「强拉拉杆触发地板陷坑」）互相列出对方 id（双向生效）：任一方触发后另一方自动从待触发列表隐藏且强制拦截二次触发，避免团档落入矛盾态。
 - 默认只触发一次，`"once": false` 可重复。同房间有多个无 `requires` 且无 `mutex` 的 `once: false` 触发器时，加载校验会自动发警告。
 - 一条 Development 一个触发器；后续步骤用 `requires` 串起来（先放第一波水，才能放第二波）。
@@ -285,8 +286,8 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 
 写的时候注意：
 
-- **门外留两三格 `outside`**。玩家常说「退到门外」「守在门口」，图上没有门外就只能把人从站位上拿掉。
-- **门的 `to` 和房间出口对上**。队伍从哪个房间进来，开战时 DM 就被提示把 PC 摆在 `to` 等于那个房间的门边。
+- **门外留两三格 `outside`**。玩家常说「退到门外」「守在门口」，怪物逃跑或邻室增援也要经由门口/门外格；图上没有门外就只能把人从站位上拿掉。
+- **门的 `to` 和房间出口严格对上**。队伍从哪个房间进来，开战时 DM 就被提示把 PC 摆在 `to` 等于那个房间的门边；同时**战中逃跑路线校验（`assertCombatExit`）与跨房增援定位（`near="<门名>"`）**也都依赖 `door.to` 和 `outside`，凡有逃跑、暗道或邻室增援线的房间务必画齐对应门与门外格。
   `to` 写错（指向不存在的房间，或指向本房间自己）会报错。
 - **没有底图时宽度尽量不超过 22 格**。字符网格在 15 格以内一格画 3 个字符，16–22 格一格 2 个字符，整张都画得出来；再宽就只截有人那一块。书上的地图如果是 10 尺一格，记得换成 5 尺一格（格数翻倍，`art.cell` 减半）。
 - **怪物开场站哪不在这里写**，放进 `dmNotes`（「丧尸散在大厅各处，焰颅浮在熔炉上方」），DM 开战时照着摆。
@@ -303,11 +304,17 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 - 暗门用 `hidden` 出口，不要只写在笔记里，否则地图和移动都不知道它存在。
 - 不在书里的东西不要补：DM 规则要求它不编暗道和捷径，模组里没写的路就是走不通。
 - 被俘、受伤的 NPC 入队或开战时，在 `dmNotes` 标清当前血量，提醒 DM 用 `dnd_story action=npc join=true hp=1`（不传 `hp` 默认满血）。
+- **动态生态与非死战战术写进 `dmNotes` / `site.features`**：
+  - **邻室警戒与轮次提醒**：若交战超 N 轮或轰击法术会惊动邻室，在 `dmNotes` 标明轮次与邻室 id（便于开战时挂 `dnd_initiative start alerts=[...]`，触发时用 `reinforce from_room=...` 调入）。
+  - **非死战终局、逃跑与预备动作**：有智力的首领、信使或人质房，在 `dmNotes` 明确半血/头目倒下时的挟持、诈降交涉条件（提示 `dnd_initiative pause` / `ready`）与逃跑目标房间 id；无心智不死生物/构装体标明死战不谈判。
+  - **世界/派系时钟**：涉及次日黎明机关修复、敌方趁休息换防或按天推进的诅咒/局势，拆进 `site.features` 或对应房 `dmNotes`，顺手标注建议的 `dnd_clock` 节奏（`long_rest` / `short_rest` / `any_rest` / `manual` 与是否 `repeat`）。
+  - **Boss 护盾节点与神话转阶段**：可破坏符石/祭坛节点可直接作为独立怪物卡放进 `encounter` / `escort`，并在 `dmNotes` 写明事先可察的视觉征兆及对应的 `dnd_rule`（`defense_mod.while_alive` / `phase_shift`）挂法。
 - **模组拆解验收清单**（加载校验 `adventureWarnings` 会自动巡检以下项）：
   1. 凡涉及法术书战利品或重要施法者的具名 NPC（红袍法师、巫妖、大法师等），写全 `stat`（含法术位 `resources`）与结构化 `spellbook` 清单，不再只留裸 `{ "srd": "mage" }`；带随行护卫的 Boss 同步写进 `escort`。
   2. 同房间的互斥机关/多结局触发器（例如门开 vs 掉坑）必须声明 `mutex` 或 `requires`，不要全标成无约束的 `once: false`。
-  3. 非线性沙盒/多章模组务必为每个 `site` 填准 `chapter` 字段——全队 PC 进入新章场景时系统会自动对齐章节并输出新章 `dmGuide`，无须依赖严格线性 `next`。
-  4. 写完先跑一遍加载校验看警告，再用 `/dnd new <id> blank` 在测试群跑一遍。
+  3. 邻室已有 `encounter` 的驻军不要再重复写进当前房 `trigger.spawn`（改为提示 `dnd_initiative reinforce from_room=...`）；有逃跑或邻室增援线的房间，`battlemap` 须画齐对应 `door(to)` 与 `outside`。
+  4. 非线性沙盒/多章模组务必为每个 `site` 填准 `chapter` 字段——全队 PC 进入新章场景时系统会自动对齐章节并输出新章 `dmGuide`，无须依赖严格线性 `next`。
+  5. 写完先跑一遍加载校验看警告，再用 `/dnd new <id> blank` 在测试群跑一遍。
 
 ## 7. 最小示例
 

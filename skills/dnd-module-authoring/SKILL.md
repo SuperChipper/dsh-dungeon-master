@@ -84,8 +84,9 @@ writeFileSync(join(here, '..', 'adventure.json'), JSON.stringify(out, null, 2));
    ```bash
    node -e "import('./src/dnd/adventure.ts').then(({ AdventureLibrary }) => { const list = new AdventureLibrary({ adventures: '../dnd/adventures' }, console).list(); console.log('loaded:', list.map(a => a.id)); })"
    ```
-2. **防剧透与防现编复核**：
+2. **防剧透、防现编与动态生态复核**：
    - `playerView` 只含进门即见即闻的内容，埋伏预兆、陷阱、暗门一律放 `dmNotes`，暗门出口标 `hidden: true`。
    - `site.maps` 与 `battlemap.art` 只引用无房间号、无「S」暗门标的玩家版地图。
    - 具名反派与可被俘审问的 NPC，`knows` 同时写清「知道什么」和「不知道什么」；头目写成 NPC 时在 `dmNotes` 提醒开战调 `dnd_story action=npc fight=true`（带伤/被俘可加 `hp=<当前值>`）。
+   - **动态地下城联动核对**：邻室驻军增援只写在邻室 `encounter`（切勿重复写进当前房 `trigger.spawn` 导致双刷，改在 `dmNotes` 标注轮次提醒与 `dnd_initiative reinforce from_room=...`）；有逃跑、暗道或增援线的房间确保 `battlemap` 画齐对应 `door(to)` 与 `outside`；有智力首领/人质房标清交涉/挟持/逃跑目标房（提示 `dnd_initiative pause / ready`）；涉及黎明机关重置、休息换防或按天倒计时的内容拆进 `site.features` / `dmNotes` 并标注建议的 `dnd_clock` 节奏；可破坏护盾节点或二阶段 Boss 注明事先征兆与 `dnd_rule`（`while_alive` / `phase_shift`）。
    - 若旧团档已在该房间开过战，改完模组里的 `battlemap` 后提醒 DM 用 `dnd_position action=clear_terrain` 恢复模组预设图。
