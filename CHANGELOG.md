@@ -6,9 +6,11 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
-## [Unreleased]
+## [0.10.0] - 2026-12-01
 
-### 变更与优化
+> 本版本向后兼容 `0.9.x` 团档与笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。原 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与独立 `config.bili` 开关已合并收口至 `qqbot_describe_video` 与 `config.video`（旧配置中残留的 `bili:` 字段可安全加载，保存一次设置自动清理）。
+
+### 新功能与增强
 
 - **D&D 5e 战斗生物体型、多格占格与动态变形系统**：
   - 角色与怪物卡新增可选 `size`（微型 `tiny` / 小型 `small` / 中型 `medium` / 大型 `large` / 巨型 `huge` / 超巨型 `gargantuan`，默认 `medium`）、`footprint` 与默认近战 `reach`，SRD 刷怪（`srdMonsterInput`）自动导入 `size` 与最大近战触及；完全向后兼容既有存档；
@@ -22,7 +24,19 @@
   - `dnd_rule` 新增场景护盾节点绑定（`defense_mod.while_alive`，场上存活匹配节点全毁后自动解除抗性/AC 加值）与 Boss 神话/半血转阶段（`phase_shift`，归零自动清负面换二阶段血条或首次跨半血挂载状态与临时护盾，不吞伤害）。
 - **随包附带 D&D 骰运统计、实战 DPS 账本与理论 DPR 计算器 Skill（`dnd-combat-stats`）**：随 npm 包提供 `skills/dnd-combat-stats/`（含 `SKILL.md`、多帧 `.jsonl.zstd` 会话日志自动解压去重脚本 `scripts/extract_rolls.mjs` 与统计绘图 CLI `scripts/dnd_stats.py`），支持全战役/分章节 d20 骰运分布与二项/正态假设检验（天然 1 率、区骰率 `≤5`）、全队累计造成伤害/单发最高爆发/命中率/重击率/承伤排行榜，以及任意 Build 在优势/劣势/精灵精准、GWM `-5/+10`、巨武器战斗与祝福术下的期望 DPR 与临界 AC 曲线看板生成。
 
-- **统一视频理解接口（`qqbot_describe_video`）**：收口冗余视频与 B 站工具，将本地视频分段理解、B 站视频读取（支持 BV 号 / 完整链接 / `b23.tv` 短链、自动缓存与可选字幕，不再提供评论读取与搜索）以及原 `qqbot_video_frames` 高清抽帧复查（`timestamps` / `crop`）合并为唯一视频工具 `qqbot_describe_video`；移除 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立 `config.bili` 开关（统一由 `config.video` 控制，旧配置中残留的 `bili` 键在保存设置时自动清理，`/bot-doctor` 同步提示）；保留仅主人/管理员私聊可见的 `qqbot_bili_auth` 扫码登录并在拉取 B 站视频时优先复用登录态 + `buvid3` 降低风控限流。
+### 变更与优化
+
+- **统一视频理解接口（`qqbot_describe_video`）**：收口冗余视频与 B 站工具，将本地视频分段理解、B 站视频读取（支持 BV 号 / 完整链接 / `b23.tv` 短链、自动缓存、可选字幕开关 `include_subtitle`、可选置顶与热门评论 `include_comments` / `comments_limit`，以及 `skip_video=true` 零下载纯文本模式按 `start_seconds`/`end_seconds` 读取元信息、分段字幕与热评，不再提供搜索）以及原 `qqbot_video_frames` 高清抽帧复查（`timestamps` / `crop`）合并为唯一视频工具 `qqbot_describe_video`；移除 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立 `config.bili` 开关（统一由 `config.video` 控制，旧配置中残留的 `bili` 键在保存设置时自动清理，`/bot-doctor` 同步提示）；保留仅主人/管理员私聊可见的 `qqbot_bili_auth` 扫码登录并在拉取 B 站视频、字幕与评论时优先复用登录态 + `buvid3` 降低风控限流。
+- **D&D DM 上下文瘦身与独立战斗代理守则拆分**：
+  - 团况资源摘要（`resourceTag`）统一过滤零上限槽位并修正尾随数字空格，常规/战中快照仅展示已消耗资源并省略反应计数，战斗卡（`combatPartyContext`）去除背包与展开资源表改为紧凑 `resourceKeys` 索引；
+  - 多章节模组自动按站点、房间、NPC 与任务引用推断 `flags` 归属章节：动态快照仅保留当前章节、跨章关联与全局 `flags`，完整剧情进展移入 epoch 缓存的 `dnd-background` 与备团上下文；
+  - 主 DM 同房间常规刷新对未变化的长 `dmNotes`（`≥120` 字）自动去重（换房、变体切换、上下文压缩与回滚即时补全）；为独立战斗代理拆分精简 `COMBAT_AGENT_RULES`，剥离探索/解谜/备团/笔记等非战斗指令噪音。
+
+### 修复与打磨
+
+- **诗人激励去重自检与优先消费**：`dnd_resource(action="use")` 支出诗人激励前拦截自给与重复赋予已持有目标，自动推断附赠动作并挂载 100 轮（10 分钟）非专注 `[诗人激励]` 状态；`dnd_check(spend="诗人激励")` 优先消费角色身上的 `[诗人激励]` 状态而不误扣兼职吟游诗人自身激励槽；`dnd_apply` 重复挂状态时输出去重拦截提示。
+- **护盾术与吸收元素反应窗口消抖与生命周期统一**：统一 `initiative.shielded` 与 `[护盾术]` 语义并避免 `stateAcBonus` 重复叠加 `+5 AC`；护盾术或吸收元素已生效期间（以及非元素伤害时）自动消抖跳过重复反应窗口并硬拦截重复消耗；修复 `魔法飞弹` 直伤与挂起结算忽略已生效护盾术的问题，并在下一回合开始（含跳过受惊回合）及战斗结束时自动解除并播报。
+- **内置人设、模组指引与锁文件维护**：内置 `personas/*.md` 补充闲聊自然节奏指引；`dnd-module-authoring` 补充忠于原书地图/正文、严禁凭空脑补多余 `object` 的规范；清理 `pnpm-lock.yaml` 残留的 `playwright-core` 条目。
 
 ## [0.9.2] - 2026-11-27
 

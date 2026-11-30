@@ -20,14 +20,14 @@
 请帮我在本地安装或升级 DSH 插件 dsh-dungeon-master（插件 ID：im-qqbot）：
 1. 先阅读本仓库的 docs/AGENT_GUIDE.md；如果当前目录还没有该文件，请在安装后读取 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md，或先查看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md，严格遵守其中的操作红线。
 2. 向我确认要使用的 DSH profile（未指定时默认 web），检查 Node（>= 20.3.0）与 dsh 版本；如发现同一 profile 已装过冲突包 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml 再平滑卸载旧包并保留已有凭据。
-3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.9.0（0.8.x 或更早版本）升级到 0.9.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
+3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.10.0（含 0.9.x 或 <0.9.0）升级到 0.10.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
 4. 绝不在聊天或日志中回显 appSecret、apiKey 或私人 voice_id；也不要编造未确认的第三方网关、模型 ID 或 Key 环境变量名。
 5. 完成后提醒我重启一次 dsh 进程以加载新版后端代码，并引导我打开 DSH Web「插件 → QQ 机器人」安全扫码绑定，用 /bot-me、/bot-doctor 和 /dnd start 完成验收。
 ```
 
 完整迁移细则见 **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)**（已随 npm 包附带）。
 
-`0.9.2+` 已随包附带 [`/learn` skill](./skills/learn/SKILL.md)，用于审阅并修订可复用的笔记。沿用 `0.9.1` 的配置，旧笔记无需迁移。
+`0.10.0+` 将本地视频与 B 站视频理解统一收口为 `qqbot_describe_video`（移除独立 `config.bili`，旧配置安全兼容并在保存设置时自动清理），新增 D&D 生物体型/六边形战棋、世界时钟与 Boss 机制、随包 [`dnd-combat-stats` skill](./skills/dnd-combat-stats/SKILL.md) 及 DM 上下文瘦身；向后兼容 `0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
 
 #### 方式二：手动命令行安装
 
@@ -142,7 +142,7 @@ dnd:
 | 🎭 人设切换 | `/persona`（`/人设`）支持群聊/私聊独立切换与各自历史隔离，跨人格生成增量交接，保留实际选用模型；切换宿主后可用 `node scripts/check-persona-handoff-host.mjs` 离线校对编解码器 |
 | 🧠 共享记忆 | `notes/` Markdown 笔记按 BM25 自动召回，`chat` 作用域仅限本群，主人私聊可用 `/bot-notes` 巡检 |
 | 😺 表情与创作 | 情绪自动收藏（`qqbot_save_sticker`）、哈希匹配（`qqbot_match_sticker`）、[`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md) Q 版透明表情制作与 [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) 生图工作流 |
-| 🖼 多模态 | 图文同发（`caption`）、原生多模态读图（主模型支持图片输入时）、在线 TTS / 可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链） |
+| 🖼 多模态 | 图文同发（`caption`）、原生多模态读图（主模型支持图片输入时）、在线 TTS / 可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链，含可选字幕/热评与 `skip_video` 纯文本模式） |
 | 🔧 实用工具 | 同人图挑选、以图搜图、外部点歌工具（均可选且默认关闭 `enabled: false`），以及临时文件定期清理（`/bot-cleanup`） |
 | ⏰ 定时与高可用 | `/new` 与人设切换自动迁移定时任务、群聊主动发送失败补发、`modelFailover` 主备模型自动故障转移 |
 

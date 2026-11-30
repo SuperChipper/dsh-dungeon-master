@@ -20,14 +20,14 @@ Paste this prompt to your AI coding assistant (DSH / Claude Code / Antigravity /
 Please install or upgrade the DSH plugin dsh-dungeon-master (plugin ID: im-qqbot) on my machine:
 1. Read docs/AGENT_GUIDE.md first (if not present locally yet, read node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md after installation or https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md), and strictly follow its guardrails.
 2. Confirm my target DSH profile (default to web if unspecified), check Node (>= 20.3.0) and dsh versions, and if the conflicting package @tencent-connect/dsh-qqbot is installed in that profile, back up ~/.dsh/profiles/<profile>/cordis.patch.yml first and cleanly remove the old package while preserving credentials.
-3. Install or upgrade (npm: dsh plugin --profile <profile> add dsh-dungeon-master; or build and link local source). If I am upgrading from <0.9.0 (0.8.x or earlier) to 0.9.x, verify the migration checklist inside AGENT_GUIDE, back up cordis.patch.yml before editing, and merge only the im-qqbot entry using a YAML parser.
+3. Install or upgrade (npm: dsh plugin --profile <profile> add dsh-dungeon-master; or build and link local source). If I am upgrading from <0.10.0 (0.9.x or <0.9.0) to 0.10.x, verify the migration checklist inside AGENT_GUIDE, back up cordis.patch.yml before editing, and merge only the im-qqbot entry using a YAML parser.
 4. Never print or echo appSecret, apiKey, or personal voice_id values, and never invent unconfirmed third-party gateway URLs, model IDs, or API key env var names.
 5. Remind me to restart the dsh process once finished so the updated server bundle loads, then guide me through QR binding under DSH Web -> Plugins -> QQ Bot and running /bot-me, /bot-doctor, and /dnd start to verify.
 ```
 
 See **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)** for full details (also bundled in the npm package).
 
-`0.9.2+` bundles the [`/learn` skill](./skills/learn/SKILL.md) for reviewing and revising reusable notes. Existing `0.9.1` settings and notes require no migration.
+`0.10.0+` consolidates local & Bilibili video understanding into `qqbot_describe_video` (removing the standalone `config.bili` switch; legacy configs load safely and auto-clean on save), adds D&D creature sizes/hex battlemaps, world clocks & Boss mechanics, the bundled [`dnd-combat-stats` skill](./skills/dnd-combat-stats/SKILL.md), and DM context slimming; backwards-compatible with `0.9.x` saves and the [`/learn` skill](./skills/learn/SKILL.md) with no data migration required.
 
 #### Option B: Manual CLI Install
 
@@ -142,7 +142,7 @@ Configurable in the DSH Web **Plugins** settings panel:
 | 🎭 Personas | Per-chat `/persona` switching with isolated per-persona history, incremental handoffs, preserved source model, and `scripts/check-persona-handoff-host.mjs` codec check |
 | 🧠 Shared notes | Markdown memory library under `notes/` with BM25 recall, group-scoped `chat` notes, and owner `/bot-notes` inspection |
 | 😺 Stickers & Art | Emotion-based saving (`qqbot_save_sticker`), hash matching, [`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md), and [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) |
-| 🖼 Multimodal | Caption + media sending, native multimodal image input (when the main model supports image input), online TTS / configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting both local videos and Bilibili URLs/BVIDs/b23 links) |
+| 🖼 Multimodal | Caption + media sending, native multimodal image input (when the main model supports image input), online TTS / configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting local videos and Bilibili URLs/BVIDs/b23 links with optional subtitles/top comments and `skip_video` text-only mode) |
 | 🔧 Utilities | Optional fanart fetcher, reverse image search, external sing service (all `enabled: false` by default), plus `/bot-cleanup` |
 | ⏰ Reliability | Scheduled-task migration on `/new` & persona switch, proactive retry queue, and `modelFailover` primary/backup failover |
 

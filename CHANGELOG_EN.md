@@ -6,9 +6,11 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-01
 
-### Changed & Improved
+> Backwards-compatible with `0.9.x` campaign saves and notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. Legacy `qqbot_bili`, `qqbot_video_fetch`, `qqbot_video_frames`, and the standalone `config.bili` switch have been consolidated into `qqbot_describe_video` under `config.video` (leftover `bili:` entries load safely and are auto-cleaned on Settings save).
+
+### Added & Enhanced
 
 - **D&D 5e Combat Creature Size, Multi-Tile Footprints & Dynamic Polymorph**:
   - Added optional `size` (`tiny` / `small` / `medium` / `large` / `huge` / `gargantuan`, default `medium`), `footprint`, and innate melee `reach` to characters, monsters, and module encounters, with automatic SRD size/reach import (`srdMonsterInput`) and full backwards compatibility with existing saves;
@@ -22,7 +24,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Extended `dnd_rule` with living-node shield binding (`defense_mod.while_alive`, automatically dropping boss resistances/AC bonuses once bound node cards fall) and Boss Mythic / bloodied transitions (`phase_shift`, supporting `zero_hp` Mythic second phases and `half_hp` triggers without swallowing player damage).
 - **Bundled D&D Dice Luck, Combat DPS Ledger & Theoretical DPR Skill (`dnd-combat-stats`)**: Shipped `skills/dnd-combat-stats/` in the npm package (`SKILL.md`, multi-frame `.jsonl.zstd` session extractor `scripts/extract_rolls.mjs`, and analytics/plotting CLI `scripts/dnd_stats.py`), supporting historical d20 luck auditing with binomial/normal p-values (Nat 1 rate, `≤5` rate), party-wide combat damage/burst/hit-rate/crit-rate/damage-taken leaderboards, and theoretical DPR / GWM `-5/+10` break-even AC curve dashboards.
 
-- **Unified Video Understanding Tool (`qqbot_describe_video`)**: Consolidated local segmented video understanding, Bilibili video fetching (supporting BVIDs, full URLs, `b23.tv` short links, local caching, and optional subtitles — with comment reading and search removed), and high-resolution keyframe inspection (`timestamps` / `crop`) into a single `qqbot_describe_video` tool. Removed redundant `qqbot_bili`, `qqbot_video_fetch`, `qqbot_video_frames`, and the separate `config.bili` switch (now unified under `config.video`; legacy `bili` entries are auto-cleaned on settings save and flagged by `/bot-doctor`). Retained owner/admin private-chat `qqbot_bili_auth` QR login so Bilibili fetches reuse logged-in cookies (`SESSDATA` + `buvid3`) to reduce guest rate-limiting.
+### Changed & Improved
+
+- **Unified Video Understanding Tool (`qqbot_describe_video`)**: Consolidated local segmented video understanding, Bilibili video fetching (supporting BVIDs, full URLs, `b23.tv` short links, local caching, optional `include_subtitle` control, optional pinned/top comments via `include_comments` / `comments_limit`, and a zero-download `skip_video=true` text-only mode for reading metadata, range-sliced subtitles, and top comments — with search removed), and high-resolution keyframe inspection (`timestamps` / `crop`) into a single `qqbot_describe_video` tool. Removed redundant `qqbot_bili`, `qqbot_video_fetch`, `qqbot_video_frames`, and the separate `config.bili` switch (now unified under `config.video`; legacy `bili` entries are auto-cleaned on settings save and flagged by `/bot-doctor`). Retained owner/admin private-chat `qqbot_bili_auth` QR login so Bilibili video, subtitle, and comment fetches reuse logged-in cookies (`SESSDATA` + `buvid3`) to reduce guest rate-limiting.
+- **D&D DM Context Slimming & Dedicated Combat Subagent Rules**:
+  - Filtered zero-max slots and fixed trailing-digit spacing in `resourceTag()`, narrowed routine and combat summaries to spent-only resources without reaction counts, and replaced expanded `inventory`/`resources` in `combatPartyContext` with compact `resourceKeys`;
+  - Automatically inferred chapter ownership for multi-chapter module `flags` from sites, rooms, NPCs, and quests: dynamic snapshots keep only active-chapter, cross-chapter, and global flags while moving the full flag history to epoch-latched `dnd-background` and preparation context;
+  - Deduplicated unchanged long room `dmNotes` (`≥120` chars) on routine same-room DM refreshes (immediately resending full notes on room/variant changes, compaction, or `dnd_undo`), and split a dedicated `COMBAT_AGENT_RULES` block from `DM_RULES` to remove exploration/prep/notes instruction noise from the combat subagent.
+
+### Fixed & Polished
+
+- **Bardic Inspiration Deduplication & Priority Consumption**: Blocked self-targeting and duplicate grants on already-inspired targets in `dnd_resource(action="use")`, auto-inferred bonus action cost and attached a 100-round (10 min) non-concentration `[诗人激励]` state, prioritized consuming the active `[诗人激励]` state in `dnd_check(spend="诗人激励")` to protect multiclass Bards' own pools, and added duplicate-guard warnings in `dnd_apply`.
+- **Shield & Absorb Elements Reaction Debouncing and Unified Lifecycle**: Unified `initiative.shielded` with `[护盾术]` while excluding Shield from `stateAcBonus()` to prevent double-counted AC; debounced duplicate Shield/Absorb Elements prompts and non-elemental Absorb Elements triggers while active; blocked duplicate Shield spending before resource/reaction deduction; fixed direct and pending `Magic Missile` damage ignoring active Shield immunity; and automatically expired/announced active Shield and Absorb Elements at next turn start (including skipped surprised turns) and combat end.
+- **Personas, Module Authoring Guidance & Lockfile Hygiene**: Added natural casual-chat pacing notes to bundled `personas/*.md`, updated `dnd-module-authoring` to forbid inventing unprinted `object` obstacles on illustrated dungeon rooms, and removed stale `playwright-core` entries from `pnpm-lock.yaml`.
 
 ## [0.9.2] - 2026-11-27
 

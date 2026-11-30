@@ -1,6 +1,6 @@
 # Agent 安装与版本迁移指引（`dsh-dungeon-master`）
 
-本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `< 0.9.0 → 0.9.x`（含 `0.8.x` 及更早版本）迁移清单。
+本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `0.9.x / < 0.9.0 → 0.10.x`（含 `0.8.x` 及更早版本）迁移清单。
 
 ---
 
@@ -91,12 +91,24 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ---
 
-### `< 0.9.0 → 0.9.x` 迁移检查表（含 `0.8.x` 与更早的 `0.5.x`–`0.7.x`，Agent 逐项核对）
+### `0.9.x → 0.10.0` 迁移检查表（向后兼容，无数据迁移）
 
-`0.9.0` 起的核心变化是**剥离作者个人默认配置、移除内置重型浏览器依赖、精简设置页首屏**；所有低于 `0.9.0` 的存量版本（无论是 `0.8.x` 还是 `0.5.x`–`0.7.x`）直升 `0.9.x` 时，请逐一核对以下 5 项（若起点低于 `0.8.0`，再补查第 6 项）：
+`0.10.0` 完全兼容既有 `0.9.x` 团档、角色卡与共享笔记；升级后**重启一次 `dsh` 进程**并核对以下 2 项即可：
+
+1. **视频与 B 站工具收口至 `qqbot_describe_video` / `config.video`**：
+   - 移除了冗余工具 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立开关 `config.bili`；B 站链接 / BV 号 / `b23.tv` 短链与本地视频分段/抽帧均统一由 `qqbot_describe_video`（受 `config.video.enabled` 控制）承载，并保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录。
+   - **Agent 检查与处理**：旧 `cordis.patch.yml` 中残留的 `bili:` 字段可安全加载不报错，在设置页保存一次配置即自动清理（`/bot-doctor` 也会提示）；若用户此前仅开启了 `bili.enabled: true` 而关闭了 `video.enabled`，需向其确认是否开启 `video.enabled: true`。
+2. **新增随包 Skill（`dnd-combat-stats`）与跑团校验命令**：
+   - 包内新增 `skills/dnd-combat-stats/`（骰运分布、实战 DPS 账本与理论 DPR 计算器）与 `npm run validate:adventures`；若宿主未自动发现包内技能，可按需复制到目标工作区的 `.agents/skills/dnd-combat-stats`。
+
+---
+
+### `< 0.9.0 → 0.9.x / 0.10.x` 迁移检查表（含 `0.8.x` 与更早的 `0.5.x`–`0.7.x`，Agent 逐项核对）
+
+`0.9.0` 起的核心变化是**剥离作者个人默认配置、移除内置重型浏览器依赖、精简设置页首屏**；所有低于 `0.9.0` 的存量版本（无论是 `0.8.x` 还是 `0.5.x`–`0.7.x`）直升 `0.10.x` 时，请先核对上方 `0.9.x → 0.10.0` 项，再逐一核对以下 5 项（若起点低于 `0.8.0`，再补查第 6 项）：
 
 #### 1. 非核心扩展工具改为默认关闭（Opt-in）
-- **变更**：`bili`（B 站只读）、`fanart`（搜图）、`reverseImage`（以图搜图）、`sing`（外部点歌）全部默认 `enabled: false`。
+- **变更**：`fanart`（搜图）、`reverseImage`（以图搜图）、`sing`（外部点歌）全部默认 `enabled: false`（原 `0.9.x` 的独立 `bili` 开关已在 `0.10.0` 合并进 `video.enabled`）。
 - **Agent 检查与处理**：
   - 读取用户旧 `cordis.patch.yml` 与使用习惯，确认升级前是否依赖其中某些工具。
   - 若需要保留，向用户确认后在 `im-qqbot.config` 显式补齐 `enabled: true`（`sing` 另配 `baseUrl`），或提示用户在设置页「共享笔记、上游监测与扩展工具」折叠抽屉中开启。
@@ -131,7 +143,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
   3. `富媒体、视觉、语音与生图`
   4. `共享笔记、上游监测与扩展工具`
 
-#### 6. 若起点低于 `0.8.0`（`0.5.x`–`0.7.x` 直升 `0.9.x`），额外核对
+#### 6. 若起点低于 `0.8.0`（`0.5.x`–`0.7.x` 直升 `0.10.x`），额外核对
 - **群触发配置收敛（`0.8.0+`）**：旧的 `requireMention`、`groupReplyProbability`、`replyDesire.enabled` 仍保持兼容回退，但新版统一以 `groupTriggerMode`（`mention` / `probability` / `desire` / `all`）为准；升级后如 `/bot-doctor` 提示历史冲突，按用户实际意图清理冗余旧键即可。
 - **权限收紧与 `ownerOpenid`（`0.6.0+`）**：`access.c2cMode` / `access.groupMode` 为 `allowlist` 且名单为空时已改为 fail-closed（不再等同放行所有人）；`/model`、`/preset`、配置与审批按钮仅主人/管理员可用，若旧配置未设 `ownerOpenid`，提醒用户发 `/bot-me` 补填。
 - **运行方式与内嵌提示词（`0.6.0+` / `0.8.0+`）**：若从早期独立启动脚本迁到 DSH Web 插件托管，确保同一机器人只在一个进程运行（不要双连互踢）；旧配置里手写的 `groupPrompt` / `directPrompt` 仍会覆盖生效，如需改用内置/本地 `personas/*.md` 人设管理，可在设置页「会话、权限与人设进阶」点击「清除旧内嵌提示词」。
@@ -153,7 +165,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 - [ ] `~/.dsh/profiles/<profile>/cordis.patch.yml` 可正常解析为 YAML 数组，且 `id: im-qqbot` 的既有凭据、`ownerOpenid` 与白名单完整保留；
 - [ ] `package.json`（profile 侧）不存在 `@tencent-connect/dsh-qqbot` 与 `dsh-dungeon-master` 并存冲突；
-- [ ] 从 `< 0.9.0` 升级至 `0.9.x` 时，已向用户确认扩展工具开关（`bili` / `fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
+- [ ] 从 `0.9.x` 升级至 `0.10.0` 时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.10.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
 - [ ] 原跑团存档目录（`<dnd.root>/campaigns/` 或 `<cwd>/dnd/campaigns/`）完好；
 - [ ] 已重启 `dsh` 进程使新版后端生效，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
 
@@ -161,10 +173,10 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ## 五、常见升级排障速查
 
-**未发布变更（视频理解接口统一、长片防超时与 D&D 动态生态增强）：**
-- 新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），并为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；所有新字段均为可选，完全向后兼容旧团档，无需数据迁移。
-- `qqbot_describe_video` 统一为唯一视频读取与理解工具：直接支持本地路径与 B 站链接 / `b23.tv` 短链 / BV 号（短片整片缓存，长片/大体积片自动按需 HTTP Range 拉取目标时间窗与对应区间带时间戳字幕，不读评论），同时合并原 `qqbot_video_frames`（传入 `timestamps` 与可选 `crop` 即可截取原片高清帧）。单段内画面与 ASR 并行执行，多段长片具备 90s 软时间预算早停与 `analyzedEnd` 续看游标；媒体子进程调用统一改为回调版 `execFileAsync`，免疫外部补丁丢失 `util.promisify.custom`。
-- 移除冗余的 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与 `config.bili` 开关（统一由 `config.video.enabled` 控制）；保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录（对群聊与普通私聊自动隐藏）以减少 B 站游客态限流。旧 `cordis.patch.yml` 中的 `bili:` 字段可安全加载，保存一次设置会自动清理（`/bot-doctor` 也会提示）。
+**0.10.0+ 增量说明（视频理解接口统一、D&D 体型/六边形/世界时钟与 DM 上下文瘦身）：** 向后兼容 `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
+- **D&D 战斗与地下城增强**：新增生物体型/多格占格/边缘测距与动态变形（`size`/`footprint`/`reach`、`override_size`/`size_delta`、`squeeze` 窄道挤压）、按房间可选的 DMG 六边形宫格战棋（`grid="hex"`）与 `npm run validate:adventures` 模组校验命令；新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；随包新增 `skills/dnd-combat-stats/`（骰运与 DPS/DPR 统计 skill）。所有新字段均为可选，完全向后兼容旧团档。
+- **DM 上下文瘦身与战斗反应/资源生命周期加固**：团况资源摘要精简为已消耗视图并移除零上限槽位、战斗卡去除背包与完整资源表、多章节模组 `flags` 按当前章节分流（完整历史移入 epoch 缓存 `dnd-background`）、同房长 `dmNotes` 常规刷新去重、拆分独立战斗代理精简 `COMBAT_AGENT_RULES`；修复诗人激励去重自检与优先消费、护盾术/吸收元素反应窗口消抖与 `魔法飞弹` 已生效护盾免疫及回合到期清理。
+- **视频理解统一与旧键清理**：`qqbot_describe_video` 统一为唯一视频读取与理解工具，直接支持本地路径与 B 站链接 / `b23.tv` 短链 / BV 号（短片整片缓存，长片/大体积片自动按需 HTTP Range 拉取目标时间窗与对应区间带时间戳字幕；支持可选 `include_subtitle` 开关、`include_comments`/`comments_limit` 读取置顶与热评，以及 `skip_video=true` 零下载纯文本模式按时间窗读取元信息/字幕/评论），同时合并原 `qqbot_video_frames`（传入 `timestamps` 与可选 `crop` 即可截取原片高清帧），并具备单段画面/ASR 并行与 90s 软时间预算早停 + `analyzedEnd` 续看游标；移除冗余的 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与 `config.bili` 开关（统一由 `config.video.enabled` 控制），保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录。旧 `cordis.patch.yml` 中的 `bili:` 字段可安全加载，保存一次设置会自动清理（`/bot-doctor` 也会提示）。
 
 **0.9.2+ 增量说明（`/learn` 与结构化笔记、`desire` 全灰区看图、空闲压缩规则升级）：** 无需迁移旧配置或旧笔记，升级后请重启一次 `dsh` 进程。
 - 包内已随 npm 提供 `skills/learn/SKILL.md`；如宿主尚未自动发现该 skill，可复制到目标工作区的 `.agents/skills/learn`（若已有自定义版本，先比对再合并）。主人可在 QQ 私聊或本地 DSH Web/Desktop 会话显式发送 `/learn` 审阅该 bot 的 QQ 经验草稿，确认后才写入或通过 `revise` 原地修订正式笔记（新节用「召回正文：」开头，另起一段「依据：」记录来源）。
@@ -176,6 +188,6 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 遇到以下异常时，Agent 可直接按现象定位并修复：
 
 1. **设置页人设区提示 `404` / 找不到新版人设接口**：升级后只刷新浏览器或仅在页面点「重载 profile」时，Node ESM 缓存仍停留在旧版 `dist/`；**请提示用户重启一次 `dsh` 进程**，再刷新设置页。
-2. **`/bot-doctor` 提示残留 `browser` 或内嵌 `groupPrompt` / `directPrompt`**：让用户在 DSH Web「插件 → QQ 机器人 → 会话、权限与人设进阶」人设管理器下方点击「清除旧内嵌提示词」并点击「保存设置」（保存动作同时会自动清除已下线的 `browser` 字段）；或按本文档红线备份后用 YAML 解析器移除对应字段。
-3. **升级后搜图 / B 站 / 以图搜图 / 点歌不可用**：`0.9.0` 起 `bili`、`fanart`、`reverseImage`、`sing` 改为默认 `enabled: false`；确认用户仍需使用后，引导用户在设置页「共享笔记、上游监测与扩展工具」抽屉开启，或在 `im-qqbot.config` 中显式补充 `enabled: true`。
+2. **`/bot-doctor` 提示残留 `browser`、`bili` 或内嵌 `groupPrompt` / `directPrompt`**：让用户在 DSH Web「插件 → QQ 机器人 → 会话、权限与人设进阶」人设管理器下方点击「清除旧内嵌提示词」并点击「保存设置」（保存动作同时会自动清除已下线的 `browser` 与 `bili` 字段）；或按本文档红线备份后用 YAML 解析器移除对应字段。
+3. **升级后搜图 / B 站 / 以图搜图 / 点歌不可用**：`0.9.0` 起 `fanart`、`reverseImage`、`sing` 改为默认 `enabled: false`（`0.10.0` 起 B 站视频读取已并入 `qqbot_describe_video`，由 `video.enabled` 控制，不再有独立 `bili` 开关）；确认用户仍需使用后，引导用户在设置页对应抽屉开启，或在 `im-qqbot.config` 中显式补充 `enabled: true`。
 4. **`asr`（chat 模式）/ `modelFailover` / `dnd.combatAgent` 报错或未生效**：`0.9.0` 已清空第三方厂商默认预设；按 `/bot-doctor` 输出的提示询问用户自有网关 / 模型配置并补填，或将对应开关设为 `false` 继承 DSH 主模型路由。
