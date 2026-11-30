@@ -210,6 +210,84 @@ describe('BiliClient credential store and login-state routing', () => {
       truncated: false,
     });
   });
+
+  it('subtitle 在未登录且 B 站返回 need_login_subtitle 时给出明确扫码登录提示', async () => {
+    const client = new BiliClient(join(tempDir(), 'credential.json'));
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/finger/spi')) {
+        return new Response(JSON.stringify({ code: 0, data: { b_3: 'B3', b_4: 'B4' } }));
+      }
+      if (url.includes('/web-interface/nav')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            wbi_img: {
+              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+            },
+          },
+        }));
+      }
+      if (url.includes('/x/player/wbi/v2')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { need_login_subtitle: true, subtitle: { subtitles: [] } },
+        }));
+      }
+      throw new Error(`unexpected url ${url}`);
+    }));
+
+    await expect(client.subtitle('BV1NeedLogin1', 100)).rejects.toThrow('qqbot_bili_auth');
+  });
+
+  it('comments 读取置顶与热评并按 rpid 去重，支持传入 aid 避免重复查 view 且 -101 回退游客态', async () => {
+    const path = join(tempDir(), 'credential.json');
+    writeFileSync(path, JSON.stringify({ cookie: 'SESSDATA=expired', savedAt: 1 }), 'utf8');
+    const client = new BiliClient(path);
+
+    let viewCalls = 0;
+    const seenCookies: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/finger/spi')) {
+        return new Response(JSON.stringify({ code: 0, data: { b_3: 'B3', b_4: 'B4' } }));
+      }
+      if (url.includes('/web-interface/view')) {
+        viewCalls++;
+        return new Response(JSON.stringify({ code: 0, data: { bvid: 'BV1Comment123', aid: 555, cid: 1 } }));
+      }
+      if (url.includes('/x/v2/reply?oid=555')) {
+        const cookie = String((init?.headers as Record<string, string>)?.cookie ?? '');
+        seenCookies.push(cookie);
+        if (cookie.includes('SESSDATA=expired')) {
+          return new Response(JSON.stringify({ code: -101, message: '账号未登录' }));
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            top_replies: [
+              { rpid: 10, member: { uname: 'UP主' }, content: { message: '勘误：3:20 处写错了' }, like: 888, ctime: 100, rcount: 12 },
+            ],
+            replies: [
+              { rpid: 10, member: { uname: 'UP主' }, content: { message: '勘误：3:20 处写错了' }, like: 888, ctime: 100, rcount: 12 },
+              { rpid: 11, member: { uname: '热评一号' }, content: { message: '讲得非常清楚' }, like: 320, ctime: 101, rcount: 4 },
+              { rpid: 12, member: { uname: '热评二号' }, content: { message: '超出 limit 应被截断' }, like: 100, ctime: 102, rcount: 0 },
+            ],
+          },
+        }));
+      }
+      throw new Error(`unexpected url ${url}`);
+    }));
+
+    const list = await client.comments({ bvid: 'BV1Comment123', aid: 555 }, 2);
+    expect(viewCalls).toBe(0);
+    expect(seenCookies).toEqual(['SESSDATA=expired; buvid3=B3; buvid4=B4', 'buvid3=B3; buvid4=B4']);
+    expect(list).toEqual([
+      { rpid: 10, author: 'UP主', message: '勘误：3:20 处写错了', like: 888, ctime: 100, replyCount: 12, pinned: true },
+      { rpid: 11, author: '热评一号', message: '讲得非常清楚', like: 320, ctime: 101, replyCount: 4 },
+    ]);
+  });
 });
 
 describe('registerBiliAuthTool', () => {

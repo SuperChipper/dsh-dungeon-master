@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BiliClient, BiliVideoInfo } from '../bili/client.ts';
-import { formatBiliSourceBlock, prepareBiliVideo } from './bili-video-source.ts';
+import { formatBiliSourceBlock, formatBiliTextBlock, prepareBiliVideo, readBiliMetadata } from './bili-video-source.ts';
 
 const dirs: string[] = [];
 function makeDir(): string {
@@ -201,5 +201,82 @@ describe('prepareBiliVideo', () => {
     expect(headOnly.clipEnd).toBe(300);
     expect(fetchRangeClip).toHaveBeenCalledTimes(2);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('支持按需附带热门评论（含置顶）与显式字幕提示，且评论拉取失败不阻断视频读取', async () => {
+    const mediaDir = makeDir();
+    const payload = Buffer.from('mp4-with-comments');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(payload, { status: 200 })));
+
+    const comments = vi.fn(async () => [
+      { rpid: 1, author: 'UP主', message: '置顶补充说明', like: 99, ctime: 1, replyCount: 3, pinned: true },
+      { rpid: 2, author: '观众A', message: '太强了\n三连支持', like: 45, ctime: 2, replyCount: 0 },
+    ]);
+    const client = {
+      video: vi.fn(async () => fakeInfo({ stats: { view: 1200, like: 88, reply: 35, favorite: 10, coin: 5, share: 2 } })),
+      playUrl: vi.fn(async () => ({
+        quality: 64,
+        acceptQuality: [64],
+        segments: [{ url: 'https://upos.bilivideo.com/ok.mp4', size: payload.length }],
+        lengthMs: 95000,
+      })),
+      subtitle: vi.fn(async () => undefined),
+      comments,
+      getRequestCookie: vi.fn(async () => 'buvid3=b3'),
+    } as unknown as BiliClient;
+    const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+
+    const prepared = await prepareBiliVideo(
+      { client, logger, mediaDir },
+      { input: 'BV1qbn16kEFh', includeSubtitle: true, explicitSubtitle: true, includeComments: true, commentsLimit: 5 },
+    );
+    expect(comments).toHaveBeenCalledWith({ bvid: 'BV1qbn16kEFh', aid: 100 }, 5, undefined);
+    const block = formatBiliSourceBlock(prepared);
+    expect(block).toContain('[Subtitle] (该视频无可用字幕');
+    expect(block).toContain('[Comments (top 2 / total 35)]');
+    expect(block).toContain('1. [置顶] UP主 (👍99, 3 replies): 置顶补充说明');
+    expect(block).toContain('2. 观众A (👍45): 太强了 三连支持');
+
+    // 评论接口抛错时降级记录提示，不阻断视频本身
+    comments.mockRejectedValueOnce(new Error('HTTP 412'));
+    const degraded = await prepareBiliVideo(
+      { client, logger, mediaDir },
+      { input: 'BV1qbn16kEFh', includeSubtitle: false, includeComments: true },
+    );
+    expect(degraded.cached).toBe(true);
+    expect(formatBiliSourceBlock(degraded)).toContain('[Comments] (评论读取失败：HTTP 412)');
+  });
+});
+
+describe('readBiliMetadata', () => {
+  it('纯文本模式不请求 playUrl 与下载流，按需并发读取区间字幕与热门评论', async () => {
+    const playUrl = vi.fn(async () => { throw new Error('playUrl must not be called in text-only mode'); });
+    const subtitle = vi.fn(async () => ({ lan: 'ai-zh', lines: 2, text: '[01:00] 关键论点', truncated: false }));
+    const comments = vi.fn(async () => [
+      { rpid: 9, author: '课代表', message: '省流总结来了', like: 520, ctime: 10, replyCount: 15 },
+    ]);
+    const client = {
+      video: vi.fn(async () => fakeInfo({ stats: { view: 50000, like: 3000, reply: 210, favorite: 800, coin: 400, share: 50 } })),
+      playUrl,
+      subtitle,
+      comments,
+    } as unknown as BiliClient;
+    const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+
+    const meta = await readBiliMetadata(
+      { client, logger },
+      { input: 'BV1qbn16kEFh', includeSubtitle: true, includeComments: true, commentsLimit: 8, startSeconds: 60, endSeconds: 90 },
+    );
+    expect(playUrl).not.toHaveBeenCalled();
+    expect(subtitle).toHaveBeenCalledWith('BV1qbn16kEFh', 200, undefined, { startSeconds: 60, endSeconds: 90 });
+    expect(comments).toHaveBeenCalledWith({ bvid: 'BV1qbn16kEFh', aid: 100 }, 8, undefined);
+
+    const text = formatBiliTextBlock(meta);
+    expect(text).toContain('mode=text (video/audio skipped)');
+    expect(text).toContain('播放 50000 · 点赞 3000 · 评论 210');
+    expect(text).toContain('[Subtitle (ai-zh, 2 lines)]');
+    expect(text).toContain('[01:00] 关键论点');
+    expect(text).toContain('[Comments (top 1 / total 210)]');
+    expect(text).toContain('1. 课代表 (👍520, 15 replies): 省流总结来了');
   });
 });

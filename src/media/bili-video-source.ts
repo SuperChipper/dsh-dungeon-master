@@ -12,7 +12,7 @@ import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { BILI_USER_AGENT, type BiliClient, type BiliSubtitle, type BiliVideoInfo } from '../bili/client.ts';
+import { BILI_USER_AGENT, type BiliClient, type BiliComment, type BiliSubtitle, type BiliVideoInfo } from '../bili/client.ts';
 import { parseBiliVideoInput } from '../bili/url.ts';
 import { execFileAsync } from '../shared/exec-file.ts';
 import { MEDIA_ROOT } from './media-cleaner.ts';
@@ -58,6 +58,12 @@ export interface BiliVideoSourceArgs {
   max_mb?: number;
   /** 仅在理解视频模式下尝试顺带拉取 B 站字幕；抽高清帧模式跳过 */
   includeSubtitle?: boolean;
+  /** 调用方是否显式要求读取字幕（显式要求时，无字幕或需登录会给出可见提示而非静默省略） */
+  explicitSubtitle?: boolean;
+  /** 是否顺带拉取 B 站热门评论（默认 false） */
+  includeComments?: boolean;
+  /** 拉取热评条数上限（1–30，默认 10） */
+  commentsLimit?: number;
   /** 请求起始秒数（长片/大体积片会按需只拉取对应区间） */
   startSeconds?: number;
   /** 请求结束秒数（开区间） */
@@ -66,6 +72,28 @@ export interface BiliVideoSourceArgs {
   maxClipSeconds?: number;
   /** 允许在有 ffmpeg 且满足条件时按需拉段（默认 true） */
   allowRangeClip?: boolean;
+}
+
+export interface BiliTextReadArgs {
+  input: string;
+  page?: number;
+  includeSubtitle?: boolean;
+  includeComments?: boolean;
+  commentsLimit?: number;
+  startSeconds?: number;
+  endSeconds?: number;
+}
+
+export interface PreparedBiliText {
+  sourceUrl: string;
+  info: BiliVideoInfo;
+  pageNo: number;
+  pageTitle: string;
+  fullDuration: number;
+  subtitle?: BiliSubtitle;
+  subtitleNote?: string;
+  comments?: BiliComment[];
+  commentsNote?: string;
 }
 
 export interface PreparedBiliVideo {
@@ -78,6 +106,9 @@ export interface PreparedBiliVideo {
   bytes: number;
   cached: boolean;
   subtitle?: BiliSubtitle;
+  subtitleNote?: string;
+  comments?: BiliComment[];
+  commentsNote?: string;
   /** 本分 P 原片总时长（秒） */
   fullDuration: number;
   /** 当只拉取了局部区间片段而非整片时为 true */
@@ -373,22 +404,26 @@ export async function prepareBiliVideo(
     }
   }
 
-  let subtitle: BiliSubtitle | undefined;
-  if (args.includeSubtitle === true && typeof client.subtitle === 'function') {
-    try {
-      const subRange = isClip
-        ? { startSeconds: clipStart, endSeconds: clipEnd }
-        : (args.startSeconds !== undefined || args.endSeconds !== undefined
-          ? { startSeconds: args.startSeconds, endSeconds: args.endSeconds }
-          : undefined);
-      subtitle = subRange === undefined
-        ? await client.subtitle(info.bvid, cid, signal)
-        : await client.subtitle(info.bvid, cid, signal, subRange);
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      logger.debug?.(`im-qqbot: B 站字幕读取跳过 (${info.bvid}): ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
+  const subRange = isClip
+    ? { startSeconds: clipStart, endSeconds: clipEnd }
+    : (args.startSeconds !== undefined || args.endSeconds !== undefined
+      ? { startSeconds: args.startSeconds, endSeconds: args.endSeconds }
+      : undefined);
+
+  const { subtitle, subtitleNote, comments, commentsNote } = await fetchBiliExtras(
+    client,
+    logger,
+    info,
+    cid,
+    {
+      includeSubtitle: args.includeSubtitle === true,
+      explicitSubtitle: args.explicitSubtitle === true,
+      includeComments: args.includeComments === true,
+      commentsLimit: args.commentsLimit,
+      subRange,
+    },
+    signal,
+  );
 
   const sourceUrl = `https://www.bilibili.com/video/${info.bvid}${pageNo > 1 ? `?p=${pageNo}` : ''}`;
   return {
@@ -403,12 +438,180 @@ export async function prepareBiliVideo(
     fullDuration,
     ...(isClip ? { isClip: true, clipStart, clipEnd } : {}),
     ...(subtitle !== undefined ? { subtitle } : {}),
+    ...(subtitleNote !== undefined ? { subtitleNote } : {}),
+    ...(comments !== undefined ? { comments } : {}),
+    ...(commentsNote !== undefined ? { commentsNote } : {}),
   };
 }
 
-/** 构造附在视频理解结果顶部的 B 站来源摘要（不含评论区） */
+async function fetchBiliExtras(
+  client: BiliClient,
+  logger: BiliVideoSourceDeps['logger'],
+  info: BiliVideoInfo,
+  cid: number,
+  options: {
+    includeSubtitle: boolean;
+    explicitSubtitle: boolean;
+    includeComments: boolean;
+    commentsLimit?: number;
+    subRange?: { startSeconds?: number; endSeconds?: number };
+  },
+  signal?: AbortSignal,
+): Promise<{
+  subtitle?: BiliSubtitle;
+  subtitleNote?: string;
+  comments?: BiliComment[];
+  commentsNote?: string;
+}> {
+  let subtitle: BiliSubtitle | undefined;
+  let subtitleNote: string | undefined;
+  let comments: BiliComment[] | undefined;
+  let commentsNote: string | undefined;
+
+  const subTask = (async () => {
+    if (!options.includeSubtitle || typeof client.subtitle !== 'function') return;
+    try {
+      subtitle = options.subRange === undefined
+        ? await client.subtitle(info.bvid, cid, signal)
+        : await client.subtitle(info.bvid, cid, signal, options.subRange);
+      if (subtitle === undefined && options.explicitSubtitle) {
+        subtitleNote = options.subRange !== undefined
+          ? '该时间区间内无可用字幕'
+          : '该视频无可用字幕（可能未上传字幕，或需要登录后才可读）';
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      logger.debug?.(`im-qqbot: B 站字幕读取跳过 (${info.bvid}): ${reason}`);
+      if (options.explicitSubtitle) {
+        subtitleNote = `字幕读取失败：${reason}`;
+      }
+    }
+  })();
+
+  const commentsTask = (async () => {
+    if (!options.includeComments) return;
+    if (typeof client.comments !== 'function') {
+      commentsNote = '当前客户端不支持读取评论';
+      return;
+    }
+    try {
+      const limit = options.commentsLimit ?? 10;
+      const list = await client.comments({ bvid: info.bvid, aid: info.aid }, limit, signal);
+      if (list.length > 0) {
+        comments = list;
+      } else {
+        commentsNote = '暂无评论（或评论区已关闭）';
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      logger.warn(`im-qqbot: B 站评论读取失败 (${info.bvid}): ${reason}`);
+      commentsNote = `评论读取失败：${reason}`;
+    }
+  })();
+
+  await Promise.all([subTask, commentsTask]);
+  return { subtitle, subtitleNote, comments, commentsNote };
+}
+
+/** 轻量文本模式：只读取 B 站视频元信息以及请求的字幕/热评，不拉取播放直链也不下载视频 */
+export async function readBiliMetadata(
+  deps: Pick<BiliVideoSourceDeps, 'client' | 'logger'>,
+  args: BiliTextReadArgs,
+  signal?: AbortSignal,
+): Promise<PreparedBiliText> {
+  signal?.throwIfAborted();
+  const { client, logger } = deps;
+  const parsed = parseBiliVideoInput(args.input);
+  if (parsed === undefined) {
+    throw new Error(`qqbot_describe_video: 不是有效的 B 站视频链接或 BV 号：${args.input}`);
+  }
+  const resolved = parsed.kind === 'short' ? await client.resolveShortUrl(parsed.url, signal) : parsed;
+  signal?.throwIfAborted();
+
+  const pageNo = Math.max(1, Math.trunc(args.page ?? resolved.page ?? 1));
+  const info = await client.video(
+    resolved.kind === 'bvid' ? { bvid: resolved.bvid } : { aid: resolved.aid },
+    signal,
+  );
+  signal?.throwIfAborted();
+
+  const page = info.pages.find((item) => item.page === pageNo) ?? info.pages[pageNo - 1];
+  const cid = page?.cid ?? (pageNo === 1 ? info.cid : 0);
+  if (!cid) throw new Error(`qqbot_describe_video: ${info.bvid} 没有第 ${pageNo} P`);
+
+  const fullDuration = (page?.duration && page.duration > 0) ? page.duration : info.duration;
+  if (args.startSeconds !== undefined && fullDuration > 0 && args.startSeconds >= fullDuration) {
+    throw new Error(`qqbot_describe_video: start_seconds (${args.startSeconds}s) 超过视频总时长 (${fullDuration}s)`);
+  }
+
+  const subRange = args.startSeconds !== undefined || args.endSeconds !== undefined
+    ? { startSeconds: args.startSeconds, endSeconds: args.endSeconds }
+    : undefined;
+
+  const { subtitle, subtitleNote, comments, commentsNote } = await fetchBiliExtras(
+    client,
+    logger,
+    info,
+    cid,
+    {
+      includeSubtitle: args.includeSubtitle === true,
+      explicitSubtitle: args.includeSubtitle === true,
+      includeComments: args.includeComments === true,
+      commentsLimit: args.commentsLimit,
+      subRange,
+    },
+    signal,
+  );
+
+  const sourceUrl = `https://www.bilibili.com/video/${info.bvid}${pageNo > 1 ? `?p=${pageNo}` : ''}`;
+  return {
+    sourceUrl,
+    info,
+    pageNo,
+    pageTitle: page?.part ?? '',
+    fullDuration,
+    ...(subtitle !== undefined ? { subtitle } : {}),
+    ...(subtitleNote !== undefined ? { subtitleNote } : {}),
+    ...(comments !== undefined ? { comments } : {}),
+    ...(commentsNote !== undefined ? { commentsNote } : {}),
+  };
+}
+
+function appendBiliSubtitleAndComments(
+  lines: string[],
+  data: {
+    info: BiliVideoInfo;
+    subtitle?: BiliSubtitle;
+    subtitleNote?: string;
+    comments?: BiliComment[];
+    commentsNote?: string;
+  },
+): void {
+  const { info, subtitle, subtitleNote, comments, commentsNote } = data;
+  if (subtitle !== undefined) {
+    lines.push(`[Subtitle (${subtitle.lan || 'unknown'}, ${subtitle.lines} lines${subtitle.truncated ? ', truncated' : ''})]\n${subtitle.text}`);
+  } else if (subtitleNote !== undefined) {
+    lines.push(`[Subtitle] (${subtitleNote})`);
+  }
+  if (comments !== undefined && comments.length > 0) {
+    const totalTag = info.stats.reply > 0 ? ` / total ${info.stats.reply}` : '';
+    const formatted = comments.map((item, idx) => {
+      const pinTag = item.pinned ? '[置顶] ' : '';
+      const replyTag = item.replyCount > 0 ? `, ${item.replyCount} replies` : '';
+      const clean = truncate(item.message.replace(/\s+/g, ' ').trim(), 500);
+      return `${idx + 1}. ${pinTag}${item.author || '匿名'} (👍${item.like}${replyTag}): ${clean}`;
+    });
+    lines.push(`[Comments (top ${comments.length}${totalTag})]\n${formatted.join('\n')}`);
+  } else if (commentsNote !== undefined) {
+    lines.push(`[Comments] (${commentsNote})`);
+  }
+}
+
+/** 构造附在视频理解结果顶部的 B 站来源摘要（含可选字幕与热评） */
 export function formatBiliSourceBlock(prepared: PreparedBiliVideo): string {
-  const { info, pageNo, pageTitle, quality, bytes, cached, sourceUrl, localPath, subtitle, fullDuration, isClip, clipStart, clipEnd } = prepared;
+  const { info, pageNo, pageTitle, quality, bytes, cached, sourceUrl, localPath, fullDuration, isClip, clipStart, clipEnd } = prepared;
   const pageSuffix = info.pages.length > 1
     ? `；分P：P${pageNo}/${info.pages.length}${pageTitle ? ` ${pageTitle}` : ''}`
     : '';
@@ -424,8 +627,30 @@ export function formatBiliSourceBlock(prepared: PreparedBiliVideo): string {
   if (desc !== '') {
     lines.push(`[Description] ${truncate(desc, 400)}`);
   }
-  if (subtitle !== undefined) {
-    lines.push(`[Subtitle (${subtitle.lan || 'unknown'}, ${subtitle.lines} lines${subtitle.truncated ? ', truncated' : ''})]\n${subtitle.text}`);
+  appendBiliSubtitleAndComments(lines, prepared);
+  return lines.join('\n');
+}
+
+/** 构造 skip_video=true 纯文本模式的 B 站元信息、字幕与热评输出 */
+export function formatBiliTextBlock(meta: PreparedBiliText): string {
+  const { info, pageNo, pageTitle, sourceUrl, fullDuration } = meta;
+  const pageSuffix = info.pages.length > 1
+    ? `；分P：P${pageNo}/${info.pages.length}${pageTitle ? ` ${pageTitle}` : ''}`
+    : '';
+  const desc = info.description.replace(/\s+/g, ' ').trim();
+  const totalSec = fullDuration > 0 ? fullDuration : info.duration;
+  const statParts: string[] = [];
+  if (info.stats.view > 0) statParts.push(`播放 ${info.stats.view}`);
+  if (info.stats.like > 0) statParts.push(`点赞 ${info.stats.like}`);
+  if (info.stats.reply > 0) statParts.push(`评论 ${info.stats.reply}`);
+  const statLine = `[Metadata] mode=text (video/audio skipped); duration=${mmss(totalSec)}${statParts.length > 0 ? `; ${statParts.join(' · ')}` : ''}`;
+  const lines = [
+    `[Bilibili] 标题：${info.title}；UP主：${info.author}；链接：${sourceUrl}${pageSuffix}`,
+    statLine,
+  ];
+  if (desc !== '') {
+    lines.push(`[Description] ${truncate(desc, 600)}`);
   }
+  appendBiliSubtitleAndComments(lines, meta);
   return lines.join('\n');
 }

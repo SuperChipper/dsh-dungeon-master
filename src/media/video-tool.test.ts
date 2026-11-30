@@ -712,4 +712,99 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
       ),
     ).rejects.toThrow('does not declare native video input');
   });
+
+  it('B 站支持通过可选参数附带热评/开关字幕，以及 skip_video 纯文本快速读取评论与分段字幕', async () => {
+    const mp4Bytes = readFileSync(clip);
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('bilivideo.com')) return new Response(mp4Bytes, { status: 200 });
+      return new Response(JSON.stringify({ text: 'beep' }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const playUrl = vi.fn(async () => ({
+      quality: 64, acceptQuality: [64],
+      segments: [{ url: 'https://upos.bilivideo.com/with-comments.mp4', size: mp4Bytes.length }],
+      lengthMs: 6000,
+    }));
+    const subtitle = vi.fn(async (_bvid: string, _cid?: number, _sig?: AbortSignal, range?: { startSeconds?: number; endSeconds?: number }) => (
+      range
+        ? { lan: 'ai-zh', lines: 1, text: '[00:02] 区间字幕内容', truncated: false }
+        : { lan: 'ai-zh', lines: 2, text: '整片字幕内容', truncated: false }
+    ));
+    const comments = vi.fn(async () => [
+      { rpid: 1, author: 'UP主', message: '欢迎讨论', like: 66, ctime: 1, replyCount: 2, pinned: true },
+      { rpid: 2, author: '热心网友', message: '第一条热评', like: 25, ctime: 2, replyCount: 0 },
+    ]);
+    const biliClient = {
+      video: vi.fn(async () => ({
+        bvid: 'BV1CmSub1234', aid: 77, cid: 777, title: '带评论与字幕测试片', author: '测试UP',
+        authorUid: 7, pubdate: 1700000000, duration: 120, description: '测试视频简介', cover: '',
+        stats: { view: 9999, like: 456, reply: 88, favorite: 100, coin: 50, share: 10 },
+        pages: [{ cid: 777, page: 1, part: 'P1', duration: 120 }],
+      })),
+      playUrl,
+      subtitle,
+      comments,
+      getRequestCookie: vi.fn(async () => 'SESSDATA=ok; buvid3=b3'),
+    } as unknown as BiliClient;
+
+    const { tool } = await register(asr, { ...video, directEnabled: false }, -1, {
+      biliClient,
+      biliMediaDir: join(dir, 'bili-comments-cache'),
+    });
+
+    // 1) skip_video + comments_limit：只读热评，不下载视频也不拉字幕
+    const commentsOnly = await tool!.execute(
+      { video: 'BV1CmSub1234', skip_video: true, comments_limit: 5 },
+      { signal: new AbortController().signal },
+    );
+    expect(commentsOnly).toMatchObject({
+      mode: 'text',
+      title: '带评论与字幕测试片',
+      duration: 120,
+      frames: 0,
+      sourceUrl: 'https://www.bilibili.com/video/BV1CmSub1234',
+    });
+    expect(commentsOnly.transcribed).toBeUndefined();
+    expect(playUrl).not.toHaveBeenCalled();
+    expect(subtitle).not.toHaveBeenCalled();
+    expect(comments).toHaveBeenCalledWith({ bvid: 'BV1CmSub1234', aid: 77 }, 5, expect.anything());
+    expect(String(commentsOnly.text)).toContain('[Comments (top 2 / total 88)]');
+    expect(String(commentsOnly.text)).toContain('[置顶] UP主');
+    expect(String(commentsOnly.text)).toContain('[Text Only]');
+
+    // 2) skip_video + include_subtitle + start_seconds/end_seconds：仅拉分段字幕，不下载视频
+    const subtitleSlice = await tool!.execute(
+      { video: 'BV1CmSub1234', skip_video: true, include_subtitle: true, start_seconds: 2, end_seconds: 10 },
+      { signal: new AbortController().signal },
+    );
+    expect(subtitleSlice).toMatchObject({ mode: 'text', frames: 0 });
+    expect(playUrl).not.toHaveBeenCalled();
+    expect(subtitle).toHaveBeenCalledTimes(1);
+    expect(String(subtitleSlice.text)).toContain('[00:02] 区间字幕内容');
+
+    // 3) 常规看视频模式：同时开启 include_comments 并关闭 include_subtitle
+    const withVideo = await tool!.execute(
+      { video: 'BV1CmSub1234', include_comments: true, include_subtitle: false },
+      { signal: new AbortController().signal },
+    );
+    expect(playUrl).toHaveBeenCalledTimes(1);
+    expect(subtitle).toHaveBeenCalledTimes(1); // 未新增字幕请求
+    expect(String(withVideo.text)).toContain('[Comments (top 2 / total 88)]');
+    expect(String(withVideo.text)).not.toContain('[Subtitle');
+    expect(String(withVideo.text)).toContain('[Visual]');
+
+    // 4) 非法参数组合拦截
+    await expect(tool!.execute({ video: clip, skip_video: true }, { signal: new AbortController().signal }))
+      .rejects.toThrow('only supported for Bilibili');
+    await expect(tool!.execute({ video: clip, include_comments: true }, { signal: new AbortController().signal }))
+      .rejects.toThrow('only supported for Bilibili');
+    await expect(tool!.execute({ video: 'BV1CmSub1234', skip_video: true, timestamps: [1] }, { signal: new AbortController().signal }))
+      .rejects.toThrow('skip_video cannot be combined with timestamps');
+    await expect(tool!.execute({ video: 'BV1CmSub1234', timestamps: [1], include_comments: true }, { signal: new AbortController().signal }))
+      .rejects.toThrow('cannot be combined with timestamps');
+    await expect(tool!.execute({ video: 'BV1CmSub1234', comments_limit: 50 }, { signal: new AbortController().signal }))
+      .rejects.toThrow('between 1 and 30');
+  });
 });

@@ -2,9 +2,9 @@
  * Bilibili 视频读取与登录客户端（仅服务于 qqbot_describe_video 与 qqbot_bili_auth）。
  *
  * - 优先使用本机已登录态（SESSDATA + buvid3），避免游客态频繁触发 -352/-412 限流与画质降级；
- * - 未登录或登录态失效（-101）时自动回退游客 cookie，公开视频仍可直接读取；
+ * - 未登录或登录态失效（-101）时自动回退游客 cookie，公开视频与评论仍可直接读取；
  * - 凭证只落在本机 ~/.dsh/bili-read/credential.json，不写进仓库、不打日志；
- * - 不提供搜索、评论、发帖、投币、收藏、私信等无关或写操作接口。
+ * - 仅提供只读视频元信息、直链、字幕与热门评论接口，不提供搜索或任何写操作接口。
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
@@ -55,6 +55,16 @@ export interface BiliVideoInfo {
   cover: string;
   stats: { view: number; like: number; reply: number; favorite: number; coin: number; share: number };
   pages: Array<{ cid: number; page: number; part: string; duration: number }>;
+}
+
+export interface BiliComment {
+  rpid: number;
+  author: string;
+  message: string;
+  like: number;
+  ctime: number;
+  replyCount: number;
+  pinned?: boolean;
 }
 
 export interface BiliSubtitle {
@@ -386,6 +396,56 @@ export class BiliClient {
     };
   }
 
+  /** 读取视频置顶与热门评论（默认按热度排序，只读，不翻页） */
+  public async comments(
+    target: string | { bvid?: string; aid?: number },
+    limit = 10,
+    signal?: AbortSignal,
+  ): Promise<BiliComment[]> {
+    const aid = typeof target === 'object' && typeof target.aid === 'number' && target.aid > 0
+      ? target.aid
+      : (await this.video(target, signal)).aid;
+    if (!aid) throw new Error('Bilibili 视频缺少 aid，无法读取评论');
+    const count = Math.min(Math.max(Math.trunc(limit), 1), 30);
+    const { data: raw } = await this.getJson(
+      `https://api.bilibili.com/x/v2/reply?oid=${aid}&type=1&pn=1&ps=${count}&sort=2`,
+      { authenticated: true, fallbackToGuestOnExpired: true, signal },
+    );
+    const data = (raw ?? {}) as {
+      top_replies?: Array<Record<string, unknown>> | null;
+      replies?: Array<Record<string, unknown>> | null;
+    };
+    const seen = new Set<number>();
+    const out: BiliComment[] = [];
+    const pushReply = (reply: Record<string, unknown>, pinned: boolean): void => {
+      const rpid = Number(reply.rpid ?? 0);
+      if (rpid > 0 && seen.has(rpid)) return;
+      if (rpid > 0) seen.add(rpid);
+      const member = (reply.member ?? {}) as { uname?: string };
+      const content = (reply.content ?? {}) as { message?: string };
+      const message = String(content.message ?? '').trim();
+      if (!message) return;
+      out.push({
+        rpid,
+        author: String(member.uname ?? ''),
+        message,
+        like: Number(reply.like ?? 0),
+        ctime: Number(reply.ctime ?? 0),
+        replyCount: Number(reply.rcount ?? 0),
+        ...(pinned ? { pinned: true } : {}),
+      });
+    };
+    for (const reply of data.top_replies ?? []) {
+      if (out.length >= count) break;
+      pushReply(reply, true);
+    }
+    for (const reply of data.replies ?? []) {
+      if (out.length >= count) break;
+      pushReply(reply, false);
+    }
+    return out;
+  }
+
   public async subtitle(
     bvid: string,
     cid?: number,
@@ -398,6 +458,7 @@ export class BiliClient {
     const query = signWbi({ bvid, cid: resolvedCid }, mixin);
     const { data: raw } = await this.getJson(`https://api.bilibili.com/x/player/wbi/v2?${query}`, {
       authenticated: true,
+      fallbackToGuestOnExpired: true,
       signal,
     });
     const data = (raw ?? {}) as {
@@ -406,6 +467,9 @@ export class BiliClient {
     };
     const subtitles = data.subtitle?.subtitles ?? [];
     if (subtitles.length === 0) {
+      if (data.need_login_subtitle === true && !this.hasCredential()) {
+        throw new Error('这个视频的字幕需要登录 B 站：请先由主人/管理员私聊调用 qqbot_bili_auth(action="login") 扫码登录，再重试');
+      }
       return undefined;
     }
     const chosen = subtitles.find((item) => (item.lan ?? '').startsWith('zh')) ?? subtitles[0]!;

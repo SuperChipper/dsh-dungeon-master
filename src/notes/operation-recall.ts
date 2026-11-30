@@ -42,6 +42,7 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   const isFrameExtract = name === 'qqbot_describe_video' && !failed
     && (value.mode === 'extract' || Array.isArray(value.extractedFrames));
   const isNativeVideo = name === 'qqbot_describe_video' && !failed && value.mode === 'native';
+  const isTextOnly = name === 'qqbot_describe_video' && !failed && value.mode === 'text';
   const effectiveOperation = isFrameExtract
     ? 'media.video.frames'
     : name === 'read_media' && value.mediaKind === 'audio'
@@ -50,7 +51,7 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   const partial = value.partial === true || value.truncated === true || value.textTruncated === true;
   const facts = [`工具:${name}`, `结果:${failed ? '失败' : partial ? '部分完成' : '成功'}`];
   if (typeof value.analyzedStart === 'number' && typeof value.analyzedEnd === 'number') facts.push(`实际覆盖:${value.analyzedStart}–${value.analyzedEnd}秒`);
-  const missingSpeech = !isFrameExtract && !isNativeVideo && value.transcribed === false && name === 'qqbot_describe_video';
+  const missingSpeech = !isFrameExtract && !isNativeVideo && !isTextOnly && value.transcribed === false && name === 'qqbot_describe_video';
   if (missingSpeech) facts.push('音轨未转写，不能据此声称已听完');
   // Error text is classified, never copied into the note query (could include URLs or credentials).
   const errorMessage = typeof error.message === 'string' ? error.message : '';

@@ -36,6 +36,12 @@ describe('operation recall', () => {
     expect(nativeVideo?.operations).toEqual(['media.video.inspect']);
     expect(nativeVideo?.incomplete).toBe(false);
 
+    const textOnly = toolOperationEvidence('qqbot_describe_video', {
+      value: { mode: 'text', transcribed: false, text: '[Bilibili] 标题：评论区测试' },
+    });
+    expect(textOnly?.operations).toEqual(['media.video.inspect']);
+    expect(textOnly?.incomplete).toBe(false);
+
     const readAudio = toolOperationEvidence('read_media', {
       value: { mediaKind: 'audio', text: 'audio/wav audio, 4096 bytes' },
     });
