@@ -2,7 +2,7 @@ import { armorClass, fightRooms, initBonusOf, isAbsent, reactionBlocked, roomOf,
 import { canReact } from './battlefield.ts';
 import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf } from './size.ts';
 
-/** 单个参战我方角色（PC / 同伴 NPC）的完整战斗机械卡，供开战快照与中途 dnd_initiative join 共用。 */
+/** 单个参战我方角色（PC / 同伴 NPC）的战斗机械卡，供开战快照与中途 dnd_initiative join 共用。 */
 export function combatParticipantCard(campaign: Campaign, ch: Character) {
   const initiative = campaign.initiative?.order.find((entry) => entry.name === ch.name);
   const weapons = ch.weapons?.map((weapon) => ({
@@ -10,6 +10,9 @@ export function combatParticipantCard(campaign: Campaign, ch: Character) {
   }));
   const effSize = effectiveSizeOf(ch);
   const effSpan = effectiveSpanOf(ch);
+  const resourceKeys = Object.entries(ch.resources ?? {})
+    .filter(([k, r]) => r.max > 0 && !k.startsWith('生命骰'))
+    .map(([k]) => k);
   return {
     name: ch.name, kind: ch.kind, player: ch.player, className: ch.className, level: ch.level,
     participating: true,
@@ -31,12 +34,12 @@ export function combatParticipantCard(campaign: Campaign, ch: Character) {
       ...(cost !== undefined ? { cost } : {}),
       ...(summary !== undefined ? { summary } : {}),
     })),
-    resources: ch.resources, hitDie: ch.hitDie, hitDiceUsed: ch.hitDiceUsed,
+    ...(resourceKeys.length > 0 ? { resourceKeys } : {}),
     conditions: ch.conditions,
     ...(ch.activeStates !== undefined ? { activeStates: ch.activeStates } : {}),
     ...(ch.concentrationState !== undefined ? { concentrationState: ch.concentrationState } : {}),
     deathSaves: ch.deathSaves, notes: ch.notes,
-    inventory: ch.inventory, room: ch.room,
+    room: ch.room,
   };
 }
 
@@ -74,9 +77,9 @@ export function combatPartyContext(campaign: Campaign): string {
     '下列基础命中、伤害和固定先攻只按结构化字段计算；备注里的职业被动、专长与临时效果不会被程序自动识别（已由工具自动结算的包括：14种PHB状态与力竭、巨武器战斗、箭术、精灵精准、战地施法者、不死坚韧、守护灵光、灵体卫士、脆弱诅咒、猎人印记、神恩、变巨术、狂暴、巨兽杀手/偷袭/精通至圣斩/祝福打击/神圣狂怒/凶蛮攻击/精通重击/集群战术/血腥狂乱、防护毒素、生命门徒/神佑医者/保全生命、武器 riders 及 dnd_rule 扩展规则；上述自动项切勿手掷或重复填进 damage）。',
     ...(customNames.length > 0 ? [`本团已登记扩展规则（可用 dnd_rule show 查看详情）：${customNames.join('、')}`] : []),
     'participating=false 的角色未参战，不进入反应与借机名单；若中途入战须先 dnd_initiative join（返回结果会自动附上新参战我方的完整能力卡）。',
-    '核对参战者的 notes、traits、reactions、装备和本桌约定；先攻已掷出的 rolled 与最新先攻表为准，不重掷。',
+    '核对参战者的 notes、traits、reactions、resourceKeys 和本桌约定；先攻已掷出的 rolled 与最新先攻表为准，不重掷。',
     '固定总先攻可用 dnd_character update init_bonus 持久保存；灵敏之赐等临时骰只在开战/中途入战时传 bonus，不写成固定值，也不重复添加已包含的加值。',
-    '生效时间、专注、目标和玩家预先声明的条件必须核对；知道某项能力不代表玩家授权消耗资源。HP、资源、位置等后续变化以最新团况和工具为准。',
+    '生效时间、专注、目标和玩家预先声明的条件必须核对；知道某项能力不代表玩家授权消耗资源。背包杂物与资源实时余量已省略（resourceKeys 仅列可用战斗资源名，团况仅标已消耗项，扣减由工具自动校验余额），需核对装备/消耗品或精确余量用 dnd_character show；HP、资源、位置等后续变化以最新团况和工具为准。',
     JSON.stringify(cards),
   ].join('\n');
 }

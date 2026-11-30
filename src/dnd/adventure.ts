@@ -110,6 +110,8 @@ export interface FlagDef {
   id: string;
   /** 摘要里展示给 DM 的说明；不写就是内部 flag，不进摘要 */
   label?: string;
+  /** 可选显式所属章节 ID；省略时自动按场景/房间/NPC/任务引用推断，用于动态快照按章节分流 */
+  chapter?: string;
 }
 
 export interface Chapter {

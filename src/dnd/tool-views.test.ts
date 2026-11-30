@@ -142,14 +142,28 @@ describe('主 DM 的探索工具视图', () => {
     const combat = t.service.combatInstructions();
     expect(combat).toContain('next 传他的 declared_by');
 
-    // 通用带团标准在探索版、完整版与战斗子代理中同步可见，且不含单桌角色名
+    // 通用带团硬铁律在探索版、完整版与战斗子代理中同步可见，且不含单桌角色名
     for (const rules of [narrative, full, combat]) {
-      expect(rules).toContain('机关、谜题与诱饵陷阱');
       expect(rules).toContain('secret=true 暗骰');
-      expect(rules).toContain('遭遇战两极分流');
       expect(rules).toContain('不靠临时暗加抗性');
+      expect(rules).toContain('dnd_character show');
       expect(rules).not.toContain('奇塔露');
     }
+    // 探索、开战前分流、备团、笔记与压缩摘要指引仅保留在主 DM 守则，不污染战斗子代理注意力
+    for (const rules of [narrative, full]) {
+      expect(rules).toContain('机关、谜题与诱饵陷阱');
+      expect(rules).toContain('遭遇战两极分流');
+      expect(rules).toContain('dnd_prepare');
+      expect(rules).toContain('压缩摘要（checkpoint）');
+    }
+    expect(combat).not.toContain('机关、谜题与诱饵陷阱');
+    expect(combat).not.toContain('遭遇战两极分流');
+    expect(combat).not.toContain('dnd_prepare');
+    expect(combat).not.toContain('dnd_hook');
+    expect(combat).not.toContain('qqbot_notes');
+    expect(combat).not.toContain('Current runtime context');
+    expect(combat).not.toContain('压缩摘要（checkpoint）');
+    expect(combat.length).toBeLessThan(full.length);
     // 战斗残局收尾仅留在完整守则与战斗子代理，不污染探索态守则
     expect(narrative).not.toContain('让残敌溃逃');
     expect(full).toContain('让残敌溃逃');

@@ -21,6 +21,7 @@ import {
   armorClass,
   describePending,
   findCharacter,
+  hasActiveShield,
   inInitiative,
   isAbsent,
   isControlledBy,
@@ -32,6 +33,7 @@ import {
   reactionsOf,
   roomOf,
 } from './campaign.ts';
+import { hasCondition } from './conditions.ts';
 import { canReact, cellOf } from './battlefield.ts';
 import { gridOf } from './grid.ts';
 import { actorDistanceFeet } from './size.ts';
@@ -50,6 +52,12 @@ export function isCounterspellReaction(name: string): boolean {
 export function isShieldReaction(name: string): boolean {
   return /^(护盾术|Shield)$/i.test(name.trim());
 }
+
+export function isAbsorbElementsReaction(name: string): boolean {
+  return /^(吸收元素|Absorb Elements)$/i.test(name.trim());
+}
+
+const ELEMENTAL_DAMAGE_RE = /强酸|酸|寒冷|冷|火焰|火|闪电|电|雷鸣|雷|acid|cold|fire|lightning|thunder/i;
 
 export function minReactionSpellSlot(name: string): number | undefined {
   const clean = name.trim();
@@ -119,12 +127,14 @@ export interface AttackOutcome {
   hit: boolean;
   crit: boolean;
   natural: number;
+  damageType?: string;
 }
 
 /**
  * 此刻能对这次攻击做点什么的 PC。只看绑了玩家的 PC：NPC 和怪物的反应由 DM 决定，
  * 不该为它们停下来等群里的人。天然 1 改不了，重击挡不掉护盾（尖刻言语减伤、时间变幻重掷、受伤后反击仍可触发）。
  * 当场上还有改命中反应（尖刻言语/护盾术）未决时，受伤后反应（迷雾逃生等）延后到确认命中后再问，避免提前扣掉反应结果最后未命中。
+ * 反应窗口消抖：护盾术/吸收元素已在生效期时不重复弹窗；非元素伤害不弹吸收元素。
  */
 export function eligibleReactors(
   c: Campaign,
@@ -144,8 +154,17 @@ export function eligibleReactors(
     if (c.initiative !== undefined && !inInitiative(c, ch.name)) continue;
     // 用过反应或受惊：反手一击、挡攻击这类都不行（天赋类「自己攻击时」的不占反应，不受影响）
     const free = reactionBlocked(c, ch.name) === undefined;
+    const shieldAlreadyActive = hasActiveShield(c, ch);
+    const absorbAlreadyActive = hasCondition(ch, '吸收元素');
     for (const r of reactionsOf(ch)) {
       if (r.enter === true || r.when === 'foe_casts' || isCounterspellReaction(r.name)) continue;
+      if (isShieldReaction(r.name) && shieldAlreadyActive) continue;
+      if (isAbsorbElementsReaction(r.name)) {
+        if (absorbAlreadyActive) continue;
+        if (outcome.damageType !== undefined && outcome.damageType.trim() !== '' && !ELEMENTAL_DAMAGE_RE.test(outcome.damageType)) {
+          continue;
+        }
+      }
       if (!hasReactionResource(ch, r)) continue;
       if (r.range !== undefined) {
         // 没摆位就不按距离筛：宁可多问一句，也别把够得着的人漏掉
@@ -209,7 +228,7 @@ export function eligibleSpellReactors(
         const mine = cellOf(c, ch);
         if (mine !== undefined && casterCell !== undefined && actorDistanceFeet(mine, ch, casterCell, caster, gridOf(c.battlemaps?.[mine.room])) > range) continue;
         pushOption(ch.name, r.name, dmManaged);
-      } else if (isMagicMissile && isShieldReaction(r.name) && options.targets?.includes(ch.name)) {
+      } else if (isMagicMissile && isShieldReaction(r.name) && options.targets?.includes(ch.name) && !hasActiveShield(c, ch)) {
         pushOption(ch.name, r.name, dmManaged);
       }
     }
@@ -260,7 +279,7 @@ export function hostileSpellcasterHints(
 
   const target = context.target;
   if (target === undefined || target.kind !== 'monster' || isOut(target) || !canReact(target)) return [];
-  if (!inInitiative(c, target.name) || reactionBlocked(c, target.name) !== undefined || context.crit === true) return [];
+  if (!inInitiative(c, target.name) || reactionBlocked(c, target.name) !== undefined || context.crit === true || hasActiveShield(c, target)) return [];
   const shield = reactionsOf(target).find((r) => isShieldReaction(r.name) && hasReactionResource(target, r));
   if (shield === undefined) return [];
   const slots = availableSpellSlots(target, 1);
@@ -299,6 +318,9 @@ export function manualReactors(c: Campaign, value: unknown): ReactorOption[] {
     if (!canReact(ch)) throw new Error(`${ch.name} 现在做不了反应`);
     const blocked = reactionBlocked(c, ch.name);
     if (blocked !== undefined) throw new Error(blocked);
+    if (isShieldReaction(name) && hasActiveShield(c, ch)) {
+      throw new Error(`${ch.name} 的「护盾术」已在生效中（+5 AC 且免疫魔法飞弹，持续至自己下回合开始），无需重复挂起反应窗口`);
+    }
     return { character: ch.name, reaction: name, manual: true, ...(isDmDelegated(ch) ? { dmManaged: true } : {}) };
   });
 }
@@ -671,7 +693,7 @@ export function refreshReactors(c: Campaign, p: PendingAttack): ReactorOption[] 
   if (attacker === undefined || target === undefined) return [];
   const answered = new Set([...p.declined, ...p.used.map((u) => u.by), ...p.claimed.map((o) => o.character)]);
   const keep = p.reactors.filter((r) => r.manual === true || answered.has(r.character));
-  const fresh = eligibleReactors(c, attacker, target, { hit: pendingHit(p), crit: p.crit, natural: p.natural })
+  const fresh = eligibleReactors(c, attacker, target, { hit: pendingHit(p), crit: p.crit, natural: p.natural, ...(p.damageType !== undefined ? { damageType: p.damageType } : {}) })
     .filter((r) => !answered.has(r.character) && !keep.some((k) => k.character === r.character && k.reaction === r.reaction));
   const before = new Set(p.reactors.map((r) => `${r.character}·${r.reaction}`));
   p.reactors = [...keep, ...fresh];
@@ -688,7 +710,7 @@ export function unlockDamagedReactors(c: Campaign, p: PendingAttack): ReactorOpt
   if (attacker === undefined || target === undefined) return [];
   const answered = new Set([...p.declined, ...p.used.map((u) => u.by), ...p.claimed.map((o) => o.character)]);
   const existing = new Set(p.reactors.map((r) => `${r.character}·${r.reaction}`));
-  const fresh = eligibleReactors(c, attacker, target, { hit: true, crit: p.crit, natural: p.natural }, 'damaged')
+  const fresh = eligibleReactors(c, attacker, target, { hit: true, crit: p.crit, natural: p.natural, ...(p.damageType !== undefined ? { damageType: p.damageType } : {}) }, 'damaged')
     .filter((r) => !answered.has(r.character) && !existing.has(`${r.character}·${r.reaction}`));
   if (fresh.length > 0) p.reactors = [...p.reactors, ...fresh];
   return fresh;

@@ -2,8 +2,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
-import { AdventureLibrary } from './adventure.ts';
-import { CampaignStore, addSummary, applyDamage, startInitiative, upsertCharacter } from './campaign.ts';
+import { AdventureLibrary, validateAdventure } from './adventure.ts';
+import { CampaignStore, addSummary, applyDamage, createCampaign, playerStatus, resourceTag, startInitiative, summarize, summarizeCombat, upsertCharacter } from './campaign.ts';
 import { DndService, DndSnapshotGate } from './dnd-service.ts';
 import { DndCombatAgents } from './combat-agent.ts';
 import { agentUserTurnTag, dndStateText, isRuntimeContextEvent, promptEpoch } from '../session/session-manager.ts';
@@ -516,5 +516,196 @@ describe('DndSnapshotGate：同轮锁死 + 跨轮首步穿透 + 压缩/撤销同
     expect(tForced).toContain(DndService.TURN_SNAPSHOT_HEADER);
     expect(tForced).toContain('9/12');
     await router.dispose();
+  });
+});
+
+describe('P0 团况注入瘦身：resourceTag 模式分化与 flags 按章节分流', () => {
+  it('resourceTag 过滤 0/0 与修复数字后缀粘连；DM 快照仅列已消耗项，玩家视角保留全量', () => {
+    const { service, key } = setup();
+    const adv = service.require(key).adventure;
+    service.store.update(key, (c) => {
+      const pc = c.characters.find((x) => x.name === '卡厄斯')!;
+      pc.hitDie = 'd10';
+      pc.resources = {
+        '1环法术位': { current: 4, max: 4, reset: 'long' },
+        圣疗池: { current: 15, max: 30, reset: 'long' },
+        旧废弃槽: { current: 0, max: 0, reset: 'long' },
+        生命骰: { current: 5, max: 5, reset: 'long' },
+        '生命骰 d10': { current: 4, max: 5, reset: 'long' },
+      };
+    });
+
+    // 非战斗探索：DM 快照只展示有消耗项（含消耗的生命骰，带正确空格），隐藏全满与 0/0
+    const exploreSnap = summarize(service.store.load(key)!, adv);
+    expect(exploreSnap).toContain('圣疗池15/30');
+    expect(exploreSnap).toContain('生命骰 d10 4/5');
+    expect(exploreSnap).not.toContain('1环法术位');
+    expect(exploreSnap).not.toContain('旧废弃槽');
+    expect(exploreSnap).not.toContain('生命骰5/5');
+    expect(exploreSnap).not.toContain('生命骰 d104/5');
+
+    // 玩家状态（默认 resourceTag）保留完整非 0 资源与去重后的带空格生命骰，过滤 0/0
+    const pStatus = playerStatus(service.store.load(key)!, adv);
+    expect(pStatus).toContain('1环法术位4/4');
+    expect(pStatus).toContain('圣疗池15/30');
+    expect(pStatus).toContain('生命骰 d10 4/5');
+    expect(pStatus).not.toContain('旧废弃槽');
+    expect(pStatus).not.toContain('生命骰5/5');
+
+    // 进入战斗：DM 团况与战斗精简快照均去掉生命骰和冗余反应1/1，只保留已消耗的战斗资源
+    service.store.update(key, (c) => startInitiative(c, () => 10));
+    const combatMainSnap = summarize(service.store.load(key)!, adv);
+    const combatChildSnap = summarizeCombat(service.store.load(key)!, adv);
+    for (const snap of [combatMainSnap, combatChildSnap]) {
+      expect(snap).toContain('圣疗池15/30');
+      expect(snap).not.toContain('1环法术位');
+      expect(snap).not.toContain('生命骰');
+      expect(snap).not.toContain('反应1/1');
+      expect(snap).not.toContain('旧废弃槽');
+    }
+
+    // 单查角色 brief / 默认 resourceTag 在战斗中依然带反应与带空格生命骰
+    const defaultTag = resourceTag(service.store.load(key)!.characters.find((x) => x.name === '卡厄斯')!, service.store.load(key)!);
+    expect(defaultTag).toContain('1环法术位4/4');
+    expect(defaultTag).toContain('生命骰 d10 4/5');
+    expect(defaultTag).toContain('反应1/1');
+    expect(defaultTag).not.toContain('旧废弃槽');
+  });
+
+  it('多章节模组 flags 按章节分流：动态快照只保留本章、跨章引用及全局项，完整历史锁进背景', () => {
+    const adv = validateAdventure({
+      id: 'multi-ch-flags',
+      name: '双章地城',
+      start: 'ch1-hall',
+      truth: ['测试真相'],
+      chapters: [
+        { id: 'ch1', name: '第一章', mode: 'dungeon', goal: '离开前厅', dmGuide: '' },
+        { id: 'ch2', name: '第二章', mode: 'dungeon', goal: '打开密室', dmGuide: '' },
+      ],
+      flags: [
+        { id: 'ch1-only', label: '第一章老进展' },
+        { id: 'ch1-used-in-ch2', label: '第一章拿到的跨章钥匙' },
+        { id: 'ch2-puzzle', label: '第二章解开了石碑' },
+        { id: 'global-flag', label: '全局世界进展' },
+      ],
+      sites: [
+        {
+          id: 'site1', name: '前厅', chapter: 'ch1', entry: 'ch1-hall',
+          rooms: [{
+            id: 'ch1-hall', name: '前厅', x: 0, y: 0, w: 1, h: 1, playerView: 'p', dmNotes: 'd', exits: [],
+            triggers: [
+              { id: 't1', when: 'w1', then: 'ok', set: ['ch1-only'] },
+              { id: 't2', when: 'w2', then: 'ok', set: ['ch1-used-in-ch2'] },
+            ],
+          }],
+        },
+        {
+          id: 'site2', name: '密室', chapter: 'ch2', entry: 'ch2-vault',
+          rooms: [{
+            id: 'ch2-vault', name: '密室', x: 0, y: 0, w: 1, h: 1, playerView: 'p', dmNotes: 'd', exits: [],
+            variants: [{ when: 'ch1-used-in-ch2', playerView: '锁孔匹配' }],
+            triggers: [{ id: 't3', when: 'w3', then: 'ok', set: ['ch2-puzzle'] }],
+          }],
+        },
+      ],
+    });
+    const c = createCampaign('k', adv);
+    c.chapter = 'ch2';
+    c.currentRoom = 'ch2-vault';
+    c.flags = ['ch1-only', 'ch1-used-in-ch2', 'ch2-puzzle', 'global-flag'];
+
+    const snap = summarize(c, adv);
+    expect(snap).toContain('剧情进展（本章；前章 1 项见背景/账本）');
+    expect(snap).toContain('第一章拿到的跨章钥匙');
+    expect(snap).toContain('第二章解开了石碑');
+    expect(snap).toContain('全局世界进展');
+    expect(snap).not.toContain('第一章老进展');
+
+    // 验证全量历史进入按 epoch 锁住的 dnd-background
+    const root = mkdtempSync(join(tmpdir(), 'dnd-flags-bg-'));
+    const store = new CampaignStore(join(root, 'campaigns'));
+    const library = { get: () => adv, list: () => [adv] } as unknown as AdventureLibrary;
+    const svc = new DndService({ store, library, mapDir: root });
+    store.save(c);
+    const bg = svc.promptSections('k', 's:0').find((s) => s.name === 'qqbot:dnd-background')!.text;
+    expect(bg).toContain('剧情进展：第一章老进展、第一章拿到的跨章钥匙、第二章解开了石碑、全局世界进展');
+  });
+
+  it('P1 主 DM 同房间长 DM 笔记去重：常规刷新省略原文，换房、变体变化、压缩与撤销立即恢复完整笔记', () => {
+    const { service, key } = setup();
+    const adv = service.require(key).adventure;
+    const room = adv.sites[0]!.rooms.find((r) => r.id === service.require(key).campaign.currentRoom)!;
+    const longNotesV1 = '本房间隐藏的古钟机关细则：' + '拉动北侧铁链会触发感知 DC 15 暗格并唤醒地下守卫。'.repeat(6);
+    const longNotesV2 = '古钟已被撬开后的新机关细则：' + '暗格内的青铜钥匙已露出来，但北门仍挂着警戒警铃。'.repeat(6);
+    room.dmNotes = longNotesV1;
+    service.store.update(key, (c) => { c.begun = true; });
+
+    const events: Array<Record<string, unknown>> = [];
+    const surface = { contentGeneration: 0 };
+    const agent = { session: { id: 'sess-notes', events, surface } } as unknown as DshAgent;
+    const record = { sessionKey: key, agent } as unknown as SessionRecord;
+    const gate = new DndSnapshotGate();
+    const evalState = () => dndStateText(agent, () => record, service, logger as never, undefined, { gate, intervalTurns: 2 });
+    const pushTurn = (seq: number) => {
+      events.push({ seq, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `第${seq}轮` }] } });
+    };
+
+    // 第 1 轮：首次进入房间，必须注入完整长 DM 笔记
+    pushTurn(1);
+    const s1 = evalState();
+    expect(s1).toContain(longNotesV1);
+
+    // 第 2 轮（间隔 < 2）：节流锁定返回上次快照
+    pushTurn(2);
+    service.store.update(key, (c) => applyDamage(c, '卡厄斯', 1));
+    service.recordAgentToolSync(key);
+    expect(evalState()).toBe(s1);
+
+    // 第 3 轮（满 2 轮触发常规刷新）：同房间同笔记，省略长笔记原文改用简短索引
+    pushTurn(3);
+    const s3 = evalState();
+    expect(s3).not.toBe(s1);
+    expect(s3).toContain('卡厄斯 11/12');
+    expect(s3).toContain('本房间 DM 笔记：同前未变化（重查调 dnd_lookup room）');
+    expect(s3).not.toContain(longNotesV1);
+
+    // 第 4-5 轮（局面未变化）：返回 s3 自身，宿主 diff 零重发
+    pushTurn(4);
+    expect(evalState()).toBe(s3);
+    pushTurn(5);
+    expect(evalState()).toBe(s3);
+
+    // 第 6 轮：房间变体导致 dmNotes 变化 → 立即恢复注入完整新版笔记
+    room.dmNotes = longNotesV2;
+    pushTurn(6);
+    const s6 = evalState();
+    expect(s6).toContain(longNotesV2);
+    expect(s6).not.toContain('同前未变化');
+
+    // 第 7 轮（距上次刷新仅 1 轮）：节流锁定；第 8 轮（满 2 轮）：再次同房常规刷新 → 省略新版长笔记
+    pushTurn(7);
+    service.store.update(key, (c) => applyDamage(c, '卡厄斯', 1));
+    service.recordAgentToolSync(key);
+    expect(evalState()).toBe(s6);
+    pushTurn(8);
+    const s8 = evalState();
+    expect(s8).toContain('卡厄斯 10/12');
+    expect(s8).toContain('同前未变化');
+    expect(s8).not.toContain(longNotesV2);
+
+    // 发生上下文压缩（epoch 变化）→ 立即重发完整笔记
+    surface.contentGeneration += 1;
+    const sCompact = evalState();
+    expect(sCompact).toContain(longNotesV2);
+
+    // 再触发一次常规省略，然后执行 dnd_undo（forceNextSnapshot）→ 立即重发完整笔记
+    pushTurn(9);
+    service.store.update(key, (c) => applyDamage(c, '卡厄斯', 1));
+    service.recordAgentToolSync(key);
+    expect(evalState()).toBe(sCompact);
+    pushTurn(10);
+    expect(evalState()).toContain('同前未变化');
+    service.forceNextSnapshot(key);
+    expect(evalState()).toContain(longNotesV2);
   });
 });

@@ -22,7 +22,7 @@ type OnHitEffect,
 type PendingCheck,
 type PendingD20,
 type ReactorOption,UNDEAD_FORTITUDE,
-applyDamage,applyEffectConditions,armorClass,assertDeclaredByOwner,attackModifier,changeInventory,checkAllAirborneCrashes,clearPendingRoll,companionStatusTag,delegationTag,describePending,findCharacter,initBonusOf,
+activateShield,applyDamage,applyEffectConditions,armorClass,assertDeclaredByOwner,attackModifier,changeInventory,checkAllAirborneCrashes,clearPendingRoll,companionStatusTag,delegationTag,describePending,findCharacter,hasActiveShield,initBonusOf,
 findWeapon,isAbsent,isDmDelegated,isOut,inInitiative,isSurprised,
 isRangedWeapon,
 isTwoHandedWeapon,outsideRooms,nextRollId,pushCombatLedger,pushLog,
@@ -110,7 +110,7 @@ assertReactionAuthorized,assertWindowClosed,
 availableSpellSlots,
 consumesReaction,
 declineReaction,eligibleSpellReactors,findReactor,
-holdNotice,hostileSpellcasterHints,isCounterspellReaction,isDamagedReaction,isShieldReaction,isSpellcasterCharacter,pendingHit,
+holdNotice,hostileSpellcasterHints,isAbsorbElementsReaction,isCounterspellReaction,isDamagedReaction,isShieldReaction,isSpellcasterCharacter,pendingHit,
 manualReactors,mergeReactors,
 minReactionSpellSlot,
 parseSlotLevel,
@@ -568,7 +568,7 @@ export function sheet(ch: Character, who: (openid: string) => string = (id) => i
   const reachPart = ch.reach !== undefined && ch.reach > 5 ? `  触及 ${ch.reach}尺` : '';
   const lines = [
     `${ch.name}${ch.player ? `〈${ch.player}${ch.playerId ? ` ${who(ch.playerId)}` : ''}〉` : ''}｜${ch.kind === 'pc' ? 'PC' : (ch.kind === 'npc' ? 'NPC' : '怪物')}${ch.className ? ` ${ch.className}` : ''} ${ch.level} 级${delTag ? `［${delTag}］` : ''}${compTag ? `［${compTag}］` : ''}${isAbsent(ch) ? '［暂离队伍］' : ''}`,
-    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${campaign?.initiative?.shielded?.includes(ch.name) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}${sizePart}${reachPart}`,
+    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${hasActiveShield(campaign, ch) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}${sizePart}${reachPart}`,
     abilities,
     `固定先攻 ${initBonusOf(ch) >= 0 ? '+' : ''}${initBonusOf(ch)}${ch.initBonus === undefined ? '（敏捷；备注中的额外被动不会自动计入）' : '（角色卡总加值，开战时不要重复添加）'}`,
   ];
@@ -1439,6 +1439,9 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       const def = reactionsOf(reactor).find((r) => r.name === name);
       assertReactionAuthorized(p, reactor, name, reaction.authorization);
       if (args.declared_by !== undefined) assertDeclaredByOwner(reactor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
+      if (isShieldReaction(name) && hasActiveShield(c, reactor)) {
+        throw new Error(`${reactor.name} 的「护盾术」已在生效中（+5 AC 且免疫魔法飞弹，持续至自己下回合开始），无需重复施放，未扣减法术位与反应`);
+      }
 
       const explicitSpend = str(reaction.spend);
       const rawAmount = int(reaction.spend_amount) ?? def?.cost ?? 1;
@@ -1522,16 +1525,18 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
         if (p.kind !== 'attack') throw new Error('ac_mod 只对攻击有用；豁免/检定用 attack_mod 加减那一骰');
         p.acMod += acMod;
         if (reactor.name === p.target && isShieldReaction(name) && acMod === 5) {
-          const state = requireInitiative(c);
-          state.shielded = [...new Set([...(state.shielded ?? []), reactor.name])];
+          activateShield(c, reactor);
         }
         effects.push(`AC ${acMod >= 0 ? '+' : ''}${acMod}`);
       }
       if (isShieldReaction(name) && p.kind === 'spell' && p.effect.kind === 'magic_missile') {
         p.shieldedTargets = [...new Set([...(p.shieldedTargets ?? []), reactor.name])];
-        const state = requireInitiative(c);
-        state.shielded = [...new Set([...(state.shielded ?? []), reactor.name])];
+        activateShield(c, reactor);
         effects.push('护盾术完全挡下魔法飞弹并 +5 AC 至下回合开始');
+      }
+      if (isAbsorbElementsReaction(name)) {
+        upsertActiveState(c, reactor, { name: '吸收元素', source: reactor.name, roundsLeft: 1, expires: 'start_of_source_turn' });
+        effects.push('吸收元素生效至下回合开始');
       }
       const damageMod = str(reaction.damage_mod);
       if (damageMod !== undefined) {
@@ -1708,12 +1713,12 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
         const shielded = new Set(p.shieldedTargets ?? []);
         const appliedSummary: string[] = [];
         for (const entryItem of mm.targets) {
-          if (shielded.has(entryItem.name)) {
+          const tCh = findCharacter(c, entryItem.name);
+          if (shielded.has(entryItem.name) || (tCh !== undefined && hasActiveShield(c, tCh))) {
             lines.push(`${entryItem.name} 有「护盾术」保护，完全免疫「${p.spellName}」伤害`);
             appliedSummary.push(`${entryItem.name}护盾免疫`);
             continue;
           }
-          const tCh = findCharacter(c, entryItem.name);
           if (tCh === undefined || tCh.conditions.includes('死亡')) continue;
           const finalDmg = saveDamage(entryItem.damage, false, 'half', entryItem.defense);
           const change = applyDamage(c, tCh.name, finalDmg, { damageType: mm.damageType, roller: service.roller, globalEffects: service.globalEffects() });

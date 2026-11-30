@@ -273,11 +273,16 @@ describe('2026-11-13 D&D 跑团审计五项回归验证', () => {
     const away = cards.find((x) => x.name === '留守队员1')!;
     expect(cy.participating).toBe(true);
     expect(cy.notes).toContain('精灵精准');
+    // 参战者改用紧凑 resourceKeys 对齐资源名，不再塞入冗长背包与易过时的 resources 明细
+    expect(cy.inventory).toBeUndefined();
+    expect(cy.resources).toBeUndefined();
+    expect(cy.resourceKeys).toEqual(expect.arrayContaining(['契约法术位（1环）', '战斗英姿', '咒剑诅咒']));
     // 同房间未参战者保留参战标记与基础属性，但不注入长篇 notes / inventory / resources
     expect(kriv.participating).toBe(false);
     expect(kriv.notes).toBeUndefined();
     expect(kriv.inventory).toBeUndefined();
     expect(kriv.resources).toBeUndefined();
+    expect(kriv.resourceKeys).toBeUndefined();
     // 异地未参战者仅保留最小状态摘要
     expect(away).toMatchObject({ name: '留守队员1', participating: false, room: 'nave' });
     expect(away.abilities).toBeUndefined();
@@ -579,11 +584,14 @@ describe('2026-11-13 D&D 跑团审计五项回归验证', () => {
 
     expect(joinRes.text).toContain('Kriv');
     expect(joinRes.text).toContain('1d8');
-    // 开战快照曾精简 Kriv 的 notes/resources/inventory 与留守队员1 的完整卡面，join 返回值立即补齐
+    // 开战快照曾精简 Kriv 与留守队员1 的完整战斗卡面，join 返回值立即补齐 notes/resourceKeys/reactions，且不注入杂物背包
     expect(joinRes.text).toContain('【新入战我方能力卡（开战快照曾精简，以此完整卡为准）】');
     expect(joinRes.text).toContain('诗人激励');
-    expect(joinRes.text).toContain('Kriv的装备_0');
-    expect(joinRes.text).toContain('港口物资_1_0');
+    expect(joinRes.text).toContain('resourceKeys');
+    expect(joinRes.text).toContain('尖刻言语');
+    expect(joinRes.text).toContain('港口留守长备注');
+    expect(joinRes.text).not.toContain('Kriv的装备_0');
+    expect(joinRes.text).not.toContain('港口物资_1_0');
     expect(requireCharacter(h.service.store.load(h.key)!, 'Kriv').hp).toBe(52);
 
     // 3) 入战后无需重开战斗，下一次怪物攻击立即对 Kriv 开放尖刻言语反应窗口！

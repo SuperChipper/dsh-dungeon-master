@@ -1191,8 +1191,35 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
     expect(t.campaign().initiative!.shielded).toContain('奇塔露');
     expect(findCharacter(t.campaign(), '奇塔露')!.resources!['1环法术位']!.current).toBe(1);
 
-    // 2) 魔法飞弹自动挂起，护盾术完全免疫自身伤害而队友照常吃伤
+    // 1b) 护盾术仍在生效期时（即使反应名额被退回），不会再对攻击或魔法飞弹重复弹出「奇塔露·护盾术」，且魔法飞弹自动判定护盾术免疫
     t.service.store.update(t.key, (c) => { delete c.initiative!.reacted; });
+    const mmWhileShielded = await t.call('dnd_apply', {
+      caster: '敌方法师',
+      spell_name: '魔法飞弹',
+      slot_level: 1,
+      damage_type: '力场',
+      targets: [{ name: '奇塔露', damage: 10 }, { name: '卡厄斯', damage: 5 }],
+    });
+    expect(mmWhileShielded).not.toContain('奇塔露·护盾术');
+    expect(mmWhileShielded).toContain('奇塔露·法术反制');
+    // 跳过反制落账：奇塔露因已有护盾术保护直接 0 伤，卡厄斯照常吃 5 伤，奇塔露 1 环法术位仍为 1/3 未重复扣减
+    const mmWhileSettled = await t.call('dnd_apply', {
+      target: '奇塔露',
+      decline: ['奇塔露'],
+      settle: true,
+    });
+    expect(mmWhileSettled).toContain('奇塔露 有「护盾术」保护，完全免疫「魔法飞弹」伤害');
+    expect(t.hp('奇塔露')).toBe(30);
+    expect(t.hp('卡厄斯')).toBe(24);
+    expect(findCharacter(t.campaign(), '奇塔露')!.resources!['1环法术位']!.current).toBe(1);
+
+    // 推进到奇塔露回合开始 → 护盾术自动到期并清理，随后切回敌方法师测试未开护盾术时的魔法飞弹弹窗
+    const nextToQtl = await t.call('dnd_initiative', { action: 'next' });
+    expect(nextToQtl).toContain('奇塔露 的「护盾术」持续时间结束');
+    expect(t.campaign().initiative!.shielded).toBeUndefined();
+    await t.call('dnd_initiative', { action: 'goto', name: '敌方法师' });
+
+    // 2) 未开护盾术时魔法飞弹自动挂起，护盾术完全免疫自身伤害而队友照常吃伤
     const mmHold = await t.call('dnd_apply', {
       caster: '敌方法师',
       spell_name: '魔法飞弹',
@@ -1204,7 +1231,7 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
     expect(mmHold).toContain('奇塔露·护盾术');
     expect(mmHold).toContain('奇塔露·法术反制');
     expect(t.hp('奇塔露')).toBe(30);
-    expect(t.hp('卡厄斯')).toBe(29);
+    expect(t.hp('卡厄斯')).toBe(24);
 
     const mmShieldAuth = t.consent('奇塔露', '护盾术');
     const mmRes = await t.call('dnd_apply', {
@@ -1215,17 +1242,19 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
     expect(mmRes).toContain('护盾术');
     expect(mmRes).toContain('免疫');
     expect(t.hp('奇塔露')).toBe(30);
-    expect(t.hp('卡厄斯')).toBe(20);
+    expect(t.hp('卡厄斯')).toBe(15);
 
-    // 3) 魔法飞弹被法术反制后，全员 0 伤
+    // 3) 魔法飞弹被法术反制后，全员 0 伤（此时奇塔露已开护盾术，窗口只含法术反制不含重复护盾术）
     t.service.store.update(t.key, (c) => { delete c.initiative!.reacted; });
-    await t.call('dnd_apply', {
+    const mmCounterHold = await t.call('dnd_apply', {
       caster: '敌方法师',
       spell_name: '魔法飞弹',
       slot_level: 1,
       damage_type: '力场',
       targets: [{ name: '奇塔露', damage: 10 }, { name: '卡厄斯', damage: 9 }],
     });
+    expect(mmCounterHold).not.toContain('奇塔露·护盾术');
+    expect(mmCounterHold).toContain('奇塔露·法术反制');
     const mmCounterAuth = t.consent('奇塔露', '法术反制');
     const mmCountered = await t.call('dnd_apply', {
       target: '奇塔露',
@@ -1233,7 +1262,100 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
       settle: true,
     });
     expect(mmCountered).toContain('反制失效');
-    expect(t.hp('卡厄斯')).toBe(20);
+    expect(t.hp('卡厄斯')).toBe(15);
+  });
+
+  it('护盾术与吸收元素反应窗口消抖：已生效时不重弹、防重复扣槽、直接落账魔法飞弹免疫、非元素伤害不弹吸收元素', async () => {
+    const t = setup();
+    t.record.recentSenders.push({ id: 'P5', at: Date.now() });
+    t.service.store.update(t.key, (c) => {
+      upsertCharacter(c, {
+        name: '奇塔露',
+        player: 'qtl',
+        playerId: 'P5',
+        className: '法师',
+        level: 5,
+        maxHp: 30,
+        ac: 13,
+        abilities: { int: 18 },
+        spells: [{ name: '护盾术', level: 1 }, { name: '吸收元素', level: 1 }],
+        resources: { '1环法术位': { current: 3, max: 3, reset: 'long' } },
+      });
+      findCharacter(c, 'Kriv')!.reactions = [];
+      findCharacter(c, '刻德温')!.reactions = [];
+      upsertCharacter(c, {
+        name: '敌方巫师',
+        kind: 'monster',
+        level: 5,
+        attackBonus: 8,
+        maxHp: 45,
+        ac: 12,
+        reactions: [{ name: '护盾术', when: 'attacked' }],
+        resources: { '1环法术位': { current: 2, max: 2, reset: 'long' } },
+        room: c.currentRoom,
+      });
+      c.initiative = { round: 1, turn: 0, order: [{ name: '敌方巫师', init: 20 }, { name: '奇塔露', init: 15 }] };
+    });
+
+    // 1) 通过 dnd_resource 激活护盾术后，即使反应被恢复，物理攻击命中（22 >= 18）既不弹护盾术也不弹吸收元素！
+    await t.call('dnd_resource', { action: 'use', character: '奇塔露', resource: '1环法术位', apply_state: '护盾术', declared_by: 'P5' });
+    expect(t.campaign().initiative!.shielded).toContain('奇塔露');
+    // 重复 dnd_resource 施放护盾术拦截且不扣槽
+    await expect(t.call('dnd_resource', {
+      action: 'use', character: '奇塔露', resource: '1环法术位', apply_state: '护盾术', declared_by: 'P5',
+    })).rejects.toThrow(/已在生效中.*未扣减/);
+    expect(findCharacter(t.campaign(), '奇塔露')!.resources!['1环法术位']!.current).toBe(2);
+
+    t.service.store.update(t.key, (c) => { delete c.initiative!.reacted; });
+    // 敌方纯物理攻击命中护盾后的 18 AC（14+8=22）：既不重弹护盾术，也不对物理伤害误弹吸收元素 → 直接落账！
+    t.rolls.push(14, 4);
+    const physHit = await t.call('dnd_check', {
+      character: '敌方巫师', type: 'attack', target: '奇塔露', damage: '1d6', damage_type: '挥砍',
+    });
+    expect(physHit).not.toContain('待结算');
+    expect(physHit).not.toContain('奇塔露·护盾术');
+    expect(physHit).not.toContain('奇塔露·吸收元素');
+
+    // 2) 敌方对已开护盾术且无反制手段的奇塔露直接施放魔法飞弹 → 无窗口直接判定护盾术全免疫（0 伤）
+    const directMm = await t.call('dnd_apply', {
+      caster: '敌方巫师',
+      spell_name: '魔法飞弹',
+      slot_level: 1,
+      damage_type: '力场',
+      targets: [{ name: '奇塔露', damage: 12 }],
+    });
+    expect(directMm).toContain('完全免疫「魔法飞弹」伤害');
+    expect(t.hp('奇塔露')).toBe(26);
+
+    // 3) 敌方火焰攻击命中奇塔露 → 护盾术消抖跳过，但合法弹出「奇塔露·吸收元素」；触发后自动挂起 1 轮生命周期状态
+    t.rolls.push(15, 6);
+    const fireHit = await t.call('dnd_check', {
+      character: '敌方巫师', type: 'attack', target: '奇塔露', damage: '1d8', damage_type: '火焰',
+    });
+    expect(fireHit).toContain('奇塔露·吸收元素');
+    expect(fireHit).not.toContain('奇塔露·护盾术');
+    const absorbAuth = t.consent('奇塔露', '吸收元素');
+    const absorbRes = await t.call('dnd_apply', {
+      target: '奇塔露',
+      reaction: { by: '奇塔露', name: '吸收元素', authorization: absorbAuth },
+      settle: true,
+    });
+    expect(absorbRes).toContain('吸收元素生效至下回合开始');
+    expect(findCharacter(t.campaign(), '奇塔露')!.conditions).toContain('吸收元素');
+
+    // 4) 敌方已开护盾术时，hostileSpellcasterHints 不再重复提示可开护盾术
+    t.service.store.update(t.key, (c) => { c.initiative!.shielded!.push('敌方巫师'); });
+    const hints = hostileSpellcasterHints(t.campaign(), findCharacter(t.campaign(), '奇塔露')!, {
+      kind: 'attack', target: findCharacter(t.campaign(), '敌方巫师')!, attackTotal: 15, targetAc: 17, crit: false,
+    });
+    expect(hints).toEqual([]);
+
+    // 5) 推进到奇塔露回合开始 → 护盾术与吸收元素双双自动到期清除
+    const nextRes = await t.call('dnd_initiative', { action: 'next' });
+    expect(nextRes).toContain('奇塔露 的「护盾术」持续时间结束');
+    expect(nextRes).toContain('奇塔露 的状态「吸收元素」持续时间结束');
+    expect(t.campaign().initiative!.shielded).not.toContain('奇塔露');
+    expect(findCharacter(t.campaign(), '奇塔露')!.conditions).not.toContain('吸收元素');
   });
 
   it('敌方持续区域（火墙术）与状态法术（灵体卫士）自动触发法术反制，反制后不落地、跳过后正常生效', async () => {

@@ -12,6 +12,14 @@ function table() {
     reactions: [{ name: '时间变幻' }],
     spells: [{ name: '护盾术', level: 1, wiki: 'https://example.test/spell', verified: true }],
     traits: ['时间变幻'],
+    hitDie: 'd6',
+    inventory: ['火把', '干粮十日份', '旧地城的红斗篷'],
+    resources: {
+      '1环法术位': { current: 3, max: 4, reset: 'long' },
+      时间变幻: { current: 2, max: 2, reset: 'long' },
+      旧废弃槽: { current: 0, max: 0, reset: 'long' },
+      '生命骰 d6': { current: 5, max: 5, reset: 'long' },
+    },
   });
   upsertCharacter(c, { name: '弓手', level: 5, abilities: { dex: 18 }, traits: ['箭术'], weapons: [{ name: '长弓', ability: 'dex', damage: '1d8', magic: 1, ranged: true }] });
   upsertCharacter(c, { name: '怪物机密', kind: 'monster', maxHp: 91, ac: 23, room: c.currentRoom });
@@ -29,6 +37,13 @@ describe('战斗能力交接', () => {
       spells: [{ name: '护盾术', level: 1 }], traits: ['时间变幻'],
     });
     expect(cards[0].notes).toContain('灵敏之赐');
+    expect(cards[0].resourceKeys).toEqual(['1环法术位', '时间变幻']);
+    expect(cards[0].resources).toBeUndefined();
+    expect(cards[0].inventory).toBeUndefined();
+    expect(cards[0].hitDie).toBeUndefined();
+    expect(cards[0].hitDiceUsed).toBeUndefined();
+    expect(text).not.toContain('旧地城的红斗篷');
+    expect(text).not.toContain('旧废弃槽');
     expect(cards[1]).toMatchObject({ participating: false, weapons: [{ baseAttackModifier: 10, baseDamage: '1d8+5' }] });
     expect(text).not.toContain('https://');
     expect(text).not.toContain('怪物机密');

@@ -1326,4 +1326,119 @@ describe('D&D 5e 全量结构化状态与旧存档兼容', () => {
     expect(hitRemind).toContain('【未注册被动提醒】屠龙客 有未入引擎的战斗被动：屠龙猛击');
     expect(hitRemind).not.toContain('黑暗视觉');
   });
+
+  it('诗人激励去重自检与状态消耗闭环：重复赋予与自用拦截不扣次数、自动挂100轮状态、掷骰优先消耗身上状态不误扣自身资源池', async () => {
+    const t = createArena();
+    t.service.store.update(t.key, (c) => {
+      upsertCharacter(c, {
+        name: 'Kriv',
+        player: 'tty',
+        playerId: 'P2',
+        className: '吟游诗人',
+        level: 9,
+        maxHp: 50,
+        resources: { 诗人激励: { current: 3, max: 4, reset: 'short' } },
+      });
+      upsertCharacter(c, {
+        name: '恩佐',
+        player: '乙',
+        playerId: 'P3',
+        className: '邪术师 8 / 吟游诗人 1',
+        level: 9,
+        maxHp: 50,
+        resources: { 诗人激励: { current: 2, max: 3, reset: 'long' } },
+      });
+    });
+    await t.call('dnd_initiative', { action: 'start', participants: ['Kriv', '卡厄斯', '恩佐', '地精首领'] });
+    t.service.store.update(t.key, (c) => {
+      c.initiative!.turn = c.initiative!.order.findIndex((e) => e.name === 'Kriv');
+    });
+
+    // 1) Kriv 给卡厄斯（非诗人）挂诗人激励：自动扣 Kriv 次数、记附赠动作并挂 100 轮非专注状态
+    const grant1 = await t.call('dnd_resource', {
+      action: 'use',
+      character: 'Kriv',
+      resource: '诗人激励',
+      target: '卡厄斯',
+      declared_by: 'P2',
+    });
+    expect(grant1).toContain('Kriv「诗人激励」3→2/4');
+    expect(grant1).toContain('持续100轮');
+    expect(t.ch('卡厄斯').conditions).toContain('诗人激励');
+    expect(t.ch('卡厄斯').activeStates?.find((s) => s.name === '诗人激励')).toMatchObject({
+      name: '诗人激励',
+      source: 'Kriv',
+      roundsLeft: 100,
+    });
+    expect(t.campaign().initiative!.turnState?.bonusUsed).toBe('诗人激励');
+
+    // 2) 重复给已持有 [诗人激励] 的卡厄斯施放 → 扣减前直接拦截报错，Kriv 次数保持 2/4 不变
+    await expect(t.call('dnd_resource', {
+      action: 'use',
+      character: 'Kriv',
+      resource: '诗人激励',
+      target: '卡厄斯',
+      declared_by: 'P2',
+    })).rejects.toThrow(/已经持有「诗人激励」.*未扣减/);
+    expect(t.ch('Kriv').resources!['诗人激励']!.current).toBe(2);
+
+    // 3) 不能对自己施放标准诗人激励 → 拦截不扣次数
+    await expect(t.call('dnd_resource', {
+      action: 'use',
+      character: 'Kriv',
+      resource: '诗人激励',
+      target: 'Kriv',
+      declared_by: 'P2',
+    })).rejects.toThrow(/不能给予施放者本人.*未扣减/);
+    expect(t.ch('Kriv').resources!['诗人激励']!.current).toBe(2);
+
+    // 4) dnd_apply 重复挂诗人激励状态时给出【去重拦截】提醒
+    const dupApply = await t.call('dnd_apply', {
+      target: '卡厄斯',
+      caster: '恩佐',
+      add_conditions: ['诗人激励'],
+    });
+    expect(dupApply).toContain('【去重拦截】卡厄斯 此前已持有「诗人激励」（来自 Kriv）');
+
+    // 5) 允许传 ignore_state_mods=true 覆盖（例如更高面值替换），并给兼职诗人恩佐也挂上一颗
+    await t.call('dnd_resource', {
+      action: 'use',
+      character: 'Kriv',
+      resource: '诗人激励',
+      target: '恩佐',
+      declared_by: 'P2',
+    });
+    expect(t.ch('Kriv').resources!['诗人激励']!.current).toBe(1);
+    expect(t.ch('恩佐').conditions).toContain('诗人激励');
+
+    // 6) 卡厄斯（无诗人激励资源池）与恩佐（兼职诗人自带 2/3 资源池）在掷骰时传 spend="诗人激励"，
+    //    均优先消耗身上持有的 [诗人激励] 状态，绝不报错缺资源，也不误扣恩佐自己的 2/3 诗人激励池！
+    t.service.store.update(t.key, (c) => {
+      c.initiative!.turn = c.initiative!.order.findIndex((e) => e.name === '卡厄斯');
+    });
+    t.rolls.push(6, 12); // bonus_dice 1d8=6, d20=12
+    const chaosCheck = await t.call('dnd_check', {
+      type: 'skill',
+      character: '卡厄斯',
+      skill: '察觉',
+      bonus_dice: '1d8',
+      spend: '诗人激励',
+      declared_by: 'P1',
+    });
+    expect(chaosCheck).toContain('消耗了身上的「诗人激励」');
+    expect(t.ch('卡厄斯').conditions).not.toContain('诗人激励');
+
+    t.rolls.push(7, 14);
+    const enzoCheck = await t.call('dnd_check', {
+      type: 'save',
+      character: '恩佐',
+      ability: '敏捷',
+      bonus_dice: '1d8',
+      spend: '诗人激励',
+      declared_by: 'P3',
+    });
+    expect(enzoCheck).toContain('消耗了身上的「诗人激励」');
+    expect(t.ch('恩佐').conditions).not.toContain('诗人激励');
+    expect(t.ch('恩佐').resources!['诗人激励']!.current).toBe(2);
+  });
 });

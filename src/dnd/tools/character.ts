@@ -1,7 +1,7 @@
 /** 角色卡与资源：dnd_character、dnd_resource、dnd_rest。 */
 import type { Adventure } from '../adventure.ts';
 import {
-type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type DelegationTarget,type PendingSpell,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hexbladeKillHeal,inInitiative,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,rest,
+type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type DelegationTarget,type PendingSpell,activateShield,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hasActiveShield,hexbladeKillHeal,inInitiative,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,rest,
 restoreReaction,
 restoreResource,
 roomOf,
@@ -858,7 +858,42 @@ export function registerCharacterTools(kit: ToolKit): void {
             }
           }
         }
-        const [matchedKey] = requireResource(ch, key);
+        const [matchedKey, matchedRes] = requireResource(ch, key);
+        const bardTargetNames = strList(args.targets) ?? (str(args.target) !== undefined ? [str(args.target)!] : []);
+        const isBardicInspiration = /^(诗人激励|诗人激励骰|激励骰|Bardic Inspiration)$/i.test(matchedKey.trim())
+          || normApplyStatePre === '诗人激励';
+        // 5e 诗人激励去重自检：扣减次数前校验不可自用、且同一生物同时最多持有一颗诗人激励骰
+        if (isBardicInspiration && bardTargetNames.length > 0 && args.ignore_state_mods !== true) {
+          for (const tName of bardTargetNames) {
+            const tCh = requireCharacter(c, tName);
+            if (tCh.name === ch.name) {
+              throw new Error(
+                `5e 规则「诗人激励」不能给予施放者本人（${ch.name}），未扣减「${matchedKey}」（仍为 ${matchedRes.current}/${matchedRes.max}）；`
+                + '请指定其他队友作为 target（若为 14 级逸闻学院等自用特性请传 ignore_state_mods=true）',
+              );
+            }
+            if (hasCondition(tCh, '诗人激励')) {
+              const existingSrc = tCh.activeStates?.find((s) => normalizeCondition(s.name) === '诗人激励')?.source;
+              throw new Error(
+                `${tCh.name} 身上已经持有「诗人激励」${existingSrc ? `（来自 ${existingSrc}）` : ''}，`
+                + `5e 规则同一生物最多同时持有一颗诗人激励骰、不可叠加，未扣减 ${ch.name} 的「${matchedKey}」（仍为 ${matchedRes.current}/${matchedRes.max}）。`
+                + '请改选其他未持有的队友（如确需以更高面值替换请传 ignore_state_mods=true）',
+              );
+            }
+          }
+        }
+        if (normApplyStatePre === '护盾术' && args.ignore_state_mods !== true) {
+          const shieldTargetNames = strList(args.targets) ?? (str(args.target) !== undefined ? [str(args.target)!] : [ch.name]);
+          for (const tName of shieldTargetNames) {
+            const tCh = requireCharacter(c, tName);
+            if (hasActiveShield(c, tCh)) {
+              throw new Error(
+                `${tCh.name} 的「护盾术」已在生效中（+5 AC 且免疫魔法飞弹，持续至自己下回合开始），`
+                + `无需重复施放，未扣减 ${ch.name} 的「${matchedKey}」（仍为 ${matchedRes.current}/${matchedRes.max}）`,
+              );
+            }
+          }
+        }
         let curseTarget: ReturnType<typeof requireCharacter> | undefined;
         if (/^(咒剑诅咒|Hexblade'?s Curse)$/i.test(matchedKey.trim())) {
           const targetArg = str(args.target);
@@ -897,7 +932,7 @@ export function registerCharacterTools(kit: ToolKit): void {
         const explicitCost = str(args.action_cost) as 'action' | 'bonus' | 'reaction' | 'free' | undefined;
         const inferredCost: 'action' | 'bonus' | 'reaction' | 'free' | undefined = explicitCost
           ?? (isActionSurge ? 'free' : undefined)
-          ?? (isFightingSpirit || curseTarget !== undefined || isRageResource || normApplyState === '狂暴' || isBonusSpellState || /^(回气|Second Wind)$/i.test(keyTrim) ? 'bonus' : undefined)
+          ?? (isFightingSpirit || curseTarget !== undefined || isRageResource || normApplyState === '狂暴' || isBonusSpellState || (isBardicInspiration && (bardTargetNames.length > 0 || normApplyState === '诗人激励')) || /^(回气|Second Wind)$/i.test(keyTrim) ? 'bonus' : undefined)
           ?? (isSacredWeapon ? 'action' : undefined);
         const actionCost = inferredCost ?? (slotLevel !== undefined && hasCondition(ch, '迟缓术') ? 'action' : undefined);
         if (args.ignore_state_mods !== true) assertTurnActionAllowed(ts, ch, actionCost);
@@ -958,7 +993,7 @@ export function registerCharacterTools(kit: ToolKit): void {
           return `${baseLine}；「${poolDef.name}」治疗池共 ${pool} 点 HP${capHint}${warnSuffix}${combatLedgerSuffix(c)}`;
         }
 
-        const effectiveApplyState = normApplyState ?? (isRageResource ? '狂暴' : undefined);
+        const effectiveApplyState = normApplyState ?? (isRageResource ? '狂暴' : (isBardicInspiration && bardTargetNames.length > 0 ? '诗人激励' : undefined));
         const casterSpellHints = c.initiative !== undefined && ch.kind !== 'monster' && slotLevel !== undefined
           ? hostileSpellcasterHints(c, ch, { kind: 'spell', ...(effectiveApplyState !== undefined ? { spellName: effectiveApplyState } : {}) })
           : [];
@@ -976,10 +1011,12 @@ export function registerCharacterTools(kit: ToolKit): void {
           const autoSpellRounds = defaultStateRounds(effectiveApplyState, slotLevel, c, globalEffects);
           const rounds = explicitRounds !== undefined && !(explicitRounds === 10 && (effectiveApplyState === '脆弱诅咒' || effectiveApplyState === '猎人印记'))
             ? explicitRounds
-            : (isConc || effectDef?.defaultRounds !== undefined || effectiveApplyState === '狂暴'
+            : (isConc || effectDef?.defaultRounds !== undefined || effectiveApplyState === '狂暴' || effectiveApplyState === '诗人激励'
               ? autoSpellRounds
-              : (effectiveApplyState === '闪避' ? 1 : undefined));
-          const expires = effectiveApplyState === '闪避' ? 'start_of_source_turn' as const : undefined;
+              : (effectiveApplyState === '闪避' || effectiveApplyState === '护盾术' || effectiveApplyState === '吸收元素' ? 1 : undefined));
+          const expires = effectiveApplyState === '闪避' || effectiveApplyState === '护盾术' || effectiveApplyState === '吸收元素'
+            ? 'start_of_source_turn' as const
+            : undefined;
           const hitBonus = int(args.hit_bonus);
           const acBonus = int(args.ac_bonus);
           const saveDc = int(args.save_dc) ?? (effectDef?.aura?.hazard !== undefined || effectDef?.ongoing?.repeatSave !== undefined
@@ -1027,6 +1064,13 @@ export function registerCharacterTools(kit: ToolKit): void {
             ? [...breakConcentration(c, ch.name, `改换专注为「${effectiveApplyState}」`), ...checkAllAirborneCrashes(c, service.roller, globalEffects)]
             : [];
           for (const tCh of targetChars) {
+            if (effectiveApplyState === '护盾术') {
+              activateShield(c, tCh);
+              if (c.initiative !== undefined && tCh.name === ch.name && canReact(ch) && reactionBlocked(c, ch.name) === undefined) {
+                spendReaction(c, ch.name);
+              }
+              continue;
+            }
             const options = {
               source: ch.name,
               concentration: isConc, roundsLeft: rounds, expires, hitBonus, acBonus, slotLevel, saveDc,

@@ -258,6 +258,17 @@ const CONDITION_ALIASES: Record<string, string> = {
   圣灵守护: '灵体卫士',
   灵体卫士: '灵体卫士',
 
+  'bardic inspiration': '诗人激励',
+  诗人激励骰: '诗人激励',
+  激励骰: '诗人激励',
+  诗人激励: '诗人激励',
+
+  shield: '护盾术',
+  护盾术: '护盾术',
+
+  'absorb elements': '吸收元素',
+  吸收元素: '吸收元素',
+
   'spiritual weapon': '灵体武器',
   精神武器: '灵体武器',
   灵体武器: '灵体武器',
@@ -565,6 +576,11 @@ export function stateAcBonus(ch: Character, c?: Campaign, globalEffects?: Record
   let bonus = 0;
   const counted = new Set<string>();
   for (const s of effectiveStates(ch)) {
+    if (s.name === '护盾术') {
+      // 护盾术 +5 AC 由 campaign.armorClass() 经 hasActiveShield() 统一加一次，避免与 initiative.shielded 双算 +10
+      counted.add(s.name);
+      continue;
+    }
     if (s.acBonus !== undefined) {
       bonus += s.acBonus;
       counted.add(s.name);
@@ -686,6 +702,7 @@ export function defaultStateRounds(
     norm === '护盾信仰' || norm === '侦测魔法' || norm === '脚底抹油'
     || norm === '召雷术' || norm === '飞行术' || norm === '防护善恶'
     || norm === '黑暗术' || norm === '力场墙' || norm === '沉默术' || norm === '死云术'
+    || norm === '诗人激励'
   ) {
     return 100;
   }

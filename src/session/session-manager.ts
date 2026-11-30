@@ -368,7 +368,7 @@ export interface DndStateThrottleOptions {
 export function dndStateText(
   agent: DshAgent | undefined,
   findRecord: (agent: DshAgent) => SessionRecord | undefined,
-  dnd: (Pick<DndService, 'stateSnapshot'> & Partial<Pick<DndService, 'combatStateSnapshot' | 'snapshotStructuralKey' | 'snapshotForceSeq' | 'isExternallyDirty' | 'recordAgentToolSync'>>) | undefined,
+  dnd: (Pick<DndService, 'stateSnapshot'> & Partial<Pick<DndService, 'combatStateSnapshot' | 'snapshotStructuralKey' | 'snapshotRoomNotesKey' | 'snapshotForceSeq' | 'isExternallyDirty' | 'recordAgentToolSync'>>) | undefined,
   logger: Logger,
   isCombatChild?: (agent: DshAgent) => boolean,
   throttle?: DndStateThrottleOptions,
@@ -383,11 +383,18 @@ export function dndStateText(
     const epoch = record.agent?.session !== undefined ? promptEpoch(record) : '';
     const turnTag = record.agent?.session !== undefined ? agentUserTurnTag(record) : undefined;
     const structKey = dnd.snapshotStructuralKey?.(record.sessionKey, epoch) ?? epoch;
+    const roomNotesKey = dnd.snapshotRoomNotesKey?.(record.sessionKey) ?? '';
     const forceSeq = dnd.snapshotForceSeq?.(record.sessionKey) ?? 0;
     const externallyDirty = dnd.isExternallyDirty?.(record.sessionKey, 'main', fresh) === true;
+    let compactCached: string | undefined;
+    const compactFresh = roomNotesKey !== ''
+      ? () => (compactCached ??= dnd.stateSnapshot(record.sessionKey, { omitRoomNotes: true }))
+      : undefined;
     const resolved = throttle.gate.resolve({
       agentKey: agent,
       fresh,
+      ...(compactFresh !== undefined ? { compactFresh } : {}),
+      ...(roomNotesKey !== '' ? { roomNotesKey } : {}),
       ...(turnTag !== undefined ? { turnTag } : {}),
       epoch,
       structKey,
@@ -395,7 +402,9 @@ export function dndStateText(
       externallyDirty,
       intervalTurns: throttle.intervalTurns ?? 4,
     });
-    if (resolved === fresh && fresh !== '') dnd.recordAgentToolSync?.(record.sessionKey);
+    if (fresh !== '' && (resolved === fresh || (compactCached !== undefined && resolved === compactCached))) {
+      dnd.recordAgentToolSync?.(record.sessionKey);
+    }
     return resolved;
   } catch (err) {
     logger.warn(`im-qqbot: 注入团况失败: ${err instanceof Error ? err.message : String(err)}`);

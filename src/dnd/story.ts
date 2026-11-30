@@ -470,6 +470,119 @@ export function short(text: string, max = 200): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+function collectConditionFlags(cond: Condition | undefined, visit: (flagId: string) => void): void {
+  if (cond === undefined) return;
+  if (typeof cond === 'string') { visit(cond); return; }
+  if ('all' in cond) { for (const x of cond.all) collectConditionFlags(x, visit); return; }
+  if ('any' in cond) { for (const x of cond.any) collectConditionFlags(x, visit); return; }
+  if ('not' in cond) { collectConditionFlags(cond.not, visit); return; }
+  if ('flag' in cond) visit(cond.flag);
+}
+
+const flagChaptersCache = new WeakMap<Adventure, Map<string, Set<string>>>();
+
+/** 推断每条 flag 关联的章节集合（缓存于 Adventure 实例）：任一当前章场景/房间/NPC/任务引用过它，就会留在当前章动态快照中。 */
+function flagChaptersOf(adv: Adventure): Map<string, Set<string>> {
+  const cached = flagChaptersCache.get(adv);
+  if (cached !== undefined) return cached;
+  const known = new Set(adv.flags.map((f) => f.id));
+  const map = new Map<string, Set<string>>();
+  const bind = (flagId: string, chapterId: string | undefined): void => {
+    if (chapterId === undefined || !known.has(flagId)) return;
+    let set = map.get(flagId);
+    if (set === undefined) {
+      set = new Set();
+      map.set(flagId, set);
+    }
+    set.add(chapterId);
+  };
+  for (const f of adv.flags) bind(f.id, f.chapter);
+  for (const site of adv.sites) {
+    const ch = site.chapter;
+    if (ch === undefined) continue;
+    collectConditionFlags(site.knownWhen, (id) => bind(id, ch));
+    for (const block of site.knowledge ?? []) {
+      for (const f of block.facts) {
+        collectConditionFlags(f.requires, (id) => bind(id, ch));
+        for (const id of f.set ?? []) bind(id, ch);
+      }
+    }
+    for (const room of site.rooms) {
+      collectConditionFlags(room.knownWhen, (id) => bind(id, ch));
+      for (const v of room.variants ?? []) collectConditionFlags(v.when, (id) => bind(id, ch));
+      for (const t of room.triggers ?? []) {
+        collectConditionFlags(t.requires, (id) => bind(id, ch));
+        for (const id of t.set ?? []) bind(id, ch);
+      }
+      for (const block of room.knowledge ?? []) {
+        for (const f of block.facts) {
+          collectConditionFlags(f.requires, (id) => bind(id, ch));
+          for (const id of f.set ?? []) bind(id, ch);
+        }
+      }
+    }
+  }
+  for (const npc of adv.npcs) {
+    const ch = siteOfRoom(adv, npc.home.room)?.chapter;
+    if (ch === undefined) continue;
+    for (const f of npc.knows) {
+      collectConditionFlags(f.requires, (id) => bind(id, ch));
+      for (const id of f.set ?? []) bind(id, ch);
+    }
+  }
+  for (const q of adv.quests) {
+    const ch = q.target.site !== undefined
+      ? findSite(adv, q.target.site)?.chapter
+      : (q.target.room !== undefined ? siteOfRoom(adv, q.target.room)?.chapter : undefined);
+    if (ch === undefined) continue;
+    collectConditionFlags(q.completeWhen, (id) => bind(id, ch));
+    collectConditionFlags(q.failWhen, (id) => bind(id, ch));
+  }
+  flagChaptersCache.set(adv, map);
+  return map;
+}
+
+/**
+ * 已达成的带标签剧情进展（按触发先后顺序排列）。
+ * currentChapterOnly=true（高频动态快照）：多章节模组只保留当前章关联项 + 全局未归属项，避免把前几章老进度每轮重发；
+ * 完整历史放进按 epoch 锁住的 system prompt 背景（dnd-background），不破坏缓存也不丢长章节内关键状态。
+ */
+export function flagProgressLine(
+  c: Campaign,
+  adv: Adventure,
+  options: { currentChapterOnly?: boolean } = {},
+): string | undefined {
+  const labelById = new Map<string, string>();
+  for (const f of adv.flags) {
+    if (f.label !== undefined) labelById.set(f.id, f.label);
+  }
+  const seen = new Set<string>();
+  const items: Array<{ id: string; label: string }> = [];
+  for (const id of c.flags) {
+    if (seen.has(id)) continue;
+    const label = labelById.get(id);
+    if (label === undefined) continue;
+    seen.add(id);
+    items.push({ id, label });
+  }
+  if (items.length === 0) return undefined;
+
+  const currentChapter = c.chapter || siteOfRoom(adv, c.currentRoom)?.chapter;
+  if (options.currentChapterOnly === true && adv.chapters.length > 1 && currentChapter !== undefined) {
+    const chaptersByFlag = flagChaptersOf(adv);
+    const scoped = items.filter((item) => {
+      const chapters = chaptersByFlag.get(item.id);
+      return chapters === undefined || chapters.has(currentChapter);
+    });
+    const otherCount = items.length - scoped.length;
+    if (otherCount > 0) {
+      if (scoped.length === 0) return `剧情进展（前章 ${otherCount} 项见背景/账本，本章暂无新进展）`;
+      return `剧情进展（本章；前章 ${otherCount} 项见背景/账本）：${scoped.map((x) => x.label).join('、')}`;
+    }
+  }
+  return `剧情进展：${items.map((x) => x.label).join('、')}`;
+}
+
 /** 团况摘要里的剧情行；单地城、没有剧情内容时返回空 */
 export function storySummaryLines(c: Campaign, adv: Adventure, rooms: string[]): string[] {
   const lines: string[] = [];
@@ -494,8 +607,8 @@ export function storySummaryLines(c: Campaign, adv: Adventure, rooms: string[]):
   }
   const pending = inOpening(c) ? [] : rooms.flatMap((r) => pendingTriggers(c, adv, r));
   if (pending.length > 0) lines.push(`这里可能发生的事件（情况吻合时 dnd_story trigger）：${pending.map((t) => `${t.id}：${t.when}`).join('；')}`);
-  const flags = adv.flags.filter((f) => f.label !== undefined && c.flags.includes(f.id));
-  if (flags.length > 0) lines.push(`剧情进展：${flags.map((f) => f.label).join('、')}`);
+  const progress = flagProgressLine(c, adv, { currentChapterOnly: true });
+  if (progress !== undefined) lines.push(progress);
   return lines;
 }
 

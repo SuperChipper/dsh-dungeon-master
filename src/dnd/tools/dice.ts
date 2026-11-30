@@ -4,15 +4,15 @@ import {
 type PendingAttack,
 type PendingRider,
 type PendingCheck,
-type PendingSpell,applyDamage,applyEffectConditions,
+type PendingSpell,activateShield,applyDamage,applyEffectConditions,
 armorClass,assertCanAct,assertDeclaredByOwner,assertNoPending,attackModifier,
 changeCondition,checkAllAirborneCrashes,checkModifier,deathSave,findCharacter,
-findWeapon,grantTempHp,heal,hexbladeCurseOn,inInitiative,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
+findWeapon,grantTempHp,hasActiveShield,heal,hexbladeCurseOn,inInitiative,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
 requireInitiative,requireResource,setPendingRoll,usesElvenAccuracy,useResource,weaponAttackModifier,spendReaction,wakeFromEffect
 } from '../campaign.ts';
 import {
 activeEffectDefsFor,assertTurnActionAllowed,breakConcentration,collectHitRiders,computeAttackStateMods,computeCheckStateMods,computeDefenseStateMod,
-computeSaveStateMods,concentratingSpellNames,defaultStateRounds,effectiveMaxHp,ensureTurnState,formatStateModSummary,hasCondition,isDefaultConcentrationState,isTransferableState,movementSpeedInfo,normalizeCondition,prepareOngoingEffect,recordTurnSpellCast,transferConcentration,unhandledCombatPassives,type CollectedRider
+computeSaveStateMods,concentratingSpellNames,defaultStateRounds,effectiveMaxHp,ensureTurnState,formatStateModSummary,hasCondition,isDefaultConcentrationState,isTransferableState,movementSpeedInfo,normalizeCondition,prepareOngoingEffect,recordTurnSpellCast,removeActiveState,transferConcentration,unhandledCombatPassives,type CollectedRider
 } from '../conditions.ts';
 import { resolveEffectDef } from '../custom-effects.ts';
 import { buildFormulaContext,evalIntFormula } from '../formula.ts';
@@ -45,6 +45,23 @@ strList,advantageOf,hpLine,combatLedgerSuffix,critExpression,type Exec,type Tool
 const MAX_BATCH_ATTACKS = 6;
 const MAX_BATCH_RIDERS = 3;
 const BATCH_ATTACK_KEYS = ['character', 'type', 'target', 'weapon', 'ability', 'damage_type', 'advantage', 'crit_on', 'bonus', 'declared_by', 'attacks'];
+
+const BARDIC_INSPIRATION_KEY_RE = /^(诗人激励|诗人激励骰|激励骰|Bardic Inspiration)$/i;
+
+/** 掷骰消耗资源：若传「诗人激励」且角色身上持有 [诗人激励] 状态，优先消耗该状态，避免误扣兼职诗人的资源池或要求非诗人建假资源。 */
+function spendCheckResource(
+  c: Parameters<typeof useResource>[0],
+  ch: ReturnType<typeof requireCharacter>,
+  spendKey: string,
+): { note: string; key?: string } {
+  if (BARDIC_INSPIRATION_KEY_RE.test(spendKey.trim()) && hasCondition(ch, '诗人激励')) {
+    removeActiveState(ch, '诗人激励');
+    pushLog(c, `${ch.name} 消耗了身上的「诗人激励」`);
+    return { note: '消耗了身上的「诗人激励」' };
+  }
+  const spent = useResource(c, ch.name, spendKey);
+  return { note: `用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`, key: spent.key };
+}
 
 type BatchStrike = {
   damage?: string;
@@ -470,8 +487,8 @@ export function registerDiceTools(kit: ToolKit): void {
       const bonusDice = str(args.bonus_dice);
 
       if (type === 'death') {
-        const spent = spendKey === undefined ? undefined : useResource(c, ch.name, spendKey);
-        const spentNote = spent === undefined ? '' : `\n用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`;
+        const spent = spendKey === undefined ? undefined : spendCheckResource(c, ch, spendKey);
+        const spentNote = spent === undefined ? '' : `\n${spent.note}`;
         const id = rollId(c, exec);
         const r = deathSave(c, ch.name, service.roller);
         return `${r.name} 死亡豁免 ${r.detail}：${{ success: '成功', failure: '失败', stable: '三次成功，伤势稳定', dead: '死亡', revived: '天然 20，恢复 1 HP 醒来' }[r.outcome]}（成功 ${r.successes}/3，失败 ${r.failures}/3） #R${id}${spentNote}${combatLedgerSuffix(c)}`;
@@ -522,13 +539,13 @@ export function registerDiceTools(kit: ToolKit): void {
           : computeDefenseStateMod(target, damageType, explicitDefense, c, globalEffects);
         const defense = defenseMod.defense;
 
-        const spent = spendKey === undefined ? undefined : useResource(c, ch.name, spendKey);
-        const slotMatch = spent === undefined ? null : /([1-9])\s*环/.exec(spent.key);
+        const spent = spendKey === undefined ? undefined : spendCheckResource(c, ch, spendKey);
+        const slotMatch = spent?.key === undefined ? null : /([1-9])\s*环/.exec(spent.key);
         const spellWarn = slotMatch !== null && args.reaction !== true && c.initiative?.order[c.initiative.turn]?.name === ch.name
-          ? recordTurnSpellCast(ensureTurnState(c), ch.name, label ?? spent!.key, Number(slotMatch[1]), 'action')
+          ? recordTurnSpellCast(ensureTurnState(c), ch.name, label ?? spent!.key!, Number(slotMatch[1]), 'action')
           : undefined;
         const spentNote = [
-          spent === undefined ? '' : `用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`,
+          spent === undefined ? '' : spent.note,
           spellWarn ?? '',
         ].filter(Boolean).map((s) => `\n${s}`).join('');
         const extraRoll = bonusDice === undefined ? undefined : rollExpression(bonusDice, service.roller);
@@ -624,7 +641,7 @@ export function registerDiceTools(kit: ToolKit): void {
         const expression = attackExpression(ch, weapon, extra);
         const autoAtk = c.initiative === undefined
           ? []
-          : eligibleReactors(c, ch, target, { hit, crit: effectiveCrit, natural: roll.natural });
+          : eligibleReactors(c, ch, target, { hit, crit: effectiveCrit, natural: roll.natural, ...(damageType !== undefined ? { damageType } : {}) });
         const autoSpell = c.initiative !== undefined && isSpellAttack && (hit || wantHold)
           ? eligibleSpellReactors(c, ch, { ...(spellName !== undefined ? { spellName } : {}), targets: [target.name] })
           : [];
@@ -751,8 +768,8 @@ export function registerDiceTools(kit: ToolKit): void {
       const kind = type as 'skill' | 'ability' | 'save';
       const label = skill !== undefined ? `${skillLabel(skill)}检定` : `${ABILITY_NAMES[ability]}${kind === 'save' ? '豁免' : '检定'}`;
       const dc = int(args.dc);
-      const spent = spendKey === undefined ? undefined : useResource(c, ch.name, spendKey);
-      const spentNote = spent === undefined ? '' : `\n用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`;
+      const spent = spendKey === undefined ? undefined : spendCheckResource(c, ch, spendKey);
+      const spentNote = spent === undefined ? '' : `\n${spent.note}`;
 
       if (kind === 'save' && args.ignore_state_mods !== true) {
         const globalEffects = service.globalEffects();
@@ -1094,6 +1111,8 @@ export function registerDiceTools(kit: ToolKit): void {
       const prevSpans = c.initiative !== undefined
         ? new Map(c.characters.map((x) => [x.name, effectiveSpanOf(x)]))
         : undefined;
+      const isMagicMissileDirect = (spellName !== undefined && /^(?:魔法飞弹|Magic Missile)$/i.test(spellName.trim()))
+        || (c.initiative !== undefined && casterCh?.kind === 'monster' && spellName === undefined && slotLevel !== undefined && str(args.damage_type) === '力场');
       for (const { ch, values } of resolved) {
         const details: string[] = [];
         const rawOverrideSize = str(values.override_size);
@@ -1107,13 +1126,17 @@ export function registerDiceTools(kit: ToolKit): void {
         let healing = int(values.heal) ?? healRoll?.total;
         const temp = int(values.temp_hp);
         if (damage !== undefined && damage > 0) {
-          const explicitDef = parseDefense(values.defense);
-          const defMod = args.ignore_state_mods === true
-            ? { defense: explicitDef }
-            : computeDefenseStateMod(ch, str(values.damage_type), explicitDef, c, globalEffects);
-          const amount = saveDamage(damage, false, 'half', defMod.defense);
-          const reasonNote = defMod.reason !== undefined ? `（${defMod.reason} → ${amount}）` : '';
-          details.push(`${hpLine(applyDamage(c, ch.name, amount, { crit: args.crit === true, damageType: str(values.damage_type), roller: service.roller, globalEffects }))}${reasonNote}`);
+          if (isMagicMissileDirect && hasActiveShield(c, ch)) {
+            details.push(`${ch.name} 有「护盾术」保护，完全免疫「${spellName ?? '魔法飞弹'}」伤害`);
+          } else {
+            const explicitDef = parseDefense(values.defense);
+            const defMod = args.ignore_state_mods === true
+              ? { defense: explicitDef }
+              : computeDefenseStateMod(ch, str(values.damage_type), explicitDef, c, globalEffects);
+            const amount = saveDamage(damage, false, 'half', defMod.defense);
+            const reasonNote = defMod.reason !== undefined ? `（${defMod.reason} → ${amount}）` : '';
+            details.push(`${hpLine(applyDamage(c, ch.name, amount, { crit: args.crit === true, damageType: str(values.damage_type), roller: service.roller, globalEffects }))}${reasonNote}`);
+          }
         }
         if (healing !== undefined && healing > 0) {
           const healNotes: string[] = [];
@@ -1166,6 +1189,23 @@ export function registerDiceTools(kit: ToolKit): void {
         let matchedRepeatSave = false;
         for (const cond of addList) {
           const normCond = normalizeCondition(cond);
+          if (normCond === '诗人激励' && hasCondition(ch, '诗人激励') && args.ignore_state_mods !== true) {
+            const existingSrc = ch.activeStates?.find((s) => normalizeCondition(s.name) === '诗人激励')?.source;
+            details.push(
+              `【去重拦截】${ch.name} 此前已持有「诗人激励」${existingSrc ? `（来自 ${existingSrc}）` : ''}，`
+              + '5e 规则同一生物不可同时持有多颗（如刚误扣了吟游诗人的次数请用 dnd_resource restore 退回；确需替换传 ignore_state_mods=true）',
+            );
+            continue;
+          }
+          if (normCond === '护盾术') {
+            if (hasActiveShield(c, ch) && args.ignore_state_mods !== true) {
+              details.push(`【去重拦截】${ch.name} 的「护盾术」已在生效中（+5 AC 且免疫魔法飞弹，持续至自己下回合开始）`);
+              continue;
+            }
+            activateShield(c, ch);
+            details.push(`${ch.name} 激活「护盾术」（+5 AC 并免疫魔法飞弹，持续至自己下回合开始）`);
+            continue;
+          }
           // 兼容模型用 dnd_apply 转移「脆弱诅咒/猎人印记」等可转移专注：自动识别在场维持该专注的施法者并无损转移 source 与剩余轮数
           if (isTransferableState(c, normCond, globalEffects)) {
             const curTurnActor = c.initiative?.order[c.initiative.turn]?.name;
@@ -1196,7 +1236,7 @@ export function registerDiceTools(kit: ToolKit): void {
           if (missingDc) details.push(`「${def.name}」已按直接挂状态处理。需要自动复豁免时请给原始 save_dc，或用 dnd_check spell_name 一次结算。`);
           const autoConc = casterCh !== undefined && (args.concentration === true || (args.concentration !== false && isDefaultConcentrationState(c, normCond, globalEffects)));
           const effRounds = addRounds ?? (ongoing !== undefined ? def?.defaultRounds : undefined)
-            ?? (autoConc ? defaultStateRounds(normCond, slotLevel, c, globalEffects) : undefined);
+            ?? (autoConc || normCond === '诗人激励' ? defaultStateRounds(normCond, slotLevel, c, globalEffects) : undefined);
           const { immune } = applyEffectConditions(c, ch, def?.ongoing?.conditions ?? [cond], {
             ...(casterCh !== undefined ? { source: casterCh.name } : {}),
             ...(autoConc ? { concentration: true, replaceConcentration: false } : {}),

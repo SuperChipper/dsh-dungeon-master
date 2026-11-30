@@ -1877,12 +1877,42 @@ export function restoreReaction(c: Campaign, name: string): boolean {
   return had;
 }
 
+/** 角色当前是否处于「护盾术」生效期（+5 AC 且免疫魔法飞弹，持续至自己下回合开始） */
+export function hasActiveShield(c: Campaign | undefined, ch: Character): boolean {
+  return c?.initiative?.shielded?.includes(ch.name) === true || hasCondition(ch, '护盾术');
+}
+
+/** 激活「护盾术」生命周期（战斗中同步写入 initiative.shielded，持续至施法者下回合开始；战外回退结构化状态） */
+export function activateShield(c: Campaign, ch: Character): void {
+  if (c.initiative !== undefined) {
+    c.initiative.shielded = [...new Set([...(c.initiative.shielded ?? []), ch.name])];
+  } else {
+    upsertActiveState(c, ch, { name: '护盾术', source: ch.name, roundsLeft: 1, expires: 'start_of_source_turn' });
+  }
+}
+
+/** 清理角色的「护盾术」生命周期（同步清理 initiative.shielded 与可能存在的 [护盾术] 状态），返回是否确实到期清除 */
+export function clearShield(c: Campaign, ch: Character): boolean {
+  let had = false;
+  const state = c.initiative;
+  if (state?.shielded?.includes(ch.name) === true) {
+    had = true;
+    state.shielded = state.shielded.filter((n) => n !== ch.name);
+    if (state.shielded.length === 0) delete state.shielded;
+  }
+  if (hasCondition(ch, '护盾术')) {
+    had = true;
+    removeActiveState(ch, '护盾术');
+  }
+  return had;
+}
+
 export function armorClass(
   c: Campaign | undefined,
   ch: Character,
   globalEffects?: Record<string, CustomEffectDef>,
 ): number {
-  return ch.ac + (c?.initiative?.shielded?.includes(ch.name) === true ? 5 : 0) + stateAcBonus(ch, c, globalEffects);
+  return ch.ac + (hasActiveShield(c, ch) ? 5 : 0) + stateAcBonus(ch, c, globalEffects);
 }
 
 /** 指针往后挪一格；回到表头算新一轮。新一轮开始时突袭已经结束 */
@@ -2206,12 +2236,29 @@ export function nextTurn(
     }
     allSkipped.push(...skip.skipped);
     for (const actor of skip.skipped) {
+      const skippedCh = findCharacter(c, actor);
+      if (skippedCh !== undefined && clearShield(c, skippedCh)) {
+        const msg = `${actor} 的「护盾术」持续时间结束`;
+        allExpired.push(msg);
+        pushLog(c, msg);
+      }
+      const skipExpired = tickActiveStatesOnTurnChange(c, undefined, actor);
+      for (const line of skipExpired) pushLog(c, line);
+      allExpired.push(...skipExpired);
       allHazards.push(...settleOngoingSaves(c, actor, 'target_turn_start', roller, globalEffects, skippedRound));
       allHazards.push(...settleOngoingSaves(c, actor, 'target_turn_end', roller, globalEffects, skippedRound));
     }
     const current = state.order[state.turn];
     if (current === undefined) break;
-    if (state.shielded !== undefined) state.shielded = state.shielded.filter((name) => name !== current.name);
+    const curForExpiry = findCharacter(c, current.name);
+    if (curForExpiry !== undefined && clearShield(c, curForExpiry)) {
+      const msg = `${current.name} 的「护盾术」持续时间结束`;
+      allExpired.push(msg);
+      pushLog(c, msg);
+    } else if (state.shielded !== undefined) {
+      state.shielded = state.shielded.filter((name) => name !== current.name);
+      if (state.shielded.length === 0) delete state.shielded;
+    }
     if (state.reacted !== undefined) {
       state.reacted = state.reacted.filter((n) => n !== current.name);
       if (state.reacted.length === 0) delete state.reacted;
@@ -2322,14 +2369,15 @@ export function endInitiative(c: Campaign, options: { keepChanges?: boolean } = 
   for (const ch of c.characters) {
     if (ch.activeStates !== undefined) {
       const endNames = ch.activeStates
-        .filter((s) => s.expires === 'end_of_combat' || s.name === '闪避')
+        .filter((s) => s.expires === 'end_of_combat' || s.name === '闪避' || s.name === '护盾术' || s.name === '吸收元素')
         .map((s) => s.name);
       for (const name of endNames) {
         const removed = removeActiveState(ch, name);
         syncConcentrationAfterRemoval(c, ch, removed);
       }
-    } else if (ch.conditions.includes('闪避')) {
-      removeActiveState(ch, '闪避');
+    }
+    for (const oneRoundName of ['闪避', '护盾术', '吸收元素']) {
+      if (hasCondition(ch, oneRoundName)) removeActiveState(ch, oneRoundName);
     }
   }
   // 核对各存活施法者的 concentrationState：可转移专注（脆弱诅咒/猎人印记）在原目标被清理后继续保留在施法者身上，其余失去受术目标或战场区域的专注自动收尾
@@ -3227,18 +3275,42 @@ export function changeInventory(c: Campaign, name: string, add: string[] = [], r
   return ch;
 }
 
-export function resourceTag(ch: Character, c?: Campaign): string {
-  const entries = Object.entries(ch.resources ?? {});
+export interface ResourceTagOptions {
+  /** 仅列出已消耗项（current < max）；默认 false（玩家状态与单查角色 brief 展示完整非 0 资源） */
+  spentOnly?: boolean;
+  /** 是否在战斗中附带 反应0/1 或 反应1/1；默认 true（DM 快照已有「已用反应」行时传 false 去重） */
+  includeReaction?: boolean;
+  /** 是否包含生命骰；默认 true（战斗快照传 false，战斗中无法花生命骰） */
+  includeHitDice?: boolean;
+}
+
+export function resourceTag(ch: Character, c?: Campaign, options: ResourceTagOptions = {}): string {
+  const spentOnly = options.spentOnly === true;
+  const includeReaction = options.includeReaction !== false;
+  const includeHitDice = options.includeHitDice !== false;
+  const entries = Object.entries(ch.resources ?? {}).filter(([, r]) => r.max > 0);
   const hitDiceKeys = entries.map(([k]) => k).filter((k) => k.startsWith('生命骰'));
   const preferredHitDieKey = hitDiceKeys.length > 1
     ? (hitDiceKeys.find((k) => k.length > '生命骰'.length) ?? hitDiceKeys.at(-1))
     : undefined;
   const parts = entries
-    .filter(([k]) => preferredHitDieKey === undefined || !k.startsWith('生命骰') || k === preferredHitDieKey)
-    .map(([k, r]) => `${k}${r.current}/${r.max}`);
-  if (c?.initiative !== undefined && inInitiative(c, ch.name)) parts.push(`反应${reactionBlocked(c, ch.name) === undefined && canReact(ch) ? 1 : 0}/1`);
+    .filter(([k]) => {
+      if (k.startsWith('生命骰')) {
+        if (!includeHitDice) return false;
+        if (preferredHitDieKey !== undefined && k !== preferredHitDieKey) return false;
+      }
+      return true;
+    })
+    .filter(([, r]) => !spentOnly || r.current < r.max)
+    .map(([k, r]) => (/\d$/.test(k) ? `${k} ${r.current}/${r.max}` : `${k}${r.current}/${r.max}`));
+  if (includeReaction && c?.initiative !== undefined && inInitiative(c, ch.name)) {
+    parts.push(`反应${reactionBlocked(c, ch.name) === undefined && canReact(ch) ? 1 : 0}/1`);
+  }
   const hasHitDieResource = hitDiceKeys.length > 0;
-  if (ch.hitDie !== undefined && !hasHitDieResource) parts.push(`生命骰${ch.level - (ch.hitDiceUsed ?? 0)}/${ch.level}`);
+  if (includeHitDice && ch.hitDie !== undefined && !hasHitDieResource && ch.level > 0) {
+    const cur = ch.level - (ch.hitDiceUsed ?? 0);
+    if (!spentOnly || cur < ch.level) parts.push(`生命骰${cur}/${ch.level}`);
+  }
   return parts.length > 0 ? ` {${parts.join(' ')}}` : '';
 }
 
@@ -3341,7 +3413,8 @@ export function summarize(c: Campaign, adv: Adventure): string {
   const activeParty = c.characters.filter((ch) => ch.kind !== 'monster' && !isAbsent(ch) && !isStationedNpc(ch));
   const stationedNpcs = c.characters.filter(isStationedNpc);
   const absentParty = c.characters.filter(isAbsent);
-  lines.push(`队伍：${activeParty.length > 0 ? activeParty.map((ch) => `${hpTag(ch, c)}${ch.player ? `〈${ch.player}〉` : ''}${delegationTag(ch) ? `[${delegationTag(ch)}]` : ''}${resourceTag(ch, c)}`).join('；') : '还没有角色卡'}`);
+  const resOpts: ResourceTagOptions = { spentOnly: true, includeReaction: false, includeHitDice: c.initiative === undefined };
+  lines.push(`队伍：${activeParty.length > 0 ? activeParty.map((ch) => `${hpTag(ch, c)}${ch.player ? `〈${ch.player}〉` : ''}${delegationTag(ch) ? `[${delegationTag(ch)}]` : ''}${resourceTag(ch, c, resOpts)}`).join('；') : '还没有角色卡'}`);
   if (stationedNpcs.length > 0) {
     lines.push(`留守/退队 NPC：${stationedNpcs.map((ch) => `${ch.name}[${companionStatusTag(ch)}@${findRoom(graph, roomOf(c, ch) ?? '')?.name ?? roomOf(c, ch) ?? '?'}]`).join('、')}`);
   }
@@ -3430,7 +3503,8 @@ export function summarizeCombat(
     : party.filter((ch) => !combatParty.includes(ch) && !isOut(ch) && activeRooms.has(roomOf(c, ch) ?? ''));
 
   if (combatParty.length > 0) {
-    lines.push(`参战我方：${combatParty.map((ch) => `${hpTag(ch, c, globalEffects)}${ch.player ? `〈${ch.player}〉` : ''}${delegationTag(ch) ? `[${delegationTag(ch)}]` : ''}${resourceTag(ch, c)}`).join('；')}`);
+    const resOpts: ResourceTagOptions = { spentOnly: true, includeReaction: false, includeHitDice: false };
+    lines.push(`参战我方：${combatParty.map((ch) => `${hpTag(ch, c, globalEffects)}${ch.player ? `〈${ch.player}〉` : ''}${delegationTag(ch) ? `[${delegationTag(ch)}]` : ''}${resourceTag(ch, c, resOpts)}`).join('；')}`);
   }
   if (bystanders.length > 0) {
     lines.push(`同房未入战：${bystanders.map((ch) => ch.name).join('、')}（中途入战先 dnd_initiative join）`);

@@ -473,7 +473,7 @@ it('主通道 turn/end 报 429 QUOTA 时自动切备用通道重放提示，下�
   await h.router.dispose();
 });
 
-it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前置精简战斗快照并去重生命骰', async () => {
+it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前置精简战斗快照并精简资源标签', async () => {
   const h = harness();
   const suppressRuntimeContext = vi.fn();
   const baseImpl = h.agents.create.getMockImplementation()!;
@@ -489,12 +489,14 @@ it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前�
     return baseImpl({ ...options, setup: wrappedSetup });
   });
 
-  // 增加同房未参战 PC、异地 PC、多种重复生命骰资源，并配置非演练房间 DM 笔记
+  // 增加同房未参战 PC、异地 PC、已耗/全满/0上限/生命骰资源，并配置非演练房间 DM 笔记
   h.service.store.update(h.key, (c) => {
     const fighter = c.characters.find((x) => x.name === '战士')!;
     fighter.hitDie = 'd10';
     fighter.resources = {
-      动作如潮: { current: 1, max: 1, reset: 'short' },
+      动作如潮: { current: 0, max: 1, reset: 'short' },
+      回气: { current: 1, max: 1, reset: 'short' },
+      旧槽位: { current: 0, max: 0, reset: 'long' },
       生命骰: { current: 5, max: 5, reset: 'long' },
       '生命骰 d10': { current: 4, max: 5, reset: 'long' },
     };
@@ -516,15 +518,16 @@ it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前�
   // 静态房间 DM 笔记只放进固定交接前缀一次
   expect(h.prompts[0]!.text).toContain('祭坛下方藏有酸液暗格');
 
-  // 开战接管首条消息前置了精简战斗快照
+  // 开战接管首条消息前置了精简战斗快照：只列已消耗的战斗资源，省略全满、0/0、生命骰与冗余反应1/1
   const startPrompt = (vi.mocked(child.agent.followup).mock.calls[0]![0] as { content: Array<{ text?: string }> }).content[0]!.text!;
   expect(startPrompt).toContain('【团况 · DM 视角（本轮最新快照，旧快照作废）】');
   expect(startPrompt).toContain('当前战场：');
-  expect(startPrompt).toContain('参战我方：战士 30/30');
+  expect(startPrompt).toContain('参战我方：战士 30/30 AC10 {动作如潮0/1}');
   expect(startPrompt).toContain('同房未入战：法师');
-  expect(startPrompt).toContain('生命骰 d104/5');
-  expect(startPrompt).not.toContain('生命骰5/5');
-  expect(startPrompt).not.toMatch(/生命骰 d104\/5[^\n]*生命骰\d+\/\d+/);
+  expect(startPrompt).not.toContain('回气1/1');
+  expect(startPrompt).not.toContain('旧槽位');
+  expect(startPrompt).not.toContain('生命骰');
+  expect(startPrompt).not.toContain('反应1/1');
   expect(startPrompt).not.toContain('留守牧师');
   expect(startPrompt).not.toContain('引导神力');
   expect(startPrompt).not.toContain('1环法术位');
