@@ -97,7 +97,12 @@ export function reactionOptionKey(option: { character: string; reaction: string 
 }
 
 export function buildReactionKeyboard(p: ReactionWindow): InlineKeyboard {
-  const options = p.reactors.flatMap((r, i) => r.npc === true || r.dmManaged === true ? [] : [callbackButton(`dnd-react-${i}`, buttonLabel(`${shortName(r.character)}·${r.reaction}`), 1, encodeButtonData({ t: 'dnd', a: 'react', r: p.seq, i, o: reactionOptionKey(r) }))]);
+  const options = p.reactors.flatMap((r, i) => {
+    if (r.npc === true || r.dmManaged === true) return [];
+    if (p.declined.includes(r.character)) return [];
+    if (p.used.some((u) => u.by === r.character && (u.consumedReaction !== false || u.name === r.reaction))) return [];
+    return [callbackButton(`dnd-react-${i}`, buttonLabel(`${shortName(r.character)}·${r.reaction}`), 1, encodeButtonData({ t: 'dnd', a: 'react', r: p.seq, i, o: reactionOptionKey(r) }))];
+  });
   // 挤在一行里名字会被截断 → 默认竖着排；QQ 键盘最多 5 行，选项太多才退回两列，宁可挤也别整条发不出去
   const perRow = options.length + 1 > MAX_KEYBOARD_ROWS ? BUTTONS_PER_ROW : 1;
   const rows: InlineKeyboard['content']['rows'] = [];
@@ -248,17 +253,29 @@ export class DndTurnButtons {
     const campaign = this.service.active(record.sessionKey)?.campaign;
     const p = reactionWindow(campaign);
     if (p === undefined) return;
-    if (!this.disabled && record.scope === 'group' && p.reactors.some((r) => r.npc !== true && r.dmManaged !== true)) {
-      const hasDelegated = campaign !== undefined && p.reactors.some((r) => {
-        if (r.npc === true || r.dmManaged === true) return false;
+    const waitingSet = new Set(waitingOn(p));
+    const remainingPlayerReactors = p.reactors.filter((r) =>
+      r.npc !== true
+      && r.dmManaged !== true
+      && waitingSet.has(r.character)
+      && !p.claimed.some((c) => c.character === r.character && typeof c.authorization === 'string' && c.authorization.length > 0),
+    );
+    if (!this.disabled && record.scope === 'group' && remainingPlayerReactors.length > 0) {
+      const hasDelegated = campaign !== undefined && remainingPlayerReactors.some((r) => {
         const ch = findCharacter(campaign, r.character);
         return ch?.delegated?.mode === 'player';
       });
       const whoRule = hasDelegated ? '只有本人或受托托管玩家点才算' : '只有本人点才算';
+      const remainingNames = [...new Set(remainingPlayerReactors.map((r) => r.character))].join('、');
+      const usedSuffix = p.used.length > 0
+        ? `（已生效：${p.used.map((u) => `${u.by}·${u.name}`).join('、')}）`
+        : '';
       const text = p.kind === 'move' && p.swapWith !== undefined
         ? `🔄 **${p.target}** 请求与 **${p.swapWith}** 交换站位（不消耗反应）。请 **${p.swapWith}** ${hasDelegated ? '本人/托管玩家' : '本人'}点下面按钮，也可以直接打字说「同意 / 不同意」。`
-        : `⚡ ${describePending(p)}还没结算。要用反应的点下面，${whoRule}，也可以直接打字说。`
-          + '不限时，等本人答复；人不在的话 DM 会替他跳过或接管托管。';
+        : p.used.length > 0
+          ? `⚡ ${describePending(p)}${usedSuffix}还没落账。仍在等 **${remainingNames}** 决定是否叠加反应：要用点下面或直接打字说，${whoRule}。不限时，等本人答复。`
+          : `⚡ ${describePending(p)}还没结算。要用反应的点下面，${whoRule}，也可以直接打字说。`
+            + '不限时，等本人答复；人不在的话 DM 会替他跳过或接管托管。';
       try {
         await this.sender.sendMarkdown(record.replyTarget, text, { keyboard: buildReactionKeyboard(p) });
       } catch (err) {

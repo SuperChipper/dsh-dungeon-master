@@ -119,6 +119,7 @@ reactionsOf,
 refreshReactors,
 requirePending,
 rollPassed,
+sameReactionName,
 unlockDamagedReactors,
 waitingOn
 } from '../pending-attack.ts';
@@ -1431,12 +1432,33 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     }
     let reopened = false;
     const lines: string[] = [];
-    for (const name of strList(args.decline) ?? []) declineReaction(p, requireCharacter(c, name).name);
+    const declineNames = (strList(args.decline) ?? []).map((name) => requireCharacter(c, name).name);
+    if (reaction !== undefined && declineNames.length > 0) {
+      const reactorCandidate = findCharacter(c, String(reaction.by ?? ''));
+      const isRealPlayerReaction = reactorCandidate !== undefined
+        && reactorCandidate.kind === 'pc'
+        && reactorCandidate.playerId !== undefined
+        && !isDmDelegated(reactorCandidate);
+      if (isRealPlayerReaction) {
+        const skippedPeers = declineNames.filter((name) => {
+          if (name === reactorCandidate.name || p.declined.includes(name)) return false;
+          const peer = findCharacter(c, name);
+          return peer !== undefined && peer.kind === 'pc' && peer.playerId !== undefined && !isDmDelegated(peer);
+        });
+        if (skippedPeers.length > 0) {
+          throw new Error(
+            `多个反应可共存叠加：正在结算 ${reactorCandidate.name} 的反应，不能在同一次调用里顺手替尚未表态的 ${skippedPeers.join('、')} decline；`
+            + `请先只结算 ${reactorCandidate.name}（不要传 decline 与 settle），播报改后局面后等 ${skippedPeers.join('、')} 本人决定。`,
+          );
+        }
+      }
+    }
+    for (const name of declineNames) declineReaction(p, name);
 
     if (reaction !== undefined) {
       const name = rxNameRaw ?? '反应';
       const reactor = findReactor(c, p, String(reaction.by ?? ''), name);
-      const def = reactionsOf(reactor).find((r) => r.name === name);
+      const def = reactionsOf(reactor).find((r) => sameReactionName(r.name, name));
       assertReactionAuthorized(p, reactor, name, reaction.authorization);
       if (args.declared_by !== undefined) assertDeclaredByOwner(reactor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
       if (isShieldReaction(name) && hasActiveShield(c, reactor)) {
@@ -1630,9 +1652,32 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     if (args.settle !== true) {
       const waiting = waitingOn(p);
       lines.push(pendingState(p));
-      lines.push(waiting.length > 0
-        ? `还没落账：还在等 ${waiting.join('、')}。`
-        : `都答复了：报完结果就 dnd_apply target=${p.target} settle=true 落账。`);
+      if (waiting.length > 0) {
+        const claimedWaiting = waiting
+          .map((name) => p.claimed.find((r) => r.character === name && typeof r.authorization === 'string' && r.authorization.length > 0))
+          .filter((r): r is ReactorOption => r !== undefined);
+        const unclaimedWaiting = waiting.filter((name) => !claimedWaiting.some((r) => r.character === name));
+        const unclaimedRealPlayers = unclaimedWaiting.filter((name) =>
+          p.reactors.some((r) => r.character === name && r.npc !== true && r.dmManaged !== true),
+        );
+        if (reaction !== undefined && unclaimedRealPlayers.length > 0 && p.countered !== true) {
+          p.at = Date.now();
+          reopened = true;
+        }
+        const parts: string[] = [`还没落账：还在等 ${waiting.join('、')}。`];
+        if (claimedWaiting.length > 0) {
+          parts.push(`其中 ${claimedWaiting.map((r) => `${r.character}·${r.reaction}(authorization="${r.authorization}")`).join('、')} 本人已授权，可直接接着调用 dnd_apply 结算，不必再等。`);
+        }
+        if (unclaimedRealPlayers.length > 0) {
+          parts.push(`其余可共存反应（${unclaimedRealPlayers.join('、')}）请播报改后局面后停下等本人回应（系统会补发仅含剩余反应的按钮），切勿替其 decline。`);
+        }
+        if (p.kind === 'attack' && !pendingHit(p) && unclaimedWaiting.length > 0) {
+          parts.push('（注：当前攻击已变为未命中，仅限命中触发的反应通常不再需要，等对方确认不用即可）');
+        }
+        lines.push(parts.join(''));
+      } else {
+        lines.push(`都答复了：报完结果就 dnd_apply target=${p.target} settle=true 落账。`);
+      }
       lines.push(SECRET_NOTE);
       return { text: lines.join('\n'), reopened };
     }

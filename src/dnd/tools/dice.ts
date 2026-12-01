@@ -458,7 +458,10 @@ export function registerDiceTools(kit: ToolKit): void {
           const counter = state.counterAttacks?.find((r) => r.by === ch.name && r.target === target.name);
           const prepaid = counter !== undefined;
           const chosen = !prepaid && movement !== undefined
-            ? (movement.claimed.find((r) => r.character === ch.name && r.authorization === args.authorization)
+            ? (movement.claimed.find((r) => r.character === ch.name
+                && typeof r.authorization === 'string'
+                && r.authorization.length > 0
+                && (args.authorization === undefined || args.authorization === '' || r.authorization === args.authorization))
               ?? (isDmDelegated(ch) ? movement.reactors.find((r) => r.character === ch.name) : undefined))
             : undefined;
           if (!prepaid && movement !== undefined) {

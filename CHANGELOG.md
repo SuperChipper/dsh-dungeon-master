@@ -6,6 +6,25 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [Unreleased]
+
+### 新功能与增强
+
+- **对外公开 Cordis 服务接口（`ctx.qqbot` / `QQBotService`）与可插拔 TTS 架构**：
+  - `im-qqbot` 现通过 Cordis 服务容器向外暴露 `ctx.qqbot`（`resolveSession`、`registerTtsProvider`、`listTtsProviders`、`sendVoice` / `sendImage` / `sendVideo` / `sendFile` / `sendText` 与 `paths`），允许同 profile 下的独立伴生插件无侵入扩展私人语音服务、自定义音频或点歌工具；
+  - `qqbot_speak` 收口为统一三层合成链：外部 Cordis TTS Provider（默认 `priority=100`）→ 内置通用协议 `mode="openai"`（`/audio/speech`）或 `mode="webhook"`（通用 HTTP `tts/v1` 协议，`X-QQBot-Protocol: tts/v1`，返回音频二进制或 `204/404/501` 跳过）→ 免费 `edge-tts` 兜底；
+  - `qqbot_send_file` 新增可选 `as_voice` 布尔参数：`as_voice=true` 支持任意音频自动经 `ffmpeg` 转 MP3 作为 QQ 语音泡发出，`as_voice=false` 可将 `.mp3`/`.wav` 等强制按普通文件附件发送并附带 `caption`。
+- **独立战斗代理可配置人设（`dnd.combatAgent.persona`）与设置面板指引完善**：
+  - `dnd.combatAgent` 新增 `persona` 配置（支持 `default` 默认肥鱼、`inherit` 跟随当前群激活人设、`none` 不加载人设、或 `standalone` 指定固定人设 ID），精简 DM `STYLE_COMMON_RULES` 避免与人设卡说话风格冲突；
+  - Web 设置页将战斗人设升级为下拉单选（仅 `standalone` 展开人设 ID 填空项），修复下拉控件样式，并补全全站设置项与人设管理区的操作说明。
+- **D&D 反应窗口口语授权放宽与多反应共存叠加**：
+  - 放宽玩家本人文本表态识别：支持口语前缀/后缀、常用简称（如「开盾」「反制」「尖刻」「借机」）与前半句宣告+后半句提问的分句表达；当服务器已为该角色签发有效授权时，即使模型调用 `dnd_apply` / 借机攻击漏传 `authorization` UUID 也可自动匹配结算（仍严格拦截纯提问、闲聊、他人代喊、已拒用与伪造/过期口令）；
+  - 修复多个可共存反应（如「尖刻言语 + 护盾术」）点了一个就跳过其他的问题：拦截在结算 A 反应同一次调用里顺手 `decline` 未表态队友、按需自动重发仅含剩余待表态反应的精简按钮卡，并支持多人已同时点按钮时链式继续结算。
+
+### 变更与破坏性调整
+
+- **剥离私人厂商 TTS 与点歌工具**：从公共包移除 `speak.elevenlabs`、`speak.deepseek`、`speak.gsvUrl`/`gsvSpeed` 以及 `qqbot_sing` / `config.sing` / `singingWaitGuard`（`qqbot_fanart` 保留不变）；旧配置残留字段仍可安全加载，`/bot-doctor` 会提示迁移并可在保存一次设置后自动清理，原能力可由本地伴生插件通过 `ctx.qqbot` 无损承接。
+
 ## [0.10.0] - 2026-12-01
 
 > 本版本向后兼容 `0.9.x` 团档与笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。原 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与独立 `config.bili` 开关已合并收口至 `qqbot_describe_video` 与 `config.video`（旧配置中残留的 `bili:` 字段可安全加载，保存一次设置自动清理）。

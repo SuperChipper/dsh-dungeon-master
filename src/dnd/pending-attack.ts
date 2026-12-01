@@ -467,7 +467,10 @@ export function holdNotice(p: PendingRoll): string {
 export function assertWindowClosed(p: ReactionWindow): void {
   const waiting = waitingOn(p);
   if (waiting.length === 0) return;
-  throw new Error(`反应窗口还开着：还在等 ${waiting.join('、')}。这条回复先停下问他们，不限时；说不用的、或者人一直不在的，传 decline 跳过（替不在的人跳过要在回复里说一句）。`);
+  throw new Error(
+    `反应窗口还开着：还在等 ${waiting.join('、')}（多个反应如尖刻言语与护盾术可共存叠加）。`
+    + '这条回复先停下把最新局面报给他们等答复，不限时；严禁仅因另一位队友已反应就替未表态队友传 decline，只有对方明确说不用或长时间离开（AFK）才传 decline 跳过（替不在的人跳过要在回复里说一句）。',
+  );
 }
 
 /** 记下 PC 点了「不用」或说了不用；不是这笔的可反应者就报错，免得记错人 */
@@ -480,13 +483,28 @@ export function declineReaction(p: ReactionWindow, name: string): void {
   if (!p.declined.includes(name)) p.declined.push(name);
 }
 
+/** 同一反应的常见规范别名归一化（用于宽松对齐模型传参与窗口选项，如「反制法术」↔「法术反制」） */
+function canonicalReactionKey(name: string): string {
+  const clean = name.trim().toLowerCase();
+  if (isShieldReaction(clean) || clean === '护盾') return 'shield';
+  if (isCounterspellReaction(clean) || clean === '反制') return 'counterspell';
+  if (isAbsorbElementsReaction(clean)) return 'absorb_elements';
+  return clean;
+}
+
+export function sameReactionName(a: string, b: string): boolean {
+  return a === b || canonicalReactionKey(a) === canonicalReactionKey(b);
+}
+
 /** 只从真实玩家入站/按钮调用，不能让模型用 declared_by 自签授权。 */
 export function chooseReaction(c: Campaign, p: ReactionWindow, senderId: string, name: string, reaction?: string): ReactorOption | undefined {
   const ch = requireCharacter(c, name);
   if (!isControlledBy(ch, senderId)) throw new Error('只能由该角色的玩家本人或受托托管玩家选择反应');
-  const option = p.reactors.find((r) => r.character === ch.name && (reaction === undefined || r.reaction === reaction));
+  const option = p.reactors.find((r) => r.character === ch.name && (reaction === undefined || sameReactionName(r.reaction, reaction)));
   if (option === undefined) throw new Error(`${ch.name} 不在这笔的对应反应名单里`);
-  if (p.used.some((r) => r.by === ch.name)) throw new Error(`${ch.name} 的反应已经结算`);
+  if (p.used.some((r) => r.by === ch.name && (r.consumedReaction !== false || sameReactionName(r.name, option.reaction)))) {
+    throw new Error(`${ch.name} 的反应已经结算`);
+  }
   p.claimed = p.claimed.filter((r) => r.character !== ch.name);
   p.declined = p.declined.filter((n) => n !== ch.name);
   if (reaction === undefined) {
@@ -501,13 +519,21 @@ export function chooseReaction(c: Campaign, p: ReactionWindow, senderId: string,
   return grant;
 }
 
-/** 在资源、随机数和反应名额发生变化之前检查，过期/撤回的排队调用不能扣账。 */
+/**
+ * 在资源、随机数和反应名额发生变化之前检查，过期/撤回的排队调用不能扣账。
+ * - 若调用方显式传了 authorization：必须与服务器当前有效凭证严格一致（拦住旧凭证/改选后过期凭证）；
+ * - 若调用方漏传 authorization，但服务器 p.claimed 已存在该角色对该技能的当前窗口有效凭证（真实点击或明确口语生成）：自动放行，避免模型忘抄 36 位 UUID 被迫让玩家重按按钮。
+ */
 export function assertReactionAuthorized(p: ReactionWindow, ch: Character, name: string, authorization: unknown): void {
   if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源；需要本人重新确认`);
   if (ch.kind !== 'pc' || ch.playerId === undefined || isDmDelegated(ch)) return;
-  if (typeof authorization !== 'string' || !p.claimed.some((r) => r.character === ch.name && r.reaction === name && r.authorization === authorization)) {
-    throw new Error(`${ch.name} 的「${name}」没有本次窗口的有效授权。请等本人点按钮或明确说使用；照系统消息传 authorization，declared_by 不能代替同意。遗漏的技能用 dnd_apply ask_reactions=[{by,name}] 询问，不要重掷原骰。`);
+  const activeGrant = p.claimed.find((r) => r.character === ch.name && sameReactionName(r.reaction, name) && typeof r.authorization === 'string' && r.authorization.length > 0);
+  if (typeof authorization === 'string' && authorization.trim() !== '') {
+    if (activeGrant !== undefined && activeGrant.authorization === authorization.trim()) return;
+  } else if (authorization === undefined || authorization === '') {
+    if (activeGrant !== undefined) return;
   }
+  throw new Error(`${ch.name} 的「${name}」没有本次窗口的有效授权。请等本人点按钮或直接口头宣告使用；照系统消息传 authorization，declared_by 不能代替同意。遗漏的技能用 dnd_apply ask_reactions=[{by,name}] 询问，不要重掷原骰。`);
 }
 
 /** 这个玩家此刻有操作权的角色（原绑定 PC + 托管给他的 PC） */
@@ -525,8 +551,83 @@ function stripCharacterPrefix(text: string, characterName: string): string {
   return text;
 }
 
-const DECLINE_REPLY = /^(?:这次|这轮)?(不用|不用了|不反应|这次不用|跳过反应|pass|no)[。.!！~～]*$/i;
-const GENERIC_REACTION = /反应|借机|尖刻言语|护盾术|法术反制|反制法术|反制|导引打击|招架|幸运点|重掷|重骰|时间变幻/;
+const DECLINE_HEAD = /^(?:(?:好|好的|嗯|行|那|那我)[，,、\s]*)?(?:我|咱)?(?:这次|这轮|这下|这里)?(?:不用|不用了|不反应|不开|不开了|不交|不交了|不放|不放了|不施放|不打|不借机|放他走|放它走|跳过反应|跳过|过|硬吃|留着吧|留着|pass|no)(?:[，,、：:\s].{0,24})?[。.!！~～]*$/i;
+const GENERIC_REACTION = /反应|借机|尖刻|护盾|开盾|交盾|上盾|套盾|法术反制|反制法术|反制|导引打击|招架|幸运点|重掷|重骰|时间变幻|迷雾逃生|吸收元素|炼狱叱喝|风暴之怒|直觉闪避|哨兵|shield|counterspell/i;
+const QUESTION_CLAUSE_RE = /[?？]|(?:吗|呢)[。.!！~～]*$|能不能|可以吗|要不要|是不是|有没有|行不行|算不算|够不够/;
+const NEGATED_USE_RE = /(?:不用|不开|不放|不交|不施放|不发动|不触发|别用|别开|别放|别交|不要用|不要开|不要放|没用|没开|不能用|用不了|不打算用|不准备用)/;
+const USE_INTENT_VERB_RE = /(?:用|使用|开|交|放|施放|发动|触发|来|给|上|套|选|选择|决定|启动|打|砍|劈|刺|补|反制|招架)/;
+const DESCRIPTIVE_AFTER_RE = /^(?:是|持续|效果|范围|需要|只能|不能|可以|会|能|消耗|占用|规则|说明|时间|几环|怎么|什么|多远|多久|有效|生效|持续一|挡不|加\d)/;
+
+/** 技能常用简称/口语别名（用于识别玩家口头喊反应，不要求逐字打全名） */
+function reactionAliases(reactionName: string): string[] {
+  const exact = reactionName.trim();
+  const list = [exact];
+  if (isShieldReaction(exact)) list.push('护盾', '开盾', '交盾', '上盾', '套盾', 'shield');
+  else if (isCounterspellReaction(exact)) list.push('反制法术', '反制', 'counterspell');
+  else if (isAbsorbElementsReaction(exact)) list.push('吸收元素', '吸收');
+  else if (/^尖刻言语$/i.test(exact)) list.push('尖刻');
+  else if (/^借机攻击$/i.test(exact)) list.push('借机', '打他', '打它', '砍他', '砍它', '劈他', '刺他', 'a他', '补一刀', '砍一刀');
+  else if (/^迷雾逃生$/i.test(exact)) list.push('迷雾');
+  else if (/^炼狱叱喝$/i.test(exact)) list.push('叱喝');
+  else if (/^时间变幻$/i.test(exact)) list.push('时变');
+  else if (/^直觉闪避$/i.test(exact)) list.push('闪避');
+  return [...new Set(list)].sort((a, b) => b.length - a.length);
+}
+
+/** 在分句中寻找命中的技能名或简称及其位置（不区分英文大小写） */
+function findReactionHit(clause: string, reactionName: string): { alias: string; index: number } | undefined {
+  const lower = clause.toLowerCase();
+  for (const alias of reactionAliases(reactionName)) {
+    const idx = lower.indexOf(alias.toLowerCase());
+    if (idx >= 0) return { alias, index: idx };
+  }
+  return undefined;
+}
+
+/** 按句界拆分（保留句尾标点，避免后半句提问污染前半句明确宣告） */
+function splitClauses(text: string): string[] {
+  const out: string[] = [];
+  const matches = text.match(/[^。！!？?；;\n]+[。！!？?；;\n]*/g);
+  if (matches === null) return [text];
+  for (const part of matches) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out.length > 0 ? out : [text];
+}
+
+function stripLeadingFillers(text: string): string {
+  return text
+    .replace(/^(?:(?:好|好的|嗯|行|行吧|那|那我|那就|赶紧|立刻|马上|直接|果断|先|反应|我|咱|选择|决定|还是|就)[，,、\s]*)+/, '')
+    .trim();
+}
+
+function clauseExplicitlyUsesOption(clause: string, option: ReactorOption, isMoveWindow: boolean): boolean {
+  if (QUESTION_CLAUSE_RE.test(clause)) return false;
+  const body = stripCharacterPrefix(clause, option.character);
+  if (isMoveWindow && /^(?:(?:好|好的|嗯|行|那|那我|我|直接|立刻|赶紧)[，,、\s]*)*(?:打|攻击|借机攻击|借机|砍|劈|刺|a)(?:他|它|一刀|一下|过去|吧|了)?(?:[，,、：:\s].*)?[。.!！~～]*$/i.test(body)) {
+    return !NEGATED_USE_RE.test(body);
+  }
+  const hit = findReactionHit(body, option.reaction);
+  if (hit === undefined) return false;
+  const before = body.slice(0, hit.index).trim();
+  const after = body.slice(hit.index + hit.alias.length).trim();
+  // 同一分句里对该技能做否定（如「不用护盾术」「不开盾」）不算使用
+  if (NEGATED_USE_RE.test(before)) return false;
+  // 别名本身已含动词（开盾/交盾/打他/砍他/反制）或前缀有明确使用动词（用/开/交/放/施放/发动/来/给/上/选/决定）
+  const aliasHasVerb = /^(?:开盾|交盾|上盾|套盾|打他|打它|砍他|砍它|劈他|刺他|a他|补一刀|砍一刀|反制)/i.test(hit.alias);
+  if (aliasHasVerb || USE_INTENT_VERB_RE.test(before)) {
+    return !/^(?:吗|呢|不行|不了|算了)/.test(after);
+  }
+  // 裸喊技能名（如「丛云 护盾术」「护盾术！」「3环法术反制」「尖刻言语 减他」）：允许短修饰或环位/目标说明，但排除规则描述句（如「护盾术持续一回合的」）
+  const cleanBefore = stripLeadingFillers(before).replace(/^(?:[（(]?\d\s*环[)）]?的?\s*)+/, '').trim();
+  if (cleanBefore !== '') return false;
+  if (after === '' || /^[。.!！~～]+$/.test(after)) return true;
+  if (DESCRIPTIVE_AFTER_RE.test(after)) return false;
+  const shortAfter = /^(?:吧|了|呗|呀|啊|挡一下|挡住|挡|挡飞弹|挡魔法飞弹|减他|减命中|减伤害|减一下|重掷|重骰|\s*[（(]?\d\s*环[)）]?)*[。.!！~～]*$/.test(after);
+  const directiveAfter = /^[，,、：:\s]*(?:直接|顺便)?(?:放|加|减|用|改|算|扣|压|挡|选|抗|瞬移|闪现|闪|移|反制)?[^\n?？吗呢不没别持续]*(?:伤害|命中|攻击|检定|鉴定|豁免|骰|d20|环|反制|飞弹|火焰|寒冷|闪电|雷鸣|强酸|火|冰|冷|雷|电|酸|格|尺|\d)[上里]?[。.!！~～]*$/i.test(after);
+  return shortAfter || directiveAfter;
+}
 
 export interface ReactionReply {
   kind: 'use' | 'decline' | 'question';
@@ -540,7 +641,8 @@ export interface ReactionReply {
 
 /**
  * 待结算期间，这条玩家消息是不是在回应反应询问。斜杠命令和闲聊返回 undefined。
- * 「不用」这种短答只认名单里的人，否则群里随口一句「算了」都会被当成回应。
+ * 支持自然口语、常用技能简称与分句判定（如「我开护盾术！能挡住吗？」仍为前半句签发授权），
+ * 同时严守底线：纯规则讨论/提问不授权，含混短答（没/没有/算了）不误判为拒绝。
  */
 export function classifyReactionReply(c: Campaign, senderId: string, text: string): ReactionReply | undefined {
   const p = reactionWindow(c);
@@ -550,10 +652,12 @@ export function classifyReactionReply(c: Campaign, senderId: string, text: strin
   const mine = charactersOf(c, senderId);
   if (mine.length === 0) return undefined;
   const listed = [...new Set(p.reactors.map((r) => r.character))].filter((name) => mine.some((ch) => ch.name === name));
-  const hasQuestionMark = /[?？]|(吗|呢)[。.!！~～]*$|能不能|可以吗|要不要|是不是/.test(clean);
+  const clauses = splitClauses(clean);
+  const allQuestion = clauses.every((cl) => QUESTION_CLAUSE_RE.test(cl));
+
   if (p.kind === 'move' && p.swapWith !== undefined && listed.includes(p.swapWith)) {
     const body = stripCharacterPrefix(clean, p.swapWith);
-    if (!hasQuestionMark) {
+    if (!QUESTION_CLAUSE_RE.test(clean)) {
       if (/^(我)?(不同意|不换|不交换|别换|拒绝|不用|算了|no|pass)[!！。.~～]*$/i.test(body)) {
         return { kind: 'decline', characters: [p.swapWith], windowId: p.seq };
       }
@@ -566,52 +670,90 @@ export function classifyReactionReply(c: Campaign, senderId: string, text: strin
     }
     return undefined;
   }
-  if (listed.length > 0 && DECLINE_REPLY.test(clean)) return { kind: 'decline', characters: listed, windowId: p.seq };
-  const declinedSpecific = listed.filter((name) => {
-    const body = stripCharacterPrefix(clean, name);
-    return body !== clean && DECLINE_REPLY.test(body);
-  });
-  if (declinedSpecific.length > 0) return { kind: 'decline', characters: declinedSpecific, windowId: p.seq };
-  // DM 点名问的反应（时间变幻）不在角色卡的 reactions 里，名字从名单上认
-  const named = mine.some((ch) => reactionsOf(ch).some((r) => clean.includes(r.name)))
-    || p.reactors.some((r) => listed.includes(r.character) && clean.includes(r.reaction));
-  const movementUse = p.kind === 'move' && listed.length > 0 && /^(打|攻击|借机攻击)[。.!！]*$/.test(clean);
+
   const myOptions = p.reactors.filter((r) => listed.includes(r.character));
-  const singleOptionBody = myOptions.length === 1 ? stripCharacterPrefix(clean, myOptions[0]!.character) : '';
-  const singleOptionUse = !hasQuestionMark && myOptions.length === 1
-    && /^(我)?(这次|这下)?(要|想|决定)?(用|使用|开|交|放|施放|发动)(?=[!！。.，,、：:\s~～\d]|$)/.test(singleOptionBody);
-  const multiOptionBareUse = !hasQuestionMark && myOptions.length > 1
-    && /^(我)?(这次|这下)?(要|想|决定)?(用|使用|开|交|放|施放|发动)(?=[!！。.，,、：:\s~～]|$)/.test(clean);
-  if (!named && !GENERIC_REACTION.test(clean) && !movementUse && !singleOptionUse && !multiOptionBareUse) return undefined;
-  if (!hasQuestionMark && myOptions.length === 1) {
-    const only = myOptions[0]!;
-    const at = clean.indexOf(only.reaction);
-    if (at >= 0) {
-      const before = stripCharacterPrefix(clean.slice(0, at).trim(), only.character);
-      const after = clean.slice(at + only.reaction.length).trim();
-      if (/^(我)?(这次|这下)?(不用|不开|不放|不交|不施放)$/.test(before) && /^(了|吧)?[。.!！~～]*$/.test(after)) {
-        return { kind: 'decline', characters: [only.character], windowId: p.seq };
+
+  // 先检查是否有明确的「使用反应」分句（避免「不用尖刻言语，我开护盾术」被误判为整句拒绝）
+  const explicitByChar = new Map<string, ReactorOption[]>();
+  const addExplicit = (opt: ReactorOption): void => {
+    const arr = explicitByChar.get(opt.character) ?? [];
+    if (!arr.some((x) => x.reaction === opt.reaction)) arr.push(opt);
+    explicitByChar.set(opt.character, arr);
+  };
+  for (const clause of clauses) {
+    // 逗号切分支持同句双角色宣告（如「Kriv 尖刻言语，丛云开护盾术」）
+    const subClauses = clause.split(/[，,]/).map((s) => s.trim()).filter(Boolean);
+    let matchedInWhole = false;
+    for (const opt of myOptions) {
+      if (clauseExplicitlyUsesOption(clause, opt, p.kind === 'move')) {
+        addExplicit(opt);
+        matchedInWhole = true;
       }
     }
-    if (singleOptionUse && at < 0) {
-      return { kind: 'use', characters: [only.character], windowId: p.seq, choices: [only] };
+    if (!matchedInWhole && subClauses.length > 1) {
+      for (const sub of subClauses) {
+        for (const opt of myOptions) {
+          if (clauseExplicitlyUsesOption(sub, opt, p.kind === 'move')) addExplicit(opt);
+        }
+      }
     }
   }
-  const choices = myOptions.filter((r) => clean.includes(r.reaction) || movementUse);
-  // 技能名出现在规则提问/纠正里不是宣告；接收明确短宣告及附带修饰目标说明（如「用尖刻言语，直接放在伤害骰上」「用3环法术反制」）。
-  const explicit = hasQuestionMark ? [] : choices.filter((r) => {
-    if (movementUse) return true;
-    const nameAt = clean.indexOf(r.reaction);
-    const before = stripCharacterPrefix(clean.slice(0, nameAt).trim(), r.character);
-    const after = clean.slice(nameAt + r.reaction.length).trim();
-    const validBefore = /^(我)?(这次|这下)?(要|想|决定)?(用|使用|开|交|放|施放|发动)?(?:\s*[（(]?\d\s*环[)）]?)?$/.test(before);
-    const shortAfter = /^(吧|了|呗|挡一下|挡|挡飞弹|挡魔法飞弹|减他|减命中|减伤害|减一下|重掷|重骰|\s*[（(]?\d\s*环[)）]?)*[。.!！~～]*$/.test(after);
-    const directiveAfter = /^[，,、：:\s]*(直接)?(放|加|减|用|改|算|扣|压)?[^\n?？吗呢不没别持续]*(伤害|命中|攻击|检定|鉴定|豁免|骰|d20|环|反制|飞弹)[上里]?[。.!！~～]*$/i.test(after);
-    return validBefore && (shortAfter || directiveAfter);
-  });
-  return explicit.length === 1
-    ? { kind: 'use', characters: [explicit[0]!.character], windowId: p.seq, choices: explicit }
-    : { kind: 'question', characters: listed, windowId: p.seq };
+  const unambiguousChoices: ReactorOption[] = [];
+  let hasAmbiguousSameChar = false;
+  for (const opts of explicitByChar.values()) {
+    if (opts.length === 1) unambiguousChoices.push(opts[0]!);
+    else if (opts.length > 1) hasAmbiguousSameChar = true;
+  }
+  if (unambiguousChoices.length > 0 && !hasAmbiguousSameChar) {
+    return {
+      kind: 'use',
+      characters: unambiguousChoices.map((o) => o.character),
+      windowId: p.seq,
+      choices: unambiguousChoices,
+    };
+  }
+
+  // 唯一可选项的简洁肯定口语（如「用」「用吧」「开了」「好，用」「用，直接放在伤害骰上」）
+  if (myOptions.length === 1) {
+    const only = myOptions[0]!;
+    for (const clause of clauses) {
+      if (QUESTION_CLAUSE_RE.test(clause)) continue;
+      const body = stripCharacterPrefix(clause, only.character);
+      if (NEGATED_USE_RE.test(body)) continue;
+      if (/^(?:(?:好|好的|嗯|行|那|那我)[，,、\s]*)?(?:我)?(?:这次|这下)?(?:要|想|决定|直接|立刻|赶紧)?(?:用|使用|开|交|放|施放|发动|来)(?:吧|了|啊|呀|个|一下)?(?=[!！。.，,、：:\s~～\d]|$)/.test(body)) {
+        return { kind: 'use', characters: [only.character], windowId: p.seq, choices: [only] };
+      }
+    }
+  }
+
+  // 明确拒绝口语（需属于待答名单；裸「没 / 没有 / 算了」仍返回 undefined 防闲聊误判）
+  if (!allQuestion && listed.length > 0) {
+    if (DECLINE_HEAD.test(clean)) return { kind: 'decline', characters: listed, windowId: p.seq };
+    const declinedSpecific = listed.filter((name) => {
+      const body = stripCharacterPrefix(clean, name);
+      return body !== clean && DECLINE_HEAD.test(body);
+    });
+    if (declinedSpecific.length > 0) return { kind: 'decline', characters: declinedSpecific, windowId: p.seq };
+    // 带技能名的明确拒绝（如「不用护盾术」「这次不开护盾了」「我不用尖刻言语」）
+    const declinedBySkill = [...new Set(myOptions.filter((opt) => {
+      const body = stripCharacterPrefix(clean, opt.character);
+      const hit = findReactionHit(body, opt.reaction);
+      if (hit === undefined) return false;
+      const before = body.slice(0, hit.index).trim();
+      const after = body.slice(hit.index + hit.alias.length).trim();
+      return /^(?:(?:好|嗯|那|我|咱|这次|这轮|这下)[，,、\s]*)*(?:不用|不开|不放|不交|不施放|不发动|别用|别开|不要用|不要开)$/.test(before)
+        && /^(?:了|吧|啊|呀|[，,、：:\s].{0,20})?[。.!！~～]*$/.test(after);
+    }).map((o) => o.character))];
+    if (declinedBySkill.length > 0) return { kind: 'decline', characters: declinedBySkill, windowId: p.seq };
+  }
+
+  // 未命中明确同意/拒绝时，仅在提及反应相关词或含混裸动词时识别为「反应讨论」
+  const named = mine.some((ch) => reactionsOf(ch).some((r) => findReactionHit(clean, r.name) !== undefined))
+    || myOptions.some((r) => findReactionHit(clean, r.reaction) !== undefined);
+  const multiOptionBareUse = !allQuestion && myOptions.length > 1
+    && /^(?:(?:好|好的|嗯|行|那|那我)[，,、\s]*)?(?:我)?(?:这次|这下)?(?:要|想|决定)?(?:用|使用|开|交|放|施放|发动)(?:吧|了)?(?=[!！。.，,、：:\s~～]|$)/.test(clean);
+  if (!named && !GENERIC_REACTION.test(clean) && !multiOptionBareUse && !hasAmbiguousSameChar) return undefined;
+  return { kind: 'question', characters: listed, windowId: p.seq };
 }
 
 export function recordReactionReply(c: Campaign, senderId: string, reply: ReactionReply, messageId: string): ReactionReply {
@@ -651,19 +793,27 @@ export function reactionReplyNote(c: Campaign, reply: ReactionReply): string {
     }
     return `[系统 · 待结算] ${who} 本人明确选择不用；已由服务器记下并撤销旧授权。这是「${what}」的答复，不是回合行动；都答复了再 dnd_apply target=${p.target} settle=true。`;
   }
+  const otherUnclaimed = waitingOn(p).filter((name) =>
+    !reply.characters.includes(name)
+    && !p.claimed.some((r) => r.character === name && typeof r.authorization === 'string' && r.authorization.length > 0),
+  );
+  const coexistWarn = otherUnclaimed.length > 0
+    ? ` ⚠️ 窗口内还有 ${otherUnclaimed.join('、')} 尚未表态（多个反应如尖刻言语与护盾术可共存叠加）：请先只结算本次反应并播报改后局面，切勿传 settle=true，也严禁替 ${otherUnclaimed.join('、')} 传 decline！`
+    : '';
   if (p.kind === 'move') {
     if (p.swapWith !== undefined) {
       return `[系统 · 换位确认] ${who} 本人已同意与 ${p.target} 交换站位（不消耗反应）；直接调用 dnd_apply target=${p.target} settle=true 完成换位结算。`;
     }
     const grant = reply.grants![0]!;
-    return `[系统 · 借机] 本人已授权「${grant.reaction}」：用 dnd_check character=${grant.character} type=attack target=${p.target} reaction=true authorization="${grant.authorization}" 结算；所有人答复并结算完后 dnd_apply target=${p.target} settle=true 继续移动。`;
+    return `[系统 · 借机] 本人已授权「${grant.reaction}」：用 dnd_check character=${grant.character} type=attack target=${p.target} reaction=true authorization="${grant.authorization}" 结算；所有人答复并结算完后 dnd_apply target=${p.target} settle=true 继续移动。${coexistWarn}`;
   }
   return `[系统 · 待结算] 这条按对「${what}」那笔的反应处理（没带 @ 也算），不是新的回合行动，也不要 next：`
     + reply.grants!.map((g) => (isCounterspellReaction(g.reaction)
       ? `用 dnd_apply target=${p.target} reaction={by:"${g.character}", name:"${g.reaction}", authorization:"${g.authorization}", slot_level, spend} 结算法术反制。`
       : p.kind === 'spell' && isShieldReaction(g.reaction)
         ? `用 dnd_apply target=${p.target} reaction={by:"${g.character}", name:"${g.reaction}", authorization:"${g.authorization}", spend} 挡下魔法飞弹。`
-        : `用 dnd_apply target=${p.target} reaction={by:"${g.character}", name:"${g.reaction}", authorization:"${g.authorization}", attack_mod/ac_mod/damage_mod 或 reroll:"d20", spend} 改数值。`)).join(' ');
+        : `用 dnd_apply target=${p.target} reaction={by:"${g.character}", name:"${g.reaction}", authorization:"${g.authorization}", attack_mod/ac_mod/damage_mod 或 reroll:"d20", spend} 改数值。`)).join(' ')
+    + coexistWarn;
 }
 
 /** 这个反应会不会占掉角色本轮的反应：导引打击这类是自己攻击时用的，不算 */
@@ -676,7 +826,7 @@ export function findReactor(c: Campaign, p: PendingRoll, name: string, reactionN
   if (ch === undefined) throw new Error(`找不到角色「${name}」`);
   if (c.initiative !== undefined && !inInitiative(c, ch.name)) throw new Error(`${ch.name} 不在当前战斗的参战名单里，不能结算反应`);
   if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源`);
-  if (p.used.some((r) => r.by === ch.name && r.name === reactionName)) throw new Error(`${ch.name} 已经对这笔用过「${reactionName}」`);
+  if (p.used.some((r) => r.by === ch.name && sameReactionName(r.name, reactionName))) throw new Error(`${ch.name} 已经对这笔用过「${reactionName}」`);
   const blocked = consumesReaction(c, p, ch.name, reactionName) ? reactionBlocked(c, ch.name) : undefined;
   if (blocked !== undefined) throw new Error(blocked);
   if (!canReact(ch)) throw new Error(`${ch.name} 现在做不了反应`);

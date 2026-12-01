@@ -6,6 +6,24 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added & Enhanced
+
+- **Public Cordis Service (`ctx.qqbot` / `QQBotService`) & Pluggable TTS Chain**:
+  - Exposed `QQBotService` (`ctx.qqbot`) to companion Cordis plugins in the same profile (`resolveSession`, `registerTtsProvider`, `listTtsProviders`, `sendVoice` / `sendImage` / `sendVideo` / `sendFile` / `sendText`, and `paths`), allowing private TTS engines and custom audio/singing tools to live cleanly outside the public package;
+  - Unified `qqbot_speak` into a three-tier synthesis chain: external Cordis `QQBotTtsProvider`s (default `priority=100`) → built-in `mode="openai"` (`/audio/speech`) or generic `mode="webhook"` (`X-QQBot-Protocol: tts/v1`, returning binary audio or `204/404/501` skip) → built-in `edge-tts` fallback;
+  - Added optional `as_voice` boolean to `qqbot_send_file`: `as_voice=true` auto-transcodes non-MP3/SILK/AMR audio via `ffmpeg` into a QQ voice bubble, while `as_voice=false` forces file attachment delivery with caption support.
+- **Configurable Combat Subagent Persona (`dnd.combatAgent.persona`) & Settings Guidance**:
+  - Added `dnd.combatAgent.persona` (`default` | `inherit` | `none` | `<persona-id>`), trimmed redundant tone rules in `STYLE_COMMON_RULES` in favor of persona files, upgraded the Settings panel selector (`standalone` conditionally reveals the ID field), fixed `SelectRow` styling, and filled in missing help hints across Settings.
+- **D&D Reaction Window Natural-Speech Authorization & Multi-Reaction Coexistence**:
+  - Relaxed real-player chat reaction parsing to recognize natural prefixes/suffixes, common aliases (e.g. `开盾`, `反制`, `尖刻`, `借机`), and multi-clause declarations followed by a question; when the server already holds an active grant for the character/reaction, omitting the `authorization` UUID in `dnd_apply` / opportunity-attack calls now matches that active grant instead of forcing a button click (while keeping strict blocks on pure questions, bystander speech, already-declined reactors, and wrong/stale tokens);
+  - Fixed multi-reaction coexistence (e.g., Cutting Words + Shield): blocked piggybacking `decline` for unanswered teammates in the same `dnd_apply` call, surfaced already-granted teammates for chained settlement, and automatically re-sent filtered reaction buttons showing only remaining unanswered options.
+
+### Changed & Removed
+
+- **Extracted Vendor-Specific TTS & Singing Tool**: Removed `speak.elevenlabs`, `speak.deepseek`, `speak.gsvUrl`/`gsvSpeed`, and `qqbot_sing` / `config.sing` / `singingWaitGuard` from the public package (`qqbot_fanart` stays unchanged). Legacy keys still load safely, trigger `/bot-doctor` migration hints, and auto-clean on Settings save; personal setups can mount a companion plugin against `ctx.qqbot`.
+
 ## [0.10.0] - 2026-12-01
 
 > Backwards-compatible with `0.9.x` campaign saves and notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. Legacy `qqbot_bili`, `qqbot_video_fetch`, `qqbot_video_frames`, and the standalone `config.bili` switch have been consolidated into `qqbot_describe_video` under `config.video` (leftover `bili:` entries load safely and are auto-cleaned on Settings save).

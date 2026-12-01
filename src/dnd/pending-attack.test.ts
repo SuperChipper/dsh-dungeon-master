@@ -1702,4 +1702,164 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
     expect(findCharacter(t.service.saved(t.key)!.campaign, '卡厄斯')!.delegated).toBeUndefined();
     await expect(t.call('dnd_character', { action: 'update', name: '卡厄斯', delegate: 'dm' })).rejects.toThrow('停团时不能设置托管');
   });
+
+  it('玩家本人用自然口语/简称/分句喊反应直接签发授权，模型漏传 UUID 也能凭服务器有效授权结算，仍硬拦截纯提问与未表态', async () => {
+    const t = setup();
+    t.rolls.push(12, 3);
+    await t.biteKriv();
+
+    // 口语前缀、简称、带后缀 RP 与「前半句宣告 + 后半句提问」均应直接识别为 use
+    const c = t.campaign();
+    for (const phrase of [
+      '好，我开个1环护盾术挡住！',
+      '开盾！',
+      '那我用护盾术，顺便骂他一句',
+      '我开护盾术！这下能挡住吗？',
+      '不用尖刻言语，开护盾术',
+    ]) {
+      expect(classifyReactionReply(c, 'P2', phrase), phrase).toMatchObject({
+        kind: 'use',
+        characters: ['Kriv'],
+        choices: [{ character: 'Kriv', reaction: '护盾术' }],
+      });
+    }
+    for (const phrase of ['来个尖刻言语扣他攻击', '好，尖刻减他命中']) {
+      expect(classifyReactionReply(c, 'P2', phrase), phrase).toMatchObject({
+        kind: 'use',
+        characters: ['Kriv'],
+        choices: [{ character: 'Kriv', reaction: '尖刻言语' }],
+      });
+    }
+    // 明确口语拒绝可用；但裸「没 / 没有 / 算了」和规则提问依然严格拦截
+    for (const declineText of ['我不用', '不用了，留着法术位', '不开了', '不用护盾术']) {
+      expect(classifyReactionReply(c, 'P2', declineText), declineText).toMatchObject({
+        kind: 'decline',
+        characters: ['Kriv'],
+      });
+    }
+    for (const ruleText of ['护盾术持续一回合的', '能用护盾术吗？', '要不要开盾？']) {
+      expect(classifyReactionReply(c, 'P2', ruleText), ruleText).toMatchObject({ kind: 'question' });
+    }
+    for (const chatText of ['没有', '没', '算了']) {
+      expect(classifyReactionReply(c, 'P2', chatText), chatText).toBeUndefined();
+    }
+
+    // 真实入站口语触发服务器授权后，即使模型漏传 authorization 也能直接结算（不必强迫玩家点按钮）
+    const notice = pendingReactionReply(
+      { kind: 'group', groupOpenid: 'G1', senderId: 'P2', content: '好，我开盾挡一下！', messageId: 'm-oral-1' } as never,
+      t.manager as never,
+      true,
+    );
+    expect(notice?.note).toContain('authorization:');
+    const settled = await t.call('dnd_apply', {
+      target: 'Kriv',
+      reaction: { by: 'Kriv', name: '护盾术', ac_mod: 5, spend: '防御法杖充能' },
+      settle: true,
+    });
+    expect(settled).toContain('未命中');
+    expect(t.hp('Kriv')).toBe(20);
+  });
+
+  it('多个可共存反应（尖刻言语 + 护盾术）：按了一个绝不跳过其他，拦截同次 decline，并自动重发仅含剩余反应的按钮', async () => {
+    const t = setup();
+    t.service.store.update(t.key, (c) => {
+      const ch = findCharacter(c, '卡厄斯')!;
+      ch.ac = 16;
+      ch.reactions = [{ name: '护盾术', when: 'attacked', resource: '1环法术位' }];
+      ch.resources = { '1环法术位': { current: 2, max: 2, reset: 'long' } };
+    });
+
+    // 狼攻卡厄斯：d20=17 + 6 = 23 vs AC 16（单靠尖刻 -3 降到 20 仍命中，需叠加护盾术 +5 到 AC 21 才挡下）
+    t.rolls.push(17, 5);
+    const hold = await t.call('dnd_check', { type: 'attack', character: '狼', target: '卡厄斯' });
+    expect(hold).toContain('Kriv·尖刻言语');
+    expect(hold).toContain('卡厄斯·护盾术');
+    expect(t.onPendingAttack).toHaveBeenCalledTimes(1);
+
+    // 1) Kriv 先点了尖刻言语按钮 -> 唤醒 DM 的通知明确提醒还有卡厄斯未表态、不可跳过
+    const seq = t.campaign().initiative!.pending!.seq;
+    const krivBtnIdx = t.campaign().initiative!.pending!.reactors.findIndex((r) => r.character === 'Kriv');
+    expect(t.press({ a: 'react', r: seq, i: krivBtnIdx }, 'P2')).toBe(ACK.ok);
+    const dmNotice = String(t.followup.mock.calls[0]![0].content[0].text);
+    expect(dmNotice).toContain('还有 卡厄斯 尚未表态');
+    expect(dmNotice).toContain('严禁替 卡厄斯 传 decline');
+
+    const krivAuth = t.campaign().initiative!.pending!.claimed.find((r) => r.character === 'Kriv')!.authorization!;
+
+    // 2) 若 DM 试图在结算 Kriv 尖刻言语的同一次调用里顺手 decline 卡厄斯 -> 硬拦截！
+    await expect(t.call('dnd_apply', {
+      target: '卡厄斯',
+      reaction: { by: 'Kriv', name: '尖刻言语', authorization: krivAuth, attack_mod: '-1d6', spend: '诗人激励' },
+      decline: ['卡厄斯'],
+      settle: true,
+    })).rejects.toThrow(/多个反应可共存叠加/);
+    expect(t.campaign().initiative!.pending!.declined).toEqual([]);
+
+    // 3) DM 先只结算 Kriv 的尖刻言语（-3 -> 20 仍命中 AC 16）-> 自动重开剩余按钮，且新键盘只剩「卡厄斯·护盾术 + 不用」
+    t.rolls.push(3);
+    const afterKriv = await t.call('dnd_apply', {
+      target: '卡厄斯',
+      reaction: { by: 'Kriv', name: '尖刻言语', authorization: krivAuth, attack_mod: '-1d6', spend: '诗人激励' },
+    });
+    expect(afterKriv).toContain('还在等 卡厄斯');
+    expect(afterKriv).toContain('补发仅含剩余反应的按钮');
+    expect(t.onPendingAttack).toHaveBeenCalledTimes(2);
+
+    const remainingKeyboard = buildReactionKeyboard(t.campaign().initiative!.pending!);
+    const remainingLabels = remainingKeyboard.content.rows.flatMap((r) => r.buttons.map((b) => b.render_data.label));
+    expect(remainingLabels).toEqual(['卡厄斯·护盾术', '不用']);
+
+    // 4) 卡厄斯接着口头喊「开盾！」-> 叠加护盾术 +5（AC 21 > 20）成功挡下，两个反应完美共存！
+    const chaosNotice = pendingReactionReply(
+      { kind: 'group', groupOpenid: 'G1', senderId: 'P3', content: '开盾！', messageId: 'm-chaos-shield' } as never,
+      t.manager as never,
+      true,
+    );
+    expect(chaosNotice?.note).toContain('authorization:');
+    const finalRes = await t.call('dnd_apply', {
+      target: '卡厄斯',
+      reaction: { by: '卡厄斯', name: '护盾术', ac_mod: 5 },
+      settle: true,
+    });
+    expect(finalRes).toContain('未命中');
+    expect(t.hp('卡厄斯')).toBe(29);
+    expect(t.campaign().initiative!.reacted).toEqual(expect.arrayContaining(['Kriv', '卡厄斯']));
+  });
+
+  it('两名队友同时点了共存反应按钮时，结算第一个后直接回显第二人授权供连结，且不重复重发按钮', async () => {
+    const t = setup();
+    t.service.store.update(t.key, (c) => {
+      const ch = findCharacter(c, '卡厄斯')!;
+      ch.ac = 16;
+      ch.reactions = [{ name: '护盾术', when: 'attacked', resource: '1环法术位' }];
+      ch.resources = { '1环法术位': { current: 2, max: 2, reset: 'long' } };
+    });
+    t.rolls.push(17, 5);
+    await t.call('dnd_check', { type: 'attack', character: '狼', target: '卡厄斯' });
+    const pendingWin = t.campaign().initiative!.pending!;
+    const krivIdx = pendingWin.reactors.findIndex((r) => r.character === 'Kriv');
+    const chaosIdx = pendingWin.reactors.findIndex((r) => r.character === '卡厄斯');
+
+    // 两人先后都点了按钮
+    expect(t.press({ a: 'react', r: pendingWin.seq, i: krivIdx }, 'P2')).toBe(ACK.ok);
+    expect(t.press({ a: 'react', r: pendingWin.seq, i: chaosIdx }, 'P3')).toBe(ACK.ok);
+
+    // 结算 Kriv 后，返回值立即给出卡厄斯已授权凭证且不再多余触发 onPendingAttack
+    t.rolls.push(3);
+    const mid = await t.call('dnd_apply', {
+      target: '卡厄斯',
+      reaction: { by: 'Kriv', name: '尖刻言语', attack_mod: '-1d6', spend: '诗人激励' },
+    });
+    expect(mid).toContain('卡厄斯·护盾术(authorization=');
+    expect(mid).toContain('本人已授权，可直接接着调用 dnd_apply 结算');
+    expect(t.onPendingAttack).toHaveBeenCalledTimes(1);
+
+    const end = await t.call('dnd_apply', {
+      target: '卡厄斯',
+      reaction: { by: '卡厄斯', name: '护盾术', ac_mod: 5 },
+      settle: true,
+    });
+    expect(end).toContain('未命中');
+    expect(t.hp('卡厄斯')).toBe(29);
+  });
 });
