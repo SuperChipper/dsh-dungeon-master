@@ -52,6 +52,20 @@ describe('SessionManager voice reply delivery', () => {
     expect(exec.concludeTurn).not.toHaveBeenCalled();
   });
 
+  it('send_file 显式 as_voice=true 标记语音回复，as_voice=false 强制走文件不标记语音', async () => {
+    const first = setup();
+    first.exec.name = 'qqbot_send_file';
+    first.exec.arguments = { file_path: 'C:/tmp/line.ogg', as_voice: true };
+    await first.handler(first.exec, async () => ({}));
+    expect(first.record.voiceReplySentAt).toEqual(expect.any(Number));
+
+    const second = setup();
+    second.exec.name = 'qqbot_send_file';
+    second.exec.arguments = { file_path: 'C:/tmp/song.mp3', as_voice: false };
+    await second.handler(second.exec, async () => ({}));
+    expect(second.record.voiceReplySentAt).toBeUndefined();
+  });
+
   it.each([{ isError: true }, { error: { message: 'send failed' } }])('发送失败允许模型继续处理：%j', async (failure) => {
     const { handler, exec, record } = setup();
     await handler(exec, async () => failure);

@@ -91,6 +91,19 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ---
 
+### 未发布变更（`0.10.0 → 下一版本` 预迁指引）
+
+1. **语音合成收口与 `ctx.qqbot` 扩展口**：
+   - `config.speak` 移除 `elevenlabs`、`deepseek`、`gsvUrl`/`gsvSpeed`，统一为 `mode: 'edge' | 'openai' | 'webhook'` + `endpoint`/`apiKey`/`apiKeyEnv`/`model`/`defaultVoice`/`roleVoices`/`speed`/`timeoutMs`/`fallbackToEdge`。
+   - 点歌工具（`qqbot_sing` / `config.sing`）已从公共包迁出；若用户仍需私人厂商 TTS（如 ElevenLabs、DeepSeek TTS、本地 GPT-SoVITS/VoxCPM）或自定义点歌/音频服务，可改用通用 `speak.mode="webhook"`，或在同 profile 下挂载依赖 `inject = ['qqbot']` 的独立 Cordis 伴生插件（完整协议与示例见文末「六、语音与扩展接口规范」）。
+   - 残留的 `sing` 与旧 `speak` 私有字段可安全加载；插件启动日志与 `/bot-doctor` 会主动输出迁移提醒，在设置页保存一次配置即自动清理。
+2. **`qqbot_send_file` 新增可选 `as_voice` 开关**：
+   - `as_voice: true` 支持任意音频自动经 `ffmpeg` 转 MP3 按 QQ 语音泡发出；`as_voice: false` 可将 `.mp3`/`.wav` 等强制按普通文件附件发送并附带 `caption`。
+3. **战斗代理独立人设（`dnd.combatAgent.persona`）**：
+   - 默认 `'default'`（加载默认人设），支持 `'inherit'`（跟随当前群激活人设）、`'none'`（纯战斗主持）或指定人设 ID（设置页以单选呈现，选 `standalone` 时展开独立人设 ID 填空项）。
+
+---
+
 ### `0.9.x → 0.10.0` 迁移检查表（向后兼容，无数据迁移）
 
 `0.10.0` 完全兼容既有 `0.9.x` 团档、角色卡与共享笔记；升级后**重启一次 `dsh` 进程**并核对以下 2 项即可：
@@ -108,10 +121,10 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 `0.9.0` 起的核心变化是**剥离作者个人默认配置、移除内置重型浏览器依赖、精简设置页首屏**；所有低于 `0.9.0` 的存量版本（无论是 `0.8.x` 还是 `0.5.x`–`0.7.x`）直升 `0.10.x` 时，请先核对上方 `0.9.x → 0.10.0` 项，再逐一核对以下 5 项（若起点低于 `0.8.0`，再补查第 6 项）：
 
 #### 1. 非核心扩展工具改为默认关闭（Opt-in）
-- **变更**：`fanart`（搜图）、`reverseImage`（以图搜图）、`sing`（外部点歌）全部默认 `enabled: false`（原 `0.9.x` 的独立 `bili` 开关已在 `0.10.0` 合并进 `video.enabled`）。
+- **变更**：`fanart`（搜图）、`reverseImage`（以图搜图）默认 `enabled: false`（原 `0.9.x` 的独立 `bili` 开关已在 `0.10.0` 合并进 `video.enabled`；原 `sing` 点歌工具已于 `0.10.0` 之后迁出公共包，详见上方「未发布变更」）。
 - **Agent 检查与处理**：
   - 读取用户旧 `cordis.patch.yml` 与使用习惯，确认升级前是否依赖其中某些工具。
-  - 若需要保留，向用户确认后在 `im-qqbot.config` 显式补齐 `enabled: true`（`sing` 另配 `baseUrl`），或提示用户在设置页「共享笔记、上游监测与扩展工具」折叠抽屉中开启。
+  - 若需要保留 `fanart` / `reverseImage`，向用户确认后在 `im-qqbot.config` 显式补齐 `enabled: true`，或提示用户在设置页「共享笔记、上游监测与扩展工具」折叠抽屉中开启；若依赖旧 `sing`，改用基于 `ctx.qqbot` 的独立伴生插件。
 
 #### 2. 第三方渠道默认预设已清空（继承宿主路由或按需显式填写）
 - **变更**：`asr.chatBaseUrl` / `asr.chatModel` / `asr.chatApiKeyEnv`、`video` 直传端点、`modelFailover.backup*` 与 `dnd.combatAgent.*` 不再内置特定第三方厂商默认值，未填写时全部为空。
@@ -124,10 +137,9 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
   - **若开启了其中某项但相关渠道字段为空**：不要留着隐式等报错，也不要编造厂商 URL，请明确询问用户自有的 `<your-provider-id>` / `<your-base-url>` / `<your-model-id>` / `<YOUR_API_KEY_ENV>` 后补写（`dnd.combatAgent` 若不需独立小模型，建议直接保持 `enabled: false` 继承 DSH 主模型）。
 
 #### 3. TTS 人设音色映射改为按 `personaId` 直接匹配
-- **变更**：移除了旧版硬编码的三别名转换，在线 TTS（ElevenLabs / DeepSeek）与本地 TTS 直接按当前会话激活的 `personaId` 匹配 `roleVoices`（顺序：精确 `personaId` 映射 → 人设 `.md` frontmatter `voiceId` → `defaultVoiceId`）。
+- **变更**：移除了旧版硬编码的三别名转换，语音合成统一按当前会话激活的 `personaId` 匹配 `speak.roleVoices`（顺序：精确 `personaId` 映射 → 人设 `.md` frontmatter `voiceId` → `defaultVoice`）。注：`0.10.0` 之后公共包已将旧 `speak.{elevenlabs,deepseek,gsvUrl}` 收口为统一 `mode=openai|webhook` 或 `ctx.qqbot` 外部插件。
 - **Agent 检查与处理**：
-  - 检查 `im-qqbot.config.speak.elevenlabs.roleVoices` 与 `speak.deepseek.roleVoices`（以及 `personas.root` / `~/.dsh-qqbot/personas/` 下现有 `.md` 文件名）。
-  - 若发现旧键名映射且对应用户人设 ID 并不叫该旧名，**在用户确认人设 ID 后**，把旧键原值无损复制到对应 `personaId` 键名下（例如 `default`、`soft-whale` 或用户自定义文件名，**操作中切勿输出原 `voice_id` 明文**）。
+  - 检查 `im-qqbot.config.speak` 与 `personas.root` / `~/.dsh-qqbot/personas/` 下现有 `.md` 文件名；若存在旧 `elevenlabs`/`deepseek`/`gsvUrl` 字段，按上方「未发布变更」迁入统一 `speak` 配置或独立伴生插件（**操作中切勿输出原 `voice_id` 或密钥明文**）。
 
 #### 4. 移除内置 Playwright 浏览器与跨插件桌宠余额钩子
 - **变更**：彻底移除 `qqbot_browser`、`src/browser/` 与 `playwright-core` 依赖（大幅缩小安装体积），同时移除针对特定本地模型余额的桌宠钩子。
@@ -188,6 +200,72 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 遇到以下异常时，Agent 可直接按现象定位并修复：
 
 1. **设置页人设区提示 `404` / 找不到新版人设接口**：升级后只刷新浏览器或仅在页面点「重载 profile」时，Node ESM 缓存仍停留在旧版 `dist/`；**请提示用户重启一次 `dsh` 进程**，再刷新设置页。
-2. **`/bot-doctor` 提示残留 `browser`、`bili` 或内嵌 `groupPrompt` / `directPrompt`**：让用户在 DSH Web「插件 → QQ 机器人 → 会话、权限与人设进阶」人设管理器下方点击「清除旧内嵌提示词」并点击「保存设置」（保存动作同时会自动清除已下线的 `browser` 与 `bili` 字段）；或按本文档红线备份后用 YAML 解析器移除对应字段。
-3. **升级后搜图 / B 站 / 以图搜图 / 点歌不可用**：`0.9.0` 起 `fanart`、`reverseImage`、`sing` 改为默认 `enabled: false`（`0.10.0` 起 B 站视频读取已并入 `qqbot_describe_video`，由 `video.enabled` 控制，不再有独立 `bili` 开关）；确认用户仍需使用后，引导用户在设置页对应抽屉开启，或在 `im-qqbot.config` 中显式补充 `enabled: true`。
+2. **`/bot-doctor` 或启动日志提示残留 `browser`、`bili`、`sing`、旧 `speak` 私有厂商字段或内嵌 `groupPrompt` / `directPrompt`**：让用户在 DSH Web「插件 → QQ 机器人」中点击一次「保存设置」（保存动作会自动清理已下线/迁出的 `browser`、`bili`、`sing` 及旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` 字段；清除内嵌提示词可在「会话、权限与人设进阶」人设管理器下方点击）；或按本文档红线备份后用 YAML 解析器迁移/移除对应字段。
+3. **升级后搜图 / B 站 / 以图搜图 / 点歌不可用**：`0.9.0` 起 `fanart`、`reverseImage` 改为默认 `enabled: false`（`0.10.0` 起 B 站视频读取已并入 `qqbot_describe_video`，由 `video.enabled` 控制；`0.10.0` 之后点歌工具 `qqbot_sing` 已迁出公共包，需改由独立伴生插件通过 `ctx.qqbot` 提供）。
 4. **`asr`（chat 模式）/ `modelFailover` / `dnd.combatAgent` 报错或未生效**：`0.9.0` 已清空第三方厂商默认预设；按 `/bot-doctor` 输出的提示询问用户自有网关 / 模型配置并补填，或将对应开关设为 `false` 继承 DSH 主模型路由。
+
+---
+
+## 六、语音与扩展接口规范（Webhook `tts/v1` 与 Cordis `ctx.qqbot`）
+
+`qqbot_speak` 按固定三层优先级链调度语音合成：
+
+1. **外部 Cordis 插件 Provider**（通过 `ctx.qqbot.registerTtsProvider()` 注册，默认 `priority = 100`，数值越大越优先）；
+2. **内置通用协议驱动**：`speak.mode = "openai"`（OpenAI 兼容 `POST /audio/speech`）或 `speak.mode = "webhook"`（通用 HTTP `tts/v1`）；
+3. **免费兜底驱动**：`edge-tts`（`speak.mode = "edge"` 或 `fallbackToEdge !== false` 时生效）。
+
+### 1. 通用 HTTP Webhook 协议（`speak.mode = "webhook"`）
+
+适用于 Python / Go / Rust 等任意语言的自建 TTS 网关或本地推理服务：
+
+- **请求**：`POST <speak.endpoint>`
+  - 请求头：`Content-Type: application/json`、`X-QQBot-Protocol: tts/v1`，配置了密钥时附带 `Authorization: Bearer <token>`
+  - 请求体 JSON：
+    ```json
+    {
+      "text": "洗掉代码块与链接后的朗读文本",
+      "personaId": "default",
+      "voice": "解析后的音色 ID（可选）",
+      "role": "非 QQ 会话显式角色（可选）",
+      "lang": "zh | ja | en（可选）",
+      "style": "单行语气描述，最长 200 字（可选）",
+      "rate": "+8%",
+      "speed": 1.0,
+      "context": { "scope": "group", "peerId": "群或用户 openid" }
+    }
+    ```
+- **响应**：
+  - `200 OK`：**必须直接返回音频二进制流**（`audio/mpeg`、`audio/wav` 或 `audio/ogg`，非 MP3 会经 `ffmpeg` 自动转码；可选响应头 `X-TTS-Provider` 用于日志与回显标注）。出于安全边界，**明确拒绝 `application/json` 路径响应**。
+  - `204 No Content` / `404 Not Found` / `501 Not Implemented`：表示本次跳过，自动进入回退链（`edge-tts`）。
+  - 其他非 `2xx`：记录告警并按 `fallbackToEdge` 决定回退或报错。
+
+### 2. Cordis 伴生插件服务接口（`ctx.qqbot` / `QQBotService`）
+
+同 profile 下的本地/私有 Cordis 插件可声明 `export const inject = ['qqbot']`，直接使用 `ctx.qqbot`（只读会话与受控投递，不暴露内部 `SessionManager` 或机器人凭据）：
+
+- `ctx.qqbot.registerTtsProvider(provider)`：注册 `QQBotTtsProvider`（`{ id, priority?, synthesize(req) }`，返回 `{ audio, format, label? }`、`{ localPath, format?, label? }` 或 `undefined` 跳过），返回幂等注销函数（建议包在 `ctx.effect(...)` 中随 HMR 自动清理）。
+- `ctx.qqbot.listTtsProviders()`：查看当前已挂载的外部 TTS Provider（`/bot-doctor` 自动展示）。
+- `ctx.qqbot.resolveSession(agent)`：将工具执行入参 `exec.agent` 解析为只读 `QQBotSessionInfo`（`sessionKey` / `scope` / `peerId` / `personaId` / `personaVoiceId` / `isOwner` / `isAdmin`）。
+- `ctx.qqbot.sendVoice / sendImage / sendVideo / sendFile / sendText(target, ...)`：支持传 `agent`、显式异步目标 `{ scope, peerId }`（适合后台长任务完成后投递，不受原 `msgId` 过期影响）或 `"group:openid"` / `"c2c:openid"`。
+- `ctx.qqbot.paths`：提供 `{ mediaDir, tmpDir, cwd }` 供伴生插件做路径边界校验或下载落盘。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis';
+import type {} from 'dsh-dungeon-master';
+
+export const name = 'my-qqbot-voice';
+export const inject = ['qqbot'];
+
+export function apply(ctx: Context) {
+  ctx.effect(() => ctx.qqbot.registerTtsProvider({
+    id: 'my-voice',
+    priority: 100,
+    async synthesize(req) {
+      // 返回 undefined 自动回退到下一个 Provider / webhook / edge-tts
+      if (req.personaId !== 'default') return undefined;
+      const audio = await mySynthesize(req.text, req.signal);
+      return { audio, format: 'mp3', label: 'my-voice:default' };
+    },
+  }));
+}
+```

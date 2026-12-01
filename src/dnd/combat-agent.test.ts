@@ -9,7 +9,7 @@ import { SessionManager, dndStateText } from '../session/session-manager.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, applyDamage, endInitiative, startInitiative, upsertCharacter } from './campaign.ts';
-import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, type CombatFallbackState } from './combat-agent.ts';
+import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, resolveCombatPersonaPrompt, type CombatFallbackState } from './combat-agent.ts';
 import { DndService } from './dnd-service.ts';
 import { registerDndTools } from './dnd-tools.ts';
 import { DndToolScope } from './tool-scope.ts';
@@ -902,4 +902,64 @@ it('onAgentDisposed 解除外部释放导致的悬空绑定并允许下次接回
   h.router.onAgentDisposed(child2.agent);
   expect(h.logger.warn).not.toHaveBeenCalled();
   await h.router.dispose();
+});
+
+it('战斗代理支持按配置加载人设（default/inherit/指定ID/none），且战斗守则置后覆盖水群与静默规则', async () => {
+  const warn = vi.fn();
+  const store = {
+    defaultPersona: vi.fn(() => ({ prompt: '你是「大肥鱼」，默认群聊人设。' })),
+    current: vi.fn((peerId: string) => peerId === 'G1' ? { prompt: '你是「大肥龙」，当前群激活人设。' } : undefined),
+    find: vi.fn((id: string) => id === 'soft-whale' ? { prompt: '你是「软鲸鱼」，指定人设。' } : undefined),
+  };
+
+  expect(resolveCombatPersonaPrompt(undefined, store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「大肥鱼」，默认群聊人设。');
+  expect(resolveCombatPersonaPrompt('', store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「大肥鱼」，默认群聊人设。');
+  expect(resolveCombatPersonaPrompt('default', store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「大肥鱼」，默认群聊人设。');
+  expect(resolveCombatPersonaPrompt('inherit', store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「大肥龙」，当前群激活人设。');
+  expect(resolveCombatPersonaPrompt('inherit', store, { peerId: 'G2', scope: 'group' }, { warn })).toBe('你是「大肥鱼」，默认群聊人设。');
+  expect(resolveCombatPersonaPrompt('soft-whale', store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「软鲸鱼」，指定人设。');
+  expect(resolveCombatPersonaPrompt('none', store, { peerId: 'G1', scope: 'group' }, { warn })).toBeUndefined();
+  expect(resolveCombatPersonaPrompt('missing-id', store, { peerId: 'G1', scope: 'group' }, { warn })).toBe('你是「大肥鱼」，默认群聊人设。');
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('missing-id'));
+
+  const h = harness();
+  const routerWithPersona = new DndCombatAgents(
+    h.agents as never,
+    h.service,
+    () => h.settings,
+    h.sync,
+    h.logger,
+    join(h.directory, 'runs-persona'),
+    undefined,
+    () => 4,
+    (main, personaId) => resolveCombatPersonaPrompt(personaId, store, main, h.logger),
+  );
+
+  // 默认配置 persona='default'：人设拼在战斗守则前，且战斗守则显式覆盖水群/静默/表情包/长度规则
+  await routerWithPersona.select(h.main);
+  const defaultPrompt = h.prompts.at(-1)!.text;
+  expect(defaultPrompt.indexOf('你是「大肥鱼」，默认群聊人设。')).toBe(0);
+  expect(defaultPrompt).toContain('【跑团模式 · 专用战斗代理】');
+  expect(defaultPrompt).toContain('人设语气可以保留，但本守则优先于上面的水群、静默（「。」）、表情包和回复长度规则');
+  expect(defaultPrompt).not.toContain('OOC 提醒一句');
+  await routerWithPersona.dispose();
+
+  // persona='none'：不拼人设，仅保留精简战斗守则
+  h.settings.persona = 'none';
+  const routerNoPersona = new DndCombatAgents(
+    h.agents as never,
+    h.service,
+    () => h.settings,
+    h.sync,
+    h.logger,
+    join(h.directory, 'runs-no-persona'),
+    undefined,
+    () => 4,
+    (main, personaId) => resolveCombatPersonaPrompt(personaId, store, main, h.logger),
+  );
+  await routerNoPersona.select(h.main);
+  const plainPrompt = h.prompts.at(-1)!.text;
+  expect(plainPrompt).not.toContain('你是「大肥鱼」');
+  expect(plainPrompt.startsWith('【跑团模式 · 专用战斗代理】')).toBe(true);
+  await routerNoPersona.dispose();
 });

@@ -47,14 +47,32 @@ export function buildKeyboard(question: UserQuestion): InlineKeyboard | undefine
   return { content: { rows } };
 }
 
+/** 单条提问卡片内联展示 detail（如计划书）的最大字符数；超过时由调用方先分片发出正文 */
+export const INLINE_DETAIL_MAX_CHARS = 1500;
+
+export interface FormatQuestionOptions {
+  /** 详情正文已提前分片发出，本卡片仅保留简短提示 */
+  detailSentSeparately?: boolean;
+}
+
 /** 把单个问题渲染成 QQ 文本 */
 export function formatQuestion(
   question: UserQuestion,
   requireMentionHint: boolean,
   withButtons: boolean,
+  options?: FormatQuestionOptions,
 ): string {
   const lines: string[] = [];
   if (question.header) lines.push(`**${question.header}**`);
+
+  const detail = question.detail?.trim() ?? '';
+  if (detail !== '') {
+    if (options?.detailSentSeparately) {
+      lines.push('> 📄 详细内容见上方消息');
+    } else {
+      lines.push('', detail, '', '---');
+    }
+  }
 
   const opts = question.options ?? [];
   const multi = question.multiSelect === true;

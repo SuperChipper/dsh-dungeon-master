@@ -1,10 +1,10 @@
 import { createElement, Fragment, type ReactNode } from 'react';
-import type { ElevenLabsOutputFormat, ImageGenComplexity, ImageGenQuality } from '../../config.ts';
+import type { ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
 import { AreaRow, FieldRow, ListRow, NumberRow, SelectRow, SwitchRow } from './controls.ts';
 import {
-  DEEPSEEK_SPEAK_WIRE_DEFAULTS,
-  ELEVENLABS_SPEAK_WIRE_DEFAULTS,
   parseRoleVoices,
+  SPEAK_MODE_OPTIONS,
+  SPEAK_WIRE_DEFAULTS,
   type AsrFallbackWire,
   type AsrWire,
   type ConfigWire,
@@ -20,17 +20,13 @@ import {
 export function MediaConfigSections({
   form,
   patch,
-  extraRoleVoicesText,
-  setExtraRoleVoicesText,
-  extraDsRoleVoicesText,
-  setExtraDsRoleVoicesText,
+  speakRoleVoicesText,
+  setSpeakRoleVoicesText,
 }: {
   form: ConfigWire;
   patch: PatchFn;
-  extraRoleVoicesText: string;
-  setExtraRoleVoicesText: (raw: string) => void;
-  extraDsRoleVoicesText: string;
-  setExtraDsRoleVoicesText: (raw: string) => void;
+  speakRoleVoicesText: string;
+  setSpeakRoleVoicesText: (raw: string) => void;
 }): ReactNode {
   const media: MediaWire = form.media ?? { enabled: true, maxMB: 200, ttlHours: 24, maxTotalMB: 1024 };
   const vision: VisionWire = form.vision ?? {
@@ -88,22 +84,10 @@ export function MediaConfigSections({
   };
   const sendFile: SendFileWire = form.sendFile ?? { restrictPaths: true, extraRoots: [] };
   const speak: SpeakWire = {
-    enabled: true, voice: 'zh-CN-XiaoyiNeural', rate: '+8%', maxChars: 1500, command: '', gsvUrl: '', gsvSpeed: 1.0,
+    ...SPEAK_WIRE_DEFAULTS,
     ...form.speak,
-    elevenlabs: {
-      ...ELEVENLABS_SPEAK_WIRE_DEFAULTS,
-      ...form.speak?.elevenlabs,
-      roleVoices: { ...(form.speak?.elevenlabs?.roleVoices ?? {}) },
-    },
-    deepseek: {
-      ...DEEPSEEK_SPEAK_WIRE_DEFAULTS,
-      ...form.speak?.deepseek,
-      roleVoices: { ...(form.speak?.deepseek?.roleVoices ?? {}) },
-    },
+    roleVoices: { ...(form.speak?.roleVoices ?? {}) },
   };
-  const elevenlabs = speak.elevenlabs!;
-  const isElevenV4 = /^eleven_v4/i.test((elevenlabs.modelId || 'eleven_v4').trim());
-  const deepseek = speak.deepseek!;
 
   return createElement(Fragment, null,
     createElement('div', { className: 'imqb2-group-title' }, '图片与媒体'),
@@ -141,48 +125,56 @@ export function MediaConfigSections({
     }),
     createElement(FieldRow, {
       label: '视觉模型 Provider', value: vision.provider, placeholder: '如 deepseek-vision',
+      help: '调用 qqbot_describe_image 识图或视频抽帧兜底时使用的 Provider ID（主模型已原生读图时可留空）',
       onChange: (v) => { patch('vision', { ...vision, provider: v }); },
     }),
     createElement(FieldRow, {
       label: '视觉模型 Model', value: vision.model, placeholder: '如 deepseek-v4-flash',
+      help: '属于上方视觉 Provider 的多模态模型 ID',
       onChange: (v) => { patch('vision', { ...vision, model: v }); },
     }),
     createElement(AreaRow, {
       label: '默认描述 prompt', value: vision.defaultPrompt, rows: 2,
+      help: '调用 qqbot_describe_image 未指定 prompt 时使用的默认识图提问',
       onChange: (v) => { patch('vision', { ...vision, defaultPrompt: v }); },
     }),
     createElement(NumberRow, {
       label: '图片字节上限', value: vision.maxBytes, min: 1024, max: 104857600, step: 1048576,
+      help: '单张图片送审及视频高清抽帧的单图大小上限（默认 10 MB）',
       onChange: (v) => { patch('vision', { ...vision, maxBytes: v }); },
     }),
     createElement(NumberRow, {
       label: '输出 token 上限', value: vision.maxTokens, min: 64, max: 32768, step: 64,
+      help: '单次外部视觉模型描述的最大输出长度（默认 1024）',
       onChange: (v) => { patch('vision', { ...vision, maxTokens: v }); },
     }),
     createElement(NumberRow, {
       label: '视觉调用超时（毫秒）', value: vision.timeoutMs, min: 10000, max: 600000, step: 5000,
+      help: '外部视觉模型单次请求超时中止上限（默认 120000）',
       onChange: (v) => { patch('vision', { ...vision, timeoutMs: v }); },
     }),
 
     createElement('div', { className: 'imqb2-group-title' }, '视频理解'),
     createElement(SwitchRow, {
       label: '启用视频理解', checked: video.enabled,
-      help: '注册统一视频工具 qqbot_describe_video：支持本地视频与 B 站链接/BV号/b23短链，长片分段直传或抽帧、音轨转写与按时间戳截高清帧（另在主人/管理员私聊提供 qqbot_bili_auth 扫码防限流），需要视觉模型/直传网关与 ffmpeg',
+      help: '注册统一视频工具 qqbot_describe_video：支持本地视频与 B 站链接/BV号/b23短链（含可选字幕/热评与 skip_video 纯文本模式）、长片分段直传或抽帧、音轨转写与按时间戳截高清帧（另在主人/管理员私聊提供 qqbot_bili_auth 扫码防限流），需要原生视频路由或视觉/直传网关与 ffmpeg',
       onChange: (v) => { patch('video', { ...video, enabled: v }); },
     }),
     createElement(SwitchRow, {
       label: '优先整段视频直传网关', checked: video.directEnabled !== false,
-      help: '开启时先压缩整段视频直传多模态网关，失败或关闭后仅走抽帧宫格 + 视觉模型',
+      help: '主模型原生支持视频输入（如 Gemini）时会自动直传主模型；否则开启此项先走外部视频网关，失败或关闭后降级抽帧宫格 + 视觉模型',
       onChange: (v) => { patch('video', { ...video, directEnabled: v }); },
     }),
     video.directEnabled !== false ? createElement(FieldRow, {
       label: '视频直传网关地址', value: video.baseUrl ?? '',
       placeholder: '留空 = QQBOT_VIDEO_BASE_URL 或跟随 chat 转写网关',
+      help: 'OpenAI 兼容多模态网关地址（如支持 video_url 的中转端点）',
       onChange: (v) => { patch('video', { ...video, baseUrl: v.trim() }); },
     }) : null,
     video.directEnabled !== false ? createElement(FieldRow, {
       label: '视频直传模型', value: video.model ?? '',
       placeholder: '留空 = QQBOT_VIDEO_MODEL 或跟随 chat 转写模型',
+      help: '上述直传网关中支持视频输入的模型 ID',
       onChange: (v) => { patch('video', { ...video, model: v.trim() }); },
     }) : null,
     video.directEnabled !== false ? createElement(FieldRow, {
@@ -194,6 +186,7 @@ export function MediaConfigSections({
     video.directEnabled !== false ? createElement(FieldRow, {
       label: '视频直传思考档位 (reasoning_effort)', value: video.reasoningEffort ?? '',
       placeholder: '留空 = 跟随 chat 转写（默认 none）；填 omit 不传',
+      help: '对思考模型建议设 none 避免耗尽输出；不支持该字段的网关填 omit 跳过发送',
       onChange: (v) => { patch('video', { ...video, reasoningEffort: v.trim() }); },
     }) : null,
     createElement(FieldRow, {
@@ -203,10 +196,12 @@ export function MediaConfigSections({
     }),
     createElement(NumberRow, {
       label: '每段最多抽帧数', value: video.maxFrames, min: 1, max: 24, step: 1,
+      help: '降级抽帧宫格模式每段最多抽取的帧数（默认 8）',
       onChange: (v) => { patch('video', { ...video, maxFrames: v }); },
     }),
     createElement(NumberRow, {
       label: '每段最多秒数（封顶300）', value: video.maxSeconds, min: 10, max: 300, step: 10,
+      help: '长视频单段切分时长与 B 站长片单次按需拉段上限（秒，默认与封顶均为 300）',
       onChange: (v) => { patch('video', { ...video, maxSeconds: v }); },
     }),
 
@@ -228,11 +223,13 @@ export function MediaConfigSections({
     asr.mode === 'chat' ? createElement(FieldRow, {
       label: 'chat 转写网关地址', value: asr.chatBaseUrl ?? '',
       placeholder: '留空 = QQBOT_TRANSCRIBE_BASE_URL',
+      help: '支持 input_audio 的 OpenAI 兼容 /v1 接口前缀',
       onChange: (v) => { patch('asr', { ...asr, chatBaseUrl: v.trim() }); },
     }) : null,
     asr.mode === 'chat' ? createElement(FieldRow, {
       label: 'chat 转写模型', value: asr.chatModel ?? '',
       placeholder: '留空 = QQBOT_TRANSCRIBE_MODEL',
+      help: '上述多模态网关中支持音频理解的模型 ID',
       onChange: (v) => { patch('asr', { ...asr, chatModel: v.trim() }); },
     }) : null,
     asr.mode === 'chat' ? createElement(FieldRow, {
@@ -244,14 +241,17 @@ export function MediaConfigSections({
     asr.mode === 'chat' ? createElement(FieldRow, {
       label: 'chat 转写思考档位 (reasoning_effort)', value: asr.chatReasoningEffort ?? 'none',
       placeholder: 'none（防思考耗尽 token）；填 omit 表示不传该字段',
+      help: '控制转写请求是否关闭思维链；网关不支持该字段时填 omit',
       onChange: (v) => { patch('asr', { ...asr, chatReasoningEffort: v.trim() }); },
     }) : null,
     asr.mode === 'openai' ? createElement(FieldRow, {
       label: '接口地址', value: asr.baseUrl, placeholder: 'https://api.siliconflow.cn/v1',
+      help: 'Whisper / OpenAI 兼容 /audio/transcriptions 接口前缀',
       onChange: (v) => { patch('asr', { ...asr, baseUrl: v }); },
     }) : null,
     asr.mode === 'openai' ? createElement(FieldRow, {
       label: '转写模型', value: asr.model, placeholder: 'Qwen/Qwen3-ASR-1.7B',
+      help: '该音频转写接口对应的模型名称',
       onChange: (v) => { patch('asr', { ...asr, model: v }); },
     }) : null,
     asr.mode === 'openai' ? createElement(FieldRow, {
@@ -262,10 +262,12 @@ export function MediaConfigSections({
     }) : null,
     createElement(SwitchRow, {
       label: '优先用 QQ 自带识别文本', checked: asr.preferQQ,
+      help: '开启时优先采用 QQ 平台附带的语音识别结果，缺失或关闭时再调用上方在线转写接口',
       onChange: (v) => { patch('asr', { ...asr, preferQQ: v }); },
     }),
     createElement(NumberRow, {
       label: '转写超时（毫秒）', value: asr.timeoutMs, min: 5000, max: 120000, step: 5000,
+      help: '单段音频转写请求超时上限（默认 30000）',
       onChange: (v) => { patch('asr', { ...asr, timeoutMs: v }); },
     }),
     createElement(SwitchRow, {
@@ -341,6 +343,7 @@ export function MediaConfigSections({
           { value: 'medium', label: 'medium' },
           { value: 'high', label: 'high' },
         ],
+        help: '仅 GPT Image 2.6 系列支持；其他 OpenAI 兼容生图模型请保持留空',
         onChange: (v) => { patch('imageGen', { ...imageGen, defaultComplexity: v as ImageGenComplexity }); },
       }),
       createElement(NumberRow, {
@@ -373,16 +376,77 @@ export function MediaConfigSections({
     createElement('div', { className: 'imqb2-group-title' }, '语音合成'),
     createElement(SwitchRow, {
       label: '启用 qqbot_speak', checked: speak.enabled,
-      help: '让 bot 用自己的声音说一两句；依赖本机的 edge-tts（pip install edge-tts）',
+      help: '让 bot 用声音发送 QQ 语音条；默认支持免费 edge-tts、标准 OpenAI /audio/speech、通用 tts/v1 Webhook，并自动接管通过 ctx.qqbot 注册的外部 Cordis 语音插件',
       onChange: (v) => { patch('speak', { ...speak, enabled: v }); },
     }),
+    createElement(SelectRow, {
+      label: '合成驱动模式', value: speak.mode, options: SPEAK_MODE_OPTIONS,
+      help: '执行优先级：通过 ctx.qqbot 挂载的外部 Cordis 语音插件 > 此处选择的 openai / webhook 模式 > edge-tts 兜底',
+      onChange: (v) => { patch('speak', { ...speak, mode: v as SpeakMode }); },
+    }),
+    ...(speak.mode !== 'edge' ? [
+      createElement(FieldRow, {
+        label: speak.mode === 'openai' ? 'TTS 接口地址（/v1 或 /audio/speech）' : 'Webhook 合成地址（POST）',
+        value: speak.endpoint,
+        placeholder: speak.mode === 'openai' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:8765/tts',
+        help: speak.mode === 'openai'
+          ? 'OpenAI 兼容接口前缀（自动拼 /audio/speech）或完整路径，支持 OpenAI / SiliconFlow / CosyVoice / Kokoro 等'
+          : '接收 JSON POST（含 X-QQBot-Protocol: tts/v1），返回 200 音频二进制（audio/mpeg|wav|ogg）或 204 跳过回退',
+        onChange: (v) => { patch('speak', { ...speak, endpoint: v.trim() }); },
+      }),
+      createElement(FieldRow, {
+        label: 'API Key 凭证 / 环境变量名', value: speak.apiKeyEnv,
+        placeholder: speak.mode === 'openai' ? '留空 = OPENAI_API_KEY' : '留空 = QQBOT_TTS_API_KEY（免鉴权服务可不配）',
+        help: '优先读取 patch 中的 speak.apiKey，留空时读取凭证服务、环境变量或 ~/.dsh/.env',
+        onChange: (v) => { patch('speak', { ...speak, apiKeyEnv: v.trim() }); },
+      }),
+      ...(speak.mode === 'openai' ? [
+        createElement(FieldRow, {
+          label: 'TTS 模型 ID', value: speak.model, placeholder: 'tts-1（或 FunAudioLLM/CosyVoice2-0.5B 等）',
+          help: '提交给 /audio/speech 的 model 字段，留空默认 tts-1',
+          onChange: (v) => { patch('speak', { ...speak, model: v.trim() }); },
+        }),
+      ] : []),
+      createElement(FieldRow, {
+        label: '默认音色 ID', value: speak.defaultVoice,
+        placeholder: speak.mode === 'openai' ? '如 alloy / nova（留空时仅匹配人设映射）' : '未单独映射人设时传给 Webhook 的 voice 字段',
+        help: '音色解析顺序：人设 .md 的 voiceId 头字段 > 下方人设音色映射 > 默认音色 ID',
+        onChange: (v) => { patch('speak', { ...speak, defaultVoice: v.trim() }); },
+      }),
+      createElement(AreaRow, {
+        label: '人设音色映射',
+        value: speakRoleVoicesText,
+        placeholder: 'default=alloy\nwhite-dragon=nova',
+        rows: 3,
+        help: '每行一条 personaId=voiceId（也可直接写到人设 .md 顶部 voiceId 字段）',
+        onChange: (raw) => {
+          setSpeakRoleVoicesText(raw);
+          patch('speak', { ...speak, roleVoices: parseRoleVoices(raw) });
+        },
+      }),
+      createElement(NumberRow, {
+        label: '外部 TTS 语速倍率', value: speak.speed, min: 0.5, max: 2, step: 0.05,
+        help: '0.5 ~ 2.0（1.0 = 原速）；与下方 edge-tts 百分比语速互不影响',
+        onChange: (v) => { patch('speak', { ...speak, speed: v }); },
+      }),
+      createElement(NumberRow, {
+        label: '外部请求超时（毫秒）', value: speak.timeoutMs, min: 3000, max: 600000, step: 1000,
+        help: '单次外部 TTS 合成请求超时上限（默认 60000）',
+        onChange: (v) => { patch('speak', { ...speak, timeoutMs: v }); },
+      }),
+      createElement(SwitchRow, {
+        label: '失败或跳过时回退 edge-tts', checked: speak.fallbackToEdge,
+        help: '开启时，若外部插件或 openai/webhook 失败或返回 204 跳过，自动改用下方 edge-tts 发声',
+        onChange: (v) => { patch('speak', { ...speak, fallbackToEdge: v }); },
+      }),
+    ] : []),
     createElement(FieldRow, {
-      label: '音色', value: speak.voice, placeholder: 'zh-CN-XiaoyiNeural',
-      help: 'edge-tts 音色名，如 zh-CN-XiaoyiNeural、zh-CN-XiaoxiaoNeural',
+      label: 'edge-tts 音色', value: speak.voice, placeholder: 'zh-CN-XiaoyiNeural',
+      help: '内置免费（或兜底）edge-tts 音色名，如 zh-CN-XiaoyiNeural、zh-CN-XiaoxiaoNeural',
       onChange: (v) => { patch('speak', { ...speak, voice: v.trim() }); },
     }),
     createElement(FieldRow, {
-      label: '语速', value: speak.rate, placeholder: '+8%',
+      label: 'edge-tts 语速', value: speak.rate, placeholder: '+8%',
       help: '带符号的百分比，如 +8% / -5%；留空用引擎默认',
       onChange: (v) => { patch('speak', { ...speak, rate: v.trim() }); },
     }),
@@ -393,131 +457,8 @@ export function MediaConfigSections({
     }),
     createElement(FieldRow, {
       label: 'edge-tts 命令', value: speak.command, placeholder: '留空 = 自动探测',
-      help: '填可执行文件路径，比如 conda 里的 Scripts\\edge-tts.exe',
+      help: '填可执行文件路径，比如 conda 里的 Scripts\\edge-tts.exe（需已安装 pip install edge-tts）',
       onChange: (v) => { patch('speak', { ...speak, command: v.trim() }); },
     }),
-    createElement(FieldRow, {
-      label: '本地语音服务', value: speak.gsvUrl, placeholder: 'http://127.0.0.1:8765（留空 = edge-tts）',
-      help: '填了优先用本机 GPT-SoVITS 服务发声，服务没起来会自动退回 edge-tts',
-      onChange: (v) => { patch('speak', { ...speak, gsvUrl: v.trim() }); },
-    }),
-    createElement(NumberRow, {
-      label: '本地服务语速', value: speak.gsvSpeed, min: 0.5, max: 2, step: 0.01,
-      help: '倍率，1 = 原速；和上面 edge-tts 的百分比语速互不影响',
-      onChange: (v) => { patch('speak', { ...speak, gsvSpeed: v }); },
-    }),
-    createElement(SwitchRow, {
-      label: '启用 ElevenLabs 在线 TTS', checked: elevenlabs.enabled,
-      help: '启用后优先按当前人设对应音色走 ElevenLabs API，失败或未绑定的角色自动回退本地服务与 edge-tts',
-      onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, enabled: v } }); },
-    }),
-    ...(elevenlabs.enabled ? [
-      createElement(FieldRow, {
-        label: 'ElevenLabs API 地址', value: elevenlabs.baseUrl, placeholder: 'https://api.elevenlabs.io/v1',
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, baseUrl: v.trim() } }); },
-      }),
-      createElement(FieldRow, {
-        label: 'ElevenLabs 凭证 / 环境变量名', value: elevenlabs.apiKeyEnv, placeholder: 'ELEVENLABS_API_KEY',
-        help: '优先读取 patch 中的 speak.elevenlabs.apiKey，留空时读取凭证服务、环境变量或插件 .env.local',
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, apiKeyEnv: v.trim() } }); },
-      }),
-      createElement(FieldRow, {
-        label: 'ElevenLabs 模型 ID', value: elevenlabs.modelId, placeholder: 'eleven_v4',
-        help: '常用：eleven_v4（默认，不使用 Style / Speaker Boost）、eleven_v4_turbo、eleven_v3、eleven_multilingual_v2、eleven_flash_v2_5',
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, modelId: v.trim() } }); },
-      }),
-      createElement(SelectRow, {
-        label: 'MP3 输出格式', value: elevenlabs.outputFormat,
-        options: [
-          { value: 'mp3_44100_128', label: 'mp3_44100_128（默认 128kbps）' },
-          { value: 'mp3_44100_192', label: 'mp3_44100_192（192kbps）' },
-          { value: 'mp3_44100_64', label: 'mp3_44100_64（64kbps）' },
-          { value: 'mp3_22050_32', label: 'mp3_22050_32（32kbps）' },
-        ],
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, outputFormat: v as ElevenLabsOutputFormat } }); },
-      }),
-      createElement(FieldRow, {
-        label: '默认兜底 Voice ID', value: elevenlabs.defaultVoiceId, placeholder: '留空 = 未映射人设直接回退本地/edge-tts',
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, defaultVoiceId: v.trim() } }); },
-      }),
-      createElement(AreaRow, {
-        label: '人设音色映射',
-        value: extraRoleVoicesText,
-        placeholder: 'persona-a=<your-voice-id>\npersona-b=<your-voice-id>',
-        rows: 3,
-        help: '每行一条 personaId=voiceId（请填写你自己 ElevenLabs 账号下的 voice_id；也可写到人设 .md 的 voiceId 头字段）',
-        onChange: (raw) => {
-          setExtraRoleVoicesText(raw);
-          patch('speak', { ...speak, elevenlabs: { ...elevenlabs, roleVoices: parseRoleVoices(raw) } });
-        },
-      }),
-      createElement(NumberRow, {
-        label: 'ElevenLabs 语速', value: elevenlabs.speed, min: 0.7, max: 1.2, step: 0.05,
-        help: '0.7 ~ 1.2（1.0 = 原速）',
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, speed: v } }); },
-      }),
-      createElement(NumberRow, {
-        label: 'Stability（稳定性）', value: elevenlabs.stability, min: 0, max: 1, step: 0.05,
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, stability: v } }); },
-      }),
-      createElement(NumberRow, {
-        label: 'Similarity Boost（相似度）', value: elevenlabs.similarityBoost, min: 0, max: 1, step: 0.05,
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, similarityBoost: v } }); },
-      }),
-      ...(!isElevenV4 ? [
-        createElement(NumberRow, {
-          label: 'Style（风格夸张度）', value: elevenlabs.styleExaggeration, min: 0, max: 1, step: 0.05,
-          onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, styleExaggeration: v } }); },
-        }),
-        createElement(SwitchRow, {
-          label: 'Speaker Boost（说话人增强）', checked: elevenlabs.useSpeakerBoost,
-          onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, useSpeakerBoost: v } }); },
-        }),
-      ] : []),
-      createElement(NumberRow, {
-        label: 'ElevenLabs 请求超时（毫秒）', value: elevenlabs.timeoutMs, min: 3000, max: 600000, step: 1000,
-        onChange: (v) => { patch('speak', { ...speak, elevenlabs: { ...elevenlabs, timeoutMs: v } }); },
-      }),
-    ] : []),
-    createElement(SwitchRow, {
-      label: '启用 DeepSeek 在线 TTS', checked: deepseek.enabled,
-      help: '支持官方海星 (stella) / 暗潮 (tide) 音色，复用 DEEPSEEK_API_KEY；可与 ElevenLabs 分角色同时启用',
-      onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, enabled: v } }); },
-    }),
-    ...(deepseek.enabled ? [
-      createElement(FieldRow, {
-        label: 'DeepSeek API 地址', value: deepseek.baseUrl, placeholder: 'https://api.deepseek.com/v1',
-        onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, baseUrl: v.trim() } }); },
-      }),
-      createElement(FieldRow, {
-        label: 'DeepSeek 凭证 / 环境变量名', value: deepseek.apiKeyEnv, placeholder: 'DEEPSEEK_API_KEY',
-        help: '优先读取 patch 中的 speak.deepseek.apiKey，留空时读取凭证服务、环境变量或 ~/.dsh/.env',
-        onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, apiKeyEnv: v.trim() } }); },
-      }),
-      createElement(FieldRow, {
-        label: 'DeepSeek 默认兜底音色', value: deepseek.defaultVoiceId, placeholder: '留空 = 仅显式匹配人设时走 DeepSeek',
-        onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, defaultVoiceId: v.trim() } }); },
-      }),
-      createElement(AreaRow, {
-        label: 'DeepSeek 人设音色映射',
-        value: extraDsRoleVoicesText,
-        placeholder: 'persona-a=stella\npersona-b=tide',
-        rows: 3,
-        help: '每行一条 personaId=voiceId（如内置 stella / tide 或你自己的音色 ID）',
-        onChange: (raw) => {
-          setExtraDsRoleVoicesText(raw);
-          patch('speak', { ...speak, deepseek: { ...deepseek, roleVoices: parseRoleVoices(raw) } });
-        },
-      }),
-      createElement(NumberRow, {
-        label: 'DeepSeek 语速', value: deepseek.speed, min: 0.5, max: 2, step: 0.05,
-        help: '倍率，1 = 原速；非 1.0 时在转码阶段调整',
-        onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, speed: v } }); },
-      }),
-      createElement(NumberRow, {
-        label: 'DeepSeek 请求超时（毫秒）', value: deepseek.timeoutMs, min: 3000, max: 600000, step: 1000,
-        onChange: (v) => { patch('speak', { ...speak, deepseek: { ...deepseek, timeoutMs: v } }); },
-      }),
-    ] : []),
   );
 }

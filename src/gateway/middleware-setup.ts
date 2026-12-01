@@ -36,6 +36,7 @@ import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { appendGroupMessage } from '../features/group-memory.ts';
 import { makeSenderLabeler, MENTION_MARK, type SenderLabeler } from '../features/message-format.ts';
 import { getSenderAliases } from '../features/sender-alias.ts';
+import { createHostCommandBridgeMiddleware } from '../features/host-commands.ts';
 import { reactionWindow } from '../dnd/campaign.ts';
 import { classifyReactionReply, recordReactionReply, reactionReplyNote } from '../dnd/pending-attack.ts';
 
@@ -404,6 +405,9 @@ export function setupMiddlewares(
     commands: buildCommandList({ manager, config }),
   });
   bot.use(slash.middleware);
+
+  // 8.2. DSH 宿主原生命令桥接（接管未命中本地命令的 `/goal` `/plan` `/permission` 等宿主斜杠命令）
+  bot.use(createHostCommandBridgeMiddleware({ manager, config, logger }));
 
   // 8.5. 待答问题截获（在 concurrencyGuard 之前，答案消息不排队直接作答）
   bot.use(questionAnswer(manager));

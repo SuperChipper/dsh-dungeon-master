@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
 import { modelCommand } from './model.ts';
 import { presetCommand } from './preset.ts';
+import { effortCommand } from './effort.ts';
 
 const config = {
   ownerOpenid: 'owner',
@@ -30,5 +31,14 @@ describe('config command authorization', () => {
     expect(cmd.authorized?.(ctx('stranger', 'reset'))).toMatch(/只有/);
     expect(cmd.authorized?.(ctx('admin', 'standard'))).toBe(true);
     expect(cmd.authorized?.(ctx('owner', 'standard'))).toBe(true);
+  });
+
+  it('/effort 无参数可查看，切换/重置仅 owner/admin', () => {
+    const cmd = effortCommand({ manager: {} as never, config });
+    expect(cmd.authorized?.(ctx('stranger', ''))).toBe(true);
+    expect(cmd.authorized?.(ctx('stranger', 'high'))).toMatch(/只有/);
+    expect(cmd.authorized?.(ctx('stranger', 'reset'))).toMatch(/只有/);
+    expect(cmd.authorized?.(ctx('admin', 'high'))).toBe(true);
+    expect(cmd.authorized?.(ctx('owner', 'reset'))).toBe(true);
   });
 });

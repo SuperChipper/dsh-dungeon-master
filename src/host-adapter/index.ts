@@ -34,6 +34,91 @@ export interface HostEventsContextLike {
   ): unknown;
 }
 
+/** 宿主原生命令输入提示（对齐 `@deepseek-ai/dsh-commands` CommandInputDescriptor） */
+export interface HostCommandInputDescriptor {
+  readonly hint: string;
+  readonly attachments?: boolean;
+}
+
+/** 宿主原生命令描述符（对齐 `@deepseek-ai/dsh-commands` CommandDescriptor） */
+export interface HostCommandDescriptor {
+  readonly definitionId?: string;
+  readonly name: string;
+  readonly description: string;
+  readonly input?: HostCommandInputDescriptor;
+}
+
+/** 宿主原生命令执行结果（对齐 `@deepseek-ai/dsh-commands` CommandResult） */
+export type HostCommandResult =
+  | {
+    readonly kind: 'success';
+    readonly text?: string;
+    readonly sourceEventSeq?: number;
+  }
+  | {
+    readonly kind: 'error';
+    readonly text: string;
+  };
+
+/** 宿主原生命令结算记录（对齐 `@deepseek-ai/dsh-commands` CommandExecution） */
+export interface HostCommandExecution {
+  readonly commandId: string;
+  readonly result: HostCommandResult;
+}
+
+/** 宿主 `ctx.commands` 原生命令服务最小契约 */
+export interface HostCommandsServiceLike {
+  list(agent?: unknown): readonly HostCommandDescriptor[];
+  find?(agent: unknown, name: string): unknown;
+  execute(
+    agent: unknown,
+    line: string,
+    submittedAttachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<HostCommandExecution | undefined>;
+}
+
+/** 宿主推理强度档位元数据（对齐 `@deepseek-ai/dsh-llm` LlmReasoningEffortInfo） */
+export interface HostReasoningEffortInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+/** 宿主模型推理能力描述（对齐 `@deepseek-ai/dsh-llm` LlmModelReasoningInfo） */
+export interface HostModelReasoningInfo {
+  readonly efforts: readonly HostReasoningEffortInfo[];
+  readonly defaultEffort?: string;
+}
+
+/** 宿主精确模型元数据（对齐 `@deepseek-ai/dsh-llm` LlmResolvedModelInfo） */
+export interface HostResolvedModelInfo {
+  readonly provider: string;
+  readonly id: string;
+  readonly name?: string;
+  readonly context?: { readonly contextWindow?: number };
+  readonly reasoning?: HostModelReasoningInfo;
+}
+
+/** 宿主 `ctx.llm` 能力查询与配置校验最小契约 */
+export interface HostLlmCapabilitiesLike {
+  resolveModelInfo?(provider: string, model: string): Promise<HostResolvedModelInfo | undefined> | HostResolvedModelInfo | undefined;
+  resolveCallConfig?(config: { provider: string; model: string; reasoningEffort?: string }): Promise<unknown> | unknown;
+}
+
+/** 0.2.x 宿主 Agent 原生模型选择结构（对齐 `@deepseek-ai/dsh-agent` ModelSelection） */
+export interface HostAgentModelSelection {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+}
+
+/** 0.2.x 宿主 `agent.model` 原生选择服务最小契约 */
+export interface HostAgentModelLike {
+  current(): Readonly<HostAgentModelSelection> | undefined;
+  select(selection: Readonly<HostAgentModelSelection>): void;
+}
+
 interface HostEffectContextLike {
   effect?(fn: () => (() => Promise<void> | void) | void, name?: string): unknown;
 }
@@ -75,6 +160,36 @@ export function getHostService<T = unknown>(ctx: Context, name: string): T | und
   } catch {
     return undefined;
   }
+}
+
+/** 安全获取宿主原生斜杠命令服务 `ctx.commands`（需同时提供 `list` 与 `execute`）。 */
+export function getHostCommandsService(ctx: Context | undefined): HostCommandsServiceLike | undefined {
+  if (ctx === undefined) return undefined;
+  const svc = getHostService<Partial<HostCommandsServiceLike>>(ctx, 'commands');
+  if (svc === undefined || typeof svc.list !== 'function' || typeof svc.execute !== 'function') {
+    return undefined;
+  }
+  return svc as HostCommandsServiceLike;
+}
+
+/** 安全获取宿主 `ctx.llm` 模型能力查询与调用配置校验接口。 */
+export function getHostLlmCapabilities(ctx: Context | undefined): HostLlmCapabilitiesLike | undefined {
+  if (ctx === undefined) return undefined;
+  const llm = getHostService<Partial<HostLlmCapabilitiesLike>>(ctx, 'llm');
+  if (llm === undefined) return undefined;
+  if (typeof llm.resolveModelInfo !== 'function' && typeof llm.resolveCallConfig !== 'function') {
+    return undefined;
+  }
+  return llm;
+}
+
+/** 读取 0.2.x 宿主原生 `agent.model` 接口；旧宿主未暴露时返回 `undefined`。 */
+export function readAgentModelService(agent: unknown): HostAgentModelLike | undefined {
+  if (agent === null || agent === undefined || typeof agent !== 'object') return undefined;
+  const model = (agent as { model?: Partial<HostAgentModelLike> }).model;
+  if (model === null || model === undefined || typeof model !== 'object') return undefined;
+  if (typeof model.current !== 'function' || typeof model.select !== 'function') return undefined;
+  return model as HostAgentModelLike;
 }
 
 /** 尝试读取 Session 事件序列；未暴露任何事件源时返回 `undefined`。 */

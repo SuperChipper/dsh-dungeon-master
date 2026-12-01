@@ -3,12 +3,12 @@
  *
  * 从 SDK 命令上下文中提取 scope + peerId。
  */
-import type { SlashCommandHandlerContext } from '@tencent-connect/qqbot-nodejs';
+import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
 /**
- * 从命令上下文提取 scope + peerId
+ * 从中间件或命令上下文提取 scope + peerId
  */
-export function getScopePeer(cmdCtx: SlashCommandHandlerContext): { scope: 'c2c' | 'group'; peerId: string } {
+export function getScopePeer(cmdCtx: MiddlewareContext): { scope: 'c2c' | 'group'; peerId: string } {
   const msg = cmdCtx.message;
   const scope = msg.kind === 'group' ? 'group' : 'c2c';
   const peerId = scope === 'group'

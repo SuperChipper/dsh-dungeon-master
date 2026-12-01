@@ -453,16 +453,17 @@ describe('bind-routes', () => {
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
     const res = fakeRes();
     await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({
-      dnd: { combatAgent: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', contextChars: 8000 } },
+      dnd: { combatAgent: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } },
     })), res);
     expect(res.statusCode).toBe(200);
     expect(Object.keys(updates[0]!)).toEqual(['dnd']);
-    expect(updates[0]).toMatchObject({ dnd: { combatAgent: { enabled: true, model: 'deepseek-v4.1-flash', contextChars: 8000 } } });
+    expect(updates[0]).toMatchObject({ dnd: { combatAgent: { enabled: true, model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } } });
   });
 
   it.each([
     { enabled: 'true' }, { provider: 42 }, { model: false }, { reasoningEffort: 42 },
     { contextChars: 999 }, { contextChars: 30001 }, { contextChars: 1000.5 },
+    { persona: 123 }, { persona: '../escape' }, { persona: 'a'.repeat(65) },
   ])('POST config：拒绝非法战斗代理字段 %j', async (combatAgent) => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
@@ -500,33 +501,47 @@ describe('bind-routes', () => {
     expect(updates).toHaveLength(0);
   });
 
-  it('POST config：speak.gsvUrl / gsvSpeed 通过校验并写入', async () => {
+  it('POST config：speak 统一 mode=webhook / endpoint / speed 通过校验并写入', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
     const res = fakeRes();
     await invoke(
       routes.get(BIND_CONFIG_PATH),
-      fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
-        '{"speak":{"enabled":true,"voice":"zh-CN-XiaoyiNeural","rate":"+8%","maxChars":120,"command":"",'
-        + '"gsvUrl":"http://127.0.0.1:8765","gsvSpeed":1.1}}'),
+      fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' }, JSON.stringify({
+        speak: {
+          enabled: true,
+          mode: 'webhook',
+          endpoint: 'http://127.0.0.1:8765/tts',
+          speed: 1.1,
+          voice: 'zh-CN-XiaoyiNeural',
+          rate: '+8%',
+          maxChars: 120,
+          command: '',
+        },
+      })),
       res,
     );
     expect(res.statusCode).toBe(200);
-    expect(updates[0]).toMatchObject({ speak: { gsvUrl: 'http://127.0.0.1:8765', gsvSpeed: 1.1 } });
+    expect(updates[0]).toMatchObject({
+      speak: { mode: 'webhook', endpoint: 'http://127.0.0.1:8765/tts', speed: 1.1 },
+    });
   });
 
-  it('POST config：speak.gsvSpeed 类型错误被拒', async () => {
+  it('POST config：speak.mode 或 speed 非法值被拒', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
-    const res = fakeRes();
-    await invoke(
-      routes.get(BIND_CONFIG_PATH),
-      fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
-        '{"speak":{"enabled":true,"voice":"zh-CN-XiaoyiNeural","rate":"+8%","maxChars":120,"command":"",'
-        + '"gsvUrl":"http://127.0.0.1:8765","gsvSpeed":"fast"}}'),
-      res,
-    );
-    expect(res.statusCode).toBe(400);
+    for (const speak of [
+      { enabled: true, mode: 'elevenlabs', endpoint: 'https://x.test' },
+      { enabled: true, mode: 'webhook', speed: 'fast' },
+    ]) {
+      const res = fakeRes();
+      await invoke(
+        routes.get(BIND_CONFIG_PATH),
+        fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' }, JSON.stringify({ speak })),
+        res,
+      );
+      expect(res.statusCode, JSON.stringify(speak)).toBe(400);
+    }
     expect(updates).toHaveLength(0);
   });
 
@@ -808,17 +823,24 @@ describe('bind-routes', () => {
     expect(json(res)).toMatchObject({ ok: false, error: expect.stringContaining('布尔') });
   });
 
-  it('GET config：脱敏 asr.chatApiKey、video.apiKey、imageGen.apiKey 与 speak.{elevenlabs,deepseek}.apiKey，且保留其余字段', async () => {
+  it('GET config：脱敏 asr.chatApiKey、video.apiKey、imageGen.apiKey 与 speak.apiKey，且剥离已迁出 legacy 字段', async () => {
     const { routes } = createHarness({
       currentConfig: () => ({
         asr: { enabled: true, mode: 'chat', apiKey: 'sk-asr', chatApiKey: 'sk-chat', chatBaseUrl: 'https://custom.example/v1' },
         video: { enabled: true, apiKey: 'sk-vid', directEnabled: true, model: 'gemini-vid' },
         imageGen: { enabled: true, apiKey: 'sk-img', baseUrl: 'https://img.example/v1', model: 'gpt-image-2.6-sunburst' },
+        sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' },
         speak: {
           enabled: true,
+          mode: 'openai',
+          endpoint: 'https://api.openai.com/v1',
+          apiKey: 'sk-tts-secret',
+          model: 'tts-1',
+          roleVoices: { feiyu: 'nova' },
           voice: 'zh-CN-XiaoyiNeural',
-          elevenlabs: { enabled: true, apiKey: 'xi-secret', modelId: 'eleven_v3', roleVoices: { feiyu: 'v-feiyu' } },
-          deepseek: { enabled: true, apiKey: 'ds-secret', roleVoices: { feiyu: 'stella' } },
+          elevenlabs: { enabled: true, apiKey: 'xi-secret' },
+          deepseek: { enabled: true, apiKey: 'ds-secret' },
+          gsvUrl: 'http://127.0.0.1:8765',
         },
       }),
     });
@@ -830,20 +852,27 @@ describe('bind-routes', () => {
         asr: { apiKey: string; chatApiKey: string; chatBaseUrl: string };
         video: { apiKey: string; model: string };
         imageGen: { apiKey: string; model: string };
-        speak: {
-          elevenlabs: { apiKey: string; modelId: string; roleVoices: Record<string, string> };
-          deepseek: { apiKey: string; roleVoices: Record<string, string> };
-        };
+        sing?: unknown;
+        speak: Record<string, unknown>;
       };
     };
     expect(body.config.asr).toMatchObject({ apiKey: '', chatApiKey: '', chatBaseUrl: 'https://custom.example/v1' });
     expect(body.config.video).toMatchObject({ apiKey: '', model: 'gemini-vid' });
     expect(body.config.imageGen).toMatchObject({ apiKey: '', model: 'gpt-image-2.6-sunburst' });
-    expect(body.config.speak.elevenlabs).toMatchObject({ apiKey: '', modelId: 'eleven_v3', roleVoices: { feiyu: 'v-feiyu' } });
-    expect(body.config.speak.deepseek).toMatchObject({ apiKey: '', roleVoices: { feiyu: 'stella' } });
+    expect(body.config.sing).toBeUndefined();
+    expect(body.config.speak).toMatchObject({
+      mode: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      apiKey: '',
+      model: 'tts-1',
+      roleVoices: { feiyu: 'nova' },
+    });
+    expect(body.config.speak).not.toHaveProperty('elevenlabs');
+    expect(body.config.speak).not.toHaveProperty('deepseek');
+    expect(body.config.speak).not.toHaveProperty('gsvUrl');
   });
 
-  it('POST config：留空保存保留已有 chatApiKey / video.apiKey / imageGen.apiKey / speak.{elevenlabs,deepseek}.apiKey；非空允许覆盖且兼容旧请求', async () => {
+  it('POST config：留空保存保留已有 chatApiKey / video.apiKey / imageGen.apiKey / speak.apiKey；非空允许覆盖', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({
       currentConfig: () => ({
@@ -852,9 +881,10 @@ describe('bind-routes', () => {
         imageGen: { enabled: true, apiKey: 'sk-img-old' },
         speak: {
           enabled: true,
+          mode: 'openai',
+          endpoint: 'https://api.openai.com/v1',
+          apiKey: 'sk-tts-old',
           voice: 'zh-CN-XiaoyiNeural',
-          elevenlabs: { enabled: true, apiKey: 'xi-old', modelId: 'eleven_multilingual_v2', roleVoices: { feiyu: 'v1' } },
-          deepseek: { enabled: true, apiKey: 'ds-old', roleVoices: { feiyu: 'stella' } },
         },
       }),
       onUpdateConfig: (config) => { updates.push(config); return true; },
@@ -869,9 +899,10 @@ describe('bind-routes', () => {
         imageGen: { enabled: true, baseUrl: 'https://api.openai.com/v1', model: 'gpt-image-2.6-sunburst', standardModel: 'gpt-image-2.6-flare', defaultQuality: 'xhigh', defaultComplexity: 'high', allowAllGroups: false, allowedGroups: ['G1'] },
         speak: {
           enabled: true,
-          voice: 'zh-CN-XiaoyiNeural',
-          elevenlabs: { enabled: true, modelId: 'eleven_v3', roleVoices: { feiyu: 'v1', dragon: 'v2' } },
-          deepseek: { enabled: true, roleVoices: { feiyu: 'stella', dragon: 'tide' } },
+          mode: 'openai',
+          endpoint: 'https://api.openai.com/v1',
+          model: 'tts-1-hd',
+          roleVoices: { feiyu: 'alloy', dragon: 'nova' },
         },
       })),
       preserveRes,
@@ -882,24 +913,11 @@ describe('bind-routes', () => {
       video: { apiKey: 'sk-vid-old', directEnabled: false, baseUrl: 'https://v.example/v1', model: 'v2' },
       imageGen: { apiKey: 'sk-img-old', standardModel: 'gpt-image-2.6-flare', defaultQuality: 'xhigh', defaultComplexity: 'high', allowedGroups: ['G1'] },
       speak: {
-        elevenlabs: { apiKey: 'xi-old', modelId: 'eleven_v3', roleVoices: { feiyu: 'v1', dragon: 'v2' } },
-        deepseek: { apiKey: 'ds-old', roleVoices: { feiyu: 'stella', dragon: 'tide' } },
+        apiKey: 'sk-tts-old',
+        mode: 'openai',
+        model: 'tts-1-hd',
+        roleVoices: { feiyu: 'alloy', dragon: 'nova' },
       },
-    });
-
-    const legacySpeakRes = fakeRes();
-    await invoke(
-      routes.get(BIND_CONFIG_PATH),
-      fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({
-        speak: { enabled: true, voice: 'zh-CN-XiaoxiaoNeural', rate: '+5%', maxChars: 90, command: '' },
-      })),
-      legacySpeakRes,
-    );
-    expect(legacySpeakRes.statusCode).toBe(200);
-    expect(updates[1]?.speak).toMatchObject({
-      voice: 'zh-CN-XiaoxiaoNeural',
-      elevenlabs: { enabled: true, apiKey: 'xi-old', modelId: 'eleven_multilingual_v2', roleVoices: { feiyu: 'v1' } },
-      deepseek: { enabled: true, apiKey: 'ds-old', roleVoices: { feiyu: 'stella' } },
     });
 
     const rotateRes = fakeRes();
@@ -909,16 +927,16 @@ describe('bind-routes', () => {
         imageGen: { enabled: true, apiKey: 'sk-img-new' },
         speak: {
           enabled: true,
-          elevenlabs: { enabled: true, apiKey: 'xi-new' },
-          deepseek: { enabled: true, apiKey: 'ds-new' },
+          mode: 'openai',
+          endpoint: 'https://api.openai.com/v1',
+          apiKey: 'sk-tts-new',
         },
       })),
       rotateRes,
     );
     expect(rotateRes.statusCode).toBe(200);
-    expect((updates[2]?.imageGen as { apiKey?: string }).apiKey).toBe('sk-img-new');
-    expect((updates[2]?.speak as { elevenlabs?: { apiKey?: string } }).elevenlabs?.apiKey).toBe('xi-new');
-    expect((updates[2]?.speak as { deepseek?: { apiKey?: string } }).deepseek?.apiKey).toBe('ds-new');
+    expect((updates[1]?.imageGen as { apiKey?: string }).apiKey).toBe('sk-img-new');
+    expect((updates[1]?.speak as { apiKey?: string }).apiKey).toBe('sk-tts-new');
   });
 
   it.each([
@@ -993,7 +1011,7 @@ describe('bind-routes', () => {
     }
   });
 
-  it('POST config：speak 放宽后的 maxChars 与在线超时通过校验，越界 maxChars 被拒', async () => {
+  it('POST config：speak 放宽后的 maxChars 与外部超时通过校验，越界 maxChars 被拒', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
     const okRes = fakeRes();
@@ -1002,12 +1020,13 @@ describe('bind-routes', () => {
       fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' }, JSON.stringify({
         speak: {
           enabled: true,
+          mode: 'openai',
+          endpoint: 'https://api.openai.com/v1',
+          timeoutMs: 300000,
           voice: 'zh-CN-XiaoyiNeural',
           rate: '+8%',
           maxChars: 1500,
           command: '',
-          elevenlabs: { enabled: true, timeoutMs: 300000 },
-          deepseek: { enabled: true, timeoutMs: 300000 },
         },
       })),
       okRes,
@@ -1015,9 +1034,9 @@ describe('bind-routes', () => {
     expect(okRes.statusCode).toBe(200);
     expect(updates[0]).toMatchObject({
       speak: {
+        mode: 'openai',
         maxChars: 1500,
-        elevenlabs: { timeoutMs: 300000 },
-        deepseek: { timeoutMs: 300000 },
+        timeoutMs: 300000,
       },
     });
 
@@ -1035,29 +1054,29 @@ describe('bind-routes', () => {
     expect(updates).toHaveLength(1);
   });
 
-  it('POST config：sing / reverseImage 扩展工具开关校验合法与非法入参，并拒绝已下线的 bili 键', async () => {
+  it('POST config：reverseImage 扩展工具开关校验合法与非法入参，并拒绝已下线/迁出的 bili 与 sing 键', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (cfg) => { updates.push(cfg); return true; } });
     const okRes = fakeRes();
     await invoke(
       routes.get(BIND_CONFIG_PATH),
       fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' }, JSON.stringify({
-        sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' },
         reverseImage: { enabled: true },
       })),
       okRes,
     );
     expect(okRes.statusCode).toBe(200);
     expect(updates[0]).toEqual({
-      sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' },
       reverseImage: { enabled: true },
     });
 
-    for (const badPayload of [
-      { bili: { enabled: true } },
-      { sing: { enabled: true, baseUrl: 123 } },
-      { reverseImage: { enabled: 'no' } },
-    ]) {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ bili: { enabled: true } }, 'bili 已合并至 video'],
+      [{ sing: { enabled: true, baseUrl: 'http://127.0.0.1:8766' } }, 'sing 已从公共包迁出'],
+      [{ browser: { enabled: true } }, 'browser（Playwright）已于 0.9.0 下线移除'],
+      [{ reverseImage: { enabled: 'no' } }, ''],
+    ];
+    for (const [badPayload, expectedMsg] of cases) {
       const badRes = fakeRes();
       await invoke(
         routes.get(BIND_CONFIG_PATH),
@@ -1065,6 +1084,9 @@ describe('bind-routes', () => {
         badRes,
       );
       expect(badRes.statusCode, JSON.stringify(badPayload)).toBe(400);
+      if (expectedMsg !== '') {
+        expect(json(badRes)).toMatchObject({ ok: false, error: expect.stringContaining(expectedMsg) });
+      }
     }
     expect(updates).toHaveLength(1);
   });

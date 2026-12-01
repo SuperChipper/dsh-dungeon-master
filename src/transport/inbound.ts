@@ -504,7 +504,7 @@ async function assembleAgentBody(
     ? ''
     : `[上次的工具调用没有执行]\n你上一条回复里把 ${skipped.join('、')} 写成了正文文字（[::…::] 格式），它们没有执行，群里也没看到这段文字。`
       + '你在那条里说「已经写好 / 已经记下 / 已经移动」的事都没有发生。需要的话现在用真正的工具调用重做，并在回复里如实更正；工具调用不要写进正文。';
-  const migrationHint = manager.takeScheduleMigration(scope, peerId);
+  const migrationHint = await manager.takeScheduleMigration(scope, peerId);
   const handoffHint = await manager.takeHandoff(scope, peerId);
 
   const forwardHint = buildForwardHint(forwardImages);

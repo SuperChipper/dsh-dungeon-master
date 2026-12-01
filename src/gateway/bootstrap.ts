@@ -16,16 +16,17 @@ import { cacheMsgId } from '../transport/msgid-cache.ts';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.ts';
 import { QuestionChannel } from '../features/question-channel.ts';
 import { ApprovalChannel } from '../features/approval-channel.ts';
-import { singingWaitGuard } from '../features/singing-wait-guard.ts';
 import { MediaReviewCoordinator } from '../features/media-review-coordinator.ts';
 import { PersonaStore, resolvePersonasDir } from '../features/persona-store.ts';
 import { PersonaSwitch } from '../features/persona-switch.ts';
+import { EffortSwitch } from '../features/effort-switch.ts';
 import { ToolAccess, ToolAccessStore } from '../features/tool-access.ts';
 import { GroupAccess, type GroupAccessFeature } from '../features/group-access.ts';
 import { registerAccessTool } from '../features/access-tool.ts';
 import { SessionToolScope } from '../features/session-tool-scope.ts';
 import type { JudgeLlm } from '../features/reply-judge.ts';
 import { NoteJudge } from '../features/note-judge.ts';
+import { collectLegacyConfigWarnings } from '../features/bot-doctor.ts';
 import { NoteMetricsStore } from '../notes/note-metrics.ts';
 import { DndTurnButtons } from '../dnd/turn-buttons.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
@@ -48,6 +49,7 @@ import { setupMiddlewares } from './middleware-setup.ts';
 import { bindInteractionHandler, dispatchInteraction } from './interaction.ts';
 import { createDndService, createNotesStore, createStickerStore } from './stores.ts';
 import { createGatewaySenders } from './senders.ts';
+import { QQBotService } from './public-service.ts';
 import { registerGatewayTools } from './media-tools.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
@@ -66,6 +68,10 @@ export async function bootstrapGateway(
   // 配置权限：owner/admin 为空时保持旧行为，但明确提示风险
   if (privilegedOpenids(config).length === 0) {
     logger.warn('im-qqbot: 未配置 ownerOpenid/adminOpenids，配置命令与审批对所有通过访问控制的用户开放');
+  }
+  // 启动时主动提示已下线或已迁出的旧版配置字段，避免静默回退难以排查
+  for (const warning of collectLegacyConfigWarnings(config)) {
+    logger.warn(`im-qqbot: [配置迁移提醒] ${warning}`);
   }
 
   // ── 核心存储（表情收藏 / 共享笔记 / 跑团） ──
@@ -184,6 +190,9 @@ export async function bootstrapGateway(
   manager.personaStore = personaStore;
   manager.personaSwitch = personaSwitch;
 
+  const effortSwitch = new EffortSwitch(manager, sender, config, logger);
+  manager.effortSwitch = effortSwitch;
+
   const toolAccess = new ToolAccess(config, new ToolAccessStore(), manager, sender, logger);
   manager.toolAccess = toolAccess;
   toolAccess.onChange = (kind, id) => manager.syncSessionTools(kind === 'group' ? 'group' : 'c2c', id);
@@ -192,8 +201,6 @@ export async function bootstrapGateway(
     if (guardTools?.guard === undefined) {
       logger.warn('im-qqbot: tools.guard 不可用，工具权限拦截未启用');
     } else {
-      guardTools.guard(singingWaitGuard((agent) => manager.findByAgent(agent as never) !== undefined));
-      logger.info('im-qqbot: 唱歌等待保护已启用（后台等待不占聊天队列）');
       guardTools.guard(createToolGuard({
         config,
         isFullAccess: (session) => toolAccess.isFullAccess(session),
@@ -223,7 +230,7 @@ export async function bootstrapGateway(
   const groupAccess = { imageGen: registerGroupAccess('imageGen') };
   registerAccessTool(ctx, { terminal: toolAccess, imageGen: groupAccess.imageGen }, logger);
 
-  bindInteractionHandler(bot, manager, dndButtons, toolAccess, groupAccess, personaSwitch);
+  bindInteractionHandler(bot, manager, dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
 
   bot.on('error', (err: unknown) => {
     logger.error(`bot error: ${err instanceof Error ? err.message : String(err)}`);
@@ -249,10 +256,13 @@ export async function bootstrapGateway(
     console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
   });
 
-  // ── 临时目录、定期清理、工具集、上游健康监测、跑团装配 ──
+  // ── 临时目录、定期清理、对外 Cordis 服务、工具集、上游健康监测、跑团装配 ──
   ensureTmpDir(resolveTmpDir(config), logger);
   startCleanup(ctx, config, logger);
-  await registerGatewayTools({ ctx, config, manager, senders, stickerStore, notesStore, logger });
+  const qqbotService = new QQBotService(ctx, { manager, senders, config, logger });
+  manager.qqbotService = qqbotService;
+  logger.info('im-qqbot: 对外 Cordis 服务 ctx.qqbot 已就绪（支持外部 TTS Provider 与受控媒体投递）');
+  await registerGatewayTools({ ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger });
   const modelWatch = startModelWatch({
     bot,
     config,

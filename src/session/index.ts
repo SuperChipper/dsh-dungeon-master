@@ -17,5 +17,7 @@ export type {
   PresetSwitchOutcome,
   SessionRecord,
   SessionStatus,
+  ReasoningEffortSnapshot,
+  ReasoningEffortChangeOutcome,
   TokenUsageStats,
 } from './types.ts';

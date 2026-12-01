@@ -1,9 +1,10 @@
 /**
- * 内置 qqbot_speak 工具 — 让 bot 用自己的声音说一句话。
+ * 内置 qqbot_speak 工具 — 统一语音合成与 QQ 语音泡投递壳。
  *
- * 为什么放在插件里而不是让模型自己跑命令：受限沙箱里联网要人审批，
- * 每开一次口就弹一次确认太出戏；宿主进程内的插件不受文件沙箱约束，
- * 合成一次 mp3 再走 sendVoice 就跟发图一样直接。
+ * 合成优先级链：
+ *   1. 外部 Cordis 插件通过 `ctx.qqbot.registerTtsProvider()` 注册的 Provider（默认 priority=100）；
+ *   2. 内置通用协议驱动：`mode="openai"`（POST /audio/speech）或 `mode="webhook"`（通用 HTTP tts/v1）；
+ *   3. 免费兜底驱动：`edge-tts`（当 mode="edge" 或 fallbackToEdge !== false 时生效）。
  *
  * QQ 语音不支持 caption，后续文字由出站队列留出间隔后独立发送。
  */
@@ -16,19 +17,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { execFileAsync } from '../shared/exec-file.ts';
 import { defaultEnvFiles } from '../shared/paths.ts';
-import {
-  DEEPSEEK_SPEAK_DEFAULTS,
-  ELEVENLABS_SPEAK_DEFAULTS,
-  type DeepSeekSpeakConfig,
-  type ElevenLabsSpeakConfig,
-  type ImQQBotConfig,
-  type SpeakConfig,
-} from '../config.ts';
+import { SPEAK_DEFAULTS, type ImQQBotConfig, type SpeakConfig } from '../config.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
+import type { QQBotSessionInfo, QQBotTtsProvider, QQBotTtsRequest, QQBotTtsResult } from '../gateway/public-service.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
 import { resolveOptionalKey } from './chat-gateway.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
-import { withFreshReplyTarget } from './send-file-tool.ts';
+import { parseTarget, withFreshReplyTarget } from './send-file-tool.ts';
 import { VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
 
 /** 工具名（qqbot 前缀避免与其他通道的同名工具冲突） */
@@ -42,7 +37,7 @@ const DESCRIPTION =
   + 'Do NOT put code, shell commands, URLs, raw error logs, or text meant for copy-pasting inside `text`. '
   + VOICE_REPLY_TOOL_HINT;
 
-/** 常用音色（只是提示，允许传任意 edge-tts 音色名） */
+/** 常用 edge-tts 音色（只是提示，允许传任意音色名） */
 const VOICE_HINTS = [
   'zh-CN-XiaoyiNeural（少女音，默认）',
   'zh-CN-XiaoxiaoNeural（通用女声）',
@@ -66,16 +61,17 @@ interface CredentialsLike {
 export interface RegisterSpeakToolOptions {
   /** 仅测试注入：覆盖默认读取的插件 .env.local / .env 路径，避免单测误读本机环境文件 */
   envFiles?: readonly string[];
+  /** 动态读取通过 ctx.qqbot.registerTtsProvider() 挂载的外部 TTS Provider（按优先级降序） */
+  getExternalProviders?: () => readonly QQBotTtsProvider[];
+  /** 解析当前 agent 对应的 QQ 会话信息（传给外部 Provider 与 Webhook context） */
+  resolveSession?: (agent: unknown) => QQBotSessionInfo | undefined;
   /** 语音发出后的回调（用于归档朗读文本或记录引用索引，不影响语音投递） */
   onSent?: (target: ReplyTarget, spoken: string, result: unknown) => void;
 }
 
-const MAX_STYLE_CODE_POINTS = 160;
+const MAX_STYLE_CODE_POINTS = 200;
 const MAX_QQ_VOICE_BYTES = 20 * 1024 * 1024;
-const ELEVENLABS_VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const DEEPSEEK_VOICE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const EXPLICIT_ROLE_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const NO_LANGUAGE_CODE_MODEL_RE = /^eleven_(?:multilingual_v[12]|monolingual_v1)$/i;
 
 interface SpeakArgs {
   text: string;
@@ -107,7 +103,7 @@ function resolveEnvValueFromFiles(envFiles: readonly string[], keyRef: string): 
       const value = parsed[keyRef]?.trim();
       if (value) return value;
     } catch {
-      // 忽略不可读或格式异常的环境文件，交给下一候选或回退通道
+      // 忽略不可读或格式异常的环境文件
     }
   }
   return undefined;
@@ -129,130 +125,19 @@ async function resolveSpeakApiKey(
   return resolveEnvValueFromFiles(envFiles, keyRef);
 }
 
-interface OnlineTtsCandidate {
-  provider: 'elevenlabs' | 'deepseek';
-  voiceId: string;
-  label: string;
-}
-
-function pushUniqueCandidate(
-  list: OnlineTtsCandidate[],
-  seen: Set<string>,
-  candidate: OnlineTtsCandidate,
-): void {
-  const key = `${candidate.provider}:${candidate.voiceId}`;
-  if (seen.has(key)) return;
-  seen.add(key);
-  list.push(candidate);
-}
-
-function resolveOnlineCandidates(
-  el: ElevenLabsSpeakConfig | undefined,
-  ds: DeepSeekSpeakConfig | undefined,
-  options: {
-    isQqCaller: boolean;
-    personaId?: string;
-    personaVoiceId?: string;
-    explicitRole?: string;
-  },
-): OnlineTtsCandidate[] {
-  const elEnabled = el?.enabled === true;
-  const dsEnabled = ds?.enabled === true;
-  if (!elEnabled && !dsEnabled) return [];
-
-  const candidates: OnlineTtsCandidate[] = [];
-  const seen = new Set<string>();
-
-  if (options.isQqCaller) {
-    const personaId = options.personaId?.trim();
-    const label = personaId || 'default';
-
-    // 第一梯队：精确 personaId 映射与人设 frontmatter voiceId
-    if (elEnabled) {
-      const byPersona = lookupRoleVoice(el.roleVoices, personaId);
-      if (byPersona !== undefined) {
-        pushUniqueCandidate(candidates, seen, { provider: 'elevenlabs', voiceId: byPersona, label });
-      } else if (options.personaVoiceId?.trim()) {
-        pushUniqueCandidate(candidates, seen, {
-          provider: 'elevenlabs',
-          voiceId: options.personaVoiceId.trim(),
-          label,
-        });
-      }
-    }
-    if (dsEnabled) {
-      const byPersona = lookupRoleVoice(ds.roleVoices, personaId);
-      if (byPersona !== undefined) {
-        pushUniqueCandidate(candidates, seen, { provider: 'deepseek', voiceId: byPersona, label });
-      }
-    }
-
-    // 第二梯队：defaultVoiceId 兜底
-    if (elEnabled && el.defaultVoiceId?.trim()) {
-      pushUniqueCandidate(candidates, seen, { provider: 'elevenlabs', voiceId: el.defaultVoiceId.trim(), label });
-    }
-    if (dsEnabled && ds.defaultVoiceId?.trim()) {
-      pushUniqueCandidate(candidates, seen, { provider: 'deepseek', voiceId: ds.defaultVoiceId.trim(), label });
-    }
-    return candidates;
-  }
-
-  const explicitRole = options.explicitRole?.trim();
-  if (explicitRole) {
-    if (elEnabled) {
-      const byRole = lookupRoleVoice(el.roleVoices, explicitRole);
-      if (byRole !== undefined) {
-        pushUniqueCandidate(candidates, seen, { provider: 'elevenlabs', voiceId: byRole, label: explicitRole });
-      }
-    }
-    if (dsEnabled) {
-      const byRole = lookupRoleVoice(ds.roleVoices, explicitRole);
-      if (byRole !== undefined) {
-        pushUniqueCandidate(candidates, seen, { provider: 'deepseek', voiceId: byRole, label: explicitRole });
-      }
-    }
-    if (elEnabled && el.defaultVoiceId?.trim()) {
-      pushUniqueCandidate(candidates, seen, { provider: 'elevenlabs', voiceId: el.defaultVoiceId.trim(), label: explicitRole });
-    }
-    if (dsEnabled && ds.defaultVoiceId?.trim()) {
-      pushUniqueCandidate(candidates, seen, { provider: 'deepseek', voiceId: ds.defaultVoiceId.trim(), label: explicitRole });
-    }
-    return candidates;
-  }
-
-  if (elEnabled && el.defaultVoiceId?.trim()) {
-    pushUniqueCandidate(candidates, seen, { provider: 'elevenlabs', voiceId: el.defaultVoiceId.trim(), label: 'default' });
-  }
-  if (dsEnabled && ds.defaultVoiceId?.trim()) {
-    pushUniqueCandidate(candidates, seen, { provider: 'deepseek', voiceId: ds.defaultVoiceId.trim(), label: 'default' });
-  }
-  return candidates;
-}
-
 function validateStyle(style: unknown): string | undefined {
   if (style === undefined) return undefined;
   if (typeof style !== 'string' || style.trim() === '') {
     throw new Error('qqbot_speak: `style` 必须是非空的单行语气描述');
   }
-  if ([...style].length > MAX_STYLE_CODE_POINTS) {
-    throw new Error(`qqbot_speak: \`style\` 最多 ${MAX_STYLE_CODE_POINTS} 个 Unicode 码点`);
+  const normalized = style.trim();
+  if ([...normalized].length > MAX_STYLE_CODE_POINTS) {
+    throw new Error(`qqbot_speak: \`style\` 最多 ${MAX_STYLE_CODE_POINTS} 个字符`);
   }
-  // 与 VoxCPM 服务的 _delivery_line 同步：只用规范化识别分隔符，不改写描述。
-  const delimiterOrControl = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Ps}\p{Pe}()<>|`]/u;
-  if (delimiterOrControl.test(style) || delimiterOrControl.test(style.normalize('NFKC'))) {
-    throw new Error('qqbot_speak: `style` 不能包含括号、分隔符、控制字符或换行');
+  if (/[\r\n]/.test(normalized)) {
+    throw new Error('qqbot_speak: `style` 不能包含换行符');
   }
-  return style;
-}
-
-/** 解析显式 target（"c2c:openid" / "group:openid"），非法返回 undefined */
-function parseTarget(input: string): ReplyTarget | undefined {
-  const idx = input.indexOf(':');
-  if (idx <= 0) return undefined;
-  const scope = input.slice(0, idx);
-  const targetId = input.slice(idx + 1);
-  if (!targetId || (scope !== 'c2c' && scope !== 'group')) return undefined;
-  return { scope, targetId };
+  return normalized;
 }
 
 /**
@@ -275,7 +160,7 @@ export function toSpeechText(raw: string): string {
 }
 
 /** edge-tts 的候选调用方式：配置优先，否则按 edge-tts → python -m → py -m 依次试探 */
-function resolveAttempts(config: SpeakConfig): { bin: string; prefix: string[] }[] {
+function resolveEdgeAttempts(config: SpeakConfig): { bin: string; prefix: string[] }[] {
   const configured = (config.command ?? '').trim();
   if (configured !== '') return [{ bin: configured, prefix: [] }];
   return [
@@ -285,8 +170,8 @@ function resolveAttempts(config: SpeakConfig): { bin: string; prefix: string[] }
   ];
 }
 
-/** 合成一次 mp3；返回生成的文件路径 */
-async function synthesize(
+/** 用 edge-tts 合成 mp3 */
+async function synthesizeEdge(
   config: SpeakConfig,
   text: string,
   voice: string,
@@ -295,7 +180,7 @@ async function synthesize(
   logger: Logger,
   signal?: AbortSignal,
 ): Promise<void> {
-  const attempts = resolveAttempts(config);
+  const attempts = resolveEdgeAttempts(config);
   const errors: string[] = [];
 
   for (const attempt of attempts) {
@@ -334,212 +219,183 @@ async function synthesize(
   );
 }
 
-/** 把 WAV 二进制通过 ffmpeg 转成 QQ 语音使用的 MP3，并可选调节语速 */
-async function convertWavToMp3(
-  audio: Buffer,
+/** 将 wav/ogg/任意音频文件或字节流经 ffmpeg 转为 QQ 语音使用的 MP3 */
+async function convertAudioToMp3(
+  source: { audio: Buffer; format: 'wav' | 'ogg' } | { localPath: string },
   outPath: string,
+  ffmpegBin: string,
   speed = 1.0,
   signal?: AbortSignal,
 ): Promise<void> {
-  const wavPath = outPath.replace(/\.mp3$/, '.wav');
-  await writeFile(wavPath, audio);
+  let inputPath: string;
+  let tempInput: string | undefined;
+  if ('localPath' in source) {
+    inputPath = source.localPath;
+  } else {
+    tempInput = outPath.replace(/\.mp3$/, `.${source.format}`);
+    await writeFile(tempInput, source.audio);
+    inputPath = tempInput;
+  }
   try {
     const tempoArgs = speed !== 1.0 ? ['-af', `atempo=${speed}`] : [];
     await execFileAsync(
-      'ffmpeg',
-      ['-hide_banner', '-loglevel', 'error', '-y', '-i', wavPath, ...tempoArgs, '-codec:a', 'libmp3lame', '-q:a', '4', outPath],
+      ffmpegBin,
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', inputPath, ...tempoArgs, '-codec:a', 'libmp3lame', '-q:a', '4', outPath],
       { timeout: 240_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, ...(signal !== undefined ? { signal } : {}) },
     );
   } finally {
-    await rm(wavPath, { force: true });
+    if (tempInput !== undefined) await rm(tempInput, { force: true }).catch(() => {});
   }
   if (!existsSync(outPath)) throw new Error('转 mp3 没有产出文件');
 }
 
-/**
- * 走本地 TTS 服务（推荐回退路径）。
- *
- * 服务返回 WAV；QQ 语音要 MP3，所以这里用 ffmpeg 转一道。
- * 任何一步失败都抛出去，由调用方退回 edge-tts——宁可声音换人，也不要没声音。
- */
-async function synthesizeLocal(
-  config: SpeakConfig,
-  text: string,
-  outPath: string,
-  { lang, role, style }: { lang?: string; role?: string; style?: string },
-  signal?: AbortSignal,
-): Promise<void> {
-  signal?.throwIfAborted();
-  const base = config.gsvUrl.trim().replace(/\/+$/, '');
-  const timeoutSignal = AbortSignal.timeout(240_000);
-  const reqSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
-  const res = await fetch(`${base}/tts`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    // 不传时由服务选择语言和音色；语气与朗读内容分开，旧服务可忽略新增字段。
-    body: JSON.stringify({ text, speed: config.gsvSpeed, lang, role, style }),
-    signal: reqSignal,
-  });
-  reqSignal.throwIfAborted();
-  if (!res.ok) {
-    throw new Error(`本地语音服务返回 ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
-  const audio = Buffer.from(await res.arrayBuffer());
-  reqSignal.throwIfAborted();
-  if (audio.length < 1024) throw new Error('本地语音服务返回的音频过小');
-  await convertWavToMp3(audio, outPath, 1.0, signal);
+function inferAudioFormat(contentType: string, fallback: 'mp3' | 'wav' | 'ogg' = 'mp3'): 'mp3' | 'wav' | 'ogg' {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('wav') || ct.includes('wave')) return 'wav';
+  if (ct.includes('ogg') || ct.includes('opus')) return 'ogg';
+  if (ct.includes('mpeg') || ct.includes('mp3')) return 'mp3';
+  return fallback;
 }
 
-function normalizeDeepSeekVoiceId(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '海星') return 'stella';
-  if (trimmed === '暗潮') return 'tide';
-  return trimmed;
+function resolveOpenAiSpeechUrl(endpoint: string): string {
+  const base = endpoint.trim().replace(/\/+$/, '');
+  if (base === '') throw new Error('speak.endpoint 不能为空（OpenAI TTS 模式）');
+  return /\/audio\/speech$/i.test(base) ? base : `${base}/audio/speech`;
 }
 
-function resolveDeepSeekTtsUrl(baseUrl: string): string {
-  const base = baseUrl.trim().replace(/\/+$/, '');
-  if (base === '') {
-    throw new Error('DeepSeek baseUrl 不能为空');
-  }
-  const normalized = /^https?:\/\/api\.deepseek\.com$/i.test(base) ? `${base}/v1` : base;
-  return `${normalized}/tools/tts`;
-}
+/** 标准 OpenAI /audio/speech 通用驱动 */
+async function synthesizeOpenAiSpeech(
+  ctx: Context,
+  speak: SpeakConfig,
+  req: QQBotTtsRequest,
+  resolvedVoice: string,
+  envFiles: readonly string[],
+): Promise<QQBotTtsResult> {
+  req.signal?.throwIfAborted();
+  const url = resolveOpenAiSpeechUrl(speak.endpoint);
+  const keyRef = speak.apiKeyEnv.trim() || 'OPENAI_API_KEY';
+  const apiKey = await resolveSpeakApiKey(ctx, speak.apiKey, keyRef, envFiles);
+  const timeoutSignal = AbortSignal.timeout(speak.timeoutMs || SPEAK_DEFAULTS.timeoutMs);
+  const reqSignal = req.signal === undefined ? timeoutSignal : AbortSignal.any([req.signal, timeoutSignal]);
 
-/**
- * 走 DeepSeek 官方 TTS API（/v1/tools/tts，返回 WAV 后经 ffmpeg 转 MP3）。
- */
-async function synthesizeDeepSeek(
-  ds: DeepSeekSpeakConfig,
-  apiKey: string,
-  rawVoiceId: string,
-  text: string,
-  outPath: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  signal?.throwIfAborted();
-  const voiceId = normalizeDeepSeekVoiceId(rawVoiceId);
-  if (!DEEPSEEK_VOICE_ID_RE.test(voiceId)) {
-    throw new Error(`DeepSeek voice_id 格式非法: ${rawVoiceId}`);
-  }
-  const url = resolveDeepSeekTtsUrl(ds.baseUrl);
-  const timeoutSignal = AbortSignal.timeout(ds.timeoutMs);
-  const reqSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'audio/wav',
-    },
-    body: JSON.stringify({
-      text,
-      voice_id: voiceId,
-      format: 'wav',
-      filter_markdown: true,
-    }),
-    signal: reqSignal,
-  });
-  reqSignal.throwIfAborted();
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '');
-    reqSignal.throwIfAborted();
-    throw new Error(`DeepSeek TTS 返回 ${res.status}: ${detail.slice(0, 200)}`);
-  }
-  const audio = Buffer.from(await res.arrayBuffer());
-  reqSignal.throwIfAborted();
-  if (audio.length < 256) {
-    throw new Error('DeepSeek TTS 返回的音频过小');
-  }
-  await convertWavToMp3(audio, outPath, ds.speed, signal);
-}
-
-function inferLanguageCode(text: string, explicitLang?: string): string | undefined {
-  const explicit = explicitLang?.trim();
-  if (explicit) return explicit;
-  if (/[\u3040-\u30ff]/.test(text)) return 'ja';
-  if (/\p{Script=Han}/u.test(text)) return 'zh';
-  return undefined;
-}
-
-/**
- * 走 ElevenLabs REST API 在线合成（直出 MP3，无需 ffmpeg 转码）。
- * 失败（非主动取消）时抛给调用方按三级回退链降级。
- */
-async function synthesizeElevenLabs(
-  el: ElevenLabsSpeakConfig,
-  apiKey: string,
-  voiceId: string,
-  text: string,
-  outPath: string,
-  lang?: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  signal?.throwIfAborted();
-  if (!ELEVENLABS_VOICE_ID_RE.test(voiceId)) {
-    throw new Error(`ElevenLabs voice_id 格式非法: ${voiceId}`);
-  }
-  const base = el.baseUrl.trim().replace(/\/+$/, '');
-  if (base === '') {
-    throw new Error('ElevenLabs baseUrl 不能为空');
-  }
-  const modelId = el.modelId.trim() || ELEVENLABS_SPEAK_DEFAULTS.modelId;
-  const outputFormat = el.outputFormat || ELEVENLABS_SPEAK_DEFAULTS.outputFormat;
-  const url = `${base}/text-to-speech/${encodeURIComponent(voiceId)}?output_format=${encodeURIComponent(outputFormat)}`;
-  const timeoutSignal = AbortSignal.timeout(el.timeoutMs);
-  const reqSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
-
-  const isV4 = /^eleven_v4/i.test(modelId);
-  const voiceSettings: Record<string, unknown> = isV4
-    ? {
-        stability: el.stability,
-        similarity_boost: el.similarityBoost,
-        ...(el.speed !== 1.0 ? { speed: el.speed } : {}),
-      }
-    : {
-        stability: el.stability,
-        similarity_boost: el.similarityBoost,
-        style: el.styleExaggeration,
-        use_speaker_boost: el.useSpeakerBoost,
-        ...(el.speed !== 1.0 ? { speed: el.speed } : {}),
-      };
-  // eleven_multilingual_v2 / v1 与 eleven_monolingual_v1 不支持显式 language_code，传了会报 400
-  const languageCode = NO_LANGUAGE_CODE_MODEL_RE.test(modelId)
-    ? undefined
-    : inferLanguageCode(text, lang);
-  const payload: Record<string, unknown> = {
-    text,
-    model_id: modelId,
-    voice_settings: voiceSettings,
-    ...(languageCode !== undefined ? { language_code: languageCode } : {}),
+  const model = speak.model.trim() || 'tts-1';
+  const voice = resolvedVoice || 'alloy';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'audio/mpeg, audio/wav, audio/ogg',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+  const body: Record<string, unknown> = {
+    model,
+    input: req.text,
+    voice,
+    response_format: 'mp3',
+    ...(speak.speed !== 1.0 ? { speed: speak.speed } : {}),
   };
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      'xi-api-key': apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'audio/mpeg',
-    },
-    body: JSON.stringify(payload),
+    headers,
+    body: JSON.stringify(body),
     signal: reqSignal,
   });
   reqSignal.throwIfAborted();
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     reqSignal.throwIfAborted();
-    throw new Error(`ElevenLabs 返回 ${res.status}: ${detail.slice(0, 200)}`);
+    throw new Error(`OpenAI TTS 返回 ${res.status}: ${detail.slice(0, 200)}`);
   }
   const audio = Buffer.from(await res.arrayBuffer());
   reqSignal.throwIfAborted();
-  if (audio.length < 256) {
-    throw new Error('ElevenLabs 返回的音频过小');
+  if (audio.length < 256) throw new Error('OpenAI TTS 返回的音频过小');
+  const format = inferAudioFormat(res.headers.get('content-type') ?? '', 'mp3');
+  return { audio, format, label: `openai:${voice}` };
+}
+
+/** 通用 Webhook HTTP tts/v1 驱动（204/404/501 表示跳过并进入回退链） */
+async function synthesizeWebhook(
+  ctx: Context,
+  speak: SpeakConfig,
+  req: QQBotTtsRequest,
+  resolvedVoice: string | undefined,
+  envFiles: readonly string[],
+): Promise<QQBotTtsResult | undefined> {
+  req.signal?.throwIfAborted();
+  const url = speak.endpoint.trim();
+  if (url === '') throw new Error('speak.endpoint 不能为空（Webhook TTS 模式）');
+  const keyRef = speak.apiKeyEnv.trim() || 'QQBOT_TTS_API_KEY';
+  const apiKey = await resolveSpeakApiKey(ctx, speak.apiKey, keyRef, envFiles);
+  const timeoutSignal = AbortSignal.timeout(speak.timeoutMs || SPEAK_DEFAULTS.timeoutMs);
+  const reqSignal = req.signal === undefined ? timeoutSignal : AbortSignal.any([req.signal, timeoutSignal]);
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'audio/mpeg, audio/wav, audio/ogg, application/json',
+    'X-QQBot-Protocol': 'tts/v1',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+  const payload = {
+    text: req.text,
+    personaId: req.personaId,
+    ...(resolvedVoice ? { voice: resolvedVoice } : {}),
+    ...(req.role ? { role: req.role } : {}),
+    ...(req.lang ? { lang: req.lang } : {}),
+    ...(req.style ? { style: req.style } : {}),
+    ...(req.rate ? { rate: req.rate } : {}),
+    speed: speak.speed,
+    ...(req.session ? { context: { scope: req.session.scope, peerId: req.session.peerId } } : {}),
+  };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal: reqSignal,
+  });
+  reqSignal.throwIfAborted();
+  if (res.status === 204 || res.status === 404 || res.status === 501) {
+    return undefined;
   }
-  await writeFile(outPath, audio);
-  if (!existsSync(outPath)) {
-    throw new Error('ElevenLabs 写入音频失败');
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    reqSignal.throwIfAborted();
+    throw new Error(`TTS Webhook 返回 ${res.status}: ${detail.slice(0, 200)}`);
   }
+  const contentType = res.headers.get('content-type') ?? '';
+  if (contentType.toLowerCase().includes('application/json')) {
+    throw new Error('TTS Webhook 必须直接返回音频二进制（audio/mpeg / audio/wav / audio/ogg），不支持返回 JSON 路径');
+  }
+  const audio = Buffer.from(await res.arrayBuffer());
+  reqSignal.throwIfAborted();
+  if (audio.length < 256) throw new Error('TTS Webhook 返回的音频过小');
+  const format = inferAudioFormat(contentType, 'mp3');
+  const providerTag = res.headers.get('x-tts-provider')?.trim();
+  const label = providerTag || resolvedVoice || req.personaId || 'webhook';
+  return { audio, format, label };
+}
+
+async function materializeTtsResult(
+  result: QQBotTtsResult,
+  outPath: string,
+  ffmpegBin: string,
+  signal?: AbortSignal,
+): Promise<{ path: string; owned: boolean }> {
+  if ('localPath' in result) {
+    const fmt = result.format ?? (result.localPath.toLowerCase().endsWith('.mp3') ? 'mp3' : 'wav');
+    if (fmt === 'mp3') {
+      if (!existsSync(result.localPath)) throw new Error(`TTS Provider 返回的本地文件不存在: ${result.localPath}`);
+      return { path: result.localPath, owned: false };
+    }
+    await convertAudioToMp3({ localPath: result.localPath }, outPath, ffmpegBin, 1.0, signal);
+    return { path: outPath, owned: true };
+  }
+  if (result.audio.length < 256) throw new Error('TTS Provider 返回的音频过小');
+  if (result.format === 'mp3') {
+    await writeFile(outPath, result.audio);
+    return { path: outPath, owned: true };
+  }
+  await convertAudioToMp3({ audio: result.audio, format: result.format }, outPath, ffmpegBin, 1.0, signal);
+  return { path: outPath, owned: true };
 }
 
 /** 注册 qqbot_speak 工具（tools 服务缺失时优雅降级，不阻断插件启动） */
@@ -557,29 +413,8 @@ export function registerSpeakTool(
     return;
   }
 
-  const speak = config.speak;
-  const elevenlabsConfig: ElevenLabsSpeakConfig | undefined = speak.elevenlabs === undefined
-    ? undefined
-    : { ...ELEVENLABS_SPEAK_DEFAULTS, ...speak.elevenlabs };
-  const deepseekConfig: DeepSeekSpeakConfig | undefined = speak.deepseek === undefined
-    ? undefined
-    : { ...DEEPSEEK_SPEAK_DEFAULTS, ...speak.deepseek };
-  const envFiles = options?.envFiles ?? (
-    process.env.VITEST
-      ? []
-      : defaultEnvFiles()
-  );
-  const configuredRoles = [...new Set<string>(
-    [
-      ...Object.entries(elevenlabsConfig?.roleVoices ?? {}),
-      ...Object.entries(deepseekConfig?.roleVoices ?? {}),
-    ]
-      .filter(([, value]) => typeof value === 'string' && value.trim() !== '')
-      .map(([key]) => key.trim())
-      .filter(Boolean),
-  )];
-  const hasLocalService = (speak.gsvUrl ?? '').trim() !== '';
-  const strictConfiguredRoles = configuredRoles.length > 0 && !hasLocalService;
+  const speak: SpeakConfig = { ...SPEAK_DEFAULTS, ...config.speak };
+  const envFiles = options?.envFiles ?? (process.env.VITEST ? [] : defaultEnvFiles());
   const outDir = join(resolveTmpDir(config), 'voice');
 
   const definition = {
@@ -597,7 +432,7 @@ export function registerSpeakTool(
         },
         voice: {
           type: 'string',
-          description: `Optional edge-tts voice name (ignored when ElevenLabs or a local voice service is active). Defaults to config.speak.voice. Common ones: ${VOICE_HINTS}`,
+          description: `Optional voice ID / edge-tts voice name. Omit to use the active persona voice or default (${VOICE_HINTS}).`,
         },
         rate: {
           type: 'string',
@@ -606,18 +441,17 @@ export function registerSpeakTool(
         lang: {
           type: 'string',
           enum: ['zh', 'ja', 'en'],
-          description: 'Optional language hint for the voice service. Ignored by edge-tts and multilingual v2.',
+          description: 'Optional language hint for external/webhook voice services. Ignored by edge-tts.',
         },
         role: {
           type: 'string',
-          ...(strictConfiguredRoles ? { enum: configuredRoles } : {}),
           description: 'Optional voice role only outside QQ sessions (e.g. Web with an explicit target). '
-            + 'In QQ, omit it: the current conversation persona chooses the voice. Ignored by edge-tts.',
+            + 'In QQ, omit it: the current conversation persona chooses the voice.',
         },
         style: {
           type: 'string',
-          description: `Optional one-line delivery direction, e.g. "放开嗓子大声喊出来" or "忍着笑自嘲，句尾收住" (up to ${MAX_STYLE_CODE_POINTS} Unicode code points). `
-            + 'No brackets, angle signs, pipes, backticks or control characters. Keep it separate from text; it is not spoken and online/edge-tts backends ignore it safely.',
+          description: `Optional one-line delivery direction, e.g. "放开嗓子大声喊出来" or "忍着笑自嘲，句尾收住" (up to ${MAX_STYLE_CODE_POINTS} chars, single line). `
+            + 'Keep it separate from text; external/webhook TTS services may use it and edge-tts ignores it safely.',
         },
         target: {
           type: 'string',
@@ -644,13 +478,9 @@ export function registerSpeakTool(
       },
       render: (_args: unknown, value: unknown): ContentBlock[] => {
         const v = value as { voice: string; backend?: string; chars: number; target: string };
-        const engine = v.backend === 'elevenlabs'
-          ? `ElevenLabs（${v.voice}）`
-          : v.backend === 'deepseek'
-            ? `DeepSeek（${v.voice}）`
-            : v.backend === 'local'
-              ? '本地嗓子'
-              : `edge-tts，${v.voice}`;
+        const engine = v.backend && v.backend !== 'edge-tts'
+          ? `${v.backend}（${v.voice}）`
+          : `edge-tts，${v.voice}`;
         return [{
           type: 'text',
           text: `已发送语音（${v.chars} 字，${engine}）→ ${v.target}。`
@@ -681,22 +511,13 @@ export function registerSpeakTool(
         if (typeof role !== 'string' || !EXPLICIT_ROLE_RE.test(role.trim())) {
           throw new Error('qqbot_speak: `role` 必须是非空字母/数字/下划线/短横线标识');
         }
-        const trimmedRole = role.trim();
-        if (strictConfiguredRoles) {
-          const matchedRole = configuredRoles.find((candidate) => candidate.toLowerCase() === trimmedRole.toLowerCase());
-          if (matchedRole === undefined) {
-            throw new Error(`qqbot_speak: \`role\` 只接受 ${configuredRoles.join('、')}`);
-          }
-          normalizedExplicitRole = matchedRole;
-        } else {
-          normalizedExplicitRole = trimmedRole;
-        }
         if (caller !== undefined) {
           throw new Error('qqbot_speak: QQ 会话的音色由当前人设决定，请省略 `role`');
         }
+        normalizedExplicitRole = role.trim();
       }
 
-      // 1. 解析发送目标：显式 target > 当前会话；音色不随发送目标变化。
+      // 1. 解析发送目标：显式 target > 当前会话
       let replyTarget: ReplyTarget | undefined;
       if (target !== undefined && target !== '') {
         replyTarget = parseTarget(target);
@@ -711,88 +532,119 @@ export function registerSpeakTool(
       }
       replyTarget = withFreshReplyTarget(replyTarget);
 
-      // 2. 合成：在线 TTS（ElevenLabs / DeepSeek 按角色候选序）→ 本地 VoxCPM2/GSV → edge-tts；主动取消直接中止
+      // 2. 组装统一的 QQBotTtsRequest，按优先级遍历：外部 Cordis Provider → openai/webhook → edge-tts
       exec.signal.throwIfAborted();
-      const useVoice = (typeof voice === 'string' && voice.trim() !== '') ? voice.trim() : speak.voice;
+      const explicitVoice = typeof voice === 'string' && voice.trim() !== '' ? voice.trim() : undefined;
+      const edgeVoice = explicitVoice ?? speak.voice;
       const useRate = typeof rate === 'string' ? rate : speak.rate;
       const langHint = typeof lang === 'string' ? lang : undefined;
-      const personaId = caller === undefined
-        ? undefined
-        : manager.personaStore?.currentId(caller.peerId, caller.scope);
-      const personaVoiceId = caller === undefined
-        ? undefined
-        : (!personaId || personaId === 'default'
-          ? manager.personaStore?.defaultPersona?.(caller.scope)?.voiceId
-          : manager.personaStore?.current?.(caller.peerId, caller.scope)?.voiceId);
+      const sessionInfo = options?.resolveSession?.(exec.agent);
+      const personaId = sessionInfo?.personaId
+        ?? (caller === undefined ? undefined : manager.personaStore?.currentId(caller.peerId, caller.scope))
+        ?? normalizedExplicitRole
+        ?? 'default';
+      const personaVoiceId = sessionInfo?.personaVoiceId
+        ?? (caller === undefined
+          ? undefined
+          : (!personaId || personaId === 'default'
+            ? manager.personaStore?.defaultPersona?.(caller.scope)?.voiceId
+            : manager.personaStore?.current?.(caller.peerId, caller.scope)?.voiceId));
 
+      const lookupKey = caller !== undefined ? personaId : normalizedExplicitRole;
+      const mappedVoice = explicitVoice
+        ?? lookupRoleVoice(speak.roleVoices, lookupKey)
+        ?? personaVoiceId?.trim()
+        ?? (speak.defaultVoice.trim() || undefined);
+
+      const ttsReq: QQBotTtsRequest = {
+        text: spoken,
+        personaId,
+        ...(personaVoiceId ? { personaVoiceId } : {}),
+        ...(mappedVoice ? { voice: mappedVoice } : {}),
+        ...(normalizedExplicitRole ? { role: normalizedExplicitRole } : {}),
+        ...(langHint ? { lang: langHint } : {}),
+        ...(deliveryStyle ? { style: deliveryStyle } : {}),
+        rate: useRate,
+        speed: speak.speed,
+        ...(sessionInfo ? { session: sessionInfo } : {}),
+        signal: exec.signal,
+      };
+
+      const ffmpegBin = manager.ffmpegPath || config.video?.ffmpegPath?.trim() || 'ffmpeg';
       await mkdir(outDir, { recursive: true });
       const outPath = join(outDir, `say-${randomUUID()}.mp3`);
-      let backend = 'edge-tts';
-      let voiceLabel = useVoice;
+      let finalPath = outPath;
+      let ownedFinalPath = true;
+      let backend = '';
+      let voiceLabel = mappedVoice ?? edgeVoice;
+      const errors: string[] = [];
 
-      const onlineCandidates = resolveOnlineCandidates(elevenlabsConfig, deepseekConfig, {
-        isQqCaller: caller !== undefined,
-        personaId,
-        personaVoiceId,
-        explicitRole: normalizedExplicitRole,
-      });
-      for (const candidate of onlineCandidates) {
+      // 2a. 外部 Cordis 注册的 TTS Provider（按 priority 降序）
+      const externalProviders = options?.getExternalProviders?.() ?? [];
+      for (const provider of externalProviders) {
+        exec.signal.throwIfAborted();
         try {
-          if (candidate.provider === 'elevenlabs') {
-            const el = elevenlabsConfig!;
-            const keyRef = el.apiKeyEnv?.trim() || 'ELEVENLABS_API_KEY';
-            const apiKey = await resolveSpeakApiKey(ctx, el.apiKey, keyRef, envFiles);
-            if (!apiKey) {
-              throw new Error(`缺少 API Key（未配置 speak.elevenlabs.apiKey、凭证或 ${keyRef}）`);
-            }
-            await synthesizeElevenLabs(el, apiKey, candidate.voiceId, spoken, outPath, langHint, exec.signal);
-          } else {
-            const ds = deepseekConfig!;
-            const keyRef = ds.apiKeyEnv?.trim() || 'DEEPSEEK_API_KEY';
-            const apiKey = await resolveSpeakApiKey(ctx, ds.apiKey, keyRef, envFiles);
-            if (!apiKey) {
-              throw new Error(`缺少 API Key（未配置 speak.deepseek.apiKey、凭证或 ${keyRef}）`);
-            }
-            await synthesizeDeepSeek(ds, apiKey, candidate.voiceId, spoken, outPath, exec.signal);
-          }
-          backend = candidate.provider;
-          voiceLabel = candidate.label;
+          const produced = await provider.synthesize(ttsReq);
+          if (produced === undefined) continue;
+          const materialized = await materializeTtsResult(produced, outPath, ffmpegBin, exec.signal);
+          finalPath = materialized.path;
+          ownedFinalPath = materialized.owned;
+          backend = provider.id;
+          voiceLabel = produced.label?.trim() || mappedVoice || personaId;
           break;
         } catch (err) {
           if (exec.signal.aborted) throw err;
-          const providerLabel = candidate.provider === 'elevenlabs' ? 'ElevenLabs' : 'DeepSeek TTS';
-          logger.warn(`im-qqbot: qqbot_speak ${providerLabel} 合成失败，尝试降级: ${(err as Error).message}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${provider.id}: ${msg}`);
+          logger.warn(`im-qqbot: qqbot_speak 外部 TTS Provider "${provider.id}" 失败，尝试回退: ${msg}`);
         }
       }
 
-      const onlineSucceeded = backend === 'elevenlabs' || backend === 'deepseek';
-      if (!onlineSucceeded && (speak.gsvUrl ?? '').trim() !== '') {
-        try {
-          const qqPersonaRole = personaId?.trim();
-          const localRole = caller === undefined
-            ? normalizedExplicitRole
-            : (qqPersonaRole !== undefined && qqPersonaRole !== '' && qqPersonaRole.toLowerCase() !== 'default'
-              ? qqPersonaRole
-              : undefined);
-          await synthesizeLocal(speak, spoken, outPath, {
-            lang: langHint,
-            role: localRole,
-            style: deliveryStyle,
-          }, exec.signal);
-          backend = 'local';
-          voiceLabel = '本地嗓子';
-        } catch (err) {
-          if (exec.signal.aborted) throw err;
-          logger.warn(`im-qqbot: qqbot_speak 本地语音服务不可用，退回 edge-tts: ${(err as Error).message}`);
+      // 2b. 内置通用协议驱动（openai / webhook）
+      if (backend === '' && (speak.mode === 'openai' || speak.mode === 'webhook')) {
+        if (speak.endpoint.trim() !== '') {
+          try {
+            const produced = speak.mode === 'openai'
+              ? await synthesizeOpenAiSpeech(ctx, speak, ttsReq, mappedVoice ?? '', envFiles)
+              : await synthesizeWebhook(ctx, speak, ttsReq, mappedVoice, envFiles);
+            if (produced !== undefined) {
+              const materialized = await materializeTtsResult(produced, outPath, ffmpegBin, exec.signal);
+              finalPath = materialized.path;
+              ownedFinalPath = materialized.owned;
+              backend = speak.mode;
+              voiceLabel = produced.label?.trim() || mappedVoice || speak.mode;
+            }
+          } catch (err) {
+            if (exec.signal.aborted) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(`${speak.mode}: ${msg}`);
+            logger.warn(`im-qqbot: qqbot_speak ${speak.mode} 合成失败，尝试降级: ${msg}`);
+          }
+        } else {
+          const msg = `speak.mode="${speak.mode}" 但未填写 speak.endpoint`;
+          errors.push(msg);
+          logger.warn(`im-qqbot: qqbot_speak ${msg}`);
         }
       }
-      if (!onlineSucceeded && backend !== 'local') {
-        await synthesize(speak, spoken, useVoice, useRate, outPath, logger, exec.signal);
+
+      // 2c. 兜底 edge-tts
+      if (backend === '') {
+        if (speak.mode !== 'edge' && speak.fallbackToEdge === false) {
+          throw new Error(
+            `qqbot_speak: 所有外部/配置语音后端均未产出音频且已关闭 edge-tts 回退${errors.length > 0 ? `（${errors.join(' | ')}）` : ''}`,
+          );
+        }
+        await synthesizeEdge(speak, spoken, edgeVoice, useRate, outPath, logger, exec.signal);
+        finalPath = outPath;
+        ownedFinalPath = true;
+        backend = 'edge-tts';
+        voiceLabel = edgeVoice;
       }
+
       exec.signal.throwIfAborted();
-      const info = await stat(outPath);
+      const info = await stat(finalPath);
       if (info.size > MAX_QQ_VOICE_BYTES) {
-        await rm(outPath, { force: true });
+        if (ownedFinalPath) await rm(finalPath, { force: true }).catch(() => {});
         throw new Error(
           `qqbot_speak: 生成的音频体积 ${(info.size / (1024 * 1024)).toFixed(1)}MB 超过 QQ 语音 20MB 上限，请缩短文本后再试`,
         );
@@ -800,7 +652,7 @@ export function registerSpeakTool(
 
       // 3. 发送
       exec.signal.throwIfAborted();
-      const result = await bot.sendVoice(replyTarget, { localPath: outPath });
+      const result = await bot.sendVoice(replyTarget, { localPath: finalPath });
       logger.info(
         `im-qqbot: qqbot_speak 合成并发送 ${spoken.length} 字（${voiceLabel}/${backend}`
         + `${langHint !== undefined ? `/${langHint}` : ''}，${info.size} bytes）`
@@ -824,12 +676,9 @@ export function registerSpeakTool(
     },
   };
 
-  const activeBackends = [
-    ...(elevenlabsConfig?.enabled ? ['ElevenLabs'] : []),
-    ...(deepseekConfig?.enabled ? ['DeepSeek'] : []),
-  ];
   tools.register(definition);
-  logger.info(
-    `im-qqbot: qqbot_speak 工具已注册（音色 ${speak.voice}${activeBackends.length > 0 ? `，在线=${activeBackends.join('+')}` : ''}）`,
-  );
+  const modeDesc = speak.mode === 'edge'
+    ? `edge-tts(${speak.voice})`
+    : `${speak.mode}${speak.endpoint ? `(${speak.endpoint})` : '(未填endpoint)'}${speak.fallbackToEdge ? '+edge兜底' : ''}`;
+  logger.info(`im-qqbot: qqbot_speak 工具已注册（${modeDesc}，支持 ctx.qqbot 外部 Provider 扩展）`);
 }

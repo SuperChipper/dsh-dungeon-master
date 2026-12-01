@@ -21,6 +21,18 @@ export const inject = ['agents'];
 export const Config = ConfigSchema;
 
 export type { ImQQBotConfig } from './config.ts';
+export {
+  QQBotService,
+  type QQBotExplicitTarget,
+  type QQBotSendResult,
+  type QQBotSendTarget,
+  type QQBotServiceDeps,
+  type QQBotServicePaths,
+  type QQBotSessionInfo,
+  type QQBotTtsProvider,
+  type QQBotTtsRequest,
+  type QQBotTtsResult,
+} from './gateway/public-service.ts';
 
 // ── 插件主体 ──
 export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> {

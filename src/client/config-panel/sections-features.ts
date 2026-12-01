@@ -1,16 +1,18 @@
-import { createElement, Fragment, type ReactNode } from 'react';
-import { FieldRow, NumberRow, SwitchRow } from './controls.ts';
-import type {
-  ConfigWire,
-  DndWire,
-  FanartWire,
-  ModelFailoverWire,
-  NoteJudgeWire,
-  NotesSemanticWire,
-  NotesWire,
-  PatchFn,
-  ReverseImageWire,
-  SingWire,
+import { createElement, Fragment, useState, type ReactNode } from 'react';
+import { FieldRow, NumberRow, SelectRow, SwitchRow } from './controls.ts';
+import {
+  COMBAT_PERSONA_MODE_OPTIONS,
+  combatPersonaModeOf,
+  type CombatPersonaMode,
+  type ConfigWire,
+  type DndWire,
+  type FanartWire,
+  type ModelFailoverWire,
+  type NoteJudgeWire,
+  type NotesSemanticWire,
+  type NotesWire,
+  type PatchFn,
+  type ReverseImageWire,
 } from './types.ts';
 
 function readDndWire(form: ConfigWire): DndWire {
@@ -43,10 +45,17 @@ export function DndCoreSection({ form, patch }: { form: ConfigWire; patch: Patch
 /** 折叠抽屉 1：跑团数据目录、快照节流与独立战斗代理。 */
 export function DndAdvancedSection({ form, patch }: { form: ConfigWire; patch: PatchFn }): ReactNode {
   const dnd = readDndWire(form);
-  const combatAgent = dnd.combatAgent ?? { enabled: false, provider: '', model: '', reasoningEffort: '', contextChars: 8000 };
+  const combatAgent = dnd.combatAgent ?? { enabled: false, provider: '', model: '', reasoningEffort: '', contextChars: 8000, persona: 'default' };
+  const storedMode = combatPersonaModeOf(combatAgent.persona);
+  const [standaloneSelected, setStandaloneSelected] = useState(storedMode === 'standalone');
+  const [standaloneDraft, setStandaloneDraft] = useState(storedMode === 'standalone' ? (combatAgent.persona ?? '') : '');
+  const effectivePersonaMode: CombatPersonaMode = storedMode === 'standalone' ? 'standalone' : (standaloneSelected ? 'standalone' : storedMode);
+  const standaloneValue = storedMode === 'standalone' ? (combatAgent.persona ?? '') : standaloneDraft;
+
   return createElement(Fragment, null,
     createElement(FieldRow, {
       label: '跑团数据目录', value: dnd.root, placeholder: '留空 = 工作目录/dnd',
+      help: '存放团档（campaigns/）与自定义模组（adventures/、dungeons/）；修改后需重启进程生效',
       onChange: (v) => { patch('dnd', { ...dnd, root: v }); },
     }),
     createElement(NumberRow, {
@@ -61,20 +70,53 @@ export function DndAdvancedSection({ form, patch }: { form: ConfigWire; patch: P
     }),
     createElement(FieldRow, {
       label: '战斗 Provider', value: combatAgent.provider, placeholder: '填写已配置的 provider id',
+      help: '独立战斗代理使用的 Provider ID（需已在 DSH 配好凭证）；留空时不会接管，自动由主 DM 主持',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, provider: v.trim() } }); },
     }),
     createElement(FieldRow, {
       label: '战斗模型', value: combatAgent.model, placeholder: '填写模型 id（如 deepseek-chat / deepseek-v4.1-flash）',
+      help: '建议选用工具调用稳定、响应快的模型；不可用时若启用上游监测会自动回退备用通道或主 DM',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, model: v.trim() } }); },
     }),
     createElement(NumberRow, {
       label: '战斗交接字数', value: combatAgent.contextChars, min: 1000, max: 30000, step: 1000,
+      help: '开战时从主会话摘入战斗子代理的最近对话字数上限（默认 8000），避免复制整段长历史',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, contextChars: v } }); },
     }),
     createElement(FieldRow, {
       label: '战斗推理强度', value: combatAgent.reasoningEffort, placeholder: '留空使用模型默认',
+      help: '可选推理档位（如 low / medium / high，取决于战斗模型支持）；留空沿用模型默认',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, reasoningEffort: v.trim() } }); },
     }),
+    createElement(SelectRow, {
+      label: '战斗人设模式', value: effectivePersonaMode, options: COMBAT_PERSONA_MODE_OPTIONS,
+      help: '决定战斗子代理的说话风格：默认用 default（肥鱼），inherit 跟随当前群激活人设，none 关闭人设，standalone 指定固定人设 ID',
+      onChange: (next) => {
+        const mode = next as CombatPersonaMode;
+        if (mode === 'standalone') {
+          setStandaloneSelected(true);
+          const candidate = standaloneDraft.trim();
+          if (candidate !== '' && combatPersonaModeOf(candidate) === 'standalone') {
+            patch('dnd', { ...dnd, combatAgent: { ...combatAgent, persona: candidate } });
+          }
+          return;
+        }
+        setStandaloneSelected(false);
+        patch('dnd', { ...dnd, combatAgent: { ...combatAgent, persona: mode } });
+      },
+    }),
+    effectivePersonaMode === 'standalone'
+      ? createElement(FieldRow, {
+          label: '指定战斗人设 ID', value: standaloneValue,
+          placeholder: '如 white-dragon / soft-whale / 自定义人设 ID',
+          help: '填写人设目录中的人设 ID 或显示名（可在「会话、权限与人设进阶 → 人设目录」查看或新建）；留空或未找到时自动回退默认人设',
+          onChange: (v) => {
+            const trimmed = v.trim();
+            setStandaloneDraft(trimmed);
+            patch('dnd', { ...dnd, combatAgent: { ...combatAgent, persona: trimmed || 'default' } });
+          },
+        })
+      : null,
   );
 }
 
@@ -106,7 +148,6 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     notify: true,
   };
   const reverseImage: ReverseImageWire = form.reverseImage ?? { enabled: false };
-  const sing: SingWire = form.sing ?? { enabled: false, baseUrl: '' };
   const fanart: FanartWire = form.fanart ?? { enabled: false, proxy: '', poolDir: '' };
 
   return createElement(Fragment, null,
@@ -118,6 +159,7 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(FieldRow, {
       label: '笔记目录', value: notes.root, placeholder: '留空 = 工作目录/notes',
+      help: '存放共享 Markdown 笔记（.md）；跨群共享笔记放根目录，本群私有笔记放对应群子目录',
       onChange: (v) => { patch('notes', { ...notes, root: v }); },
     }),
     createElement(SwitchRow, {
@@ -127,10 +169,12 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(NumberRow, {
       label: '最多注入片段数', value: notes.injectTopK, min: 0, max: 8, step: 1,
+      help: '每轮最多自动召回的笔记条数（默认 2）；0 = 不注入',
       onChange: (v) => { patch('notes', { ...notes, injectTopK: v }); },
     }),
     createElement(NumberRow, {
       label: '注入总字数上限', value: notes.injectMaxChars, min: 0, max: 4000, step: 50,
+      help: '单轮自动召回笔记的总字符预算（默认 600）',
       onChange: (v) => { patch('notes', { ...notes, injectMaxChars: v }); },
     }),
     createElement(NumberRow, {
@@ -155,10 +199,12 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(FieldRow, {
       label: '向量接口地址', value: semantic.baseUrl, placeholder: 'https://api.siliconflow.cn/v1',
+      help: 'OpenAI 兼容的 /embeddings 接口前缀',
       onChange: (v) => { patch('notes', { ...notes, semantic: { ...semantic, baseUrl: v } }); },
     }),
     createElement(FieldRow, {
       label: '向量模型', value: semantic.model, placeholder: 'BAAI/bge-m3',
+      help: '用于生成笔记与查询向量的 embedding 模型 ID（切换模型后会自动重建本地索引）',
       onChange: (v) => { patch('notes', { ...notes, semantic: { ...semantic, model: v } }); },
     }),
     createElement(NumberRow, {
@@ -193,10 +239,12 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(NumberRow, {
       label: '静音前至少评几次', value: noteJudge.minSamples, min: 1, max: 1000, step: 1,
+      help: '同一条笔记至少累计这么多次评分后才允许被自动静音，避免偶发误判（默认 8）',
       onChange: (v) => { patch('notes', { ...notes, judge: { ...noteJudge, minSamples: v } }); },
     }),
     createElement(NumberRow, {
       label: '打分超时（毫秒）', value: noteJudge.timeoutMs, min: 1000, max: 120000, step: 1000,
+      help: '后台相关性评判超时上限（默认 15000），超时直接放弃本次记分',
       onChange: (v) => { patch('notes', { ...notes, judge: { ...noteJudge, timeoutMs: v } }); },
     }),
 
@@ -208,14 +256,17 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(NumberRow, {
       label: '轮询间隔（分钟）', value: failover.intervalMinutes, min: 1, max: 60,
+      help: '后台定时检查上游健康状态的周期（默认 10 分钟）',
       onChange: (v) => { patch('modelFailover', { ...failover, intervalMinutes: v }); },
     }),
     createElement(NumberRow, {
       label: '连续几次异常才切换', value: failover.failThreshold, min: 1, max: 10,
+      help: '连续探测失败达到该次数后触发切往备用通道（默认 1）',
       onChange: (v) => { patch('modelFailover', { ...failover, failThreshold: v }); },
     }),
     createElement(NumberRow, {
       label: '连续几次正常才切回', value: failover.recoverThreshold, min: 1, max: 20,
+      help: '主用连续恢复正常达到该次数后再切回，避免频繁抖动（默认 3）',
       onChange: (v) => { patch('modelFailover', { ...failover, recoverThreshold: v }); },
     }),
     createElement(FieldRow, {
@@ -225,6 +276,7 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(FieldRow, {
       label: '备用模型 id', value: failover.backupModel, placeholder: '填写备用模型 id',
+      help: '属于上方备用 provider 的模型 ID（需已在 DSH 配好对应凭证）',
       onChange: (v) => { patch('modelFailover', { ...failover, backupModel: v }); },
     }),
     createElement(NumberRow, {
@@ -240,6 +292,7 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     }),
     createElement(SwitchRow, {
       label: '切换时通知主人', checked: failover.notify,
+      help: '主备自动切换或恢复时向主人 openid 发送 QQ 私聊提醒',
       onChange: (v) => { patch('modelFailover', { ...failover, notify: v }); },
     }),
 
@@ -249,27 +302,21 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
       help: 'qqbot_reverse_image（trace.moe + SauceNAO，上传图片查出处）',
       onChange: (v) => { patch('reverseImage', { ...reverseImage, enabled: v }); },
     }),
-    createElement(SwitchRow, {
-      label: '启用点歌工具', checked: sing.enabled,
-      help: 'qqbot_sing（对接外部唱歌 HTTP 服务，异步下载唱完成品发回会话）',
-      onChange: (v) => { patch('sing', { ...sing, enabled: v }); },
-    }),
-    sing.enabled ? createElement(FieldRow, {
-      label: '唱歌服务地址', value: sing.baseUrl, placeholder: '留空 = QQBOT_SING_URL 或 http://127.0.0.1:8766',
-      onChange: (v) => { patch('sing', { ...sing, baseUrl: v }); },
-    }) : null,
 
     createElement('div', { className: 'imqb2-group-title' }, '搜图'),
     createElement(SwitchRow, {
       label: '启用 qqbot_fanart 搜图', checked: fanart.enabled,
+      help: '从 Pixiv / Safebooru 检索角色同人图并拼候选对比图供挑选发送',
       onChange: (v) => { patch('fanart', { ...fanart, enabled: v }); },
     }),
     createElement(FieldRow, {
       label: 'HTTP 代理', value: fanart.proxy, placeholder: '留空 = HTTPS_PROXY 或系统代理',
+      help: '访问 Pixiv / Safebooru 所需代理地址（如 http://127.0.0.1:7890）；直连环境留空即可',
       onChange: (v) => { patch('fanart', { ...fanart, proxy: v }); },
     }),
     createElement(FieldRow, {
       label: '标签池目录', value: fanart.poolDir, placeholder: '留空 = 插件根目录/scripts',
+      help: '存放角色标签池文件（pixiv-tags.json / fanart-tags.json）的目录',
       onChange: (v) => { patch('fanart', { ...fanart, poolDir: v }); },
     }),
   );

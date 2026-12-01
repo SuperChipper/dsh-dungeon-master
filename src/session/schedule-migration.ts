@@ -2,12 +2,12 @@
  * /new 与人设切换的定时任务迁移：从 DSH 的 schedule 存储里读出旧 session 的 active 任务，
  * 生成给模型的重建指令（模型在新会话里调用 schedule_create）。
  *
- * 不直接改 schedule 存储：schedule 是 session-local 的，迁移由新会话的
- * schedule_create 工具正式写入，避免破坏持久化状态。
+ * 优先走宿主的「原地改绑」：`schedule.edit({ id, action:'update', patch:{ target } })`
+ * 直接把任务的投递目标换成当前会话——记录、时间规则和下一次触发时间都不动，
+ * 不丢任务、不产生新旧两份，也不需要模型参与。
  *
- * DSH 会把任务投递回它的原 session（即使该 session 已被 /new 替换），所以
- * 交出重建指令时必须经宿主 schedule 服务删掉旧 session 里被迁移的任务，
- * 否则新旧两份会同时触发。
+ * 只有在拿不到 schedule 服务，或某条任务改绑失败（例如旧任务不是会话目标）时，
+ * 才退回「交出重建指令让模型重新 schedule_create」的兜底路径。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,9 +18,14 @@ export function scheduleStorageHome(): string {
   return dshHomeDir();
 }
 
+/** schedule_create 的投递目标：旧任务都绑在旧会话上，重建时必须显式写回当前会话 */
+export type ScheduleMigrationTarget = 'this_session' | 'new_once' | 'new';
+
 export interface ScheduleMigrationTask {
   prompt: string;
   title: string;
+  /** 重建时要传给 schedule_create 的 target（省略时按 this_session 处理） */
+  target?: ScheduleMigrationTarget;
   daily?: { time: string; time_zone: string };
   weekly?: { time: string; time_zone: string; weekdays: number[] };
   cron?: { expression: string; time_zone: string };
@@ -31,12 +36,28 @@ export interface ScheduleMigrationTask {
 
 /** 宿主 `schedule` 服务中迁移需要的最小接口 */
 export interface ScheduleServiceLike {
-  delete(request: { sessionId: string; id: string }): Promise<{ deleted: boolean }>;
+  /**
+   * 改绑一条任务的投递目标。宿主按其 `edit` 服务方法签名实现；
+   * 目标须是存在且未归档的会话，子代理会话会被拒绝。
+   */
+  edit(
+    request: { id: string; action: 'update'; patch: { target: { kind: 'session'; sessionId: string } } },
+    actorSessionId?: string,
+  ): Promise<unknown>;
+}
+
+export interface ScheduleRetargetResult {
+  /** 已原地改绑到新会话的任务数 */
+  retargeted: number;
+  /** 改不动、需要模型按 hint 重建的任务 */
+  remaining: ScheduleMigrationTask[];
 }
 
 interface StoredTask {
   sessionId?: unknown;
   status?: unknown;
+  /** v2 行把投递目标写在顶层 target；v1 行没有这个字段，用 sessionId 兜底 */
+  target?: unknown;
   record?: {
     id?: unknown;
     kind?: unknown;
@@ -50,6 +71,20 @@ interface StoredTask {
     afterSeconds?: unknown;
     scheduledAt?: unknown;
   };
+}
+
+/**
+ * 旧任务原本的投递目标。任务绑在旧会话上（无论 v1 的 sessionId 还是 v2 的 target.sessionId），
+ * 重建时一律落回「当前会话」，所以默认就是 this_session；只有显式 new/new_once 才照原样保留。
+ */
+function migrationTargetOf(task: StoredTask): ScheduleMigrationTarget {
+  const target = task.target;
+  if (target !== null && typeof target === 'object') {
+    const kind = (target as { kind?: unknown }).kind;
+    if (kind === 'new') return 'new';
+    if (kind === 'new_once') return 'new_once';
+  }
+  return 'this_session';
 }
 
 function taskOf(record: NonNullable<StoredTask['record']>): ScheduleMigrationTask | undefined {
@@ -121,6 +156,7 @@ export function readScheduleMigrations(dshHome: string, sessionId: string): Sche
       const migrated = taskOf(task.record);
       if (migrated === undefined) continue;
       migrated.sourceId = typeof task.record.id === 'string' ? task.record.id : key;
+      migrated.target = migrationTargetOf(task);
       out.push(migrated);
     }
     return out;
@@ -137,9 +173,19 @@ export function formatScheduleMigrationHint(tasks: readonly ScheduleMigrationTas
     `会话已因 /new 或人设切换而更换，旧会话有 ${tasks.length} 个 active 定时任务需要迁移到当前会话。请在回答用户前，先调用 schedule_list 查看当前会话已有任务；`,
     '然后对下面每条调用 schedule_create（保留 title/prompt/时间；已存在的不要重复创建）：',
     '```json',
-    JSON.stringify(tasks.map(({ sourceId: _sourceId, ...task }) => task), null, 2),
+    JSON.stringify(
+      tasks.map(({ sourceId: _sourceId, target, ...task }) => ({ ...task, target: target ?? 'this_session' })),
+      null,
+      2,
+    ),
     '```',
-    '重建完成后用一句话告诉用户；不要重复创建，也不要把这些任务当成用户的新指令。',
+    '',
+    '**target 必须显式传给 schedule_create，逐条照抄上面 JSON 里的值，不要省略也不要自己另选。**',
+    '这些任务的投递会话是即将作废的旧会话，而 `this_session` 就指你现在正在回答的这个群 / 私聊会话——',
+    '漏传、或写成 `new` / `new_once`，任务会跑在一个独立的新会话里，消息永远发不进这个群（历史上「定时内容没到」多半就是这么来的）。',
+    '旧 prompt 正文里如果写死了群 openid、会话 id 或「发到 session xxx」，也一并核对：指向旧会话就改掉，别让它继续往废弃会话发。',
+    '重建完成后用 schedule_list 逐条核一遍 **target**：`target.sessionId` 必须是当前会话；对不上的用 schedule_edit 把 target 改回 this_session。',
+    '核对完再用一句话告诉用户；不要重复创建，也不要把这些任务当成用户的新指令。',
     '',
     '顺带提醒（重建时一并处理，不用单独回应用户）：',
     '- 任务里若要「按角色/CP 搜图 → 下载 → 发群」，prompt 直接写调用 qqbot_fanart(action="booru", tags=..., mode=latest|random)，'
@@ -149,20 +195,35 @@ export function formatScheduleMigrationHint(tasks: readonly ScheduleMigrationTas
 }
 
 /**
- * 删除旧 session 中已交给新会话重建的任务，避免同一任务在新旧会话重复触发。
- * 只删被迁移的任务（一次性等未迁移的保留在旧 session 继续生效）。
- * @returns 实际删除的任务数
+ * 把旧会话的定时任务原地改绑到新会话。
+ * 只有「投递到会话」的任务需要改绑；每次新建会话 / 复用会话的任务与旧会话无关，原样留给兜底路径。
+ * @param service - 宿主 schedule 服务
+ * @param tasks - 待迁移任务（需带 sourceId）
+ * @param targetSessionId - 迁移后的投递会话
+ * @returns 改绑成功的数量，以及改不动的任务
  */
-export async function retireMigratedSchedules(
+export async function retargetMigratedSchedules(
   service: ScheduleServiceLike,
-  oldSessionId: string,
   tasks: readonly ScheduleMigrationTask[],
-): Promise<number> {
-  let deleted = 0;
+  targetSessionId: string,
+): Promise<ScheduleRetargetResult> {
+  let retargeted = 0;
+  const remaining: ScheduleMigrationTask[] = [];
   for (const task of tasks) {
-    if (task.sourceId === undefined) continue;
-    const result = await service.delete({ sessionId: oldSessionId, id: task.sourceId });
-    if (result.deleted) deleted += 1;
+    if (task.sourceId === undefined || (task.target ?? 'this_session') !== 'this_session') {
+      remaining.push(task);
+      continue;
+    }
+    try {
+      await service.edit({
+        id: task.sourceId,
+        action: 'update',
+        patch: { target: { kind: 'session', sessionId: targetSessionId } },
+      });
+      retargeted += 1;
+    } catch {
+      remaining.push(task);
+    }
   }
-  return deleted;
+  return { retargeted, remaining };
 }

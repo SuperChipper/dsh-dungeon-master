@@ -25,10 +25,10 @@ export function newCommand({ manager }: CommandDeps): CategorizedCommand {
   };
 }
 
-/** /compact — 原地压缩会话历史 */
+/** /compact（别名 /压缩）— 原地压缩会话历史 */
 export function compactCommand({ manager }: CommandDeps): CategorizedCommand {
   return {
-    name: 'compact',
+    name: ['compact', '压缩'],
     category: 'agent',
     description: '压缩会话历史（摘要替换旧记录，保留上下文）',
     handler: async (cmdCtx) => {

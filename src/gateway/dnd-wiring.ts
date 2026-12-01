@@ -11,7 +11,7 @@ import type { MediaSenderLike } from '../media/send-file-tool.ts';
 import { withFreshReplyTarget } from '../media/send-file-tool.ts';
 import type { DndService } from '../dnd/dnd-service.ts';
 import { registerDndTools } from '../dnd/dnd-tools.ts';
-import { DndCombatAgents } from '../dnd/combat-agent.ts';
+import { DndCombatAgents, resolveCombatPersonaPrompt } from '../dnd/combat-agent.ts';
 import { DndToolScope } from '../dnd/tool-scope.ts';
 import type { DndTurnButtons } from '../dnd/turn-buttons.ts';
 
@@ -87,6 +87,7 @@ export function wireDndTools(deps: WireDndToolsDeps): void {
       return { activeFailover, backup, mainRoute };
     },
     () => config.dnd?.snapshotIntervalTurns ?? 4,
+    (main, personaId) => resolveCombatPersonaPrompt(personaId, manager.personaStore, main, logger),
   );
   manager.combatAgents.installCompactionGuard(ctx);
   dndService.onStateChange = (key) => manager.syncDndTools(key);

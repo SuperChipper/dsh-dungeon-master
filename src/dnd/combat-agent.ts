@@ -8,6 +8,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { DndCombatAgentConfig } from '../config.ts';
 import type { DshAgent, DshAgentHandle, DshAgentRegistry, SessionEventLike, SessionRecord } from '../session/types.ts';
 import type { Logger } from '../types.ts';
+import type { ChatScope } from '../types.ts';
 import { installHostCompactionGuard, readSessionEvents, suppressScopeRuntimeContext } from '../host-adapter/index.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
 import { summarize, type Campaign, type Character, type CombatLedgerEntry, type Resource } from './campaign.ts';
@@ -372,6 +373,41 @@ function rowUsage(label: string, u: Usage): string {
   return `${label}：${u.requests} 次请求｜新输入 ${u.input}｜缓存读取 ${u.cacheRead}｜缓存写入 ${u.cacheWrite}｜输出 ${u.output}`;
 }
 
+export interface CombatPersonaStoreLike {
+  defaultPersona(scope?: ChatScope): { prompt: string } | undefined;
+  current(peerId: string, scope?: ChatScope): { prompt: string } | undefined;
+  find(idOrName: string, scope?: ChatScope): { prompt: string } | undefined;
+}
+
+/**
+ * 解析战斗子代理应加载的人设正文：
+ * - 'none'：不加载人设；
+ * - 'inherit'：跟随当前聊天激活的人设（未选时回退 default）；
+ * - 'default' 或空串：加载默认人设（肥鱼）；
+ * - 其他非空 ID/名称：按 ID 或显示名查找，缺失时打警告并回退 default。
+ */
+export function resolveCombatPersonaPrompt(
+  personaSetting: string | undefined,
+  store: CombatPersonaStoreLike | undefined,
+  main: Pick<SessionRecord, 'peerId' | 'scope'>,
+  logger?: Pick<Logger, 'warn'>,
+): string | undefined {
+  const raw = (personaSetting ?? 'default').trim();
+  const normalized = raw.toLowerCase();
+  if (normalized === 'none' || store === undefined) return undefined;
+  const scope: ChatScope = main.scope;
+  if (normalized === 'inherit') {
+    return store.current(main.peerId, scope)?.prompt ?? store.defaultPersona(scope)?.prompt;
+  }
+  if (raw === '' || normalized === 'default') {
+    return store.defaultPersona(scope)?.prompt;
+  }
+  const found = store.find(raw, scope);
+  if (found !== undefined) return found.prompt;
+  logger?.warn(`im-qqbot: 战斗代理配置的人设 "${raw}" 未找到，回退默认人设`);
+  return store.defaultPersona(scope)?.prompt;
+}
+
 /**
  * 专用子 Agent 由 QQ 插件持有 handle：群消息直接路由，不经主模型逐条转述。
  * 活跃日志记录精简前缀和子会话 ID，插件重组后可恢复同一场战斗。
@@ -397,6 +433,7 @@ export class DndCombatAgents {
     private readonly directory = join(service.store.root, '..', 'combat-runs'),
     private readonly fallback?: (main: SessionRecord) => CombatFallbackState | undefined,
     private readonly snapshotIntervalTurns: () => number = () => 4,
+    private readonly resolvePersona?: (main: SessionRecord, personaId: string) => string | undefined,
   ) {}
 
   private candidateFallbacks(main: SessionRecord, excludeKeys: ReadonlySet<string>): CombatRoute[] {
@@ -454,7 +491,8 @@ export class DndCombatAgents {
     }
   }
 
-  private makeSetup(sessionKey: string, getPrompt: () => string): (scope: Context) => void {
+  private makeSetup(main: SessionRecord, getPrompt: () => string): (scope: Context) => void {
+    const sessionKey = main.sessionKey;
     return (scope: Context): void => {
       const tools = scope.get('tools') as { restrict?: (filter: { allow: readonly string[] }) => unknown; guard?: (guard: (exec: { name: string; arguments?: unknown }) => string | undefined) => unknown } | undefined;
       const prompt = scope.get('systemPrompt') as {
@@ -476,11 +514,16 @@ export class DndCombatAgents {
         return undefined;
       });
       suppressScopeRuntimeContext(scope);
+      const personaId = (this.settings()?.persona ?? 'default').trim() || 'default';
+      const personaPrompt = this.resolvePersona?.(main, personaId)?.trim();
+      const instructions = personaPrompt
+        ? `${personaPrompt}\n\n${this.service.combatInstructions()}`
+        : this.service.combatInstructions();
       // runtime-context 每次团况变化都会重发整份快照，固定交接放在稳定前缀里，避免每次重复几千 token。
       // 交接含玩家原话，不作模板插值；{{...}} 保持字面文本。
       prompt.section({
         name: 'qqbot:combat-agent', order: 0, complete: true, interpolate: false,
-        text: `${this.service.combatInstructions()}\n${GROUP_MESSAGE_FORMAT_PROMPT}\n\n${getPrompt()}`,
+        text: `${instructions}\n${GROUP_MESSAGE_FORMAT_PROMPT}\n\n${getPrompt()}`,
       });
     };
   }
@@ -722,7 +765,7 @@ export class DndCombatAgents {
           before: partyState(found.campaign), chronicleId: found.campaign.chronicle?.at(-1)?.id ?? 0, usage: {}, lastSeq: {},
         };
       }
-      const setup = this.makeSetup(main.sessionKey, () => run!.prompt);
+      const setup = this.makeSetup(main, () => run!.prompt);
       const spawn = async (route: CombatRoute, effort: string | undefined, allowResume: boolean): Promise<DshAgentHandle> => {
         const options = {
           agentOptions: {
@@ -931,7 +974,7 @@ export class DndCombatAgents {
       this.service.roomCombatNotes(active.run.sessionKey),
     );
     const nextChildId = randomUUID();
-    const setup = this.makeSetup(active.run.sessionKey, () => nextPrompt);
+    const setup = this.makeSetup(active.main, () => nextPrompt);
     const handle = await this.agents.create({
       sessionId: nextChildId,
       meta: { parentSession: active.main.sessionId, cwd: active.main.agent.session.header?.cwd ?? process.cwd() },

@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   cleanRoleVoicesMap,
-  DEEPSEEK_SPEAK_WIRE_DEFAULTS,
-  ELEVENLABS_SPEAK_WIRE_DEFAULTS,
+  combatPersonaModeOf,
   formatRoleVoices,
   normalizeChangedConfig,
   parseRoleVoices,
   shallowEqual,
+  SPEAK_WIRE_DEFAULTS,
   summarizeDndAdvanced,
   summarizeExtrasDrawer,
   summarizeMediaDrawer,
@@ -29,26 +29,22 @@ describe('config-panel helpers', () => {
       adminOpenids: [' U1 ', '', 'U2 '],
       access: { c2cMode: 'open', c2cAllow: [], groupMode: 'allowlist', groupAllow: [' G1 ', ' ', 'G2'] },
       personas: { root: '  custom-personas  ' },
-      sing: { enabled: true, baseUrl: ' http://127.0.0.1:8766/ ' },
       speak: {
+        ...SPEAK_WIRE_DEFAULTS,
         enabled: true,
+        mode: 'openai',
+        endpoint: ' https://api.openai.com/v1 ',
+        apiKeyEnv: ' OPENAI_API_KEY ',
+        model: ' tts-1 ',
+        defaultVoice: ' alloy ',
+        roleVoices: { ' narrator ': ' nova ', empty: '  ' },
+        speed: 1.1,
+        timeoutMs: 90000,
+        fallbackToEdge: true,
         voice: ' zh-CN-XiaoyiNeural ',
         rate: ' +5% ',
         maxChars: 1500,
         command: ' ',
-        gsvUrl: ' http://127.0.0.1:8765 ',
-        gsvSpeed: 1,
-        elevenlabs: {
-          ...ELEVENLABS_SPEAK_WIRE_DEFAULTS,
-          enabled: true,
-          defaultVoiceId: ' v-default ',
-          roleVoices: { ' narrator ': ' v1 ', empty: '  ' },
-        },
-        deepseek: {
-          ...DEEPSEEK_SPEAK_WIRE_DEFAULTS,
-          enabled: true,
-          roleVoices: { dm: ' tide ', blank: '' },
-        },
       },
     };
 
@@ -57,19 +53,16 @@ describe('config-panel helpers', () => {
     expect(changed.adminOpenids).toEqual(['U1', 'U2']);
     expect(changed.access).toEqual({ c2cMode: 'open', c2cAllow: [], groupMode: 'allowlist', groupAllow: ['G1', 'G2'] });
     expect(changed.personas).toEqual({ root: 'custom-personas' });
-    expect(changed.sing).toEqual({ enabled: true, baseUrl: 'http://127.0.0.1:8766/' });
     expect(changed.speak).toMatchObject({
+      mode: 'openai',
+      endpoint: 'https://api.openai.com/v1',
+      apiKeyEnv: 'OPENAI_API_KEY',
+      model: 'tts-1',
+      defaultVoice: 'alloy',
+      roleVoices: { narrator: 'nova' },
       voice: 'zh-CN-XiaoyiNeural',
       rate: '+5%',
       command: '',
-      gsvUrl: 'http://127.0.0.1:8765',
-      elevenlabs: {
-        defaultVoiceId: 'v-default',
-        roleVoices: { narrator: 'v1' },
-      },
-      deepseek: {
-        roleVoices: { dm: 'tide' },
-      },
     });
   });
 
@@ -90,14 +83,24 @@ describe('config-panel helpers', () => {
     expect(summarizeMediaDrawer({})).toBe('默认仅基础下载');
     expect(summarizeMediaDrawer({
       vision: { enabled: false, native: true, provider: '', model: '', defaultPrompt: '', maxBytes: 1, maxTokens: 1, timeoutMs: 1 },
-      speak: { enabled: true, voice: '', rate: '', maxChars: 100, command: '', gsvUrl: '', gsvSpeed: 1 },
+      speak: { ...SPEAK_WIRE_DEFAULTS, enabled: true },
     })).toBe('视觉 · 语音合成');
 
-    expect(summarizeExtrasDrawer({})).toBe('笔记 · 故障切换 · 搜图/以图搜图/点歌');
+    expect(summarizeExtrasDrawer({})).toBe('笔记 · 故障切换 · 搜图/以图搜图');
     expect(summarizeExtrasDrawer({
       notes: { enabled: true, root: '', autoInject: true, injectTopK: 2, injectMaxChars: 600, injectMinCoverage: 0.4 },
       reverseImage: { enabled: true },
-      sing: { enabled: true, baseUrl: '' },
+      fanart: { enabled: true, proxy: '', poolDir: '' },
     })).toBe('笔记已开 · 2 项扩展已开启');
+  });
+
+  it('combatPersonaModeOf 准确区分内置模式与 standalone 自定义人设', () => {
+    expect(combatPersonaModeOf(undefined)).toBe('default');
+    expect(combatPersonaModeOf('')).toBe('default');
+    expect(combatPersonaModeOf('  default  ')).toBe('default');
+    expect(combatPersonaModeOf('INHERIT')).toBe('inherit');
+    expect(combatPersonaModeOf('none')).toBe('none');
+    expect(combatPersonaModeOf('white-dragon')).toBe('standalone');
+    expect(combatPersonaModeOf('自定义猫猫')).toBe('standalone');
   });
 });

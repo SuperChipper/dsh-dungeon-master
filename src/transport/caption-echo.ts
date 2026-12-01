@@ -51,9 +51,11 @@ export function stripCaptionEcho(text: string, captions: readonly string[]): str
 /** 从 qqbot_send_file 的原始 arguments JSON 中取出非空 caption */
 export function captionFromArgs(args: string): string | undefined {
   try {
-    const parsed = JSON.parse(args) as { caption?: unknown; file_path?: unknown };
+    const parsed = JSON.parse(args) as { caption?: unknown; file_path?: unknown; as_voice?: unknown };
     // 语音的 caption 实际未送达，不能把它登记为已发文字而误删后续回复。
-    if (typeof parsed.file_path === 'string' && isVoiceFile(parsed.file_path)) return undefined;
+    const sentAsVoice = parsed.as_voice === true
+      || (parsed.as_voice !== false && typeof parsed.file_path === 'string' && isVoiceFile(parsed.file_path));
+    if (sentAsVoice) return undefined;
     const caption = parsed.caption;
     return typeof caption === 'string' && caption.trim().length > 0 ? caption.trim() : undefined;
   } catch {

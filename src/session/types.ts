@@ -25,6 +25,11 @@ export interface DshAgent {
   readonly id: string;
   readonly ctx: Context;
   readonly options?: { provider?: string; model?: string; reasoningEffort?: string };
+  /** 0.2.x 宿主原生模型选择接口（支持热切换 provider/model/reasoningEffort） */
+  readonly model?: {
+    current(): Readonly<{ provider: string; model: string; reasoningEffort?: string }> | undefined;
+    select(selection: Readonly<{ provider: string; model: string; reasoningEffort?: string }>): void;
+  };
   /** 当前生命周期状态（用于判断是否正在生成） */
   readonly status: 'idle' | 'running';
   /** 底层 session（events / snapshotEvents 用于统计/导出） */
@@ -162,10 +167,48 @@ export interface SessionStatus {
   sessionId?: string;
   provider?: string;
   model?: string;
+  reasoningEffort?: string;
   preset?: string;
   lastActivity?: number;
   messageCount?: number;
 }
+
+/** 推理强度查询快照（/effort 命令与按钮卡片共用） */
+export interface ReasoningEffortSnapshot {
+  readonly route?: { readonly provider: string; readonly model: string };
+  /** 本会话显式选择的档位（undefined 表示走模型默认） */
+  readonly explicitEffort?: string;
+  /** 模型适配器声明的默认档位（未知时为 undefined） */
+  readonly defaultEffort?: string;
+  /** 实际生效档位（优先显式选择，其次默认档位） */
+  readonly effectiveEffort?: string;
+  /** 当前模型支持的全部档位列表 */
+  readonly efforts: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly description?: string;
+  }[];
+  /** 宿主是否返回了该模型的元数据（false 表示未能探测能力，只能按自由文本校验） */
+  readonly metadataKnown: boolean;
+}
+
+/** 推理强度切换结果 */
+export type ReasoningEffortChangeOutcome =
+  | {
+    readonly ok: true;
+    readonly provider: string;
+    readonly model: string;
+    readonly effort?: string;
+    readonly defaultEffort?: string;
+    readonly activeSession: boolean;
+    readonly busy: boolean;
+  }
+  | {
+    readonly ok: false;
+    readonly reason: 'no-route' | 'unsupported' | 'invalid' | 'rejected';
+    readonly message: string;
+    readonly available?: readonly string[];
+  };
 
 /** token 用量统计（/cost 用） */
 export interface TokenUsageStats {

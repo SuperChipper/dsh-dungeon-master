@@ -7,7 +7,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import yaml from 'js-yaml';
 import { dshSettingsPath } from '../shared/paths.ts';
-import type { ModelRoute, ModelEntry } from './types.ts';
+import { normalizeModelRoute, type ModelRoute, type ModelEntry } from './types.ts';
 
 /** settings.yaml 中的 provider 配置结构 */
 interface SettingsProviderConfig {
@@ -32,11 +32,15 @@ export class SettingsReader {
     if (!settings) return undefined;
 
     const defaultModel = settings['agent-default-model'] as
-      | { provider?: string; model?: string }
+      | { provider?: string; model?: string; reasoningEffort?: string }
       | undefined;
 
     if (defaultModel?.provider && defaultModel?.model) {
-      return { provider: defaultModel.provider, model: defaultModel.model };
+      return normalizeModelRoute({
+        provider: defaultModel.provider,
+        model: defaultModel.model,
+        ...(defaultModel.reasoningEffort ? { reasoningEffort: defaultModel.reasoningEffort } : {}),
+      });
     }
     return undefined;
   }

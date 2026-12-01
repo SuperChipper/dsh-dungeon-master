@@ -7,7 +7,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { qqbotModelPrefsPath } from '../shared/paths.ts';
-import type { ModelRoute } from './types.ts';
+import { normalizeModelRoute, type ModelRoute } from './types.ts';
 
 /** 日志回调（可选） */
 type DebugFn = (msg: string) => void;
@@ -50,7 +50,7 @@ export class PrefsStore {
   }
 
   setFailover(route: ModelRoute): void {
-    this.failover = { provider: route.provider, model: route.model };
+    this.failover = normalizeModelRoute(route);
     this.write();
   }
 
@@ -68,7 +68,7 @@ export class PrefsStore {
   }
 
   setOverride(sessionKey: string, route: ModelRoute): void {
-    this.overrides.set(sessionKey, route);
+    this.overrides.set(sessionKey, normalizeModelRoute(route));
     this.write();
   }
 
@@ -126,7 +126,7 @@ export class PrefsStore {
       if (data.overrides && typeof data.overrides === 'object') {
         for (const [key, route] of Object.entries(data.overrides)) {
           if (route.provider && route.model) {
-            this.overrides.set(key, { provider: route.provider, model: route.model });
+            this.overrides.set(key, normalizeModelRoute(route));
           }
         }
       }
@@ -138,7 +138,7 @@ export class PrefsStore {
         }
       }
       if (data.failover && data.failover.provider && data.failover.model) {
-        this.failover = { provider: data.failover.provider, model: data.failover.model };
+        this.failover = normalizeModelRoute(data.failover);
       }
       if (data.presets && typeof data.presets === 'object') {
         for (const [key, presetId] of Object.entries(data.presets)) {

@@ -1,5 +1,5 @@
 /**
- * 网关内置媒体与扩展工具注册（视觉、视频、转写、文件发送、语音、生图、B 站、点歌、搜图、表情、笔记、历史）
+ * 网关内置媒体与扩展工具注册（视觉、视频、转写、文件发送、语音、生图、B 站登录、搜图、表情、笔记、历史）
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -22,12 +22,12 @@ import { registerTranscribeTool } from '../media/transcribe-tool.ts';
 import { registerSendFileTool } from '../media/send-file-tool.ts';
 import { registerSpeakTool } from '../media/speak-tool.ts';
 import { registerImageGenTool } from '../media/image-gen-tool.ts';
-import { registerSingTool } from '../media/sing-tool.ts';
 import { registerStickerTool } from '../media/sticker-tool.ts';
 import { registerReverseImageTool } from '../media/reverse-image-tool.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
 import type { NotesStore } from '../notes/notes-store.ts';
 import { registerNotesTools } from '../notes/notes-tools.ts';
+import type { QQBotService } from './public-service.ts';
 import type { GatewaySenders } from './senders.ts';
 
 export interface RegisterGatewayToolsDeps {
@@ -35,6 +35,7 @@ export interface RegisterGatewayToolsDeps {
   config: ImQQBotConfig;
   manager: SessionManager;
   senders: GatewaySenders;
+  qqbotService?: QQBotService;
   stickerStore?: StickerStore;
   notesStore?: NotesStore;
   logger: Logger;
@@ -42,7 +43,7 @@ export interface RegisterGatewayToolsDeps {
 
 /** 统一注册 qqbot 网关工具并探测/注入 ffmpeg 路径 */
 export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Promise<void> {
-  const { ctx, config, manager, senders, stickerStore, notesStore, logger } = deps;
+  const { ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger } = deps;
   const { mediaSender, rawSendVoice, rememberMedia } = senders;
 
   // ── 视觉工具注册（qqbot_describe_image，原生优先 + dsh llm 兜底） ──
@@ -116,10 +117,11 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
     }
   });
 
-  // ── 语音合成工具注册（qqbot_speak） ──
-  // 放在插件里而不是让模型自己跑命令：沙箱里联网要人审批，开一次口弹一次确认太出戏。
+  // ── 语音合成工具注册（qqbot_speak：支持 ctx.qqbot 外部插件 + openai/webhook + edge-tts 兜底） ──
   if (config.speak.enabled) {
     registerSpeakTool(ctx, { sendVoice: rawSendVoice }, manager, config, logger, {
+      getExternalProviders: () => qqbotService?.getTtsProviders() ?? [],
+      resolveSession: (agent) => qqbotService?.resolveSession(agent),
       onSent: (target, spoken, result) => rememberMedia(target, '语音', spoken)(result),
     });
   }
@@ -127,11 +129,6 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
   // ── 生图与参考图编辑工具（qqbot_image_gen） ──
   if (config.imageGen?.enabled === true) {
     registerImageGenTool(ctx, mediaSender, manager, config, logger);
-  }
-
-  // ── 点歌（qqbot_sing，按 config.sing.enabled 显式开启） ──
-  if (config.sing?.enabled === true) {
-    registerSingTool(ctx, mediaSender, manager, logger, config.sing.baseUrl);
   }
 
   // ── 表情收藏工具注册（qqbot_sticker：收藏/匹配） ──

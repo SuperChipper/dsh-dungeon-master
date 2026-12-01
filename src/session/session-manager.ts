@@ -20,14 +20,18 @@ import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import {
+  getHostCommandsService,
   injectHostService,
   onHostAgentPreStep,
   onHostSystemPromptAssemble,
   onHostToolsExecute,
   onHostToolsPostExecute,
+  readAgentModelService,
   readSessionContentGeneration,
   readSessionEvents,
   tryReadSessionEvents,
+  type HostCommandDescriptor,
+  type HostCommandResult,
 } from '../host-adapter/index.ts';
 import { loadNativeImageBlock, type AttachmentStoreLike } from '../media/native-image.ts';
 import {
@@ -39,14 +43,14 @@ import {
   type NativeMediaLlmLike,
 } from '../media/native-media.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
-import type { ModelRoute, ModelEntry } from '../model/types.ts';
+import { normalizeModelRoute, type ModelRoute, type ModelEntry } from '../model/types.ts';
 import { IdleEvictor } from './idle-evictor.ts';
 import type { StickerStore, StickerMatchResult } from '../media/sticker-store.ts';
 import { chatKeyOf, planNoteInjection, type NoteHit, type NoteQueryContext, type NotesStore } from '../notes/notes-store.ts';
 import type { MediaReviewCoordinator } from '../features/media-review-coordinator.ts';
 import type { LearnInbox } from '../features/learn-inbox.ts';
 import { boundedRecall, noteRevisionKey, operationQueryTerms, RecallTurnState, toolOperationEvidence } from '../notes/operation-recall.ts';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import {
   createNotesRecallMessage,
   createPersonaHandoffMessage,
@@ -66,6 +70,7 @@ import { sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
 import type { ToolAccess } from '../features/tool-access.ts';
 import { DndSnapshotGate, type DndService } from '../dnd/dnd-service.ts';
 import type { DndCombatAgents } from '../dnd/combat-agent.ts';
+import type { QQBotService } from '../gateway/public-service.ts';
 import type { DndToolScope } from '../dnd/tool-scope.ts';
 import type { SessionToolScope } from '../features/session-tool-scope.ts';
 import { PromptLatch } from '../features/prompt-latch.ts';
@@ -77,7 +82,7 @@ import { statSync } from 'node:fs';
 import {
   formatScheduleMigrationHint,
   readScheduleMigrations,
-  retireMigratedSchedules,
+  retargetMigratedSchedules,
   scheduleStorageHome,
   type ScheduleMigrationTask,
   type ScheduleServiceLike,
@@ -87,6 +92,7 @@ import type { ApprovalChannel } from '../features/approval-channel.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
 import type { PersonaStore, PersonaSwitchState } from '../features/persona-store.ts';
 import type { PersonaSwitch, SwitchPersonaOutcome } from '../features/persona-switch.ts';
+import type { EffortSwitch } from '../features/effort-switch.ts';
 import {
   ContextLockManager,
   compactThreshold,
@@ -109,6 +115,8 @@ import type {
   PresetSwitchOutcome,
   SessionRecord,
   SessionStatus,
+  ReasoningEffortSnapshot,
+  ReasoningEffortChangeOutcome,
   TokenUsageStats,
   CompactionServiceLike,
   CompactOutcome,
@@ -572,6 +580,10 @@ export class SessionManager {
   public dndButtons?: DndTurnButtons;
   public personaStore?: PersonaStore;
   public personaSwitch?: PersonaSwitch;
+  /** 由 bootstrap 注入的推理强度切换卡片（/effort 按钮与降级渲染） */
+  public effortSwitch?: EffortSwitch;
+  /** 由 bootstrap 注入的对外公开服务（ctx.qqbot），供 /bot-doctor 展示外部挂载的 TTS Provider */
+  public qqbotService?: QQBotService;
   /** 由 bootstrap 探测到的 ffmpeg 绝对路径（配置的或 winget 目录里找到的；走 PATH 时为空），提示模型直接用 */
   public ffmpegPath?: string;
 
@@ -631,9 +643,11 @@ export class SessionManager {
     }
     const handler = async (exec: Execution, next: () => Promise<Result>): Promise<Result> => {
       const record = exec.agent === undefined ? undefined : this.findByAgent(exec.agent as DshAgent);
-      const args = exec.arguments as { file_path?: unknown; target?: unknown } | null;
+      const args = exec.arguments as { file_path?: unknown; target?: unknown; as_voice?: unknown } | null;
       const voice = exec.name === 'qqbot_speak'
-        || (exec.name === 'qqbot_send_file' && typeof args?.file_path === 'string' && isVoiceFile(args.file_path));
+        || (exec.name === 'qqbot_send_file'
+          && typeof args?.file_path === 'string'
+          && (args.as_voice === true || (args.as_voice !== false && isVoiceFile(args.file_path))));
       const currentTarget = record === undefined ? undefined : `${record.replyTarget.scope}:${record.replyTarget.targetId}`;
       const sameChat = args?.target === undefined || args.target === '' || args.target === currentTarget;
       const result = await next();
@@ -805,7 +819,7 @@ export class SessionManager {
             '参数与边界：',
             '- `text` 只放要亲口念出口的词句和语气词（大喊可用感叹号、破折号拖长音，如「喂——！听见没有！」）；绝不要在 `text` 里写「（大声喊）」「*深吸一口气*」「[大喊]」等括号/星号动作描写，否则 TTS 会把动作说明当台词念出来。语气提示可填进单行的 `style`（不带括号与特殊符号）。',
             '- QQ 会话里省略 `role`（系统按当前人设自动选音色）。代码、命令、链接、报错或需要复制的文本不要塞进语音，留给文字发。',
-            '- 区分点歌：说话、喊叫、念白、朗读、清口念词都走 `qqbot_speak`；只有用户明确点歌翻唱整首曲子（提供歌曲文件或链接走 RVC）才用 `qqbot_sing`。',
+            '- 区分点歌：说话、喊叫、念白、朗读、清口念词都走 `qqbot_speak`；如已挂载点歌扩展工具（如 `qqbot_sing`），只有用户明确点歌翻唱整首曲子才用点歌工具。',
             '- 用户没让你出声/念/喊时，日常问答、查资料、写代码默认打字，偶尔气氛特别合适再随口发一句短语音，别每轮刷屏。发完语音若没别的话要补充，只回一个「。」收尾，不要把语音里的词再原样打字复读一遍。',
           ].join('\n'),
         });
@@ -964,30 +978,258 @@ export class SessionManager {
    */
   async setModelOverride(scope: ChatScope, peerId: string, route: ModelRoute): Promise<boolean> {
     const key = this.sessionKey(scope, peerId);
+    const normalized = normalizeModelRoute(route);
 
-    this.modelResolver.setOverride(key, route);
+    this.modelResolver.setOverride(key, normalized);
 
     const record = this.sessions.get(key);
     if (!record) {
-      this.logger.info(`model pref saved (no active session): key=${key} → ${route.provider}/${route.model}`);
+      this.logger.info(
+        `model pref saved (no active session): key=${key} → ${normalized.provider}/${normalized.model}`
+        + (normalized.reasoningEffort ? ` (effort=${normalized.reasoningEffort})` : ''),
+      );
       return true;
     }
 
-    this.applyModelSelection(record, route);
+    this.applyModelSelection(record, normalized);
     this.logger.info(
-      `model switched in place: key=${key} → ${route.provider}/${route.model}`
+      `model switched in place: key=${key} → ${normalized.provider}/${normalized.model}`
+      + (normalized.reasoningEffort ? ` (effort=${normalized.reasoningEffort})` : '')
       + (record.agent.status === 'idle' ? '' : '（这一轮跑完生效）'),
     );
     return true;
   }
 
   /**
-   * 和 Web 共用活动 agent 的 selection；无 Web 控制器时才安装本地选择器。
-   * 兼容旧宿主的本地选择器在 agent dispose 时随 ctx 一起销毁。
+   * 校验指定模型路由与可选 reasoningEffort 的合法性，并将大小写/显示名规范为适配器标准档位 id。
+   */
+  async validateModelEffort(
+    provider: string,
+    model: string,
+    rawEffort: string,
+  ): Promise<
+    | { readonly ok: true; readonly effort: string }
+    | { readonly ok: false; readonly reason: 'unsupported' | 'invalid' | 'rejected'; readonly message: string; readonly available?: readonly string[] }
+  > {
+    const trimmed = rawEffort.trim();
+    const info = await this.modelResolver.resolveModelInfo(provider, model);
+    const efforts = info?.reasoning?.efforts ?? [];
+
+    let resolvedEffort = trimmed;
+    if (info !== undefined && efforts.length === 0) {
+      return {
+        ok: false,
+        reason: 'unsupported',
+        message: `模型 ${provider}/${model} 不支持切换推理强度。`,
+      };
+    }
+    if (efforts.length > 0) {
+      const lower = trimmed.toLowerCase();
+      const matched = efforts.find(
+        (item) => item.id.toLowerCase() === lower || item.name.toLowerCase() === lower,
+      );
+      if (matched === undefined) {
+        return {
+          ok: false,
+          reason: 'invalid',
+          message: `模型 ${provider}/${model} 不支持推理档位 "${trimmed}"。`,
+          available: efforts.map((item) => item.id),
+        };
+      }
+      resolvedEffort = matched.id;
+    }
+
+    const validation = await this.modelResolver.validateCallConfig({
+      provider,
+      model,
+      reasoningEffort: resolvedEffort,
+    });
+    if (!validation.ok) {
+      return {
+        ok: false,
+        reason: 'rejected',
+        message: `宿主拒绝该推理强度配置：${validation.message}`,
+        ...(efforts.length > 0 ? { available: efforts.map((item) => item.id) } : {}),
+      };
+    }
+
+    return { ok: true, effort: resolvedEffort };
+  }
+
+  /** 解析当前会话生效的模型路由及显式推理强度（活跃会话优先读实时 agent 状态，冷会话回退偏好/默认路由） */
+  private resolveCurrentRoute(scope: ChatScope, peerId: string): ModelRoute | undefined {
+    const key = this.sessionKey(scope, peerId);
+    const record = this.sessions.get(key);
+    if (record !== undefined) {
+      const fromSession = this.personaModelRoute(record);
+      if (fromSession !== undefined) return fromSession;
+    }
+    return this.modelResolver.getEffectiveRoute(key);
+  }
+
+  /**
+   * 查询当前会话的模型与推理强度快照（供 /effort 命令与按钮卡片展示，不强制唤醒冷会话）。
+   */
+  async inspectReasoningEffort(scope: ChatScope, peerId: string): Promise<ReasoningEffortSnapshot> {
+    const current = this.resolveCurrentRoute(scope, peerId);
+    if (current === undefined) {
+      return { efforts: [], metadataKnown: false };
+    }
+    const info = await this.modelResolver.resolveModelInfo(current.provider, current.model);
+    const efforts = info?.reasoning?.efforts ?? [];
+    const defaultEffort = info?.reasoning?.defaultEffort;
+    const explicitEffort = current.reasoningEffort;
+    return {
+      route: { provider: current.provider, model: current.model },
+      ...(explicitEffort !== undefined ? { explicitEffort } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      ...((explicitEffort ?? defaultEffort) !== undefined ? { effectiveEffort: explicitEffort ?? defaultEffort } : {}),
+      efforts,
+      metadataKnown: info !== undefined,
+    };
+  }
+
+  /**
+   * 热切换当前会话的推理强度（传 `undefined` 表示恢复模型默认档位，保留当前所选模型）。
+   */
+  async setReasoningEffort(
+    scope: ChatScope,
+    peerId: string,
+    rawEffort: string | undefined,
+  ): Promise<ReasoningEffortChangeOutcome> {
+    const key = this.sessionKey(scope, peerId);
+    const current = this.resolveCurrentRoute(scope, peerId);
+    if (current === undefined) {
+      return {
+        ok: false,
+        reason: 'no-route',
+        message: '当前尚未确定模型路由，请先使用 /model 选择模型。',
+      };
+    }
+
+    let resolvedEffort: string | undefined;
+    if (rawEffort !== undefined) {
+      const checked = await this.validateModelEffort(current.provider, current.model, rawEffort);
+      if (!checked.ok) return checked;
+      resolvedEffort = checked.effort;
+    }
+
+    const info = await this.modelResolver.resolveModelInfo(current.provider, current.model);
+    const nextRoute = normalizeModelRoute({
+      provider: current.provider,
+      model: current.model,
+      ...(resolvedEffort !== undefined ? { reasoningEffort: resolvedEffort } : {}),
+    });
+
+    if (resolvedEffort !== undefined) {
+      this.modelResolver.setOverride(key, nextRoute);
+    } else if (this.modelResolver.hasOverride(key)) {
+      // 仅清掉推理强度，保留用户通过 /model 选定的模型覆盖
+      this.modelResolver.setOverride(key, { provider: current.provider, model: current.model });
+    }
+
+    const record = this.sessions.get(key);
+    if (record !== undefined) {
+      this.applyModelSelection(record, nextRoute);
+    }
+
+    this.logger.info(
+      `reasoning effort updated: key=${key} route=${current.provider}/${current.model} effort=${resolvedEffort ?? 'default'}`
+      + (record === undefined ? ' (no active session)' : record.agent.status === 'idle' ? '' : ' (next step)'),
+    );
+
+    return {
+      ok: true,
+      provider: current.provider,
+      model: current.model,
+      ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
+      ...(info?.reasoning?.defaultEffort !== undefined ? { defaultEffort: info.reasoning.defaultEffort } : {}),
+      activeSession: record !== undefined,
+      busy: record?.agent.status === 'running',
+    };
+  }
+
+  /** 当前宿主是否挂载了原生斜杠命令服务 `ctx.commands` */
+  hasHostCommands(): boolean {
+    return getHostCommandsService(this.ctx) !== undefined;
+  }
+
+  /**
+   * 列出当前会话可见的宿主原生命令描述符（活跃会话含 agent-scoped 覆盖，冷会话返回全局目录）。
+   */
+  listHostCommands(scope: ChatScope, peerId: string): readonly HostCommandDescriptor[] {
+    const commands = getHostCommandsService(this.ctx);
+    if (commands === undefined) return [];
+    const record = this.getSessionRecord(scope, peerId);
+    try {
+      return commands.list(record?.agent);
+    } catch (err) {
+      this.logger.debug(
+        `listHostCommands failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  /**
+   * 在当前 QQ 会话的 Agent 上执行一条 DSH 宿主原生命令（冷会话自动按需唤醒并更新 replyTarget）。
+   */
+  async executeHostCommand(
+    scope: ChatScope,
+    peerId: string,
+    senderId: string,
+    replyTarget: ReplyTarget,
+    line: string,
+    timeoutMs = 30_000,
+  ): Promise<{ descriptor: HostCommandDescriptor; result: HostCommandResult } | undefined> {
+    const commands = getHostCommandsService(this.ctx);
+    if (commands === undefined) return undefined;
+
+    const record = await this.getOrCreate(scope, peerId, senderId, replyTarget);
+    const descriptors = commands.list(record.agent);
+    const match = /^\/([a-z][a-z0-9_-]*)(?=$|[\t\n\r ])/u.exec(line);
+    const cmdName = match?.[1];
+    const descriptor = cmdName === undefined
+      ? undefined
+      : descriptors.find((item) => item.name === cmdName);
+    if (descriptor === undefined) return undefined;
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(new Error(`宿主命令 /${descriptor.name} 执行超时（>${Math.round(timeoutMs / 1000)}s）`)), timeoutMs);
+    timer.unref?.();
+    try {
+      const execution = await commands.execute(record.agent, line, [], ac.signal);
+      if (execution === undefined) return undefined;
+      return { descriptor, result: execution.result };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 和 Web 共用活动 agent 的 selection；0.2.x 优先走原生 `agent.model.select`，
+   * 无原生接口时回退旧宿主 `sessionController.agents.selectionFor` 或本地选择器。
    */
   private applyModelSelection(record: SessionRecord, route: ModelRoute | undefined): void {
-    // Web 已为同一个 agent 安装选择器；再安装一套会让 notice 与最终路由分离。
-    // 不调用 selectModel：它还会保存全局默认，QQ 的 per-chat 切换不应改全局。
+    const normalized = route === undefined ? undefined : normalizeModelRoute(route);
+    const payload = normalized === undefined
+      ? undefined
+      : normalized.reasoningEffort === undefined
+        ? { provider: normalized.provider, model: normalized.model }
+        : {
+          provider: normalized.provider,
+          model: normalized.model,
+          reasoningEffort: ReasoningEffortId(normalized.reasoningEffort),
+        };
+
+    // 0.2.x 宿主原生接口：内部自带 `model/selection` 持久化与 projection 更新，不改全局默认
+    const agentModel = readAgentModelService(record.agent);
+    if (agentModel !== undefined) {
+      if (payload !== undefined) agentModel.select(payload);
+      return;
+    }
+
+    // 兼容 0.1.x 旧宿主：Web 已为同一个 agent 安装选择器时复用，避免 notice 与最终路由分离。
     const controller = this.ctx?.get('sessionController') as {
       agents?: { selectionFor?: (agent: DshAgent) => ModelSelectionRef };
     } | undefined;
@@ -998,10 +1240,10 @@ export class SessionManager {
       this.modelSelections.set(record.agent, selection);
       installModelSelection(record.agent.ctx, selection);
     }
-    selection.current = route;
-    if (route !== undefined) {
+    selection.current = payload;
+    if (payload !== undefined) {
       // 记进会话日志：重启 resume / web GUI 打开同一个会话时据此显示当前路由
-      record.agent.session.append?.('model/selection', { ...route });
+      record.agent.session.append?.('model/selection', { ...payload });
     }
   }
 
@@ -1011,17 +1253,29 @@ export class SessionManager {
    * 为什么需要：会话已经在宿主里活着时（web GUI 先打开、或别的路径 resume 过），
    * getOrCreate 走的是「reusing live agent」，那条路既不装 selection 也不看偏好，
    * 于是 `/model hapi gpt-6.1-sol` 明明存进了 model-prefs.json，请求还在跑宿主默认。
-   * 只在有显式偏好（/model 写过 或 全局故障转移）时同步：没有偏好就别去盖
-   * 用户在 GUI 里手选的模型；当前头部已经是这条路由时也不重复写事件。
+   * 只在有显式偏好（/model / /effort 写过 或 全局故障转移）时同步：没有偏好就别去盖
+   * 用户在 GUI 里手选的模型；当前路由与推理档位已一致时也不重复写事件。
    */
   private syncExplicitRoute(record: SessionRecord): void {
     const explicit = this.modelResolver.getExplicitRoute(record.sessionKey);
     if (!explicit) return;
-    const current = record.agent.session.requestHeader?.()?.config;
-    if (current?.provider === explicit.provider && current.model === explicit.model) return;
-    this.applyModelSelection(record, explicit);
+    const normalizedExplicit = normalizeModelRoute(explicit);
+    const current = readAgentModelService(record.agent)?.current()
+      ?? record.agent.session.requestHeader?.()?.config;
+    const currentEffort = typeof current?.reasoningEffort === 'string' && current.reasoningEffort.trim() !== ''
+      ? current.reasoningEffort.trim()
+      : undefined;
+    if (
+      current?.provider === normalizedExplicit.provider
+      && current.model === normalizedExplicit.model
+      && currentEffort === normalizedExplicit.reasoningEffort
+    ) {
+      return;
+    }
+    this.applyModelSelection(record, normalizedExplicit);
     this.logger.info(
-      `model route synced from prefs: key=${record.sessionKey} → ${explicit.provider}/${explicit.model}`,
+      `model route synced from prefs: key=${record.sessionKey} → ${normalizedExplicit.provider}/${normalizedExplicit.model}`
+      + (normalizedExplicit.reasoningEffort ? ` (effort=${normalizedExplicit.reasoningEffort})` : ''),
     );
   }
 
@@ -1602,25 +1856,33 @@ export class SessionManager {
   }
 
   /**
-   * 取走并格式化待迁移任务（只给新会话的第一条消息一次）。
-   * 同时删除旧会话里的这些任务：DSH 按原 sessionId 投递，不删会和新会话重建的任务重复触发。
+   * 处理待迁移任务（只给新会话的第一条消息一次）。
+   *
+   * 首选原地改绑：调宿主 `schedule.edit` 把任务的投递目标换成当前会话，
+   * 任务本身、时间规则和下一次触发时间都不动，既不会丢也不会新旧两份同时跑。
+   * 只有拿不到 schedule 服务、或个别任务改绑失败时，才把剩下的交给模型按 hint 重建。
+   * @returns 兜底重建指令；全部改绑成功时返回 undefined（模型不需要参与）
    */
-  takeScheduleMigration(scope: ChatScope, peerId: string): string | undefined {
+  async takeScheduleMigration(scope: ChatScope, peerId: string): Promise<string | undefined> {
     const key = this.sessionKey(scope, peerId);
     const pending = this.pendingScheduleMigrations.get(key);
     if (pending === undefined) return undefined;
     this.pendingScheduleMigrations.delete(key);
+    const tasks = pending.flatMap((batch) => batch.tasks);
+    if (tasks.length === 0) return undefined;
     const schedule = this.getScheduleService();
-    if (schedule === undefined) {
-      this.logger.warn(`schedule service unavailable; old session tasks not retired: key=${key}`);
-    } else {
-      for (const { oldSessionId, tasks } of pending) {
-        void retireMigratedSchedules(schedule, oldSessionId, tasks)
-          .then((count) => this.logger.info(`retired ${count} migrated schedule task(s): key=${key} oldSessionId=${oldSessionId}`))
-          .catch((err: unknown) => this.logger.warn(`retire migrated schedules failed: key=${key} oldSessionId=${oldSessionId} err=${err instanceof Error ? err.message : String(err)}`));
-      }
+    const targetSessionId = this.sessionIdFor(scope, peerId);
+    if (schedule === undefined || targetSessionId === '') {
+      this.logger.warn(`schedule service unavailable; handing ${tasks.length} task(s) to rebuild: key=${key}`);
+      return formatScheduleMigrationHint(tasks);
     }
-    return formatScheduleMigrationHint(pending.flatMap((batch) => batch.tasks));
+    const { retargeted, remaining } = await retargetMigratedSchedules(schedule, tasks, targetSessionId);
+    if (retargeted > 0) {
+      this.logger.info(`retargeted ${retargeted} schedule task(s) to ${targetSessionId}: key=${key}`);
+    }
+    if (remaining.length === 0) return undefined;
+    this.logger.warn(`${remaining.length} schedule task(s) need rebuild: key=${key} target=${targetSessionId}`);
+    return formatScheduleMigrationHint(remaining);
   }
 
   private getScheduleService(): ScheduleServiceLike | undefined {
@@ -1635,13 +1897,18 @@ export class SessionManager {
     const record = this.getSessionRecord(scope, peerId);
     const route = record !== undefined && this.combatAgents?.isChild(record.agent)
       ? record.agent.session.requestHeader?.()?.config ?? this.config.dnd?.combatAgent
-      : this.getEffectiveModel(scope, peerId);
+      : (record !== undefined && typeof this.personaModelRoute === 'function' ? this.personaModelRoute(record) : undefined)
+        ?? this.getEffectiveModel(scope, peerId);
+    const effort = typeof route?.reasoningEffort === 'string' && route.reasoningEffort.trim() !== ''
+      ? route.reasoningEffort.trim()
+      : undefined;
 
     return {
       active: !!record,
       sessionId: record?.sessionId,
       provider: route?.provider,
       model: route?.model,
+      ...(effort !== undefined ? { reasoningEffort: effort } : {}),
       preset: record?.agentPreset,
       lastActivity: record?.lastActivity,
       messageCount: this.countMessages(record),
@@ -2198,35 +2465,58 @@ export class SessionManager {
    * 解析指定会话当前实际生效的 provider/model 路由（含 Web/命令切换、model/selection、最近请求头及配置解析链）。
    * reasoningEffort 仅在最近请求头与该路由一致且显式非空时透传，否则置为 null，避免战斗子代理回退复用主会话模型时强行塞入不兼容的推理档位导致 400。
    */
-  public getEffectiveSessionRoute(record: SessionRecord): (ModelRoute & { reasoningEffort?: string | null }) | undefined {
+  public getEffectiveSessionRoute(
+    record: SessionRecord,
+  ): (Omit<ModelRoute, 'reasoningEffort'> & { reasoningEffort?: string | null }) | undefined {
     const route = this.personaModelRoute(record);
     if (!route?.provider || !route.model) return undefined;
+    const explicitEffort = typeof route.reasoningEffort === 'string' && route.reasoningEffort.trim() !== ''
+      ? route.reasoningEffort.trim()
+      : undefined;
     const headerCfg = record.agent.session.requestHeader?.()?.config;
-    const effort = headerCfg?.provider === route.provider
+    const headerEffort = headerCfg?.provider === route.provider
       && headerCfg?.model === route.model
       && typeof headerCfg.reasoningEffort === 'string'
-      && headerCfg.reasoningEffort.trim()
+      && headerCfg.reasoningEffort.trim() !== ''
       ? headerCfg.reasoningEffort.trim()
-      : null;
-    return { provider: route.provider, model: route.model, reasoningEffort: effort };
+      : undefined;
+    return { provider: route.provider, model: route.model, reasoningEffort: explicitEffort ?? headerEffort ?? null };
   }
 
   private personaModelRoute(record: SessionRecord): ModelRoute | undefined {
+    const nativeSelected = readAgentModelService(record.agent)?.current();
+    if (nativeSelected?.provider && nativeSelected.model) {
+      return normalizeModelRoute({
+        provider: nativeSelected.provider,
+        model: nativeSelected.model,
+        ...(nativeSelected.reasoningEffort ? { reasoningEffort: nativeSelected.reasoningEffort } : {}),
+      });
+    }
     const controller = this.ctx?.get('sessionController') as { agents?: { selectionFor?(agent: DshAgent): ModelSelectionRef } } | undefined;
     const selected = controller?.agents?.selectionFor?.(record.agent)?.current ?? this.modelSelections?.get(record.agent)?.current;
-    if (selected?.provider && selected.model) return { provider: selected.provider, model: selected.model };
+    if (selected?.provider && selected.model) {
+      return normalizeModelRoute({
+        provider: selected.provider,
+        model: selected.model,
+        ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
+      });
+    }
     const events = readSessionEvents(record.agent.session);
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const event = events[i]!;
       if (event.type === 'request/header') break;
       if (event.type === 'model/selection') {
         const route = event.data as ModelRoute | undefined;
-        if (route?.provider && route.model) return { provider: route.provider, model: route.model };
+        if (route?.provider && route.model) return normalizeModelRoute(route);
       }
     }
     const header = record.agent.session.requestHeader?.()?.config;
     return header?.provider && header.model
-      ? { provider: header.provider, model: header.model }
+      ? normalizeModelRoute({
+        provider: header.provider,
+        model: header.model,
+        ...(header.reasoningEffort ? { reasoningEffort: header.reasoningEffort } : {}),
+      })
       : (this.getEffectiveModel?.(record.scope, record.peerId) ?? this.modelResolver?.getEffectiveRoute?.(record.sessionKey));
   }
 

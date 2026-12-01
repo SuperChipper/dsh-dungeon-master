@@ -15,10 +15,14 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
-import type { ModelRoute, ModelEntry } from './types.ts';
+import { normalizeModelRoute, type ModelRoute, type ModelEntry } from './types.ts';
 import { PrefsStore } from './prefs-store.ts';
 import { SettingsReader } from './settings-reader.ts';
-import { getHostService } from '../host-adapter/index.ts';
+import {
+  getHostLlmCapabilities,
+  getHostService,
+  type HostResolvedModelInfo,
+} from '../host-adapter/index.ts';
 
 /** ctx.llm 服务的最小接口（listProviders 同步，listModels 异步） */
 interface LlmServiceLike {
@@ -256,18 +260,57 @@ export class ModelResolver {
     return this.settings.readProviders();
   }
 
+  /**
+   * 查询精确模型的元数据（上下文窗口、可选 reasoningEffort 档位与默认档位）。
+   */
+  async resolveModelInfo(provider: string, model: string): Promise<HostResolvedModelInfo | undefined> {
+    const llm = getHostLlmCapabilities(this.ctx);
+    if (typeof llm?.resolveModelInfo !== 'function') return undefined;
+    try {
+      return await llm.resolveModelInfo(provider, model);
+    } catch (err) {
+      this.logger?.debug(
+        `ModelResolver: resolveModelInfo(${provider}/${model}) 失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * 校验完整的模型调用配置（含 reasoningEffort），与宿主 `sessionController.selectModel` 保持一致。
+   * 宿主未暴露 `resolveCallConfig` 时视为跳过校验。
+   */
+  async validateCallConfig(route: ModelRoute): Promise<{ ok: true } | { ok: false; message: string }> {
+    const llm = getHostLlmCapabilities(this.ctx);
+    if (typeof llm?.resolveCallConfig !== 'function') return { ok: true };
+    const normalized = normalizeModelRoute(route);
+    try {
+      await llm.resolveCallConfig(normalized);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   // ── 私有方法 ──
 
   private readFromHost(): ModelRoute | undefined {
     try {
       const agentDefaultModel = this.getService('agentDefaultModel') as
-        | { currentSelection(): { provider: string; model: string } }
+        | { currentSelection(): { provider: string; model: string; reasoningEffort?: string } }
         | undefined;
 
       if (agentDefaultModel && typeof agentDefaultModel.currentSelection === 'function') {
         const selection = agentDefaultModel.currentSelection();
         if (selection?.provider && selection?.model) {
-          return { provider: selection.provider, model: selection.model };
+          return normalizeModelRoute({
+            provider: selection.provider,
+            model: selection.model,
+            ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+          });
         }
       }
     } catch (err) {

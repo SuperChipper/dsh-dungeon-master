@@ -11,12 +11,13 @@ import { cacheEventId } from '../transport/msgid-cache.ts';
 import { decodeButtonData } from '../features/button-utils.ts';
 import type { GroupAccess, GroupAccessFeature } from '../features/group-access.ts';
 import type { PersonaSwitch } from '../features/persona-switch.ts';
+import type { EffortSwitch } from '../features/effort-switch.ts';
 import type { ToolAccess } from '../features/tool-access.ts';
 import { ACK, type DndTurnButtons } from '../dnd/turn-buttons.ts';
 
 /**
  * interaction 统一分发器：按 button_data 的顶层 `t` 判别字段，路由到对应
- * channel（question / approval / dnd / access / persona）。
+ * channel（question / approval / dnd / access / persona / effort）。
  */
 export function dispatchInteraction(
   event: InteractionEvent,
@@ -25,6 +26,7 @@ export function dispatchInteraction(
   toolAccess?: ToolAccess,
   groupAccess?: Partial<Record<GroupAccessFeature, GroupAccess>>,
   personaSwitch?: PersonaSwitch,
+  effortSwitch?: EffortSwitch,
 ): number {
   const raw = event.data?.resolved?.button_data;
   if (!raw) return ACK.duplicate;
@@ -36,6 +38,7 @@ export function dispatchInteraction(
   if (button.t === 'access') return toolAccess?.handleInteraction(event) ?? ACK.duplicate;
   if (button.t === 'image-gen-access') return groupAccess?.imageGen?.handleInteraction(event) ?? ACK.duplicate;
   if (button.t === 'persona') return personaSwitch?.handleInteraction(event) ?? ACK.duplicate;
+  if (button.t === 'effort') return effortSwitch?.handleInteraction(event) ?? ACK.duplicate;
   const matched = button.t === 'question'
     ? manager.questionChannel?.handleInteraction(event) ?? false
     : manager.approvalChannel?.handleInteraction(event) ?? false;
@@ -50,6 +53,7 @@ export function bindInteractionHandler(
   toolAccess?: ToolAccess,
   groupAccess?: Partial<Record<GroupAccessFeature, GroupAccess>>,
   personaSwitch?: PersonaSwitch,
+  effortSwitch?: EffortSwitch,
 ): void {
   bot.on('interaction', async (_iCtx: unknown, event: InteractionEvent) => {
     // scope/targetId 推导对齐消息事件（inbound.ts）：按 scene 判定类型，群用 group_openid，私聊用 user_openid
@@ -58,7 +62,7 @@ export function bindInteractionHandler(
     // 记录互动事件 id，作为后续被动回复候选（event_id）
     cacheEventId(scope, targetId, event.id);
 
-    const code = dispatchInteraction(event, manager, dndButtons, toolAccess, groupAccess, personaSwitch);
+    const code = dispatchInteraction(event, manager, dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
     await bot.acknowledgeInteraction(event.id, code).catch(() => {});
   });
 }

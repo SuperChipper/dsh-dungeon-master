@@ -142,8 +142,8 @@ Configurable in the DSH Web **Plugins** settings panel:
 | 🎭 Personas | Per-chat `/persona` switching with isolated per-persona history, incremental handoffs, preserved source model, and `scripts/check-persona-handoff-host.mjs` codec check |
 | 🧠 Shared notes | Markdown memory library under `notes/` with BM25 recall, group-scoped `chat` notes, and owner `/bot-notes` inspection |
 | 😺 Stickers & Art | Emotion-based saving (`qqbot_save_sticker`), hash matching, [`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md), and [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) |
-| 🖼 Multimodal | Caption + media sending, native multimodal image input (when the main model supports image input), online TTS / configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting local videos and Bilibili URLs/BVIDs/b23 links with optional subtitles/top comments and `skip_video` text-only mode) |
-| 🔧 Utilities | Optional fanart fetcher, reverse image search, external sing service (all `enabled: false` by default), plus `/bot-cleanup` |
+| 🖼 Multimodal | Caption + media sending, `qqbot_send_file(as_voice)` voice/attachment toggle, native multimodal image input, pluggable TTS (`edge-tts` / OpenAI `/audio/speech` / `tts/v1` webhook / `ctx.qqbot` companion plugins), configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting local videos and Bilibili URLs/BVIDs/b23 links with optional subtitles/top comments and `skip_video` text-only mode) |
+| 🔧 Utilities & Extensions | Optional fanart fetcher (`qqbot_fanart`) and reverse image search (`qqbot_reverse_image`, both `enabled: false` by default), `/bot-cleanup`, plus the public Cordis `ctx.qqbot` service surface for companion plugins (see [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)) |
 | ⏰ Reliability | Scheduled-task migration on `/new` & persona switch, proactive retry queue, and `modelFailover` primary/backup failover |
 
 ### Permissions & Privacy

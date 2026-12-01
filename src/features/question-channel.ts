@@ -16,9 +16,10 @@
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { parseAnswer } from './answer-parser.ts';
-import { buildKeyboard, formatQuestion } from './question-renderer.ts';
+import { buildKeyboard, formatQuestion, INLINE_DETAIL_MAX_CHARS } from './question-renderer.ts';
 import { decodeButtonData } from './button-utils.ts';
 import { resolveGroupTriggerPolicy, type GroupTriggerMode } from './group-trigger.ts';
+import { chunkMarkdownText } from '../transport/chunker.ts';
 
 // ── 最小契约（对齐 dsh-user-questions，避免硬依赖） ──
 
@@ -31,6 +32,8 @@ export interface UserQuestion {
   id: string;
   header?: string;
   question: string;
+  /** 可选长篇详情正文（如 `/plan` 退出审批时携带的完整 Markdown 计划） */
+  detail?: string;
   options?: UserQuestionOption[];
   multiSelect?: boolean;
 }
@@ -83,6 +86,7 @@ export interface QuestionChannelConfigLike {
   groupReplyProbability?: number;
   replyDesire?: { enabled?: boolean };
   askTimeoutMs: number;
+  textChunkLimit?: number;
 }
 
 // ── 错误语义（对齐 dsh-user-questions 的 UserQuestionError code 约定） ──
@@ -286,20 +290,36 @@ export class QuestionChannel {
     entry.resolve({ answers: entry.collected });
   }
 
-  /** 发送单个问题：优先带按钮，按钮发送失败降级纯文本 */
+  /** 发送单个问题：超长 detail（如计划正文）先分片发出，再发带按钮的提问卡片，按钮失败降级纯文本 */
   private async sendQuestion(record: QuestionSessionRecordLike, question: UserQuestion): Promise<void> {
     const hint = record.scope === 'group' && resolveGroupTriggerPolicy(this.config).requireMentionHint;
     const keyboard = buildKeyboard(question);
+    const detail = question.detail?.trim() ?? '';
+    const chunkLimit = Math.max(500, this.config.textChunkLimit ?? INLINE_DETAIL_MAX_CHARS);
+    const detailSentSeparately = detail.length > Math.min(INLINE_DETAIL_MAX_CHARS, chunkLimit);
     try {
+      if (detailSentSeparately) {
+        const detailBody = question.header ? `**${question.header}**\n\n${detail}` : detail;
+        for (const chunk of chunkMarkdownText(detailBody, chunkLimit)) {
+          await this.sender.sendMarkdown(record.replyTarget, chunk);
+        }
+      }
       if (keyboard) {
         try {
-          await this.sender.sendMarkdown(record.replyTarget, formatQuestion(question, hint, true), { keyboard });
+          await this.sender.sendMarkdown(
+            record.replyTarget,
+            formatQuestion(question, hint, true, { detailSentSeparately }),
+            { keyboard },
+          );
           return;
         } catch (err) {
           this.logger.warn(`im-qqbot: keyboard send failed, fallback to text: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      await this.sender.sendMarkdown(record.replyTarget, formatQuestion(question, hint, false));
+      await this.sender.sendMarkdown(
+        record.replyTarget,
+        formatQuestion(question, hint, false, { detailSentSeparately }),
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(`im-qqbot: question send failed key=${record.sessionKey}: ${msg}`);

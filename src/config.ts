@@ -206,88 +206,40 @@ export interface SendFileConfig {
   extraRoots: string[];
 }
 
-export const ELEVENLABS_OUTPUT_FORMATS = [
-  'mp3_44100_128',
-  'mp3_44100_192',
-  'mp3_44100_64',
-  'mp3_22050_32',
-] as const;
-export type ElevenLabsOutputFormat = (typeof ELEVENLABS_OUTPUT_FORMATS)[number];
-
-/** ElevenLabs 在线 TTS 配置 */
-export interface ElevenLabsSpeakConfig {
-  /** 是否优先使用 ElevenLabs 在线 TTS（失败或未配好时自动回退本地服务 / edge-tts） */
-  enabled: boolean;
-  /** ElevenLabs API 根地址（默认 https://api.elevenlabs.io/v1） */
-  baseUrl: string;
-  /** 直填 API Key（优先于凭证/环境变量，不上表单回显） */
-  apiKey: string;
-  /** API Key 凭证名或环境变量名（默认 ELEVENLABS_API_KEY） */
-  apiKeyEnv: string;
-  /** 语音合成模型 ID（默认 eleven_v4） */
-  modelId: string;
-  /** 输出音频格式（需 MP3 以便直接作为 QQ 语音发送） */
-  outputFormat: ElevenLabsOutputFormat;
-  /** 默认兜底 voice_id（当人设未单独映射时使用） */
-  defaultVoiceId: string;
-  /** 人设 ID 到 ElevenLabs voice_id 的映射（如 persona-a -> <voice_id>） */
-  roleVoices: Record<string, string>;
-  /** 语速倍率（0.7 ~ 1.2，1.0 = 原速） */
-  speed: number;
-  /** 语音稳定性（0 ~ 1） */
-  stability: number;
-  /** 音色相似度增强（0 ~ 1） */
-  similarityBoost: number;
-  /** 说话风格夸张度（0 ~ 1） */
-  styleExaggeration: number;
-  /** 是否开启说话人增强（use_speaker_boost） */
-  useSpeakerBoost: boolean;
-  /** 请求超时（ms） */
-  timeoutMs: number;
-}
-
-/** DeepSeek 在线 TTS 配置（/v1/tools/tts，stella=海星 / tide=暗潮） */
-export interface DeepSeekSpeakConfig {
-  /** 是否启用 DeepSeek 在线 TTS（按角色/人设映射路由，失败时自动回退本地服务 / edge-tts） */
-  enabled: boolean;
-  /** DeepSeek API 根地址（默认 https://api.deepseek.com/v1） */
-  baseUrl: string;
-  /** 直填 API Key（优先于凭证/环境变量，不上表单回显） */
-  apiKey: string;
-  /** API Key 凭证名或环境变量名（默认 DEEPSEEK_API_KEY） */
-  apiKeyEnv: string;
-  /** 默认兜底 voice_id（如 stella / tide；留空则仅按 roleVoices 命中时走 DeepSeek） */
-  defaultVoiceId: string;
-  /** 人设 ID 到 DeepSeek voice_id 的映射（如 persona-a -> stella） */
-  roleVoices: Record<string, string>;
-  /** 语速倍率（0.5 ~ 2.0，1.0 = 原速，非 1.0 时用 ffmpeg atempo 调整） */
-  speed: number;
-  /** 请求超时（ms） */
-  timeoutMs: number;
-}
+export const SPEAK_MODES = ['edge', 'openai', 'webhook'] as const;
+export type SpeakMode = (typeof SPEAK_MODES)[number];
 
 export interface SpeakConfig {
   /** 是否注册 qqbot_speak 语音合成工具 */
   enabled: boolean;
-  /** edge-tts 音色名（ms neural voice） */
+  /** 合成驱动模式：edge（内置免费）| openai（标准 /audio/speech）| webhook（通用 HTTP tts/v1） */
+  mode: SpeakMode;
+  /** mode=openai（/v1 前缀或完整 /audio/speech）或 mode=webhook（完整 POST URL）时的接口地址 */
+  endpoint: string;
+  /** 直填 API Key（优先于凭证/环境变量，不上表单回显） */
+  apiKey: string;
+  /** API Key 凭证名或环境变量名（留空时 openai 默认 OPENAI_API_KEY，webhook 默认 QQBOT_TTS_API_KEY） */
+  apiKeyEnv: string;
+  /** mode=openai 时的模型 ID（如 tts-1 / FunAudioLLM/CosyVoice2-0.5B） */
+  model: string;
+  /** openai/webhook 下的默认音色 ID（人设未单独映射时使用） */
+  defaultVoice: string;
+  /** 统一的人设 ID 到音色 ID 映射（personaId -> voiceId，配合人设 .md 的 voiceId 头字段） */
+  roleVoices: Record<string, string>;
+  /** 外部 TTS 语速倍率（0.5 ~ 2.0，1.0 = 原速） */
+  speed: number;
+  /** 外部 TTS 请求超时（ms，默认 60000） */
+  timeoutMs: number;
+  /** 外部 TTS（含 Cordis 插件 / openai / webhook）失败或返回 204 跳过时是否回退 edge-tts（默认 true） */
+  fallbackToEdge: boolean;
+  /** edge-tts 音色名（ms neural voice，默认与兜底共用） */
   voice: string;
-  /** 语速调整，如 +8% / -5% */
+  /** edge-tts 语速调整，如 +8% / -5% */
   rate: string;
   /** 单条语音最多合成多少字（QQ 语音单条上限 20MB，1500 字约 4～5 分钟） */
   maxChars: number;
   /** edge-tts 可执行命令；空 = 依次尝试 edge-tts / python -m edge_tts / py -m edge_tts */
   command: string;
-  /**
-   * 本地 GPT-SoVITS 服务地址（如 http://127.0.0.1:8765）；空 = 只用 edge-tts。
-   * 填了就先走本地服务，那边比 edge-tts 更像「有情绪的嗓子」，失败再退回 edge-tts。
-   */
-  gsvUrl: string;
-  /** GPT-SoVITS 语速倍率，1.0 = 原速（edge-tts 的 rate 是百分比，两者不通用） */
-  gsvSpeed: number;
-  /** ElevenLabs 在线 TTS 配置（可选；启用后优先走 ElevenLabs） */
-  elevenlabs?: ElevenLabsSpeakConfig;
-  /** DeepSeek 在线 TTS 配置（可选；支持海星 stella / 暗潮 tide） */
-  deepseek?: DeepSeekSpeakConfig;
 }
 
 export interface FileAccessConfig {
@@ -352,13 +304,6 @@ export interface PersonasConfig {
   root: string;
 }
 
-export interface SingConfig {
-  /** 是否注册 qqbot_sing 点歌工具（对接外部唱歌 HTTP 服务） */
-  enabled: boolean;
-  /** 唱歌服务地址（空 = QQBOT_SING_URL 或 http://127.0.0.1:8766） */
-  baseUrl: string;
-}
-
 export interface ReverseImageConfig {
   /** 是否注册 qqbot_reverse_image 以图搜图工具 */
   enabled: boolean;
@@ -380,6 +325,8 @@ export interface DndCombatAgentConfig {
   reasoningEffort: string;
   /** 每场新子会话继承的最近对话字数，不复制整个主会话 */
   contextChars: number;
+  /** 战斗代理使用的群聊人设 ID：'default'（默认肥鱼）、'inherit'（跟随当前群人设）、'none'（不加载人设）或指定人设 ID */
+  persona: string;
 }
 
 export interface DndConfig {
@@ -590,8 +537,6 @@ export interface ImQQBotConfig {
   personas?: PersonasConfig;
   /** 共享笔记库（qqbot_notes_search / qqbot_notes_save + 自动召回） */
   notes: NotesConfig;
-  /** 外部唱歌服务工具（qqbot_sing，默认关闭） */
-  sing?: SingConfig;
   /** 以图搜图工具（qqbot_reverse_image，默认关闭） */
   reverseImage?: ReverseImageConfig;
   /** 搜图工具（qqbot_fanart，默认关闭） */
@@ -713,11 +658,6 @@ export const NotesSchema: Schema<NotesConfig> = Schema.object({
   judge: NoteJudgeSchema.description('注入相关性打分'),
 });
 
-export const SingSchema: Schema<SingConfig> = Schema.object({
-  enabled: Schema.boolean().default(false).description('是否注册 qqbot_sing 点歌工具'),
-  baseUrl: Schema.string().default('').description('点歌服务 HTTP 地址（空=QQBOT_SING_URL 或 http://127.0.0.1:8766）'),
-}).default({ enabled: false, baseUrl: '' });
-
 export const ReverseImageSchema: Schema<ReverseImageConfig> = Schema.object({
   enabled: Schema.boolean().default(false).description('是否注册 qqbot_reverse_image 以图搜图工具'),
 }).default({ enabled: false });
@@ -729,7 +669,7 @@ export const FanartSchema: Schema<FanartConfig> = Schema.object({
 });
 
 export const DND_COMBAT_AGENT_DEFAULTS: DndCombatAgentConfig = {
-  enabled: false, provider: '', model: '', reasoningEffort: '', contextChars: 8000,
+  enabled: false, provider: '', model: '', reasoningEffort: '', contextChars: 8000, persona: 'default',
 };
 
 export const DndCombatAgentSchema: Schema<DndCombatAgentConfig> = Schema.object({
@@ -738,6 +678,7 @@ export const DndCombatAgentSchema: Schema<DndCombatAgentConfig> = Schema.object(
   model: Schema.string().default('').description('战斗模型 ID'),
   reasoningEffort: Schema.string().default('').description('战斗推理强度（空=模型默认）'),
   contextChars: Schema.number().min(1000).max(30000).step(1).default(8000).description('开战交接的最近对话字数上限'),
+  persona: Schema.string().default('default').description('战斗代理使用的群聊人设 ID（default = 默认人设，inherit = 跟随当前群人设，none = 不加载人设，或指定人设 ID）'),
 });
 
 export const DND_DEFAULT_SNAPSHOT_INTERVAL_TURNS = 4;
@@ -938,83 +879,41 @@ export const SendFileSchema: Schema<SendFileConfig> = Schema.object({
   extraRoots: [],
 });
 
-export const ELEVENLABS_SPEAK_DEFAULTS: ElevenLabsSpeakConfig = {
-  enabled: false,
-  baseUrl: 'https://api.elevenlabs.io/v1',
-  apiKey: '',
-  apiKeyEnv: 'ELEVENLABS_API_KEY',
-  modelId: 'eleven_v4',
-  outputFormat: 'mp3_44100_128',
-  defaultVoiceId: '',
-  roleVoices: {},
-  speed: 1.0,
-  stability: 0.5,
-  similarityBoost: 0.75,
-  styleExaggeration: 0.0,
-  useSpeakerBoost: true,
-  timeoutMs: 180000,
-};
-
-export const ElevenLabsSpeakSchema: Schema<ElevenLabsSpeakConfig> = Schema.object({
-  enabled: Schema.boolean().default(ELEVENLABS_SPEAK_DEFAULTS.enabled).description('是否优先使用 ElevenLabs 在线语音合成'),
-  baseUrl: Schema.string().default(ELEVENLABS_SPEAK_DEFAULTS.baseUrl).description('ElevenLabs API 根地址'),
-  apiKey: Schema.string().default(ELEVENLABS_SPEAK_DEFAULTS.apiKey).description('直填 API Key（不上表单回显）'),
-  apiKeyEnv: Schema.string().default(ELEVENLABS_SPEAK_DEFAULTS.apiKeyEnv).description('API Key 凭证名或环境变量名'),
-  modelId: Schema.string().default(ELEVENLABS_SPEAK_DEFAULTS.modelId).description('模型 ID（如 eleven_v4、eleven_v4_turbo、eleven_v3、eleven_multilingual_v2、eleven_flash_v2_5）'),
-  outputFormat: Schema.union(ELEVENLABS_OUTPUT_FORMATS.map((fmt) => Schema.const(fmt))).default(ELEVENLABS_SPEAK_DEFAULTS.outputFormat).description('MP3 输出格式'),
-  defaultVoiceId: Schema.string().default(ELEVENLABS_SPEAK_DEFAULTS.defaultVoiceId).description('默认兜底 voice_id'),
-  roleVoices: Schema.dict(Schema.string()).default(ELEVENLABS_SPEAK_DEFAULTS.roleVoices).description('角色/人设到 voice_id 的映射'),
-  speed: Schema.number().min(0.7).max(1.2).default(ELEVENLABS_SPEAK_DEFAULTS.speed).description('语速倍率（0.7-1.2）'),
-  stability: Schema.number().min(0).max(1).default(ELEVENLABS_SPEAK_DEFAULTS.stability).description('stability（0-1）'),
-  similarityBoost: Schema.number().min(0).max(1).default(ELEVENLABS_SPEAK_DEFAULTS.similarityBoost).description('similarity_boost（0-1）'),
-  styleExaggeration: Schema.number().min(0).max(1).default(ELEVENLABS_SPEAK_DEFAULTS.styleExaggeration).description('style 风格强度（0-1）'),
-  useSpeakerBoost: Schema.boolean().default(ELEVENLABS_SPEAK_DEFAULTS.useSpeakerBoost).description('是否开启 use_speaker_boost'),
-  timeoutMs: Schema.number().min(3000).max(600000).step(1).default(ELEVENLABS_SPEAK_DEFAULTS.timeoutMs).description('请求超时（ms）'),
-}).default(ELEVENLABS_SPEAK_DEFAULTS);
-
-export const DEEPSEEK_SPEAK_DEFAULTS: DeepSeekSpeakConfig = {
-  enabled: false,
-  baseUrl: 'https://api.deepseek.com/v1',
-  apiKey: '',
-  apiKeyEnv: 'DEEPSEEK_API_KEY',
-  defaultVoiceId: '',
-  roleVoices: {},
-  speed: 1.0,
-  timeoutMs: 180000,
-};
-
-export const DeepSeekSpeakSchema: Schema<DeepSeekSpeakConfig> = Schema.object({
-  enabled: Schema.boolean().default(DEEPSEEK_SPEAK_DEFAULTS.enabled).description('是否启用 DeepSeek 在线 TTS'),
-  baseUrl: Schema.string().default(DEEPSEEK_SPEAK_DEFAULTS.baseUrl).description('DeepSeek API 根地址'),
-  apiKey: Schema.string().default(DEEPSEEK_SPEAK_DEFAULTS.apiKey).description('直填 API Key（不上表单回显）'),
-  apiKeyEnv: Schema.string().default(DEEPSEEK_SPEAK_DEFAULTS.apiKeyEnv).description('API Key 凭证名或环境变量名'),
-  defaultVoiceId: Schema.string().default(DEEPSEEK_SPEAK_DEFAULTS.defaultVoiceId).description('默认兜底 voice_id（如 stella / tide）'),
-  roleVoices: Schema.dict(Schema.string()).default(DEEPSEEK_SPEAK_DEFAULTS.roleVoices).description('角色/人设到 voice_id 的映射'),
-  speed: Schema.number().min(0.5).max(2.0).default(DEEPSEEK_SPEAK_DEFAULTS.speed).description('语速倍率（0.5-2.0）'),
-  timeoutMs: Schema.number().min(3000).max(600000).step(1).default(DEEPSEEK_SPEAK_DEFAULTS.timeoutMs).description('请求超时（ms）'),
-}).default(DEEPSEEK_SPEAK_DEFAULTS);
-
-export const SpeakSchema: Schema<SpeakConfig> = Schema.object({
-  enabled: Schema.boolean().default(true).description('是否注册 qqbot_speak 语音合成工具'),
-  voice: Schema.string().default('zh-CN-XiaoyiNeural').description('edge-tts 音色名'),
-  rate: Schema.string().default('+8%').description('语速调整，如 +8% / -5%'),
-  maxChars: Schema.number().min(10).max(5000).step(1).default(1500).description('单条语音字数上限（QQ 语音单条上限 20MB，1500 字约 4～5 分钟）'),
-  command: Schema.string().default('').description('edge-tts 可执行命令（空=自动探测）'),
-  gsvUrl: Schema.string().default('').description('本地 GPT-SoVITS 服务地址（空=edge-tts）'),
-  gsvSpeed: Schema.number().default(1.0).description('GPT-SoVITS 语速倍率（1.0=原速）'),
-  elevenlabs: ElevenLabsSpeakSchema.description('ElevenLabs 在线 TTS 配置（启用后优先使用）'),
-  deepseek: DeepSeekSpeakSchema.description('DeepSeek 在线 TTS 配置（支持海星 stella 等音色）'),
-}).default({
+export const SPEAK_DEFAULTS: SpeakConfig = {
   enabled: true,
+  mode: 'edge',
+  endpoint: '',
+  apiKey: '',
+  apiKeyEnv: '',
+  model: '',
+  defaultVoice: '',
+  roleVoices: {},
+  speed: 1.0,
+  timeoutMs: 60000,
+  fallbackToEdge: true,
   voice: 'zh-CN-XiaoyiNeural',
   rate: '+8%',
   maxChars: 1500,
   command: '',
-  gsvUrl: '',
-  gsvSpeed: 1.0,
-  elevenlabs: ELEVENLABS_SPEAK_DEFAULTS,
-  deepseek: DEEPSEEK_SPEAK_DEFAULTS,
-});
+};
+
+export const SpeakSchema: Schema<SpeakConfig> = Schema.object({
+  enabled: Schema.boolean().default(SPEAK_DEFAULTS.enabled).description('是否注册 qqbot_speak 语音合成工具'),
+  mode: Schema.union(SPEAK_MODES.map((m) => Schema.const(m))).default(SPEAK_DEFAULTS.mode).description('语音合成模式：edge / openai / webhook'),
+  endpoint: Schema.string().default(SPEAK_DEFAULTS.endpoint).description('mode=openai 或 webhook 时的接口地址'),
+  apiKey: Schema.string().default(SPEAK_DEFAULTS.apiKey).description('直填 API Key（优先于凭证/环境变量，不上表单回显）'),
+  apiKeyEnv: Schema.string().default(SPEAK_DEFAULTS.apiKeyEnv).description('API Key 凭证名或环境变量名'),
+  model: Schema.string().default(SPEAK_DEFAULTS.model).description('mode=openai 时的模型名'),
+  defaultVoice: Schema.string().default(SPEAK_DEFAULTS.defaultVoice).description('openai/webhook 默认音色 ID'),
+  roleVoices: Schema.dict(Schema.string()).default(SPEAK_DEFAULTS.roleVoices).description('人设 ID 到音色 ID 的统一映射'),
+  speed: Schema.number().min(0.5).max(2.0).default(SPEAK_DEFAULTS.speed).description('外部 TTS 语速倍率（0.5-2.0）'),
+  timeoutMs: Schema.number().min(3000).max(600000).step(1).default(SPEAK_DEFAULTS.timeoutMs).description('外部 TTS 请求超时（ms）'),
+  fallbackToEdge: Schema.boolean().default(SPEAK_DEFAULTS.fallbackToEdge).description('外部 TTS 失败或跳过时是否自动回退 edge-tts'),
+  voice: Schema.string().default(SPEAK_DEFAULTS.voice).description('edge-tts 音色名'),
+  rate: Schema.string().default(SPEAK_DEFAULTS.rate).description('edge-tts 语速调整，如 +8% / -5%'),
+  maxChars: Schema.number().min(10).max(5000).step(1).default(SPEAK_DEFAULTS.maxChars).description('单条语音字数上限（QQ 语音单条上限 20MB，1500 字约 4～5 分钟）'),
+  command: Schema.string().default(SPEAK_DEFAULTS.command).description('edge-tts 可执行命令（空=自动探测）'),
+}).default(SPEAK_DEFAULTS);
 
 /** 群聊触发模式子 Schema（不设 default，缺省时兼容读取存量三开关） */
 export const GroupTriggerModeSchema: Schema<GroupTriggerMode> = Schema.union([
@@ -1135,7 +1034,6 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     },
     judge: NOTE_JUDGE_DEFAULTS,
   }).description('共享笔记库配置'),
-  sing: SingSchema.description('点歌工具配置（默认关闭，需外部唱歌 HTTP 服务）'),
   reverseImage: ReverseImageSchema.description('以图搜图工具开关（默认关闭）'),
   fanart: FanartSchema.default({
     enabled: false,

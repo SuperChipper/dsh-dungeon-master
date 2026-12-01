@@ -199,6 +199,9 @@ export function PersonasManager(): ReactNode {
           '当前为内置人设目录；建议在上方「人设目录」填独立路径（如 ~/.dsh-qqbot/personas），避免升级覆盖自定义文件')
       : null,
 
+    createElement('p', { className: 'imqb2-hint' },
+      '用法：在 QQ 群或私聊发送 /persona（或 /人设）可独立切换人设并隔离会话历史；default.group.md / default.direct.md 为默认兜底人设，直接编辑目录内的 .md 文件无需重启即时生效。'),
+
     info !== null
       ? info.personas.length > 0
         ? createElement('div', { className: 'imqb2-chip-list' },

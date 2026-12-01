@@ -43,7 +43,7 @@ import {
   ReplyDesireSchema,
   ReverseImageSchema,
   SendFileSchema,
-  SingSchema,
+  SPEAK_MODES,
   SpeakSchema,
   StickersSchema,
   ToolAccessSchema,
@@ -167,7 +167,7 @@ const EDITABLE_CONFIG_KEYS = new Set([
   'steerWindowMs', 'processingTimeoutMs', 'askTimeoutMs',
   'tmpDir', 'tmpTtlHours', 'tmpMaxTotalMB',
   'access', 'fileAccess', 'stickers', 'personas', 'notes', 'toolAccess', 'modelFailover',
-  'media', 'vision', 'asr', 'video', 'imageGen', 'sendFile', 'speak', 'cleanup', 'sing', 'reverseImage', 'fanart', 'dnd',
+  'media', 'vision', 'asr', 'video', 'imageGen', 'sendFile', 'speak', 'cleanup', 'reverseImage', 'fanart', 'dnd',
 ]);
 
 /** 白名单键的子 Schema（服务端校验：客户端校验仅为体验，安全边界在宿主） */
@@ -238,13 +238,31 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
     return ImageGenSchema(v as never);
   },
   sendFile: (v) => SendFileSchema(v as never),
-  speak: (v) => SpeakSchema(v as never),
+  speak: (v) => {
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('speak 必须是对象');
+    const obj = v as Record<string, unknown>;
+    if ('mode' in obj && !SPEAK_MODES.includes(obj.mode as never)) {
+      throw new TypeError(`speak.mode 必须是 ${SPEAK_MODES.join('/')}`);
+    }
+    return SpeakSchema(v as never);
+  },
   cleanup: (v) => CleanupSchema(v as never),
-  sing: (v) => SingSchema(v as never),
   reverseImage: (v) => ReverseImageSchema(v as never),
   fanart: (v) => FanartSchema(v as never),
-  // combatAgent 与跑团共用顶层键，仍由唯一真源校验模型路由和交接字数。
-  dnd: (v) => DndSchema(v as never),
+  // combatAgent 与跑团共用顶层键，仍由唯一真源校验模型路由、人设 ID 和交接字数。
+  dnd: (v) => {
+    const obj = v && typeof v === 'object' ? v as { combatAgent?: unknown } : undefined;
+    const combat = obj?.combatAgent && typeof obj.combatAgent === 'object'
+      ? obj.combatAgent as { persona?: unknown }
+      : undefined;
+    if (combat !== undefined && 'persona' in combat) {
+      if (typeof combat.persona !== 'string') throw new TypeError('dnd.combatAgent.persona 必须是字符串');
+      if (combat.persona.length > 64 || /[\\/\r\n]/.test(combat.persona)) {
+        throw new TypeError('dnd.combatAgent.persona 必须是合法的人设 ID（default / inherit / none 或人设文件名，不含路径分隔符）');
+      }
+    }
+    return DndSchema(v as never);
+  },
   replyDesire: (v) => ReplyDesireSchema(v as never),
 };
 
@@ -531,9 +549,10 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
 
   if (req.method === 'GET') {
     const current = options.currentConfig?.() ?? {};
-    // appSecret / asr.apiKey / asr.chatApiKey / asr.fallback.apiKey / video.apiKey / imageGen.apiKey / speak.{elevenlabs,deepseek}.apiKey / notes.semantic.apiKey 永不回传；其余（含只读 cwd）原样回显
+    // appSecret / asr.apiKey / asr.chatApiKey / asr.fallback.apiKey / video.apiKey / imageGen.apiKey / speak.apiKey / notes.semantic.apiKey 永不回传；其余（含只读 cwd）原样回显
     const {
       appSecret: _s,
+      sing: _sing,
       asr: asrValue,
       video: videoValue,
       imageGen: imageGenValue,
@@ -559,14 +578,14 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
       config.imageGen = { ...(imageGenValue as Record<string, unknown>), apiKey: '' };
     }
     if (speakValue !== undefined) {
-      const speak = speakValue as Record<string, unknown>;
-      const elevenlabs = speak.elevenlabs as Record<string, unknown> | undefined;
-      const deepseek = speak.deepseek as Record<string, unknown> | undefined;
-      config.speak = {
-        ...speak,
-        ...(elevenlabs === undefined ? {} : { elevenlabs: { ...elevenlabs, apiKey: '' } }),
-        ...(deepseek === undefined ? {} : { deepseek: { ...deepseek, apiKey: '' } }),
-      };
+      const {
+        elevenlabs: _el,
+        deepseek: _ds,
+        gsvUrl: _gsvUrl,
+        gsvSpeed: _gsvSpeed,
+        ...speakRest
+      } = speakValue as Record<string, unknown>;
+      config.speak = { ...speakRest, apiKey: '' };
     }
     if (notesValue !== undefined) {
       const notes = notesValue as Record<string, unknown>;
@@ -597,7 +616,13 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
         ? '凭据请使用绑定/更换/解绑功能'
         : key === 'cwd'
           ? 'cwd 为只读字段'
-          : '不支持的字段';
+          : key === 'sing'
+            ? 'sing 已从公共包迁出，请改用基于 ctx.qqbot 的独立 Cordis 伴生插件（保存其他设置时会自动清理旧字段）'
+            : key === 'bili'
+              ? 'bili 已合并至 video（qqbot_describe_video），请改用 video 开关'
+              : key === 'browser'
+                ? 'browser（Playwright）已于 0.9.0 下线移除'
+                : '不支持的字段';
       sendJson(res, 400, { ok: false, error: `${reason}: ${key}` });
       return;
     }
@@ -651,23 +676,18 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
     };
   }
   if (validated.speak !== undefined) {
-    const submittedSpeak = submitted.speak as Record<string, unknown> | undefined;
     const currentSpeak = (current.speak ?? {}) as Record<string, unknown>;
-    const nextSpeak: Record<string, unknown> = { ...(validated.speak as Record<string, unknown>) };
-    for (const subKey of ['elevenlabs', 'deepseek'] as const) {
-      const currentSub = currentSpeak[subKey] as Record<string, unknown> | undefined;
-      if (submittedSpeak !== undefined && !(subKey in submittedSpeak) && currentSub !== undefined) {
-        // 旧客户端不传 speak.{elevenlabs,deepseek} 时保留存量配置，避免 Schema 默认值把已保存的音色与密钥冲掉
-        nextSpeak[subKey] = currentSub;
-      } else if (nextSpeak[subKey] !== undefined && typeof nextSpeak[subKey] === 'object' && nextSpeak[subKey] !== null) {
-        const sub = nextSpeak[subKey] as Record<string, unknown>;
-        nextSpeak[subKey] = {
-          ...sub,
-          apiKey: (typeof sub.apiKey === 'string' && sub.apiKey !== '' ? sub.apiKey : currentSub?.apiKey) ?? '',
-        };
-      }
-    }
-    validated.speak = nextSpeak;
+    const {
+      elevenlabs: _el,
+      deepseek: _ds,
+      gsvUrl: _gsvUrl,
+      gsvSpeed: _gsvSpeed,
+      ...speak
+    } = validated.speak as Record<string, unknown>;
+    validated.speak = {
+      ...speak,
+      apiKey: (typeof speak.apiKey === 'string' && speak.apiKey !== '' ? speak.apiKey : currentSpeak.apiKey) ?? '',
+    };
   }
   if (validated.notes !== undefined) {
     const notes = validated.notes as Record<string, unknown>;

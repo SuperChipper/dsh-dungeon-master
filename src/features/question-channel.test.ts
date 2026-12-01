@@ -90,6 +90,21 @@ describe('formatQuestion', () => {
   it('adds @mention note for groups', () => {
     expect(formatQuestion(q2(), true, false)).toContain('需 @机器人');
   });
+
+  it('embeds short detail inline between header and question (plan review)', () => {
+    const q: UserQuestion = {
+      id: 'plan-review',
+      header: 'Plan review',
+      detail: '# 重构计划\n1. 更新适配器\n2. 补齐单测',
+      question: 'Approve this plan and leave plan mode?',
+      options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    };
+    const text = formatQuestion(q, false, true);
+    expect(text).toContain('**Plan review**');
+    expect(text).toContain('# 重构计划');
+    expect(text).toContain('---');
+    expect(text).toContain('Approve this plan and leave plan mode?');
+  });
 });
 
 describe('buildKeyboard', () => {
@@ -198,6 +213,34 @@ describe('QuestionChannel.askViaQQ', () => {
     expect(sent[0]?.text).toContain('点击下方按钮选择');
     ch.tryAnswer('c2c', 'U1', '1');
     await p;
+  });
+
+  it('splits oversized detail (e.g. long /plan output) into separate messages before sending button card', async () => {
+    const sent: SentMessage[] = [];
+    const ch = new QuestionChannel(
+      createManager(),
+      createSender(sent),
+      { requireMention: false, askTimeoutMs: 60_000, textChunkLimit: 800 },
+      createLogger(),
+    );
+    const longPlan = `# 大型计划\n\n${Array.from({ length: 70 }, (_, i) => `- 步骤 ${i + 1}：执行详细迁移与回归校验任务记录内容说明`).join('\n')}`;
+    const p = startAsk(ch, 'c2c', 'U1', [{
+      id: 'plan-review',
+      header: 'Plan review',
+      detail: longPlan,
+      question: 'Approve this plan and leave plan mode?',
+      options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    }]);
+    await sleep(20);
+    expect(sent.length).toBeGreaterThanOrEqual(3);
+    // 前置消息不带按钮，完整承载计划正文；最后一条带按钮卡片且提示正文在上方
+    expect(sent[0]?.opts?.keyboard).toBeUndefined();
+    expect(sent[0]?.text).toContain('# 大型计划');
+    const card = sent[sent.length - 1]!;
+    expect(card.opts?.keyboard).toBeDefined();
+    expect(card.text).toContain('详细内容见上方消息');
+    ch.tryAnswer('c2c', 'U1', '1');
+    expect(await p).toEqual({ answers: [{ id: 'plan-review', selected: ['Approve'] }] });
   });
 
   it('falls back to plain text when keyboard send fails', async () => {

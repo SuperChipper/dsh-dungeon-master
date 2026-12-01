@@ -63,7 +63,20 @@ export interface PersonaButtonData {
   n?: number;
 }
 
-export type ButtonData = QuestionButtonData | ApprovalButtonData | DndButtonData | AccessButtonData | PersonaButtonData;
+/** 推理强度按钮：a=动作（set 切换档位 / reset 恢复模型默认），e=档位 id */
+export interface EffortButtonData {
+  t: 'effort';
+  a: 'set' | 'reset';
+  e?: string;
+}
+
+export type ButtonData =
+  | QuestionButtonData
+  | ApprovalButtonData
+  | DndButtonData
+  | AccessButtonData
+  | PersonaButtonData
+  | EffortButtonData;
 
 /** 编码 button_data（JSON 字符串） */
 export function encodeButtonData(data: ButtonData): string {
@@ -74,7 +87,19 @@ export function encodeButtonData(data: ButtonData): string {
 export function decodeButtonData(raw: string): ButtonData | undefined {
   try {
     const parsed = JSON.parse(raw) as Partial<ButtonData>;
-    if (parsed !== null && typeof parsed === 'object' && (parsed.t === 'question' || parsed.t === 'approval' || parsed.t === 'dnd' || parsed.t === 'access' || parsed.t === 'image-gen-access' || parsed.t === 'persona')) {
+    if (
+      parsed !== null
+      && typeof parsed === 'object'
+      && (
+        parsed.t === 'question'
+        || parsed.t === 'approval'
+        || parsed.t === 'dnd'
+        || parsed.t === 'access'
+        || parsed.t === 'image-gen-access'
+        || parsed.t === 'persona'
+        || parsed.t === 'effort'
+      )
+    ) {
       return parsed as ButtonData;
     }
   } catch {

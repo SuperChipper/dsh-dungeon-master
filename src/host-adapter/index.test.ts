@@ -9,7 +9,7 @@ import {
   FanartSchema,
   ModelFailoverSchema,
   ReverseImageSchema,
-  SingSchema,
+  SpeakSchema,
 } from '../config.ts';
 import {
   DEFAULT_CHAT_BASE_URL,
@@ -18,6 +18,8 @@ import {
   DEFAULT_VIDEO_MODEL,
 } from '../media/chat-gateway.ts';
 import {
+  getHostCommandsService,
+  getHostLlmCapabilities,
   getHostService,
   installHostCompactionGuard,
   onHostAgentLifecycle,
@@ -26,6 +28,7 @@ import {
   onHostSystemPromptAssemble,
   onHostToolsExecute,
   onHostToolsPostExecute,
+  readAgentModelService,
   readHostContextProp,
   readSessionContentGeneration,
   readSessionEvents,
@@ -160,6 +163,26 @@ describe('host-adapter', () => {
     expect(on).toHaveBeenCalledWith('agent/pre-step', preStep, { global: true });
     expect(onHostAgentPreStep({} as unknown as Context, preStep)).toBe(false);
   });
+
+  it('getHostCommandsService / getHostLlmCapabilities / readAgentModelService 按契约校验能力', () => {
+    const commands = { list: vi.fn(() => []), execute: vi.fn() };
+    const llm = { resolveModelInfo: vi.fn(), resolveCallConfig: vi.fn() };
+    const ctx = {
+      get: (name: string) => (name === 'commands' ? commands : name === 'llm' ? llm : undefined),
+    } as unknown as Context;
+
+    expect(getHostCommandsService(ctx)).toBe(commands);
+    expect(getHostCommandsService(undefined)).toBeUndefined();
+    expect(getHostCommandsService({ get: () => ({ list: vi.fn() }) } as unknown as Context)).toBeUndefined();
+
+    expect(getHostLlmCapabilities(ctx)).toBe(llm);
+    expect(getHostLlmCapabilities({ get: () => ({}) } as unknown as Context)).toBeUndefined();
+
+    const model = { current: vi.fn(), select: vi.fn() };
+    expect(readAgentModelService({ model })).toBe(model);
+    expect(readAgentModelService({ model: { current: vi.fn() } })).toBeUndefined();
+    expect(readAgentModelService(undefined)).toBeUndefined();
+  });
 });
 
 function walkProductionTsFiles(dir: string): string[] {
@@ -200,12 +223,14 @@ describe('plugin boundary invariants', () => {
   it('公开发包默认配置保持去个人化且非核心扩展工具默认关闭', () => {
     expect(FanartSchema({} as never).enabled).toBe(false);
     expect(ReverseImageSchema(undefined).enabled).toBe(false);
-    expect(SingSchema(undefined).enabled).toBe(false);
+    expect(SpeakSchema(undefined).mode).toBe('edge');
+    expect(SpeakSchema(undefined).endpoint).toBe('');
 
     const fullDefaults = ConfigSchema({} as never);
     expect(fullDefaults.fanart.enabled).toBe(false);
     expect(fullDefaults.reverseImage?.enabled).toBe(false);
-    expect(fullDefaults.sing?.enabled).toBe(false);
+    expect(fullDefaults.speak.mode).toBe('edge');
+    expect('sing' in fullDefaults).toBe(false);
 
     const failover = ModelFailoverSchema({} as never);
     expect(failover.backupProvider).toBe('');

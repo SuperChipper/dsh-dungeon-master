@@ -3,7 +3,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
-import type { ImQQBotConfig } from '../config.ts';
+import type { ImQQBotConfig, SpeakMode } from '../config.ts';
 import type { SessionRecord } from '../session/types.ts';
 import type { ChatScope } from '../types.ts';
 import { defaultEnvFiles } from '../shared/paths.ts';
@@ -12,11 +12,14 @@ import type { Persona, PersonaSwitchState } from './persona-store.ts';
 import type { HandoffState } from './persona-handoff.ts';
 import { readScheduleMigrations, scheduleStorageHome } from '../session/schedule-migration.ts';
 
-export type GsvProbeStatus = 'disabled' | 'reachable' | 'offline';
+export type TtsProbeStatus = 'disabled' | 'reachable' | 'offline';
 
 export interface BotDoctorManagerLike {
   readonly size: number;
   readonly notesStore?: unknown;
+  readonly qqbotService?: {
+    listTtsProviders(): ReadonlyArray<{ id: string; priority: number }>;
+  };
   readonly personaStore?: {
     readonly dir?: string;
     list(scope?: ChatScope): Persona[];
@@ -54,15 +57,52 @@ export interface BotDoctorReport {
   contextLock: { locked: boolean; reasons: string[] };
   notesEnabled: boolean;
   scheduleCount: number;
-  gsv: { url: string; status: GsvProbeStatus };
-  elevenlabs: { enabled: boolean; hasKey: boolean; configuredVoices: number };
-  deepseek: { enabled: boolean; hasKey: boolean; configuredVoices: number };
+  tts: {
+    enabled: boolean;
+    mode: SpeakMode;
+    endpoint: string;
+    status: TtsProbeStatus;
+    hasKey: boolean;
+    configuredVoices: number;
+    externalProviders: string[];
+  };
   warnings: string[];
 }
 
 export type UrlProbe = (url: string, timeoutMs: number) => Promise<'reachable' | 'offline'>;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * 检查配置中已下线或已迁出的旧版顶层/子级字段，供插件启动日志与 /bot-doctor 共用。
+ */
+export function collectLegacyConfigWarnings(config: Partial<ImQQBotConfig> | Record<string, unknown>): string[] {
+  const warnings: string[] = [];
+  const raw = config as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(raw, 'browser') && raw.browser !== undefined) {
+    warnings.push('配置仍含已下线的 browser 字段（Playwright 已于 0.9.0 移除），保存一次设置会自动清理或可手动删除');
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'bili') && raw.bili !== undefined) {
+    warnings.push('配置仍含已下线的 bili 字段（B 站视频读取已统一并入 qqbot_describe_video，由 video 开关控制），保存一次设置会自动清理或可手动删除');
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'sing') && raw.sing !== undefined) {
+    warnings.push('配置仍含已迁出的 sing 字段（点歌工具已从公共包移出，可改用基于 ctx.qqbot 的独立 Cordis 伴生插件，见 docs/AGENT_GUIDE.md），保存一次设置会自动清理或可手动删除');
+  }
+  const rawSpeak = raw.speak as Record<string, unknown> | undefined;
+  if (rawSpeak !== undefined && typeof rawSpeak === 'object' && rawSpeak !== null) {
+    const legacySpeakKeys: string[] = [];
+    if (rawSpeak.elevenlabs !== undefined) legacySpeakKeys.push('elevenlabs');
+    if (rawSpeak.deepseek !== undefined) legacySpeakKeys.push('deepseek');
+    if (typeof rawSpeak.gsvUrl === 'string' && rawSpeak.gsvUrl.trim() !== '') legacySpeakKeys.push('gsvUrl');
+    if (rawSpeak.gsvSpeed !== undefined && legacySpeakKeys.length === 0) legacySpeakKeys.push('gsvSpeed');
+    if (legacySpeakKeys.length > 0) {
+      warnings.push(
+        `speak 仍含已迁出的私有厂商字段（${legacySpeakKeys.join(' / ')}），现已统一收口为 mode=openai|webhook 或通过 ctx.qqbot.registerTtsProvider() 挂载外部 Cordis 插件（见 docs/AGENT_GUIDE.md），保存一次设置会自动清理`,
+      );
+    }
+  }
+  return warnings;
+}
 
 function hasEnvKeyInFiles(envFiles: readonly string[], keyRef: string): boolean {
   for (const file of envFiles) {
@@ -153,12 +193,7 @@ export async function runBotDoctor(deps: {
       : defaultEnvFiles()
   );
 
-  if (Object.prototype.hasOwnProperty.call(config, 'browser') && (config as Record<string, unknown>).browser !== undefined) {
-    warnings.push('配置仍含已下线的 browser 字段（Playwright 已于 0.9.0 移除），保存一次设置会自动清理或可手动删除');
-  }
-  if (Object.prototype.hasOwnProperty.call(config, 'bili') && (config as Record<string, unknown>).bili !== undefined) {
-    warnings.push('配置仍含已下线的 bili 字段（B 站视频读取已统一并入 qqbot_describe_video，由 video 开关控制），保存一次设置会自动清理或可手动删除');
-  }
+  warnings.push(...collectLegacyConfigWarnings(config));
   const asrChatUrl = (config.asr?.chatBaseUrl ?? '').trim()
     || (env.QQBOT_TRANSCRIBE_BASE_URL ?? '').trim()
     || (hasEnvKeyInFiles(envFiles, 'QQBOT_TRANSCRIBE_BASE_URL') ? 'configured' : '');
@@ -182,9 +217,6 @@ export async function runBotDoctor(deps: {
     && Boolean(config.fanart?.proxy?.trim() || config.fanart?.poolDir?.trim())
   ) {
     warnings.push('fanart 填有代理/标签池配置但当前未开启（0.9.0 起扩展工具默认关闭，如需继续使用请开启 fanart.enabled）');
-  }
-  if (config.sing?.enabled !== true && Boolean(config.sing?.baseUrl?.trim())) {
-    warnings.push('sing 填有 baseUrl 但当前未开启（0.9.0 起扩展工具默认关闭，如需继续使用请开启 sing.enabled）');
   }
   if (
     typeof config.idleCompactMinutes === 'number'
@@ -213,44 +245,41 @@ export async function runBotDoctor(deps: {
     warnings.push('定时任务目录读取失败');
   }
 
-  const gsvUrl = (config.speak?.gsvUrl ?? '').trim();
-  const gsvStatus: GsvProbeStatus = gsvUrl === ''
-    ? 'disabled'
-    : await (deps.probeUrl ?? defaultProbeUrl)(gsvUrl, DEFAULT_PROBE_TIMEOUT_MS);
-  if (gsvStatus === 'offline') {
-    warnings.push(`本地语音服务不可达（${gsvUrl}），qqbot_speak 将退回 edge-tts`);
-  }
-
-  const el = config.speak?.elevenlabs;
-  const elEnabled = el?.enabled === true;
-  const elEnvRef = el?.apiKeyEnv?.trim() || 'ELEVENLABS_API_KEY';
-  const elHasKey = Boolean(el?.apiKey?.trim() || env[elEnvRef]?.trim() || hasEnvKeyInFiles(envFiles, elEnvRef));
-  const roleVoiceCount = Object.values(el?.roleVoices ?? {}).filter((v) => typeof v === 'string' && v.trim() !== '').length;
+  const ttsEnabled = config.speak?.enabled !== false;
+  const ttsMode: SpeakMode = config.speak?.mode ?? 'edge';
+  const ttsEndpoint = (config.speak?.endpoint ?? '').trim();
+  const defaultTtsEnv = ttsMode === 'openai' ? 'OPENAI_API_KEY' : 'QQBOT_TTS_API_KEY';
+  const ttsEnvRef = config.speak?.apiKeyEnv?.trim() || defaultTtsEnv;
+  const ttsHasKey = Boolean(
+    config.speak?.apiKey?.trim()
+    || env[ttsEnvRef]?.trim()
+    || hasEnvKeyInFiles(envFiles, ttsEnvRef),
+  );
+  const roleVoiceCount = Object.values(config.speak?.roleVoices ?? {})
+    .filter((v) => typeof v === 'string' && v.trim() !== '').length;
   const personaVoiceCount = [defaultGroup, defaultDirect, ...(ps?.list(scope) ?? [])]
     .filter((p) => Boolean(p?.voiceId?.trim()))
     .length;
-  const elVoiceCount = roleVoiceCount + personaVoiceCount + (el?.defaultVoiceId?.trim() ? 1 : 0);
-  if (elEnabled) {
-    if (!elHasKey) {
-      warnings.push(`speak.elevenlabs 已启用，但未设置 speak.elevenlabs.apiKey、环境变量 ${elEnvRef} 或 .env.local`);
-    }
-    if (elVoiceCount === 0) {
-      warnings.push('speak.elevenlabs 已启用，但未配置 defaultVoiceId、roleVoices 或人设 voiceId');
-    }
+  const configuredVoices = roleVoiceCount + personaVoiceCount + (config.speak?.defaultVoice?.trim() ? 1 : 0);
+  const externalProviders = manager.qqbotService?.listTtsProviders().map((p) => `${p.id}(p=${p.priority})`) ?? [];
+
+  let ttsStatus: TtsProbeStatus = 'disabled';
+  if (ttsEnabled && ttsMode === 'webhook' && ttsEndpoint !== '') {
+    ttsStatus = await (deps.probeUrl ?? defaultProbeUrl)(ttsEndpoint, DEFAULT_PROBE_TIMEOUT_MS);
+  } else if (ttsEnabled && ttsMode === 'openai' && ttsEndpoint !== '') {
+    ttsStatus = 'reachable';
   }
 
-  const ds = config.speak?.deepseek;
-  const dsEnabled = ds?.enabled === true;
-  const dsEnvRef = ds?.apiKeyEnv?.trim() || 'DEEPSEEK_API_KEY';
-  const dsHasKey = Boolean(ds?.apiKey?.trim() || env[dsEnvRef]?.trim() || hasEnvKeyInFiles(envFiles, dsEnvRef));
-  const dsVoiceCount = Object.values(ds?.roleVoices ?? {}).filter((v) => typeof v === 'string' && v.trim() !== '').length
-    + (ds?.defaultVoiceId?.trim() ? 1 : 0);
-  if (dsEnabled) {
-    if (!dsHasKey) {
-      warnings.push(`speak.deepseek 已启用，但未设置 speak.deepseek.apiKey、环境变量 ${dsEnvRef} 或 .env`);
+  if (ttsEnabled) {
+    if ((ttsMode === 'openai' || ttsMode === 'webhook') && ttsEndpoint === '') {
+      warnings.push(`speak.mode=${ttsMode} 但未配置 speak.endpoint`);
     }
-    if (dsVoiceCount === 0) {
-      warnings.push('speak.deepseek 已启用，但未配置 defaultVoiceId 或 roleVoices');
+    if (ttsMode === 'openai' && !ttsHasKey) {
+      warnings.push(`speak.mode=openai，但未设置 speak.apiKey、环境变量 ${ttsEnvRef} 或 .env`);
+    }
+    if (ttsMode === 'webhook' && ttsStatus === 'offline') {
+      const fallbackHint = config.speak?.fallbackToEdge === false ? '直接报错' : '退回 edge-tts';
+      warnings.push(`语音 Webhook 服务不可达（${ttsEndpoint}），qqbot_speak 将${fallbackHint}`);
     }
   }
 
@@ -276,30 +305,41 @@ export async function runBotDoctor(deps: {
     contextLock,
     notesEnabled: manager.notesStore !== undefined,
     scheduleCount,
-    gsv: { url: gsvUrl, status: gsvStatus },
-    elevenlabs: { enabled: elEnabled, hasKey: elHasKey, configuredVoices: elVoiceCount },
-    deepseek: { enabled: dsEnabled, hasKey: dsHasKey, configuredVoices: dsVoiceCount },
+    tts: {
+      enabled: ttsEnabled,
+      mode: ttsMode,
+      endpoint: ttsEndpoint,
+      status: ttsStatus,
+      hasKey: ttsHasKey,
+      configuredVoices,
+      externalProviders,
+    },
     warnings,
   };
 }
 
 export function renderBotDoctorReport(report: BotDoctorReport): string {
   const defaultOk = report.personas.hasDefaultGroup && report.personas.hasDefaultDirect;
-  const gsvText = report.gsv.status === 'disabled'
-    ? '未配置'
-    : report.gsv.status === 'reachable'
-      ? `在线 (${report.gsv.url})`
-      : `离线 (${report.gsv.url})`;
-  const elText = !report.elevenlabs.enabled
-    ? '未启用'
-    : report.elevenlabs.hasKey && report.elevenlabs.configuredVoices > 0
-      ? `已启用 (${report.elevenlabs.configuredVoices} 个音色配置)`
-      : '已启用（待补齐配置）';
-  const dsText = !report.deepseek.enabled
-    ? '未启用'
-    : report.deepseek.hasKey && report.deepseek.configuredVoices > 0
-      ? `已启用 (${report.deepseek.configuredVoices} 个音色配置)`
-      : '已启用（待补齐配置）';
+  const ttsParts: string[] = [];
+  if (!report.tts.enabled) {
+    ttsParts.push('已关闭');
+  } else if (report.tts.mode === 'edge') {
+    ttsParts.push('edge-tts');
+  } else if (report.tts.mode === 'openai') {
+    const ok = report.tts.endpoint !== '' && report.tts.hasKey;
+    ttsParts.push(ok ? `openai (${report.tts.configuredVoices} 个音色配置)` : 'openai (待补齐配置)');
+  } else {
+    const statusLabel = report.tts.status === 'reachable'
+      ? `在线 (${report.tts.endpoint})`
+      : report.tts.status === 'offline'
+        ? `离线 (${report.tts.endpoint})`
+        : '未配置地址';
+    ttsParts.push(`webhook ${statusLabel}`);
+  }
+  if (report.tts.externalProviders.length > 0) {
+    ttsParts.push(`外部插件=${report.tts.externalProviders.join(',')}`);
+  }
+  const ttsText = ttsParts.join(' + ');
   const lockText = report.contextLock.locked
     ? `锁定 (${report.contextLock.reasons.join('、')})`
     : '空闲';
@@ -309,7 +349,7 @@ export function renderBotDoctorReport(report: BotDoctorReport): string {
     `人设: 当前=${report.personas.currentId} · 可选 ${report.personas.count} 项 · 状态机=${report.personas.switchState} · 默认文件=${defaultOk ? '完整' : '缺失'}`,
     `触发门控: groupTriggerMode=${report.triggerMode}`,
     `模型与会话: 路由=${report.modelRoute ?? '宿主默认'} · 活跃会话=${report.activeSessions} · 当前=${report.sessionId.slice(0, 8)} · 压缩锁=${lockText}`,
-    `存储与服务: 共享笔记=${report.notesEnabled ? '已启用' : '未启用'} · 本会话定时任务=${report.scheduleCount} · ElevenLabs=${elText} · DeepSeekTTS=${dsText} · GPT-SoVITS=${gsvText}`,
+    `存储与服务: 共享笔记=${report.notesEnabled ? '已启用' : '未启用'} · 本会话定时任务=${report.scheduleCount} · TTS=${ttsText}`,
   ];
   if (report.warnings.length === 0) {
     lines.push('✅ 未发现异常或配置漂移');

@@ -10,6 +10,8 @@
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import { newCommand, compactCommand } from './session.ts';
 import { modelCommand } from './model.ts';
+import { effortCommand } from './effort.ts';
+import { dshCommand } from './dsh.ts';
 import { presetCommand } from './preset.ts';
 import { statusCommand } from './status.ts';
 import { helpCommand } from './help.ts';
@@ -29,7 +31,9 @@ export function buildCommandList(deps: CommandDeps): CategorizedCommand[] {
     newCommand(deps),
     compactCommand(deps),
     modelCommand(deps),
+    effortCommand(deps),
     presetCommand(deps),
+    dshCommand(deps),
     stopCommand(deps),
     // QQBot 特有
     pingCommand(),

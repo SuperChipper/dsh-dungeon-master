@@ -1,0 +1,263 @@
+/**
+ * 对外公开的 Cordis 服务（`ctx.qqbot`）：
+ *
+ * 将 QQ 通道会话上下文、受控媒体投递与可插拔 TTS Provider 注册口暴露给同 profile 下的伴生插件，
+ * 使 ElevenLabs / DeepSeek TTS / GPT-SoVITS / 点歌等私人化服务可作为独立插件挂载，
+ * 无需修改 dsh-dungeon-master 源码。
+ */
+import { Service, type Context } from '@deepseek-ai/cordis';
+import type { ImQQBotConfig } from '../config.ts';
+import type { DshAgent, SessionManager } from '../session/index.ts';
+import { MEDIA_ROOT } from '../media/media-cleaner.ts';
+import { parseTarget, withFreshReplyTarget } from '../media/send-file-tool.ts';
+import { resolveTmpDir } from '../media/tmp-dir.ts';
+import { privilegedOpenids } from '../shared/permissions.ts';
+import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
+import type { GatewaySenders } from './senders.ts';
+
+export interface QQBotSessionInfo {
+  readonly sessionKey: string;
+  readonly scope: ChatScope;
+  readonly peerId: string;
+  readonly personaId: string;
+  readonly personaVoiceId?: string;
+  readonly isOwner: boolean;
+  readonly isAdmin: boolean;
+}
+
+export interface QQBotExplicitTarget {
+  readonly scope: ChatScope;
+  readonly peerId: string;
+}
+
+/** 可传 DSH agent 实例、显式 `{ scope, peerId }` 异步目标，或 `"group:openid"` / `"c2c:openid"` 字符串 */
+export type QQBotSendTarget = QQBotExplicitTarget | string | unknown;
+
+export interface QQBotSendResult {
+  readonly fileUuid: string;
+  readonly messageId?: string;
+}
+
+export interface QQBotTtsRequest {
+  readonly text: string;
+  readonly personaId: string;
+  readonly personaVoiceId?: string;
+  readonly voice?: string;
+  readonly role?: string;
+  readonly lang?: string;
+  readonly style?: string;
+  readonly rate?: string;
+  readonly speed?: number;
+  readonly session?: QQBotSessionInfo;
+  readonly signal?: AbortSignal;
+}
+
+export type QQBotTtsResult =
+  | { readonly audio: Buffer; readonly format: 'mp3' | 'wav' | 'ogg'; readonly label?: string }
+  | { readonly localPath: string; readonly format?: 'mp3' | 'wav' | 'ogg'; readonly label?: string };
+
+export interface QQBotTtsProvider {
+  /** 唯一标识，用于日志与 /bot-doctor 展示 */
+  readonly id: string;
+  /** 优先级（越大越先尝试；默认 100，高于内置 openai/webhook 的 50 与 edge-tts 的 0） */
+  readonly priority?: number;
+  /** 返回 undefined 表示跳过本次请求，自动回退到下一个 provider 或 edge-tts */
+  synthesize(req: QQBotTtsRequest): Promise<QQBotTtsResult | undefined>;
+}
+
+export interface QQBotServicePaths {
+  readonly mediaDir: string;
+  readonly tmpDir: string;
+  readonly cwd: string;
+}
+
+export interface QQBotServiceDeps {
+  manager: Pick<SessionManager, 'findByAgent' | 'personaStore'>;
+  senders: Pick<GatewaySenders, 'sender' | 'mediaSender' | 'rawSendVoice' | 'rememberMedia'>;
+  config: ImQQBotConfig;
+  logger: Logger;
+  paths?: QQBotServicePaths;
+}
+
+interface RegisteredTtsEntry {
+  readonly provider: QQBotTtsProvider;
+  readonly priority: number;
+  readonly order: number;
+}
+
+function isExplicitTarget(value: unknown): value is QQBotExplicitTarget {
+  if (typeof value !== 'object' || value === null) return false;
+  const obj = value as { scope?: unknown; peerId?: unknown };
+  return (obj.scope === 'group' || obj.scope === 'c2c')
+    && typeof obj.peerId === 'string'
+    && obj.peerId.trim() !== '';
+}
+
+export class QQBotService extends Service {
+  private readonly deps: QQBotServiceDeps;
+  private readonly ttsEntries = new Map<string, RegisteredTtsEntry>();
+  private nextOrder = 0;
+
+  public readonly paths: QQBotServicePaths;
+
+  public constructor(ctx: Context, deps: QQBotServiceDeps) {
+    super(ctx, 'qqbot');
+    this.deps = deps;
+    this.paths = deps.paths ?? {
+      mediaDir: MEDIA_ROOT,
+      tmpDir: resolveTmpDir(deps.config),
+      cwd: deps.config.cwd || process.cwd(),
+    };
+  }
+
+  /** 解析 agent 对应的 QQ 会话只读信息（不暴露内部 SessionManager 或凭据） */
+  public resolveSession(agent: unknown): QQBotSessionInfo | undefined {
+    if (agent === undefined || agent === null) return undefined;
+    const record = this.deps.manager.findByAgent(agent as DshAgent);
+    if (record === undefined) return undefined;
+    const store = this.deps.manager.personaStore;
+    const personaId = store?.currentId(record.peerId, record.scope) ?? 'default';
+    const personaVoiceId = !personaId || personaId === 'default'
+      ? store?.defaultPersona?.(record.scope)?.voiceId
+      : store?.current?.(record.peerId, record.scope)?.voiceId;
+    const owner = (this.deps.config.ownerOpenid ?? '').trim();
+    const isOwner = record.scope === 'c2c' && owner !== '' && record.peerId === owner;
+    const isAdmin = record.scope === 'c2c' && privilegedOpenids(this.deps.config).includes(record.peerId);
+    return {
+      sessionKey: record.sessionKey,
+      scope: record.scope,
+      peerId: record.peerId,
+      personaId,
+      ...(personaVoiceId ? { personaVoiceId } : {}),
+      isOwner,
+      isAdmin,
+    };
+  }
+
+  /** 注册外部 TTS Provider，返回幂等注销函数（建议配合外部插件的 ctx.effect 使用） */
+  public registerTtsProvider(provider: QQBotTtsProvider): () => void {
+    const id = typeof provider?.id === 'string' ? provider.id.trim() : '';
+    if (id === '' || typeof provider?.synthesize !== 'function') {
+      throw new Error('qqbot.registerTtsProvider: provider 需要非空 id 与 synthesize 方法');
+    }
+    const priority = typeof provider.priority === 'number' && Number.isFinite(provider.priority)
+      ? provider.priority
+      : 100;
+    const entry: RegisteredTtsEntry = { provider: { ...provider, id }, priority, order: this.nextOrder++ };
+    this.ttsEntries.set(id, entry);
+    this.deps.logger.info(`im-qqbot: 已注册外部 TTS Provider "${id}" (priority=${priority})`);
+    return () => {
+      if (this.ttsEntries.get(id) === entry) {
+        this.ttsEntries.delete(id);
+        this.deps.logger.info(`im-qqbot: 已注销外部 TTS Provider "${id}"`);
+      }
+    };
+  }
+
+  /** 列出当前已注册的外部 TTS Provider（按优先级降序） */
+  public listTtsProviders(): ReadonlyArray<{ id: string; priority: number }> {
+    return this.sortedTtsEntries().map(({ provider, priority }) => ({ id: provider.id, priority }));
+  }
+
+  /** 按优先级返回已注册外部 TTS Provider 实例快照（供 qqbot_speak 内部调度） */
+  public getTtsProviders(): readonly QQBotTtsProvider[] {
+    return this.sortedTtsEntries().map((entry) => entry.provider);
+  }
+
+  private sortedTtsEntries(): RegisteredTtsEntry[] {
+    return [...this.ttsEntries.values()].sort((a, b) => b.priority - a.priority || a.order - b.order);
+  }
+
+  private resolveReplyTarget(target: QQBotSendTarget): ReplyTarget {
+    if (typeof target === 'string') {
+      const parsed = parseTarget(target.trim());
+      if (parsed === undefined) {
+        throw new Error(`qqbot: 无效的发送目标字符串 "${target}"，需要 group:openid 或 c2c:openid`);
+      }
+      return parsed;
+    }
+    if (isExplicitTarget(target)) {
+      return { scope: target.scope, targetId: target.peerId.trim() };
+    }
+    const record = this.deps.manager.findByAgent(target as DshAgent);
+    if (record === undefined) {
+      throw new Error('qqbot: 无法从该 agent 解析 QQ 会话，请传入显式 { scope, peerId } 或 "group:openid"');
+    }
+    return withFreshReplyTarget(record.replyTarget);
+  }
+
+  public async sendVoice(
+    target: QQBotSendTarget,
+    localPath: string,
+    opts?: { spokenText?: string },
+  ): Promise<QQBotSendResult> {
+    const resolved = this.resolveReplyTarget(target);
+    const res = await this.deps.senders.rawSendVoice(resolved, { localPath });
+    this.deps.senders.rememberMedia(resolved, '语音', opts?.spokenText)(res);
+    return {
+      fileUuid: res.upload.file_uuid,
+      ...(res.message?.id !== undefined ? { messageId: res.message.id } : {}),
+    };
+  }
+
+  public async sendImage(
+    target: QQBotSendTarget,
+    localPath: string,
+    opts?: { caption?: string },
+  ): Promise<QQBotSendResult> {
+    const resolved = this.resolveReplyTarget(target);
+    const res = await this.deps.senders.mediaSender.sendImage(
+      resolved,
+      { localPath },
+      opts?.caption ? { content: opts.caption } : undefined,
+    );
+    return {
+      fileUuid: res.upload.file_uuid,
+      ...(res.message?.id !== undefined ? { messageId: res.message.id } : {}),
+    };
+  }
+
+  public async sendVideo(
+    target: QQBotSendTarget,
+    localPath: string,
+    opts?: { caption?: string },
+  ): Promise<QQBotSendResult> {
+    const resolved = this.resolveReplyTarget(target);
+    const res = await this.deps.senders.mediaSender.sendVideo(
+      resolved,
+      { localPath },
+      opts?.caption ? { content: opts.caption } : undefined,
+    );
+    return {
+      fileUuid: res.upload.file_uuid,
+      ...(res.message?.id !== undefined ? { messageId: res.message.id } : {}),
+    };
+  }
+
+  public async sendFile(
+    target: QQBotSendTarget,
+    localPath: string,
+    opts?: { fileName?: string; caption?: string },
+  ): Promise<QQBotSendResult> {
+    const resolved = this.resolveReplyTarget(target);
+    const res = await this.deps.senders.mediaSender.sendFile(resolved, { localPath }, {
+      ...(opts?.fileName ? { fileName: opts.fileName } : {}),
+      ...(opts?.caption ? { content: opts.caption } : {}),
+    });
+    return {
+      fileUuid: res.upload.file_uuid,
+      ...(res.message?.id !== undefined ? { messageId: res.message.id } : {}),
+    };
+  }
+
+  public async sendText(target: QQBotSendTarget, content: string): Promise<void> {
+    const resolved = this.resolveReplyTarget(target);
+    await this.deps.senders.sender.sendMarkdown(resolved, content);
+  }
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    qqbot: QQBotService;
+  }
+}

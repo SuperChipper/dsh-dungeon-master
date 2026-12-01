@@ -142,8 +142,8 @@ dnd:
 | 🎭 人设切换 | `/persona`（`/人设`）支持群聊/私聊独立切换与各自历史隔离，跨人格生成增量交接，保留实际选用模型；切换宿主后可用 `node scripts/check-persona-handoff-host.mjs` 离线校对编解码器 |
 | 🧠 共享记忆 | `notes/` Markdown 笔记按 BM25 自动召回，`chat` 作用域仅限本群，主人私聊可用 `/bot-notes` 巡检 |
 | 😺 表情与创作 | 情绪自动收藏（`qqbot_save_sticker`）、哈希匹配（`qqbot_match_sticker`）、[`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md) Q 版透明表情制作与 [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) 生图工作流 |
-| 🖼 多模态 | 图文同发（`caption`）、原生多模态读图（主模型支持图片输入时）、在线 TTS / 可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链，含可选字幕/热评与 `skip_video` 纯文本模式） |
-| 🔧 实用工具 | 同人图挑选、以图搜图、外部点歌工具（均可选且默认关闭 `enabled: false`），以及临时文件定期清理（`/bot-cleanup`） |
+| 🖼 多模态 | 图文同发（`caption`）、`qqbot_send_file(as_voice)` 语音/附件可控投递、原生多模态读图、可插拔语音合成（`edge-tts` / OpenAI `/audio/speech` / `tts/v1` Webhook / `ctx.qqbot` 伴生插件）与可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链，含可选字幕/热评与 `skip_video` 纯文本模式） |
+| 🔧 实用工具与扩展 | 同人图挑选（`qqbot_fanart`）、以图搜图（`qqbot_reverse_image`，默认关闭 `enabled: false`）、临时文件定期清理（`/bot-cleanup`），以及面向伴生插件公开的 Cordis `ctx.qqbot` 服务接口（见 [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)） |
 | ⏰ 定时与高可用 | `/new` 与人设切换自动迁移定时任务、群聊主动发送失败补发、`modelFailover` 主备模型自动故障转移 |
 
 ### 权限与隐私安全

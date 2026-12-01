@@ -23,19 +23,23 @@ describe('gateway/dispatchInteraction', () => {
     const toolAccess = { handleInteraction: vi.fn(() => 0) };
     const imageGenAccess = { handleInteraction: vi.fn(() => 4) };
     const personaSwitch = { handleInteraction: vi.fn(() => 0) };
+    const effortSwitch = { handleInteraction: vi.fn(() => 0) };
     const groupAccess = { imageGen: imageGenAccess };
 
-    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'dnd', a: 'end' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never)).toBe(4);
+    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'dnd', a: 'end' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never, effortSwitch as never)).toBe(4);
     expect(dndButtons.handleInteraction).toHaveBeenCalledTimes(1);
 
-    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'access', op: 'grant' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never)).toBe(0);
+    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'access', op: 'grant' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never, effortSwitch as never)).toBe(0);
     expect(toolAccess.handleInteraction).toHaveBeenCalledTimes(1);
 
-    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'image-gen-access' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never)).toBe(4);
+    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'image-gen-access' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never, effortSwitch as never)).toBe(4);
     expect(imageGenAccess.handleInteraction).toHaveBeenCalledTimes(1);
 
-    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'persona', p: 'cat' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never)).toBe(0);
+    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'persona', p: 'cat' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never, effortSwitch as never)).toBe(0);
     expect(personaSwitch.handleInteraction).toHaveBeenCalledTimes(1);
+
+    expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'effort', a: 'set', e: 'high' })), manager as never, dndButtons as never, toolAccess as never, groupAccess as never, personaSwitch as never, effortSwitch as never)).toBe(0);
+    expect(effortSwitch.handleInteraction).toHaveBeenCalledTimes(1);
 
     expect(dispatchInteraction(eventWithData(JSON.stringify({ t: 'question', q: '1' })), manager as never)).toBe(ACK.ok);
     expect(manager.questionChannel.handleInteraction).toHaveBeenCalledTimes(1);

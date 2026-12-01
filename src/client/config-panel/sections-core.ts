@@ -42,6 +42,7 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
     createElement('div', { className: 'imqb2-group-title' }, '快速上手'),
     createElement(SegmentedRow, {
       label: '私聊权限', value: access.c2cMode, options: MODE_OPTIONS,
+      help: '白名单模式下若名单为空将默认拒绝全部私聊（fail-closed）；主人 openid 始终不受限',
       onChange: (v) => { patch('access', { ...access, c2cMode: v }); },
     }),
     access.c2cMode === 'allowlist'
@@ -53,6 +54,7 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
       : null,
     createElement(SegmentedRow, {
       label: '群聊权限', value: access.groupMode, options: MODE_OPTIONS,
+      help: '控制哪些 QQ 群可与机器人互动；白名单为空时默认不放行任何群',
       onChange: (v) => { patch('access', { ...access, groupMode: v }); },
     }),
     access.groupMode === 'allowlist'
@@ -105,6 +107,7 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
       }),
       createElement(FieldRow, {
         label: '打分 provider', value: judge.provider, placeholder: '留空 = 这个群的主模型',
+        help: '灰区回复欲望裁判使用的 Provider ID；建议配低延迟小模型以控制群聊成本',
         onChange: (v) => { patchJudge({ provider: v.trim() }); },
       }),
       createElement(FieldRow, {
@@ -294,6 +297,7 @@ export function AdvancedSessionSection({ form, patch }: { form: ConfigWire; patc
     }),
     createElement(FieldRow, {
       label: '表情包目录', value: stickers.root, placeholder: '留空 = 插件根目录/stickers',
+      help: '存放内置与自动收藏的表情图片及索引文件',
       onChange: (v) => { patch('stickers', { ...stickers, root: v }); },
     }),
     createElement(ListRow, {
@@ -303,6 +307,7 @@ export function AdvancedSessionSection({ form, patch }: { form: ConfigWire; patc
     createElement(NumberRow, {
       label: '单张表情大小上限（字节）', value: stickers.maxBytes,
       min: 1024, max: 104857600, step: 1048576,
+      help: '默认 8388608（8 MB）；超限图片不会自动收藏',
       onChange: (v) => { patch('stickers', { ...stickers, maxBytes: v }); },
     }),
     createElement(NumberRow, {
@@ -315,14 +320,17 @@ export function AdvancedSessionSection({ form, patch }: { form: ConfigWire; patc
     createElement('div', { className: 'imqb2-group-title' }, '模型与人设'),
     createElement(FieldRow, {
       label: 'Provider', value: form.provider ?? '', placeholder: '留空继承宿主默认',
+      help: 'QQ 会话默认使用的模型 Provider ID（需已在 DSH 配好）；主人/管理员可在 QQ 用 /model 按会话临时切换',
       onChange: (v) => { patch('provider', v); },
     }),
     createElement(FieldRow, {
       label: 'Model', value: form.model ?? '', placeholder: '留空继承宿主默认',
+      help: 'QQ 会话默认使用的模型 ID（属于上方或宿主默认 Provider）；切换人设时会保留当前会话实际选用的模型',
       onChange: (v) => { patch('model', v); },
     }),
     createElement(FieldRow, {
-      label: 'Preset', value: form.preset ?? '', placeholder: 'Agent preset id',
+      label: 'Preset', value: form.preset ?? '', placeholder: '留空继承宿主默认（如 code / ptc）',
+      help: 'DSH Agent 预设 ID，决定工具执行模式与基础行为（跑团推荐启用 PTC / Code 预设）；主人/管理员可用 /preset 切换',
       onChange: (v) => { patch('preset', v); },
     }),
     createElement(FieldRow, {

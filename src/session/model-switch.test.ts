@@ -189,4 +189,105 @@ describe('SessionManager 换模型', () => {
 
     expect(appended).toEqual([]);
   });
+
+  it('0.2.x 宿主暴露原生 agent.model 时直接调用 agent.model.select（含 reasoningEffort），不重复写事件也不装旧监听', () => {
+    const { self, record, installedEvents, appended } = harness();
+    const select = vi.fn();
+    let currentSel: { provider: string; model: string; reasoningEffort?: string } | undefined;
+    record.agent = {
+      ...record.agent,
+      model: {
+        current: () => currentSel,
+        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
+          currentSel = sel;
+          select(sel);
+        },
+      },
+    } as SessionRecord['agent'];
+
+    const apply = self.applyModelSelection as (r: SessionRecord, route: { provider: string; model: string; reasoningEffort?: string }) => void;
+    apply.call(self, record, { provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
+
+    expect(select).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
+    expect(installedEvents).toEqual([]);
+    expect(appended).toEqual([]);
+
+    // syncExplicitRoute 比对 reasoningEffort：相同时不重复 select，变化时同步更新
+    const resolve = (self.modelResolver as { getExplicitRoute: { mockReturnValue: (v: unknown) => void } }).getExplicitRoute;
+    resolve.mockReturnValue({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
+    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    expect(select).toHaveBeenCalledTimes(1);
+
+    resolve.mockReturnValue({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'low' });
+    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenLastCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'low' });
+  });
+
+  it('setReasoningEffort 校验档位、落盘偏好并就地应用到活跃会话，reset 仅清 effort 保留模型', async () => {
+    const { self, record, sessions } = harness();
+    const select = vi.fn();
+    let currentSel: { provider: string; model: string; reasoningEffort?: string } | undefined = {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4',
+    };
+    record.agent = {
+      ...record.agent,
+      model: {
+        current: () => currentSel,
+        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
+          currentSel = sel;
+          select(sel);
+        },
+      },
+    } as SessionRecord['agent'];
+    sessions.set(record.sessionKey, record);
+
+    const setOverride = vi.fn();
+    const hasOverride = vi.fn(() => true);
+    Object.assign(self.modelResolver as object, {
+      setOverride,
+      hasOverride,
+      resolveModelInfo: vi.fn(async () => ({
+        provider: 'deepseek-official',
+        id: 'deepseek-v4',
+        reasoning: {
+          efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+          defaultEffort: 'medium',
+        },
+      })),
+      validateCallConfig: vi.fn(async () => ({ ok: true })),
+    });
+    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
+    for (const m of ['resolveCurrentRoute', 'personaModelRoute', 'validateModelEffort', 'setReasoningEffort', 'inspectReasoningEffort']) {
+      self[m] = proto[m];
+    }
+
+    const resOk = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; effort?: string }>)
+      .call(self, 'c2c', 'p', 'HIGH');
+    expect(resOk).toMatchObject({ ok: true, effort: 'high' });
+    expect(setOverride).toHaveBeenCalledWith('qqbot:1:c2c:p', {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4',
+      reasoningEffort: 'high',
+    });
+    expect(select).toHaveBeenCalledWith({
+      provider: 'deepseek-official',
+      model: 'deepseek-v4',
+      reasoningEffort: 'high',
+    });
+
+    const resInvalid = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; reason?: string }>)
+      .call(self, 'c2c', 'p', 'extreme');
+    expect(resInvalid).toMatchObject({ ok: false, reason: 'invalid' });
+
+    const resReset = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; effort?: string }>)
+      .call(self, 'c2c', 'p', undefined);
+    expect(resReset).toMatchObject({ ok: true });
+    expect(resReset.effort).toBeUndefined();
+    expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4',
+    });
+  });
 });

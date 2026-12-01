@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatScheduleMigrationHint,
   readScheduleMigrations,
-  retireMigratedSchedules,
+  retargetMigratedSchedules,
   type ScheduleServiceLike,
 } from './schedule-migration.ts';
 import { SessionManager } from './session-manager.ts';
@@ -82,6 +82,46 @@ describe('schedule migration', () => {
     expect(hint).toContain('"prompt": "读 RSS"');
   });
 
+  it('hint 每条任务都显式带上 target，并提醒重建后核对发送会话', () => {
+    const home = homeWith({
+      a: {
+        sessionId: oldSession,
+        status: 'active',
+        record: { kind: 'daily', title: '早报', prompt: '读 RSS', time: '11:00:00', timeZone: 'Asia/Shanghai' },
+      },
+    });
+    const tasks = readScheduleMigrations(home, oldSession);
+    // 旧任务绑在旧会话上，重建时必须落回当前会话
+    expect(tasks[0]?.target).toBe('this_session');
+    const hint = formatScheduleMigrationHint(tasks) ?? '';
+    // 模型照抄这个值，才不会把任务塞进一个独立新会话
+    expect(hint).toContain('"target": "this_session"');
+    expect(hint).toContain('schedule_edit');
+    expect(hint).toContain('target.sessionId');
+    expect(hint).toMatch(/不要省略/);
+  });
+
+  it('显式 new / new_once 的旧任务保留原投递方式', () => {
+    const home = homeWith({
+      once: {
+        sessionId: oldSession,
+        status: 'active',
+        target: { kind: 'new_once', sessionId: oldSession, create: {} },
+        record: { kind: 'cron', title: '固定会话', prompt: 'p', expression: '0 9 * * *', timeZone: 'Asia/Shanghai' },
+      },
+      spawn: {
+        sessionId: oldSession,
+        status: 'active',
+        target: { kind: 'new', create: {} },
+        record: { kind: 'cron', title: '独立跑', prompt: 'p', expression: '0 8 * * *', timeZone: 'Asia/Shanghai' },
+      },
+    });
+    const byTitle = new Map(readScheduleMigrations(home, oldSession).map((t) => [t.title, t.target]));
+    // 不能把「每次开新会话跑」的任务强行改成交回旧群
+    expect(byTitle.get('固定会话')).toBe('new_once');
+    expect(byTitle.get('独立跑')).toBe('new');
+  });
+
   it('hint 里带上「搜图用工具、别每轮搓临时脚本」的提醒', () => {
     const hint = formatScheduleMigrationHint([
       { title: '同人图', prompt: '取一张', cron: { expression: '0 8 * * *', time_zone: 'Asia/Shanghai' } },
@@ -103,15 +143,34 @@ describe('schedule migration', () => {
     expect(formatScheduleMigrationHint(tasks)).not.toContain('schedule-a');
   });
 
-  it('retireMigratedSchedules 只删旧 session 里被迁移的任务', async () => {
-    const remove = vi.fn(async () => ({ deleted: true }));
-    const count = await retireMigratedSchedules({ delete: remove }, oldSession, [
+  it('原地改绑会话目标，新建会话类任务留给兜底', async () => {
+    const edit = vi.fn(async () => ({ id: 'ok' }));
+    const { retargeted, remaining } = await retargetMigratedSchedules({ edit }, [
       { title: '早报', prompt: 'x', every_seconds: 600, sourceId: 'schedule-a' },
-      { title: '无 id', prompt: 'y', every_seconds: 600 },
-    ]);
-    expect(count).toBe(1);
-    expect(remove).toHaveBeenCalledTimes(1);
-    expect(remove).toHaveBeenCalledWith({ sessionId: oldSession, id: 'schedule-a' });
+      { title: '独立跑', prompt: 'y', every_seconds: 600, sourceId: 'schedule-b', target: 'new' },
+      { title: '无 id', prompt: 'z', every_seconds: 600 },
+    ], 'new-session');
+    expect(retargeted).toBe(1);
+    expect(remaining.map((task) => task.title)).toEqual(['独立跑', '无 id']);
+    expect(edit).toHaveBeenCalledExactlyOnceWith({
+      id: 'schedule-a',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'new-session' } },
+    });
+  });
+
+  it('改绑失败的任务退回重建，成功的不再让模型插手', async () => {
+    const edit = vi.fn(async ({ id }: { id: string }) => {
+      if (id === 'schedule-bad') throw new Error('target Session is archived');
+      return { id };
+    });
+    const { retargeted, remaining } = await retargetMigratedSchedules({ edit }, [
+      { title: '好任务', prompt: 'x', every_seconds: 600, sourceId: 'schedule-ok' },
+      { title: '坏任务', prompt: 'y', every_seconds: 600, sourceId: 'schedule-bad' },
+    ], 'new-session');
+    expect(retargeted).toBe(1);
+    expect(remaining.map((task) => task.title)).toEqual(['坏任务']);
+    expect(formatScheduleMigrationHint(remaining)).toContain('坏任务');
   });
 });
 
@@ -131,7 +190,7 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
     const personaSessions = new Map<string, string>();
     if (options.targetSession !== undefined) personaSessions.set('maid', options.targetSession);
     const ids = new Map(options.stored ? [[key, oldSession]] : []);
-    const removeTask = vi.fn(async () => ({ deleted: true }));
+    const editTask = vi.fn(async () => ({ id: 'ok' }));
     const cancel = vi.fn();
     const dispose = vi.fn(async () => {});
     const record = { sessionId: oldSession, agent: { status: 'idle', cancel }, handle: { dispose } };
@@ -151,44 +210,50 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
         getSessionId: (sessionKey: string) => ids.get(sessionKey),
         setSessionId: (sessionKey: string, id: string) => { ids.set(sessionKey, id); },
       },
-      ctx: { get: (name: string) => name === 'schedule' ? { delete: removeTask } : undefined },
+      ctx: { get: (name: string) => name === 'schedule' ? { edit: editTask } : undefined },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    return { manager, removeTask, cancel, dispose, personaSessions };
+    return { manager, editTask, cancel, dispose, personaSessions };
   }
 
   it.each([
     { live: true, stored: false, source: oldSession },
     { live: false, stored: true, source: oldSession },
     { live: false, stored: false, source: derivedSession },
-  ])('切换新人人设捕获 cron，首条消息注入一次：%j', async ({ live, stored, source }) => {
+  ])('切换新人人设捕获 cron，改绑到新会话且只处理一次：%j', async ({ live, stored, source }) => {
     vi.stubEnv('DSH_HOME', homeWith({ 'source-cron': cronTask('source-cron', source) }));
-    const { manager, removeTask, personaSessions } = harness({ live, stored });
+    const { manager, editTask, personaSessions } = harness({ live, stored });
     expect(await manager.switchPersona('g1', 'maid')).toBe('ok');
     expect(personaSessions.get(DEFAULT_PERSONA_ID)).toBe(source);
-    expect(manager.sessionIdFor('group', 'g1')).not.toBe(source);
-    expect(removeTask).not.toHaveBeenCalled();
-    const hint = manager.takeScheduleMigration('group', 'g1');
-    expect(hint).toContain('"title": "source-cron"');
-    expect(hint).toContain('"cron": {');
-    expect(hint).toContain('"expression": "0 8 * * *"');
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledExactlyOnceWith({ sessionId: source, id: 'source-cron' }));
-    expect(manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    const newSession = manager.sessionIdFor('group', 'g1');
+    expect(newSession).not.toBe(source);
+    // 切换本身不改绑：新会话还没说话，旧任务继续在新会话可用
+    expect(editTask).not.toHaveBeenCalled();
+    // 全部改绑成功，就不再让模型重建
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'source-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: newSession } },
+    });
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledTimes(1);
   });
 
-  it('切回旧人设会话也注入离开会话的任务，不删除目标会话已有任务', async () => {
+  it('切回旧人设会话也改绑离开会话的任务，不动目标会话已有任务', async () => {
     vi.stubEnv('DSH_HOME', homeWith({
       'source-cron': cronTask('source-cron', oldSession),
       'target-cron': cronTask('target-cron', 'maid-session'),
     }));
-    const { manager, removeTask } = harness({ live: true, targetSession: 'maid-session' });
+    const { manager, editTask } = harness({ live: true, targetSession: 'maid-session' });
     expect(await manager.switchPersona('g1', 'maid')).toBe('ok');
     expect(manager.sessionIdFor('group', 'g1')).toBe('maid-session');
-    const hint = manager.takeScheduleMigration('group', 'g1');
-    expect(hint).toContain('source-cron');
-    expect(hint).not.toContain('target-cron');
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledTimes(1));
-    expect(removeTask).toHaveBeenCalledWith({ sessionId: oldSession, id: 'source-cron' });
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'source-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'maid-session' } },
+    });
   });
 
   it('私聊切换复用目标会话并迁移定时任务，不切走同 openid 的群聊会话', async () => {
@@ -196,17 +261,19 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
       'source-cron': cronTask('source-cron', oldSession),
       'target-cron': cronTask('target-cron', 'maid-session'),
     }));
-    const { manager, removeTask, cancel, dispose } = harness({ live: true, targetSession: 'maid-session', scope: 'c2c' });
+    const { manager, editTask, cancel, dispose } = harness({ live: true, targetSession: 'maid-session', scope: 'c2c' });
     expect(await manager.switchPersona('g1', 'maid', 'c2c')).toBe('ok');
     expect(manager.sessionIdFor('c2c', 'g1')).toBe('maid-session');
     expect(manager.sessionIdFor('group', 'g1')).toBe(derivedSession);
     expect(cancel).toHaveBeenCalledOnce();
     expect(dispose).toHaveBeenCalledOnce();
-    expect(manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
-    const hint = manager.takeScheduleMigration('c2c', 'g1');
-    expect(hint).toContain('source-cron');
-    expect(hint).not.toContain('target-cron');
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledExactlyOnceWith({ sessionId: oldSession, id: 'source-cron' }));
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(await manager.takeScheduleMigration('c2c', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'source-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'maid-session' } },
+    });
   });
 
   it('未注入前 A→B→A 时保留 A 自己的 cron，只迁移 B 的任务', async () => {
@@ -214,42 +281,54 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
       'source-cron': cronTask('source-cron', oldSession),
       'target-cron': cronTask('target-cron', 'maid-session'),
     }));
-    const { manager, removeTask } = harness({ live: true, targetSession: 'maid-session' });
+    const { manager, editTask } = harness({ live: true, targetSession: 'maid-session' });
     await manager.switchPersona('g1', 'maid');
     await manager.switchPersona('g1', DEFAULT_PERSONA_ID);
     expect(manager.sessionIdFor('group', 'g1')).toBe(oldSession);
-    const hint = manager.takeScheduleMigration('group', 'g1');
-    expect(hint).toContain('target-cron');
-    expect(hint).not.toContain('source-cron');
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledExactlyOnceWith({ sessionId: 'maid-session', id: 'target-cron' }));
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    // 只改绑从 maid 会话离开的那条，A 自己的 cron 不动
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'target-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: oldSession } },
+    });
   });
 
   it('连续往返后再次切走，同一个 cron 只注入一次', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'source-cron': cronTask('source-cron', oldSession) }));
-    const { manager, removeTask } = harness({ live: true, targetSession: 'maid-session' });
+    const { manager, editTask } = harness({ live: true, targetSession: 'maid-session' });
     await manager.switchPersona('g1', 'maid');
     await manager.switchPersona('g1', DEFAULT_PERSONA_ID);
     await manager.switchPersona('g1', 'maid');
-    const hint = manager.takeScheduleMigration('group', 'g1');
-    expect(hint?.match(/"title": "source-cron"/g)).toHaveLength(1);
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledTimes(1));
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledTimes(1);
+    expect(editTask).toHaveBeenCalledWith({
+      id: 'source-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'maid-session' } },
+    });
   });
 
   it('/new 在默认派生会话不在内存时同样捕获 cron', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'source-cron': cronTask('source-cron', derivedSession) }));
-    const { manager, removeTask } = harness();
+    const { manager, editTask } = harness();
     await manager.remove('group', 'g1', 'new-session');
-    expect(manager.takeScheduleMigration('group', 'g1')).toContain('source-cron');
-    await vi.waitFor(() => expect(removeTask).toHaveBeenCalledExactlyOnceWith({ sessionId: derivedSession, id: 'source-cron' }));
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'source-cron',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: manager.sessionIdFor('group', 'g1') } },
+    });
   });
 });
 
 describe('SessionManager schedule migration', () => {
+  const newSession = 'new-session';
   function harness(schedule: ScheduleServiceLike | undefined) {
     // 只测迁移逻辑：用最小的 this 调用原型方法
     const proto = SessionManager.prototype as unknown as {
       captureScheduleMigrations(key: string, oldSessionId: string): void;
-      takeScheduleMigration(scope: string, peerId: string): string | undefined;
+      takeScheduleMigration(scope: string, peerId: string): Promise<string | undefined>;
       getScheduleService(): ScheduleServiceLike | undefined;
     };
     const self = {
@@ -257,6 +336,7 @@ describe('SessionManager schedule migration', () => {
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       ctx: { get: (name: string) => (name === 'schedule' ? schedule : undefined) },
       sessionKey: (scope: string, peerId: string) => `${scope}:${peerId}`,
+      sessionIdFor: () => newSession,
       getScheduleService: proto.getScheduleService,
     };
     return {
@@ -272,63 +352,87 @@ describe('SessionManager schedule migration', () => {
     record: { id, kind: 'daily', title: `早报-${id}`, prompt: '读 RSS', time: '11:00:00', timeZone: 'Asia/Shanghai' },
   });
 
-  it('/new 后交出重建指令时删除旧 session 的任务，避免新旧会话重复触发', async () => {
+  it('/new 后把旧会话的任务原地改绑到新会话，不用模型重建', async () => {
     vi.stubEnv('DSH_HOME', homeWith({
       'schedule-a': dailyTask('schedule-a', oldSession),
       'schedule-cron': { sessionId: oldSession, status: 'active', record: { id: 'schedule-cron', kind: 'cron', prompt: 'c' } },
       'schedule-other': dailyTask('schedule-other', 'other'),
     }));
-    const remove = vi.fn(async () => ({ deleted: true }));
-    const { capture, take } = harness({ delete: remove });
+    const edit = vi.fn(async () => ({ id: 'ok' }));
+    const { capture, take } = harness({ edit });
 
     capture(oldSession);
-    // /new 本身不删：新会话还没重建前，旧任务继续生效
-    expect(remove).not.toHaveBeenCalled();
+    // 捕获阶段不动任务：新会话还没接手，旧任务继续生效
+    expect(edit).not.toHaveBeenCalled();
 
-    const hint = take();
-    expect(hint).toContain('早报-schedule-a');
-    await vi.waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
-    expect(remove).toHaveBeenCalledWith({ sessionId: oldSession, id: 'schedule-a' });
+    expect(await take()).toBeUndefined();
+    // cron 表达式不合法的那条不参与迁移，other 会话的任务不动
+    expect(edit).toHaveBeenCalledExactlyOnceWith({
+      id: 'schedule-a',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: newSession } },
+    });
 
-    // 只交出一次，也只删一次
-    expect(take()).toBeUndefined();
-    expect(remove).toHaveBeenCalledTimes(1);
+    // 只处理一次
+    expect(await take()).toBeUndefined();
+    expect(edit).toHaveBeenCalledTimes(1);
   });
 
-  it('连续 /new 时不丢前一批，按各自旧 sessionId 删除', async () => {
+  it('改绑失败的任务才交给模型重建', async () => {
+    vi.stubEnv('DSH_HOME', homeWith({
+      'schedule-a': dailyTask('schedule-a', oldSession),
+      'schedule-b': dailyTask('schedule-b', oldSession),
+    }));
+    const edit = vi.fn(async ({ id }: { id: string }) => {
+      if (id === 'schedule-b') throw new Error('target Session is archived');
+      return { id };
+    });
+    const { capture, take } = harness({ edit });
+    capture(oldSession);
+    const hint = await take();
+    expect(hint).toContain('早报-schedule-b');
+    expect(hint).not.toContain('早报-schedule-a');
+    expect(edit).toHaveBeenCalledTimes(2);
+  });
+
+  it('连续 /new 时不丢前一批', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'schedule-a': dailyTask('schedule-a', oldSession) }));
-    const remove = vi.fn(async () => ({ deleted: true }));
-    const { capture, take } = harness({ delete: remove });
+    const edit = vi.fn(async () => ({ id: 'ok' }));
+    const { capture, take } = harness({ edit });
 
     capture(oldSession);
     capture('middle-session-without-tasks');
-    expect(take()).toContain('早报-schedule-a');
-    await vi.waitFor(() => expect(remove).toHaveBeenCalledWith({ sessionId: oldSession, id: 'schedule-a' }));
+    expect(await take()).toBeUndefined();
+    expect(edit).toHaveBeenCalledWith({
+      id: 'schedule-a',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: newSession } },
+    });
   });
 
-  it('同一来源被反复捕获时只保留一批任务', () => {
+  it('同一来源被反复捕获时只保留一批任务', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'schedule-a': dailyTask('schedule-a', oldSession) }));
     const { capture, take } = harness(undefined);
     capture(oldSession);
     capture(oldSession);
-    expect(take()?.match(/"title": "早报-schedule-a"/g)).toHaveLength(1);
+    expect((await take())?.match(/"title": "早报-schedule-a"/g)).toHaveLength(1);
   });
 
-  it('重复捕获刷新来源快照，不复活已经删掉的任务', () => {
+  it('重复捕获刷新来源快照，不复活已经删掉的任务', async () => {
     const home = homeWith({ 'schedule-a': dailyTask('schedule-a', oldSession) });
     vi.stubEnv('DSH_HOME', home);
     const { capture, take } = harness(undefined);
     capture(oldSession);
     writeFileSync(join(home, 'storages', 'schedule.json'), JSON.stringify({ tables: { tasks: {} } }), 'utf8');
     capture(oldSession);
-    expect(take()).toBeUndefined();
+    expect(await take()).toBeUndefined();
   });
 
-  it('没有 schedule 服务时仍给出 hint 并告警', () => {
+  it('没有 schedule 服务时仍给出 hint 并告警', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'schedule-a': dailyTask('schedule-a', oldSession) }));
     const { capture, take, logger } = harness(undefined);
     capture(oldSession);
-    expect(take()).toContain('早报-schedule-a');
+    expect(await take()).toContain('早报-schedule-a');
     expect(logger.warn).toHaveBeenCalled();
   });
 });

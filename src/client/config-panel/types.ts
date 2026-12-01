@@ -1,4 +1,4 @@
-import type { ElevenLabsOutputFormat, GroupTriggerMode, ImageGenComplexity, ImageGenQuality } from '../../config.ts';
+import type { GroupTriggerMode, ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
 
 /** 访问控制配置（与 src/config.ts 的 AccessControlConfig 对应的局部投影） */
 export interface AccessControlWire {
@@ -109,45 +109,22 @@ export interface SendFileWire {
   extraRoots: string[];
 }
 
-/** ElevenLabs 在线 TTS（与 src/config.ts 的 ElevenLabsSpeakConfig 对应，不含 apiKey） */
-export interface ElevenLabsSpeakWire {
-  enabled: boolean;
-  baseUrl: string;
-  apiKeyEnv: string;
-  modelId: string;
-  outputFormat: ElevenLabsOutputFormat;
-  defaultVoiceId: string;
-  roleVoices: Record<string, string>;
-  speed: number;
-  stability: number;
-  similarityBoost: number;
-  styleExaggeration: number;
-  useSpeakerBoost: boolean;
-  timeoutMs: number;
-}
-
-/** DeepSeek 在线 TTS（与 src/config.ts 的 DeepSeekSpeakConfig 对应，不含 apiKey） */
-export interface DeepSeekSpeakWire {
-  enabled: boolean;
-  baseUrl: string;
-  apiKeyEnv: string;
-  defaultVoiceId: string;
-  roleVoices: Record<string, string>;
-  speed: number;
-  timeoutMs: number;
-}
-
-/** 语音合成（与 src/config.ts 的 SpeakConfig 对应） */
+/** 语音合成（与 src/config.ts 的 SpeakConfig 对应，不含 apiKey） */
 export interface SpeakWire {
   enabled: boolean;
+  mode: SpeakMode;
+  endpoint: string;
+  apiKeyEnv: string;
+  model: string;
+  defaultVoice: string;
+  roleVoices: Record<string, string>;
+  speed: number;
+  timeoutMs: number;
+  fallbackToEdge: boolean;
   voice: string;
   rate: string;
   maxChars: number;
   command: string;
-  gsvUrl: string;
-  gsvSpeed: number;
-  elevenlabs?: ElevenLabsSpeakWire;
-  deepseek?: DeepSeekSpeakWire;
 }
 
 /** 笔记注入相关性打分（与 src/config.ts 的 NoteJudgeConfig 对应） */
@@ -213,12 +190,6 @@ export interface CleanupWire {
   dryRun: boolean;
 }
 
-/** 点歌工具（与 src/config.ts 的 SingConfig 对应） */
-export interface SingWire {
-  enabled: boolean;
-  baseUrl: string;
-}
-
 /** 以图搜图工具（与 src/config.ts 的 ReverseImageConfig 对应） */
 export interface ReverseImageWire {
   enabled: boolean;
@@ -232,13 +203,30 @@ export interface FanartWire {
 }
 
 /** 跑团（与 src/config.ts 的 DndConfig 对应） */
+export type CombatPersonaMode = 'default' | 'inherit' | 'none' | 'standalone';
+
+export const COMBAT_PERSONA_MODE_OPTIONS: Array<{ value: CombatPersonaMode; label: string }> = [
+  { value: 'default', label: '默认人设（default / 肥鱼）' },
+  { value: 'inherit', label: '跟随当前群人设（inherit）' },
+  { value: 'none', label: '不加载人设（none / 纯战斗主持）' },
+  { value: 'standalone', label: '指定独立人设（standalone）' },
+];
+
+export function combatPersonaModeOf(persona: string | undefined): CombatPersonaMode {
+  const normalized = (persona ?? '').trim().toLowerCase();
+  if (normalized === '' || normalized === 'default') return 'default';
+  if (normalized === 'inherit') return 'inherit';
+  if (normalized === 'none') return 'none';
+  return 'standalone';
+}
+
 export interface DndWire {
   enabled: boolean;
   root: string;
   turnButtons: boolean;
   interjections: boolean;
   snapshotIntervalTurns?: number;
-  combatAgent?: { enabled: boolean; provider: string; model: string; reasoningEffort: string; contextChars: number };
+  combatAgent?: { enabled: boolean; provider: string; model: string; reasoningEffort: string; contextChars: number; persona?: string };
 }
 
 /** 回复欲望的模型打分（与 src/config.ts 的 ReplyJudgeConfig 对应） */
@@ -309,7 +297,6 @@ export type ConfigWire = {
   sendFile?: SendFileWire;
   speak?: SpeakWire;
   cleanup?: CleanupWire;
-  sing?: SingWire;
   reverseImage?: ReverseImageWire;
   fanart?: FanartWire;
   dnd?: DndWire;
@@ -319,31 +306,28 @@ export type ConfigWire = {
 
 export type PatchFn = <K extends keyof ConfigWire>(key: K, value: ConfigWire[K]) => void;
 
-export const ELEVENLABS_SPEAK_WIRE_DEFAULTS: ElevenLabsSpeakWire = {
-  enabled: false,
-  baseUrl: 'https://api.elevenlabs.io/v1',
-  apiKeyEnv: 'ELEVENLABS_API_KEY',
-  modelId: 'eleven_v4',
-  outputFormat: 'mp3_44100_128',
-  defaultVoiceId: '',
+export const SPEAK_WIRE_DEFAULTS: SpeakWire = {
+  enabled: true,
+  mode: 'edge',
+  endpoint: '',
+  apiKeyEnv: '',
+  model: '',
+  defaultVoice: '',
   roleVoices: {},
   speed: 1.0,
-  stability: 0.5,
-  similarityBoost: 0.75,
-  styleExaggeration: 0.0,
-  useSpeakerBoost: true,
-  timeoutMs: 180000,
+  timeoutMs: 60000,
+  fallbackToEdge: true,
+  voice: 'zh-CN-XiaoyiNeural',
+  rate: '+8%',
+  maxChars: 1500,
+  command: '',
 };
 
-export const DEEPSEEK_SPEAK_WIRE_DEFAULTS: DeepSeekSpeakWire = {
-  enabled: false,
-  baseUrl: 'https://api.deepseek.com/v1',
-  apiKeyEnv: 'DEEPSEEK_API_KEY',
-  defaultVoiceId: '',
-  roleVoices: {},
-  speed: 1.0,
-  timeoutMs: 180000,
-};
+export const SPEAK_MODE_OPTIONS: Array<{ value: SpeakMode; label: string }> = [
+  { value: 'edge', label: '内置免费（edge-tts）' },
+  { value: 'openai', label: 'OpenAI 兼容接口（/audio/speech）' },
+  { value: 'webhook', label: '通用 HTTP Webhook（tts/v1）' },
+];
 
 export const REPLY_JUDGE_DEFAULTS: ReplyJudgeWire = {
   enabled: true, provider: '', model: '', reasoningEffort: '',
@@ -466,10 +450,6 @@ export function normalizeChangedConfig(form: ConfigWire, initial: ConfigWire): R
     const r = changed.replyDesire as ReplyDesireWire;
     changed.replyDesire = { ...r, names: cleanLines(r.names) };
   }
-  if (changed.sing !== undefined) {
-    const s = changed.sing as SingWire;
-    changed.sing = { ...s, baseUrl: s.baseUrl.trim() };
-  }
   if (changed.imageGen !== undefined) {
     const g = changed.imageGen as ImageGenWire;
     changed.imageGen = {
@@ -484,33 +464,16 @@ export function normalizeChangedConfig(form: ConfigWire, initial: ConfigWire): R
   }
   if (changed.speak !== undefined) {
     const s = changed.speak as SpeakWire;
-    const el = s.elevenlabs;
-    const ds = s.deepseek;
     changed.speak = {
       ...s,
-      voice: s.voice.trim(),
-      rate: s.rate.trim(),
-      command: s.command.trim(),
-      gsvUrl: s.gsvUrl.trim(),
-      ...(el === undefined ? {} : {
-        elevenlabs: {
-          ...el,
-          baseUrl: el.baseUrl.trim(),
-          apiKeyEnv: el.apiKeyEnv.trim(),
-          modelId: el.modelId.trim(),
-          defaultVoiceId: el.defaultVoiceId.trim(),
-          roleVoices: cleanRoleVoicesMap(el.roleVoices),
-        },
-      }),
-      ...(ds === undefined ? {} : {
-        deepseek: {
-          ...ds,
-          baseUrl: ds.baseUrl.trim(),
-          apiKeyEnv: ds.apiKeyEnv.trim(),
-          defaultVoiceId: ds.defaultVoiceId.trim(),
-          roleVoices: cleanRoleVoicesMap(ds.roleVoices),
-        },
-      }),
+      endpoint: (s.endpoint ?? '').trim(),
+      apiKeyEnv: (s.apiKeyEnv ?? '').trim(),
+      model: (s.model ?? '').trim(),
+      defaultVoice: (s.defaultVoice ?? '').trim(),
+      roleVoices: cleanRoleVoicesMap(s.roleVoices),
+      voice: (s.voice ?? '').trim(),
+      rate: (s.rate ?? '').trim(),
+      command: (s.command ?? '').trim(),
     };
   }
 
@@ -536,12 +499,11 @@ export function summarizeMediaDrawer(form: ConfigWire): string {
 export function summarizeExtrasDrawer(form: ConfigWire): string {
   const extCount = [
     form.reverseImage?.enabled,
-    form.sing?.enabled,
     form.fanart?.enabled,
   ].filter(Boolean).length;
   const failoverEnabled = form.modelFailover?.enabled === true;
   if (extCount === 0 && !failoverEnabled) {
-    return '笔记 · 故障切换 · 搜图/以图搜图/点歌';
+    return '笔记 · 故障切换 · 搜图/以图搜图';
   }
   const parts = [form.notes?.enabled !== false ? '笔记已开' : '笔记已关'];
   if (failoverEnabled) parts.push('故障切换已开');

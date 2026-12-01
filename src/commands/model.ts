@@ -9,7 +9,7 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
   return {
     name: 'model',
     category: 'agent',
-    description: '查看或切换模型（用法: /model [provider/model]｜/model reset 回到默认）',
+    description: '查看或切换模型（用法: /model [provider/model] [effort]｜/model reset 回到默认）',
     authorized: (ctx) => {
       // 无参数只是查看/列出模型，不限制；带参数才是修改
       const raw = (ctx.command?.raw ?? '').trim();
@@ -32,11 +32,20 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
           const matched = models.find((m) => m.provider === current.provider && m.id === current.model);
           currentDisplay = matched?.name ?? `${current.provider}/${current.model}`;
         }
+        const effortInfo = typeof manager.inspectReasoningEffort === 'function'
+          ? await manager.inspectReasoningEffort(scope, peerId)
+          : undefined;
+        const effortLabel = effortInfo?.explicitEffort !== undefined
+          ? `${effortInfo.explicitEffort}（本会话已指定）`
+          : effortInfo?.defaultEffort !== undefined
+            ? `${effortInfo.defaultEffort}（模型默认）`
+            : current?.reasoningEffort;
 
         const lines: string[] = [
           '### 🤖 模型配置',
           '',
           `**当前模型:** ${currentDisplay}`,
+          ...(effortLabel ? [`**推理强度:** ${effortLabel}`] : []),
         ];
 
         if (models.length > 0) {
@@ -48,7 +57,11 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
           }
         }
 
-        lines.push('', '手动指定: `/model provider/model`');
+        lines.push(
+          '',
+          '<qqbot-cmd-input text="/effort" show="/effort 切换推理强度"/>',
+          '手动指定: `/model provider/model [effort]`',
+        );
 
         await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
         return { kind: 'noop' as const };
@@ -62,35 +75,57 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
         return `✅ 已清掉本会话的模型覆盖，回到默认：${label}
 下一条消息起生效，会话和上下文都不动。`;
       }
-      // 解析 provider/model 格式
+      // 解析 provider/model [effort]（同时兼容空格写法 `/model hapi gpt-6.1-sol [effort]`）
       const tokens = args.split(/\s+/).filter(Boolean);
       const knownProviders = manager.listProviders();
+      const models = await manager.listAvailableModels();
       let provider: string;
       let model: string;
+      let rawEffort: string | undefined;
 
-      if (args.includes('/')) {
-        const parts = args.split('/');
+      if (tokens[0]?.includes('/')) {
+        const parts = tokens[0].split('/');
         provider = parts[0] ?? '';
         model = parts.slice(1).join('/');
+        if (tokens.length > 1) rawEffort = tokens.slice(1).join(' ');
       } else if (tokens.length >= 2 && knownProviders.includes(tokens[0]!)) {
-        // `/model hapi gpt-6.1-sol` 这种空格写法也认。以前它整串被当成模型名存下去，
-        // 于是 model 变成 "hapi gpt-6.1-sol"：请求还发得出去（中转站会兜底），但 web 端
-        // 拿它去对目录永远对不上，模型标签一直显示「请选择模型」。
+        // `/model hapi gpt-6.1-sol` 这种空格写法也认；若最后一段是额外 effort（且前缀已匹配模型目录），一并解析。
         provider = tokens[0]!;
-        model = tokens.slice(1).join(' ');
+        const fullModel = tokens.slice(1).join(' ');
+        const prefixModel = tokens.length >= 3 ? tokens.slice(1, -1).join(' ') : undefined;
+        if (
+          prefixModel !== undefined
+          && models.length > 0
+          && !models.some((m) => m.provider === provider && m.id === fullModel)
+          && models.some((m) => m.provider === provider && m.id === prefixModel)
+        ) {
+          model = prefixModel;
+          rawEffort = tokens[tokens.length - 1];
+        } else {
+          model = fullModel;
+        }
       } else {
-        // 仅指定 model 名，provider 从当前路由继承
+        // 仅指定 model 名，provider 从当前路由继承；两段参数且首段命中目录时，第二段按 effort 解析
         const current = manager.getEffectiveModel(scope, peerId);
         provider = current?.provider ?? 'deepseek-official';
-        model = args;
+        if (
+          tokens.length === 2
+          && models.length > 0
+          && !models.some((m) => m.provider === provider && m.id === args)
+          && models.some((m) => m.provider === provider && m.id === tokens[0])
+        ) {
+          model = tokens[0]!;
+          rawEffort = tokens[1];
+        } else {
+          model = args;
+        }
       }
 
       if (!provider || !model) {
-        return '用法: /model provider/model\n示例: /model deepseek-official/deepseek-v4-flash';
+        return '用法: /model provider/model [effort]\n示例: /model deepseek-official/deepseek-v4-flash';
       }
 
       // 对不上目录就不写进去：写进去也只会变成一个谁也解析不了的字符串
-      const models = await manager.listAvailableModels();
       if (models.length > 0 && !models.some((m) => m.provider === provider && m.id === model)) {
         const sameProvider = models.filter((m) => m.provider === provider);
         const near = (sameProvider.length > 0 ? sameProvider : models)
@@ -101,8 +136,33 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
 ${sameProvider.length > 0 ? `${provider} 下可选` : '全部可选'}: ${near || '（无）'}`;
       }
 
-      await manager.setModelOverride(scope, peerId, { provider, model });
-      return `✅ 模型已切换: ${provider}/${model}
+      let reasoningEffort: string | undefined;
+      if (rawEffort !== undefined) {
+        const trimmedEffort = rawEffort.trim();
+        const isReset = /^(reset|default|clear|auto|默认|重置)$/i.test(trimmedEffort);
+        if (!isReset && typeof manager.validateModelEffort === 'function') {
+          const checked = await manager.validateModelEffort(provider, model, trimmedEffort);
+          if (!checked.ok) {
+            const avail = checked.available && checked.available.length > 0
+              ? `\n可选档位：${checked.available.map((id) => `\`${id}\``).join(' · ')}`
+              : '';
+            return `❌ ${checked.message}${avail}`;
+          }
+          reasoningEffort = checked.effort;
+        } else if (!isReset) {
+          reasoningEffort = trimmedEffort;
+        }
+      }
+
+      await manager.setModelOverride(scope, peerId, {
+        provider,
+        model,
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      });
+      const effortNote = reasoningEffort !== undefined
+        ? `（推理强度: ${reasoningEffort}）`
+        : '（推理强度: 模型默认）';
+      return `✅ 模型已切换: ${provider}/${model}${effortNote}
 下一条消息起生效，会话和上下文都不动。`;
     },
   };

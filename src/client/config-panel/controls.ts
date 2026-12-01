@@ -279,7 +279,7 @@ export function SelectRow({ label, help, value, options, onChange }: {
 }): ReactNode {
   return createElement('div', { className: 'imqb2-field' },
     createElement('span', { className: 'imqb2-label' }, label),
-    createElement('select', { value, onChange: (e: ChangeEvent<HTMLSelectElement>) => { onChange(e.target.value); } },
+    createElement('select', { className: 'imqb2-input', value, onChange: (e: ChangeEvent<HTMLSelectElement>) => { onChange(e.target.value); } },
       options.map((o) => createElement('option', { key: o.value, value: o.value }, o.label))),
     help === undefined ? null : createElement('p', { className: 'imqb2-hint' }, help),
   );

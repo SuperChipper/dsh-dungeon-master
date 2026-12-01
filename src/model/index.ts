@@ -6,4 +6,5 @@
 export { ModelResolver } from './model-resolver.ts';
 export { PrefsStore } from './prefs-store.ts';
 export { SettingsReader } from './settings-reader.ts';
-export type { ModelRoute, ModelEntry } from './types.ts';
+export { normalizeModelRoute } from './types.ts';
+export type { ModelRoute, ModelEntry, ReasoningEffortOption, ModelReasoningInfo } from './types.ts';

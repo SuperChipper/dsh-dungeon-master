@@ -45,8 +45,7 @@ export function ConfigPanel(): ReactNode {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [extraRoleVoicesText, setExtraRoleVoicesText] = useState<string>('');
-  const [extraDsRoleVoicesText, setExtraDsRoleVoicesText] = useState<string>('');
+  const [speakRoleVoicesText, setSpeakRoleVoicesText] = useState<string>('');
 
   useEffect(() => {
     let stopped = false;
@@ -57,8 +56,7 @@ export function ConfigPanel(): ReactNode {
         if (stopped) return;
         setInitial(body.config);
         setForm(body.config);
-        setExtraRoleVoicesText(formatRoleVoices(body.config.speak?.elevenlabs?.roleVoices ?? {}));
-        setExtraDsRoleVoicesText(formatRoleVoices(body.config.speak?.deepseek?.roleVoices ?? {}));
+        setSpeakRoleVoicesText(formatRoleVoices(body.config.speak?.roleVoices ?? {}));
       })
       .catch((err: unknown) => {
         if (!stopped) setLoadError(err instanceof Error ? err.message : String(err));
@@ -126,10 +124,8 @@ export function ConfigPanel(): ReactNode {
     }, createElement(MediaConfigSections, {
       form,
       patch,
-      extraRoleVoicesText,
-      setExtraRoleVoicesText,
-      extraDsRoleVoicesText,
-      setExtraDsRoleVoicesText,
+      speakRoleVoicesText,
+      setSpeakRoleVoicesText,
     })),
     createElement(CollapsibleSection, {
       title: '共享笔记、上游监测与扩展工具',
