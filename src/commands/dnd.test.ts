@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { dndCommand } from './dnd.ts';
 import { DndService } from '../dnd/dnd-service.ts';
-import { CampaignStore } from '../dnd/campaign.ts';
+import { CampaignStore, upsertCharacter } from '../dnd/campaign.ts';
 import { AdventureLibrary } from '../dnd/adventure.ts';
 
 function setup(openCheckIn?: (...args: unknown[]) => Promise<boolean>) {
@@ -117,6 +117,79 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
     service.sendImage = vi.fn(() => Promise.resolve());
     if (await hasSharp()) expect(await run('map battle')).toContain('还没有场地图');
   });
+
+  it('战斗中已有 sharp 时 /dnd map 始终走战斗图：分房间优先主战场、空地战出图、无摆位或发图失败绝不退回探索文字图', async () => {
+    if (!(await hasSharp())) return;
+    const warn = vi.fn();
+    const { run, service } = setupWithService({ warn });
+    const key = 'group:G1';
+    await run('start sunken-bell');
+    const main = service.active(key)!.campaign.currentRoom;
+    const sendImage = vi.fn(() => Promise.resolve());
+    service.sendImage = sendImage;
+
+    // 1. 刚进先攻、既无 terrain 也无摆位：提示等待 DM 摆位，绝不退回探索文字图（🗺️）
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '奇塔露', kind: 'pc', room: 'nave', maxHp: 24 });
+      upsertCharacter(c, { name: '卡厄斯', kind: 'pc', room: main, maxHp: 30 });
+      upsertCharacter(c, { name: '巨鼠1', kind: 'monster', room: main, maxHp: 12 });
+      c.revealed.push('nave');
+      c.initiative = {
+        round: 1,
+        turn: 0,
+        order: [{ name: '奇塔露', init: 20 }, { name: '卡厄斯', init: 15 }, { name: '巨鼠1', init: 10 }],
+      };
+    });
+    const noCanvas = await run('map');
+    expect(noCanvas).toContain('还没有场地图');
+    expect(noCanvas).not.toContain('🗺️');
+    expect(sendImage).not.toHaveBeenCalled();
+
+    // 2. 空地战（只摆位未设 terrain）：有 sharp 直接出战斗图
+    service.store.update(key, (c) => {
+      c.initiative!.positions = {
+        奇塔露: { x: 2, y: 2, room: 'nave' },
+        卡厄斯: { x: 1, y: 1, room: main },
+        巨鼠1: { x: 3, y: 1, room: main },
+      };
+    });
+    expect(await run('map')).toEqual({ kind: 'noop' });
+    const [, openPath, openCaption] = sendImage.mock.calls[0]! as unknown as [unknown, string, string];
+    expect(openPath).toMatch(/\.jpg$/);
+    expect(openCaption).toContain('🔴');
+    expect(openCaption).not.toContain('📍');
+
+    // 3. 分房间战斗（当前行动者奇塔露在无场地图旁室 nave，主战场 main 有场地图）：自动发主战场战斗图
+    service.store.update(key, (c) => {
+      c.battlemaps = { [main]: { width: 6, height: 6, areas: [{ kind: 'object', x: 2, y: 2, name: '石台' }] } };
+    });
+    expect(await run('map')).toEqual({ kind: 'noop' });
+    const [, splitPath, splitCaption] = sendImage.mock.calls[1]! as unknown as [unknown, string, string];
+    expect(splitPath).toMatch(/\.jpg$/);
+    expect(splitCaption).toContain('石台');
+    expect(splitCaption).toContain('卡厄斯');
+    expect(splitCaption).not.toContain('📍');
+
+    // 4. 指定房间可查看旁室空地战站位；指定 explore 仍可看探索图
+    expect(await run('map nave')).toEqual({ kind: 'noop' });
+    const [, sidePath, sideCaption] = sendImage.mock.calls[2]! as unknown as [unknown, string, string];
+    expect(sidePath).toMatch(/\.jpg$/);
+    expect(sideCaption).toContain('奇塔露');
+    expect(sideCaption).not.toContain('石台');
+
+    expect(await run('map explore')).toEqual({ kind: 'noop' });
+    const [, , exploreCaption] = sendImage.mock.calls[3]! as unknown as [unknown, string, string];
+    expect(exploreCaption).toContain('📍');
+
+    // 5. 发图异常时记录告警并返回发图失败提示，绝不退回探索文字图或误报未摆位
+    sendImage.mockRejectedValueOnce(new Error('upload timeout'));
+    const failed = await run('map');
+    expect(failed).toContain('战斗地图发送失败');
+    expect(failed).toContain('upload timeout');
+    expect(failed).not.toContain('🗺️');
+    expect(failed).not.toContain('等 DM 摆好位');
+    expect(warn).toHaveBeenCalled();
+  });
   it('checkpoint / undo 支持命名检查点保存、列表脱敏与一键回退（停团同样可用）', async () => {
     const { run, service } = setupWithService();
     const key = 'group:G1';
@@ -157,11 +230,11 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
   });
 });
 
-function setupWithService() {
+function setupWithService(logger?: { warn: ReturnType<typeof vi.fn> }) {
   const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-'));
   const service = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
   const manager = { dndService: service, sessionKey: (s: string, id: string) => `${s}:${id}` };
-  const cmd = dndCommand({ manager, config: {} } as never);
+  const cmd = dndCommand({ manager, config: {}, ...(logger !== undefined ? { logger } : {}) } as never);
   const run = (raw: string) => cmd.handler({
     message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
     command: { raw },

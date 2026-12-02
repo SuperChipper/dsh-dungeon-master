@@ -484,4 +484,37 @@ describe('战斗图代替字符网格', () => {
     await vi.waitFor(() => expect(t.sender.sendMarkdown).toHaveBeenCalledTimes(1), { timeout: 5000 });
     expect(sendImage).toHaveBeenCalledTimes(2);
   });
+
+  it('空地战与分房间战斗下，查看状态仍优先发战斗图而非退回字符网格，dnd_map 支持指定房间', async () => {
+    if (!(await hasSharp())) return;
+    const t = setup();
+    const sendImage = vi.fn((..._args: unknown[]) => Promise.resolve());
+    t.service.sendImage = sendImage as never;
+    const main = t.campaign().currentRoom;
+    await t.call('dnd_position', { action: 'set', placements: [{ name: '狼', x: 0, y: 0 }, { name: 'Kriv', x: 3, y: 0 }] });
+
+    // 空地战（无 terrain）：查看状态直接发战斗图，不退回 markdown 字符网格
+    expect(await t.buttons.sendStatus(t.key, { scope: 'group', targetId: 'G1' } as never, 'P2')).toBe(true);
+    expect(t.sender.sendMarkdown).not.toHaveBeenCalled();
+    expect(sendImage).toHaveBeenCalledTimes(1);
+    expect(String((sendImage.mock.calls[0] as unknown[])[1])).toMatch(/\.jpg$/);
+
+    // 分房间：当前行动者奇塔露在未画图旁室 nave，主战场 main 有场地图和敌人 → 查看状态发主战场图，dnd_map 可指定旁室
+    t.service.store.update(t.key, (c) => {
+      c.revealed.push('nave');
+      c.characters.find((x) => x.name === '奇塔露')!.room = 'nave';
+      c.initiative!.positions!['奇塔露'] = { x: 2, y: 2, room: 'nave' };
+      c.initiative!.turn = c.initiative!.order.findIndex((e) => e.name === '奇塔露');
+      c.battlemaps = { [main]: { width: 6, height: 4, areas: [{ kind: 'object', x: 2, y: 2, name: '石台' }] } };
+    });
+    expect(await t.buttons.sendStatus(t.key, { scope: 'group', targetId: 'G1' } as never, 'P2')).toBe(true);
+    expect(t.sender.sendMarkdown).not.toHaveBeenCalled();
+    expect(String((sendImage.mock.calls[1] as unknown[])[2])).toContain('石台');
+
+    expect(await t.call('dnd_map', { room: 'nave' })).toContain('战斗图已发');
+    const [, sidePath, sideCaption] = t.sendToolImage.mock.calls[0] as [unknown, string, string];
+    expect(sidePath).toMatch(/\.jpg$/);
+    expect(sideCaption).toContain('奇塔露');
+    expect(sideCaption).not.toContain('石台');
+  });
 });

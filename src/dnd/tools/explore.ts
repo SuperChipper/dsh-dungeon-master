@@ -6,7 +6,7 @@ import {
 } from '../campaign.ts';
 import { findRoom,resolveRoom } from '../dungeon.ts';
 import { assertCombatExit } from '../battlefield.ts';
-import { mapCaption,renderPartyMap } from '../map-view.ts';
+import { mapCaption, renderPartyMap, resolveBattleRoom } from '../map-view.ts';
 import {
 npcAlive,npcCharacter,npcRoom,
 npcsIn,
@@ -170,6 +170,7 @@ export function registerExploreTools(kit: ToolKit): void {
     {
       caption: { type: 'string', description: 'Optional short text sent with the map.' },
       view: { type: 'string', enum: ['auto', 'battle', 'explore'], description: 'auto (default): battle map during a fight, else the exploration map.' },
+      room: { type: 'string', description: 'Battle map only: optional room id or name to show when a fight spans multiple rooms.' },
       schematic: { type: 'boolean', description: 'Exploration map only: force the box-and-line schematic even when a book map exists.' },
     },
     [],
@@ -182,12 +183,22 @@ export function registerExploreTools(kit: ToolKit): void {
       }
       const view = args.view === 'explore' ? 'explore'
         : args.view === 'battle' || campaign.initiative !== undefined ? 'battle' : 'auto';
+      const roomArg = str(args.room);
+      let targetRoom: string | undefined;
+      if (roomArg !== undefined && view === 'battle') {
+        targetRoom = resolveRoom(roomGraph(adventure), roomArg)?.id ?? resolveBattleRoom(campaign, adventure, roomArg);
+        if (targetRoom === undefined) throw new Error(`dnd_map: 找不到房间「${roomArg}」`);
+      }
       const globalEffects = service.globalEffects();
-      const map = await renderPartyMap(campaign, adventure, out, view, { schematic: args.schematic === true, globalEffects })
+      const map = await renderPartyMap(campaign, adventure, out, view, {
+        schematic: args.schematic === true,
+        globalEffects,
+        ...(targetRoom !== undefined ? { room: targetRoom } : {}),
+      })
         .catch((err: unknown) => { throw new Error(`dnd_map: ${err instanceof Error ? err.message : String(err)}`); });
       if (map === undefined) throw new Error('dnd_map: sharp 渲染器不可用。战斗中可用 dnd_position show text_grid=true 获取备用文字图');
       // 地点、轮次、轮到谁画在图的标题条上；图例、能去哪附在图下面（DM 自己的话放最前）
-      const caption = [str(args.caption), mapCaption(campaign, adventure, map.kind, globalEffects)].filter((s) => s !== undefined && s.length > 0).join('\n');
+      const caption = [str(args.caption), mapCaption(campaign, adventure, map.kind, globalEffects, map.room)].filter((s) => s !== undefined && s.length > 0).join('\n');
       await deps.sendImage(record, map.path, caption);
       return map.kind === 'battle'
         ? '战斗图已发，图下附了图例（坐标和 dnd_position 一致）。图上和图例里有的别再复述。'

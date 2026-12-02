@@ -5,10 +5,10 @@
  * 加迷雾，没有就画方框示意图）。位置、轮次这些说明都画进图的标题条里，消息本身不再附一大段文字。
  */
 import { type Adventure, roomGraph, siteOfRoom } from './adventure.ts';
-import { renderBattleImage, roomTokens } from './battle-image.ts';
-import { hiddenFromPlayers, mapOf } from './battlefield.ts';
+import { hasBattleCanvas, renderBattleImage, roomTokens } from './battle-image.ts';
+import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
 import { renderBookMap } from './book-map.ts';
-import { type Campaign, explored, findCharacter, isOut, partyPositions, roomOf } from './campaign.ts';
+import { type Campaign, type Character, explored, fightRooms, findCharacter, isOut, partyPositions, roomOf } from './campaign.ts';
 import type { CustomEffectDef } from './custom-effects.ts';
 import { findRoom } from './dungeon.ts';
 import { renderMapPng } from './map-render.ts';
@@ -22,6 +22,8 @@ export type MapView = 'auto' | 'battle' | 'explore';
 export interface RenderedMap {
   path: string;
   kind: 'battle' | 'book' | 'schematic';
+  /** 战斗图实际渲染的房间 id（供图例与标题对齐） */
+  room?: string;
 }
 
 /** 模组房间名常带书里的区域号（「14. 莫阿的墓」），标题里留着：书里的地图也按这个编号 */
@@ -29,11 +31,83 @@ function roomName(adv: Adventure, room: string): string {
   return findRoom(roomGraph(adv), room)?.name ?? room;
 }
 
-/** 交战房间：当前行动者所在的房间，没开战就是队伍所在 */
+/**
+ * 交战房间：没开战就是队伍所在；战斗跨多个房间时，优先有场地图且有可见敌人的主战场
+ * （避免当前行动者在未画图或无怪的旁室时，把战斗图错切到空旁室或退回探索/文字图）。
+ */
 export function battleRoom(c: Campaign): string {
-  const current = c.initiative?.order[c.initiative.turn]?.name;
+  const state = c.initiative;
+  if (state === undefined) return c.currentRoom;
+  const current = state.order[state.turn]?.name;
   const ch = current === undefined ? undefined : findCharacter(c, current);
-  return (ch === undefined ? undefined : roomOf(c, ch)) ?? c.currentRoom;
+  const currentRoom = (ch === undefined ? undefined : roomOf(c, ch)) ?? c.currentRoom;
+
+  const candidates = new Set<string>([currentRoom, ...fightRooms(c)]);
+  for (const [name, pos] of Object.entries(state.positions ?? {})) {
+    const actor = findCharacter(c, name);
+    if (actor !== undefined && !isOut(actor) && roomOf(c, actor) === pos.room) candidates.add(pos.room);
+  }
+  if (candidates.size <= 1) return currentRoom;
+
+  const inOrderNames = new Set(state.order.map((e) => e.name));
+  const score = (room: string) => {
+    const hasMap = mapOf(c, room) !== undefined ? 1 : 0;
+    let visibleFoes = 0;
+    let placedVisible = 0;
+    let participants = 0;
+    for (const actor of c.characters) {
+      if (isOut(actor) || roomOf(c, actor) !== room) continue;
+      if (inOrderNames.has(actor.name)) participants++;
+      if (!hiddenFromPlayers(actor)) {
+        if (actor.kind === 'monster') visibleFoes++;
+        if (cellOf(c, actor)?.room === room) placedVisible++;
+      }
+    }
+    return {
+      hasMap,
+      hasFoes: visibleFoes > 0 ? 1 : 0,
+      hasPlaced: placedVisible > 0 ? 1 : 0,
+      isCurrent: room === currentRoom ? 1 : 0,
+      visibleFoes,
+      placedVisible,
+      participants,
+    };
+  };
+
+  return [...candidates].sort((a, b) => {
+    const sa = score(a);
+    const sb = score(b);
+    return (sb.hasMap - sa.hasMap)
+      || (sb.hasFoes - sa.hasFoes)
+      || (sb.hasPlaced - sa.hasPlaced)
+      || (sb.isCurrent - sa.isCurrent)
+      || (sb.visibleFoes - sa.visibleFoes)
+      || (sb.placedVisible - sa.placedVisible)
+      || (sb.participants - sa.participants);
+  })[0]!;
+}
+
+/** 按玩家/DM 给的房间 id、编号或名称解析已知/交战房间，避免泄露未揭示房间。 */
+export function resolveBattleRoom(c: Campaign, adv: Adventure, query: string): string | undefined {
+  const q = query.trim();
+  if (q.length === 0) return undefined;
+  const knownIds = new Set<string>([
+    c.currentRoom,
+    ...c.revealed,
+    ...fightRooms(c),
+    ...Object.keys(c.battlemaps ?? {}),
+  ]);
+  const fight = fightRooms(c);
+  const rooms = roomGraph(adv).rooms.filter((r) => knownIds.has(r.id));
+  const byFightFirst = [...rooms].sort((a, b) => Number(fight.has(b.id)) - Number(fight.has(a.id)));
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const numPrefix = new RegExp(`^${escaped}\\.\\s*`, 'i');
+  const idSuffix = new RegExp(`-${escaped}$`, 'i');
+  return byFightFirst.find((r) => r.id === q)?.id
+    ?? byFightFirst.find((r) => r.name === q)?.id
+    ?? byFightFirst.find((r) => numPrefix.test(r.name) || idSuffix.test(r.id))?.id
+    ?? byFightFirst.find((r) => r.name.includes(q))?.id
+    ?? (knownIds.has(q) ? q : undefined);
 }
 
 export function battleTitle(c: Campaign, adv: Adventure, room: string): string {
@@ -62,9 +136,10 @@ export function mapCaption(
   adv: Adventure,
   kind: RenderedMap['kind'],
   globalEffects?: Record<string, CustomEffectDef>,
+  roomOverride?: string,
 ): string {
   if (kind === 'battle') {
-    const room = battleRoom(c);
+    const room = roomOverride ?? battleRoom(c);
     const grid = gridOf(mapOf(c, room));
     const tokens = roomTokens(c, room, (ch) => !hiddenFromPlayers(ch), globalEffects);
     const placedNames = new Set(tokens.map((t) => t.name));
@@ -194,13 +269,14 @@ export async function renderPartyMap(
   adv: Adventure,
   outPath: string,
   view: MapView = 'auto',
-  options: { schematic?: boolean; globalEffects?: Record<string, CustomEffectDef> } = {},
+  options: { schematic?: boolean; globalEffects?: Record<string, CustomEffectDef>; room?: string } = {},
 ): Promise<RenderedMap | undefined> {
   if (view === 'battle' || (view === 'auto' && c.initiative !== undefined)) {
-    const room = battleRoom(c);
-    if (mapOf(c, room) === undefined && view === 'battle') throw new Error(`「${roomName(adv, room)}」还没有场地图`);
-    const path = await renderBattleImage(c, adv, room, battleTitle(c, adv, room), outPath, (ch) => !hiddenFromPlayers(ch), options.globalEffects);
-    if (path !== undefined) return { path, kind: 'battle' };
+    const room = options.room ?? battleRoom(c);
+    const visible = (ch: Character): boolean => !hiddenFromPlayers(ch);
+    if (!hasBattleCanvas(c, room, visible) && view === 'battle') throw new Error(`「${roomName(adv, room)}」还没有场地图`);
+    const path = await renderBattleImage(c, adv, room, battleTitle(c, adv, room), outPath, visible, options.globalEffects);
+    if (path !== undefined) return { path, kind: 'battle', room };
     if (view === 'battle') return undefined;
   }
   const title = exploreTitle(c, adv);

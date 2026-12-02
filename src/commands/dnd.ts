@@ -9,7 +9,7 @@ import type { ReplyTarget } from '../types.ts';
 import { getScopePeer } from '../shared/index.ts';
 import { playerStatus } from '../dnd/campaign.ts';
 import { buildTextMap } from '../dnd/text-map.ts';
-import { mapCaption, renderPartyMap } from '../dnd/map-view.ts';
+import { type RenderedMap, mapCaption, renderPartyMap, resolveBattleRoom } from '../dnd/map-view.ts';
 import { join } from 'node:path';
 
 const USAGE = [
@@ -18,7 +18,7 @@ const USAGE = [
   '/dnd new [模组id] [blank] — 存档旧团开新团（默认带上 PC 卡，加 blank 从零建卡）',
   '/dnd status — 看团况（战斗中发战斗图，带血量、先攻和你到各人的距离）',
   '/dnd combat — 查看最近一场战斗代理的模型与用量（缓存单列）',
-  '/dnd map [battle|explore] — 发地图：战斗中是站位图，平时是探索过的地方（和 DM 发的是同一张）',
+  '/dnd map [battle|explore] [房间] — 发地图：战斗中是站位图（分房间交战可指定房间名/编号），平时是探索过的地方',
   '/dnd checkpoint [名称|list] — 保存或查看命名检查点（开团与停团均可用，便于整段快速回退）',
   '/dnd undo [list|步数N|cp-编号|检查点名] — 查看可回退记录，或一步回退到检查点/最近 N 步',
   '/dnd checkin — 再发一次签到按钮',
@@ -99,7 +99,7 @@ const HELP = [
   '命令：/dnd start｜new｜status｜combat｜map｜checkpoint｜undo｜checkin｜end｜dungeons｜search｜spells｜help',
 ].join('\n');
 
-export function dndCommand({ manager }: CommandDeps): CategorizedCommand {
+export function dndCommand({ manager, logger }: CommandDeps): CategorizedCommand {
   return {
     name: 'dnd',
     category: 'qqbot',
@@ -192,22 +192,51 @@ export function dndCommand({ manager }: CommandDeps): CategorizedCommand {
       if (sub === 'map') {
         const found = service.active(key);
         if (found === undefined) return '现在没有进行中的团。';
-        const view = arg === 'battle' || arg === 'explore' ? arg : 'auto';
+        const inCombat = found.campaign.initiative !== undefined;
+        const explicitView = arg === 'battle' || arg === 'explore' ? arg : undefined;
+        const view = explicitView ?? (inCombat ? 'battle' : 'auto');
+        const roomQuery = explicitView === 'battle'
+          ? more.join(' ').trim()
+          : (explicitView === undefined && inCombat ? rest.trim() : '');
+        let targetRoom: string | undefined;
+        if (roomQuery.length > 0) {
+          targetRoom = resolveBattleRoom(found.campaign, found.adventure, roomQuery);
+          if (targetRoom === undefined) return `找不到已知房间「${roomQuery}」。`;
+        }
         if (service.sendImage !== undefined) {
+          const out = join(service.mapDir, `${key.replace(/[^a-zA-Z0-9_-]+/g, '_')}-cmd-${Date.now()}.png`);
+          const globalEffects = service.globalEffects();
+          let map: RenderedMap | undefined;
           try {
-            const out = join(service.mapDir, `${key.replace(/[^a-zA-Z0-9_-]+/g, '_')}-cmd-${Date.now()}.png`);
-            const globalEffects = service.globalEffects();
-            const map = await renderPartyMap(found.campaign, found.adventure, out, view, { globalEffects });
-            if (map !== undefined) {
-              await service.sendImage(target, map.path, mapCaption(found.campaign, found.adventure, map.kind, globalEffects));
-              return { kind: 'noop' as const };
-            }
+            map = await renderPartyMap(found.campaign, found.adventure, out, view, {
+              globalEffects,
+              ...(targetRoom !== undefined ? { room: targetRoom } : {}),
+            });
           } catch (err) {
-            // 战斗图要场地图；还没画就说一句，别退回一张对不上的文字图
-            if (view === 'battle') return `${err instanceof Error ? err.message : String(err)}，等 DM 摆好位再看。`;
+            const msg = err instanceof Error ? err.message : String(err);
+            // 战斗图要场地图或已摆位；还没画就说一句，绝不退回对不上的探索文字图
+            if (view === 'battle') {
+              if (msg.includes('还没有场地图')) return `${msg}，等 DM 摆好位再看。`;
+              logger?.warn(`im-qqbot: /dnd map 战斗图渲染失败: ${msg}`);
+              return `战斗地图渲染失败（${msg}），可先用 /dnd status 查看团况。`;
+            }
+            logger?.warn(`im-qqbot: /dnd map 渲染失败，退回文字地图: ${msg}`);
+          }
+          if (map !== undefined) {
+            try {
+              await service.sendImage(target, map.path, mapCaption(found.campaign, found.adventure, map.kind, globalEffects, map.room));
+              return { kind: 'noop' as const };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              logger?.warn(`im-qqbot: /dnd map 发图失败: ${msg}`);
+              if (view === 'battle') return `战斗地图发送失败（${msg}），请稍后重试 /dnd map。`;
+            }
           }
         }
-        // 没装 sharp 或者图发不出去：退回聊天框里的文字地图
+        // 没装 sharp 或者没接上发图：战斗中给文字团况/站位，不发对不上的探索文字图；平时退回文字地图
+        if (view === 'battle' && inCombat) {
+          return `🎲 ${found.adventure.name}\n${playerStatus(found.campaign, found.adventure, cmdCtx.message.senderId)}`;
+        }
         return buildTextMap(found.campaign, found.adventure);
       }
 

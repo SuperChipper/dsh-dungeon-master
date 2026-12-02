@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { createCampaign } from './campaign.ts';
-import { battleRoom, battleTitle, exploreTitle, mapCaption } from './map-view.ts';
+import { battleRoom, battleTitle, exploreTitle, mapCaption, resolveBattleRoom } from './map-view.ts';
 
 const adv = new AdventureLibrary().get('sunken-bell')!;
 
@@ -18,6 +18,46 @@ describe('地图标题', () => {
     c.initiative = { round: 3, turn: 0, order: [{ name: '艾琳', init: 12 }] } as never;
     expect(battleRoom(c)).toBe(start);
     expect(battleTitle(c, adv, start)).toMatch(/^第 3 轮 · .+ · 轮到 艾琳$/);
+  });
+
+  it('分房间战斗：当前行动者在未画图或无怪旁室时优先选主战场，双线都有怪时跟当前行动者', () => {
+    const c = createCampaign('k', adv);
+    const main = c.currentRoom;
+    const side = 'nave';
+    const who = (name: string, kind: string, room: string) => ({ name, kind, hp: 10, maxHp: 10, tempHp: 0, ac: 12, conditions: [], room });
+    c.characters = [who('奇塔露', 'pc', side), who('卡厄斯', 'pc', main), who('巨鼠1', 'monster', main)] as never;
+    c.initiative = {
+      round: 2,
+      turn: 0,
+      order: [{ name: '奇塔露', init: 20 }, { name: '卡厄斯', init: 15 }, { name: '巨鼠1', init: 10 }],
+      positions: {
+        奇塔露: { x: 2, y: 2, room: side },
+        卡厄斯: { x: 1, y: 1, room: main },
+        巨鼠1: { x: 3, y: 1, room: main },
+      },
+    } as never;
+    c.battlemaps = { [main]: { width: 6, height: 6, areas: [] } };
+    // 奇塔露在无场地图的旁室 → 选有场地图的主战场
+    expect(battleRoom(c)).toBe(main);
+
+    // 旁室也画了图但没有怪 → 仍优先有可见敌人的主战场
+    c.battlemaps[side] = { width: 5, height: 5, areas: [] };
+    expect(battleRoom(c)).toBe(main);
+
+    // 旁室也有可见敌人（真正双线交战）→ 跟随当前行动者所在房间
+    c.characters.push(who('地精1', 'monster', side) as never);
+    c.initiative.order.push({ name: '地精1', init: 8 });
+    c.initiative.positions!['地精1'] = { x: 4, y: 2, room: side };
+    expect(battleRoom(c)).toBe(side);
+  });
+
+  it('resolveBattleRoom 只匹配已知/交战房间，不泄露未探索房间', () => {
+    const c = createCampaign('k', adv);
+    const main = c.currentRoom;
+    expect(resolveBattleRoom(c, adv, main)).toBe(main);
+    expect(resolveBattleRoom(c, adv, 'ossuary')).toBeUndefined();
+    c.revealed.push('nave');
+    expect(resolveBattleRoom(c, adv, 'nave')).toBe('nave');
   });
 });
 

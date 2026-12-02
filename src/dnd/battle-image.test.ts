@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { type Adventure, validateAdventure } from './adventure.ts';
-import { buildBattleSvg, renderBattleImage, roomTokens, tokenLabels } from './battle-image.ts';
+import { buildBattleSvg, hasBattleCanvas, renderBattleImage, roomTokens, tokenLabels } from './battle-image.ts';
 import { setBattleMap } from './battlefield.ts';
 import { type Campaign, createCampaign } from './campaign.ts';
 import { areaAt, blocksMove, parseBattleMap } from './terrain.ts';
@@ -147,6 +147,39 @@ describe('战斗图：渲染', () => {
     expect((await sharp(drawn).metadata()).width).toBe(24 + 5 * 48);
 
     const empty = createCampaign('k', adv);
+    expect(hasBattleCanvas(empty, 'hall')).toBe(false);
     expect(await renderBattleImage(empty, adv, 'hall', '大厅', join(dir, 'c.png'), () => true)).toBeUndefined();
-  });
+  }, 15_000);
+
+  it('空地战未画 terrain 但已有可见摆位时，自动包出网格并输出 JPEG', async () => {
+    let sharp: ((input: unknown) => any) | undefined;
+    try {
+      const mod = await import('sharp');
+      sharp = ((mod as { default?: unknown }).default ?? mod) as (input: unknown) => any;
+    } catch {
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'battle-image-open-'));
+    const adv = adventure(dir);
+    const open = fight([[person('艾琳', 'pc'), 6, 11], [person('巨鼠1', 'monster'), 10, 11]], '艾琳');
+    expect(hasBattleCanvas(open, 'hall')).toBe(true);
+    const openImg = await renderBattleImage(open, adv, 'hall', '第 1 轮 · 大厅', join(dir, 'open.png'), () => true);
+    expect(openImg).toMatch(/\.jpg$/);
+    const openMeta = await sharp(openImg).metadata();
+    expect(openMeta.format).toBe('jpeg');
+    expect([openMeta.width, openMeta.height]).toEqual([24 + 7 * 48, 40 + 24 + 5 * 48]);
+
+    const shiftedSvg = buildBattleSvg(
+      { width: 7, height: 5, areas: [] },
+      roomTokens(open, 'hall', () => true),
+      '空地战',
+      false,
+      [],
+      [],
+      [],
+      { x: 5, y: 10 },
+    );
+    expect(shiftedSvg).toContain('>5</text>');
+    expect(shiftedSvg).toContain('>11</text>');
+  }, 15_000);
 });

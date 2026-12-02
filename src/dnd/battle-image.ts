@@ -8,7 +8,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { Adventure } from './adventure.ts';
-import { cellOf, mapOf } from './battlefield.ts';
+import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
 import type { Campaign, Character } from './campaign.ts';
 import { isOut } from './campaign.ts';
 import { normalizeCondition } from './conditions.ts';
@@ -620,16 +620,19 @@ export function buildBattleSvg(
   marks: readonly { name: string; x: number; y: number }[] = [],
   zones: readonly BattleZone[] = [],
   auras: readonly VisualAuraRing[] = [],
+  origin?: { x: number; y: number },
 ): string {
   if (map.grid === 'hex') {
     return buildHexBattleSvg(map, tokens, title, marks, zones, auras);
   }
+  const originX = origin?.x ?? 0;
+  const originY = origin?.y ?? 0;
   const W = MARGIN + map.width * CELL;
   const H = TITLE_H + MARGIN + map.height * CELL;
   const ox = MARGIN;
   const oy = TITLE_H + MARGIN;
-  const px = (x: number): number => ox + x * CELL;
-  const py = (y: number): number => oy + y * CELL;
+  const px = (x: number): number => ox + (x - originX) * CELL;
+  const py = (y: number): number => oy + (y - originY) * CELL;
   const p: string[] = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`];
   p.push(`<defs><clipPath id="gridClip"><rect x="${ox}" y="${oy}" width="${map.width * CELL}" height="${map.height * CELL}"/></clipPath></defs>`);
   p.push(`<rect x="0" y="0" width="${W}" height="${oy}" fill="#1b1d22"/><rect x="0" y="0" width="${ox}" height="${H}" fill="#1b1d22"/>`);
@@ -703,11 +706,11 @@ export function buildBattleSvg(
 
   // 网格和坐标：玩家报「我走到 (6,8)」时要对得上 dnd_position 的坐标
   p.push(`<g stroke="#000" stroke-opacity="${withArt ? 0.22 : 0.18}" stroke-width="1">`);
-  for (let i = 0; i <= map.width; i++) p.push(`<line x1="${px(i)}" y1="${oy}" x2="${px(i)}" y2="${H}"/>`);
-  for (let j = 0; j <= map.height; j++) p.push(`<line x1="${ox}" y1="${py(j)}" x2="${W}" y2="${py(j)}"/>`);
+  for (let i = 0; i <= map.width; i++) p.push(`<line x1="${ox + i * CELL}" y1="${oy}" x2="${ox + i * CELL}" y2="${H}"/>`);
+  for (let j = 0; j <= map.height; j++) p.push(`<line x1="${ox}" y1="${oy + j * CELL}" x2="${W}" y2="${oy + j * CELL}"/>`);
   p.push('</g>');
-  for (let i = 0; i < map.width; i++) p.push(`<text x="${px(i) + CELL / 2}" y="${oy - 7}" font-family="${FONT}" font-size="13" fill="#b8ad93" text-anchor="middle">${i}</text>`);
-  for (let j = 0; j < map.height; j++) p.push(`<text x="${ox - 5}" y="${py(j) + CELL / 2 + 5}" font-family="${FONT}" font-size="13" fill="#b8ad93" text-anchor="end">${j}</text>`);
+  for (let i = 0; i < map.width; i++) p.push(`<text x="${ox + i * CELL + CELL / 2}" y="${oy - 7}" font-family="${FONT}" font-size="13" fill="#b8ad93" text-anchor="middle">${originX + i}</text>`);
+  for (let j = 0; j < map.height; j++) p.push(`<text x="${ox - 5}" y="${oy + j * CELL + CELL / 2 + 5}" font-family="${FONT}" font-size="13" fill="#b8ad93" text-anchor="end">${originY + j}</text>`);
 
   for (const m of marks) {
     const cx = px(m.x) + CELL / 2;
@@ -850,9 +853,63 @@ async function cropArt(sharp: SharpFactory, path: string, map: BattleMap): Promi
   return sharp(cut).resize(map.width * CELL, map.height * CELL, { fit: 'fill' }).png().toBuffer();
 }
 
+function openGroundCanvas(
+  tokens: readonly Token[],
+  marks: readonly { x: number; y: number }[],
+  zones: readonly BattleZone[],
+): { map: BattleMap; origin: { x: number; y: number } } | undefined {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const include = (x: number, y: number): void => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+  for (const t of tokens) {
+    const span = Math.max(1, t.span ?? 1);
+    include(t.x, t.y);
+    include(t.x + span - 1, t.y + span - 1);
+  }
+  for (const m of marks) include(m.x, m.y);
+  for (const z of zones) {
+    if (z.shape === 'sphere') {
+      const r = Math.max(1, Math.round((z.radius ?? 15) / 5));
+      include(Math.max(0, z.x - r), Math.max(0, z.y - r));
+      include(z.x + r, z.y + r);
+    } else {
+      include(z.x, z.y);
+      include(z.x + (z.w ?? 1) - 1, z.y + (z.h ?? 1) - 1);
+    }
+  }
+  if (!Number.isFinite(minX)) return undefined;
+  const originX = Math.max(0, minX - 1);
+  const originY = Math.max(0, minY - 1);
+  const width = Math.max(5, maxX - originX + 2);
+  const height = Math.max(5, maxY - originY + 2);
+  return {
+    map: { width, height, areas: [] },
+    origin: { x: originX, y: originY },
+  };
+}
+
+/** 房间是否可画战斗图：有显式场地图，或已有可见摆位/地标/区域（空地战自动包出网格） */
+export function hasBattleCanvas(
+  c: Campaign,
+  room: string,
+  visible: (ch: Character) => boolean = (ch) => !hiddenFromPlayers(ch),
+): boolean {
+  if (mapOf(c, room) !== undefined) return true;
+  if (roomTokens(c, room, visible).length > 0) return true;
+  if (Object.values(c.initiative?.marks ?? {}).some((m) => m.room === room)) return true;
+  return zonesInRoom(c, room).length > 0;
+}
+
 /**
  * 画一个房间的战斗图，输出 JPEG（outPath 的扩展名换成 .jpg）。
- * 这间屋还没有场地图、或 sharp 不可用时返回 undefined。
+ * 这间屋既没有场地图也没有任何可见摆位/地标/区域、或 sharp 不可用时返回 undefined。
  */
 export async function renderBattleImage(
   c: Campaign,
@@ -863,16 +920,19 @@ export async function renderBattleImage(
   visible: (ch: Character) => boolean,
   globalEffects?: Record<string, CustomEffectDef>,
 ): Promise<string | undefined> {
-  const map = mapOf(c, room);
+  const explicitMap = mapOf(c, room);
+  const tokens = roomTokens(c, room, visible, globalEffects);
+  const marks = Object.entries(c.initiative?.marks ?? {}).filter(([, m]) => m.room === room).map(([name, m]) => ({ name, x: m.x, y: m.y }));
+  const zones = zonesInRoom(c, room);
+  const openCanvas = explicitMap === undefined ? openGroundCanvas(tokens, marks, zones) : undefined;
+  const map = explicitMap ?? openCanvas?.map;
   if (map === undefined) return undefined;
   const sharp = await loadSharp<SharpFactory>();
   if (sharp === undefined) return undefined;
   const path = map.grid === 'hex' || map.art === undefined ? undefined : artPath(adv, map.art.image);
   const base = path === undefined ? undefined : await cropArt(sharp, path, map).catch(() => undefined);
-  const marks = Object.entries(c.initiative?.marks ?? {}).filter(([, m]) => m.room === room).map(([name, m]) => ({ name, x: m.x, y: m.y }));
-  const zones = zonesInRoom(c, room);
   const auras = activeVisualAurasInRoom(c, room, visible, globalEffects);
-  const svg = Buffer.from(buildBattleSvg(map, roomTokens(c, room, visible, globalEffects), title, base !== undefined, marks, zones, auras));
+  const svg = Buffer.from(buildBattleSvg(map, tokens, title, base !== undefined, marks, zones, auras, openCanvas?.origin));
   const { width: W, height: H } = battleCanvasSize(map);
   const layers = base === undefined ? [{ input: svg }] : [{ input: base, left: MARGIN, top: TITLE_H + MARGIN }, { input: svg }];
   const out = outPath.replace(/\.[a-z]+$/i, '') + '.jpg';

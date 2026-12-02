@@ -12,6 +12,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionManager, SessionRecord } from '../session/index.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
 import { BUTTONS_PER_ROW, buttonLabel, decodeButtonData, encodeButtonData } from '../features/button-utils.ts';
+import { hasBattleCanvas } from './battle-image.ts';
 import { battleRoom, mapCaption, renderPartyMap } from './map-view.ts';
 import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
 import { join } from 'node:path';
@@ -193,11 +194,19 @@ export class DndTurnButtons {
   }
 
   /** 画当前的战斗图；没开战、没摆位、没场地图或发不了图时返回 undefined */
-  private async battleImage(key: string, campaign: Campaign, adventure: Adventure): Promise<string | undefined> {
-    if (this.service.sendImage === undefined || campaign.initiative === undefined || mapOf(campaign, battleRoom(campaign)) === undefined) return undefined;
+  private async battleImage(
+    key: string,
+    campaign: Campaign,
+    adventure: Adventure,
+    allowOpenGround = false,
+  ): Promise<{ path: string; room: string } | undefined> {
+    if (this.service.sendImage === undefined || campaign.initiative === undefined) return undefined;
+    const room = battleRoom(campaign);
+    if (!allowOpenGround && mapOf(campaign, room) === undefined) return undefined;
+    if (allowOpenGround && !hasBattleCanvas(campaign, room)) return undefined;
     const out = join(this.service.mapDir, `${key.replace(/[^a-zA-Z0-9_-]+/g, '_')}-turn-${randomUUID()}.png`);
-    const map = await renderPartyMap(campaign, adventure, out, 'battle', { globalEffects: this.service.globalEffects() });
-    return map?.path;
+    const map = await renderPartyMap(campaign, adventure, out, 'battle', { globalEffects: this.service.globalEffects(), room });
+    return map === undefined ? undefined : { path: map.path, room: map.room ?? room };
   }
 
   /** 场地图与当前房间的可见参战者齐备后，在模型播报前发送开战图。 */
@@ -223,9 +232,9 @@ export class DndTurnButtons {
     if (pending !== undefined) return pending;
     const task = (async () => {
       try {
-        const path = await this.battleImage(record.sessionKey, campaign, adventure);
-        if (path === undefined) return false;
-        await this.service.sendImage!(record.replyTarget, path, mapCaption(campaign, adventure, 'battle', this.service.globalEffects()));
+        const rendered = await this.battleImage(record.sessionKey, campaign, adventure, false);
+        if (rendered === undefined) return false;
+        await this.service.sendImage!(record.replyTarget, rendered.path, mapCaption(campaign, adventure, 'battle', this.service.globalEffects(), rendered.room));
         this.lastImage.set(record.sessionKey, mark);
         return true;
       } catch (err) {
@@ -368,13 +377,13 @@ export class DndTurnButtons {
     // 战斗中能出图就发战斗图，血量、先攻、距离这些文字附在图下面；出不了图才用字符网格
     // 没开战或发不了图时不等这一步：按钮回调要求立刻回话
     if (this.service.sendImage !== undefined && found.campaign.initiative !== undefined) try {
-      const path = await this.battleImage(key, found.campaign, found.adventure);
-      if (path !== undefined) {
+      const rendered = await this.battleImage(key, found.campaign, found.adventure, true);
+      if (rendered !== undefined) {
         const text = [
           playerStatus(found.campaign, found.adventure, viewer, 'image'),
-          mapCaption(found.campaign, found.adventure, 'battle', this.service.globalEffects()),
+          mapCaption(found.campaign, found.adventure, 'battle', this.service.globalEffects(), rendered.room),
         ].filter((s) => s.length > 0).join('\n');
-        await this.service.sendImage!(target, path, text);
+        await this.service.sendImage!(target, rendered.path, text);
         return true;
       }
     } catch (err) {
