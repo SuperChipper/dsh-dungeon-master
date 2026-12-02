@@ -28,13 +28,9 @@ export function dshCommand({ manager, config }: CommandDeps): CategorizedCommand
           return '当前会话没有可桥接的 DSH 宿主原生命令。';
         }
         const lines = [
-          '### 🛠️ DSH 宿主原生命令',
-          '',
-          '以下命令既可以直接发送 `/命令`，也可以通过 `/dsh 命令 参数` 调用：',
+          '### 🛠️ DSH 宿主命令',
           '',
           ...catalog,
-          '',
-          '> 状态修改类命令仅 bot 主人或管理员可执行。',
         ];
         await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
         return { kind: 'noop' as const };

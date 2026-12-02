@@ -169,7 +169,7 @@ describe('host-commands 中间件与 /dsh、/bot-help', () => {
       bot: { sendMarkdown: vi.fn(async (_t: unknown, text: string) => { mdSent.push(text); }) },
     };
     await expect(cmd.handler(listCtx as never)).resolves.toEqual({ kind: 'noop' });
-    expect(mdSent[0]).toContain('DSH 宿主原生命令');
+    expect(mdSent[0]).toContain('DSH 宿主命令');
     expect(mdSent[0]).toContain('/goal');
     expect(mdSent[0]).toContain('/plan');
     expect(mdSent[0]).not.toContain('/export');

@@ -214,17 +214,18 @@ export function formatHostCommandOutput(
     descriptor.name === 'permission' || descriptor.definitionId === BUILTIN_IDS.permission
   );
   if (isPermissionQuery && body !== '') {
-    const match = /\(available:\s*([^)]+)\)/i.exec(body);
-    if (match?.[1]) {
-      const options = match[1].split(',').map((item) => item.trim()).filter(Boolean);
+    const match = /^current preset\s+(\S+)\s*\(available:\s*([^)]+)\)/i.exec(body);
+    if (match?.[1] && match?.[2]) {
+      const current = match[1].trim();
+      const options = match[2].split(',').map((item) => item.trim()).filter(Boolean);
       if (options.length > 0) {
         const lines = [
-          '### 🔐 权限预设',
+          `**当前权限：** \`${current}\``,
           '',
-          body,
-          '',
-          '**点击切换:**',
-          ...options.map((opt) => `<qqbot-cmd-input text="/permission ${opt}" show="/permission ${opt}"/>`),
+          ...options.map((opt) => {
+            const mark = opt === current ? ' ✓' : '';
+            return `<qqbot-cmd-input text="/permission ${opt}" show="/permission ${opt}${mark}"/>`;
+          }),
         ];
         return { text: lines.join('\n'), markdown: true };
       }

@@ -68,7 +68,14 @@ export function buildEffortKeyboard(snapshot: ReasoningEffortSnapshot): InlineKe
   return { content: { rows } };
 }
 
-/** 渲染推理强度状态与快捷指令正文（支持按钮模式与纯文本降级模式） */
+/** 仅当显示名与 id 实质不同（不止大小写差异）时才附带括号标注，避免 `low (Low)` 冗余 */
+function formatEffortLabel(item: { readonly id: string; readonly name: string }): string {
+  const name = item.name.trim();
+  if (name === '' || name.toLowerCase() === item.id.toLowerCase()) return `\`${item.id}\``;
+  return `\`${item.id}\` (${name})`;
+}
+
+/** 渲染推理强度状态与快捷指令正文（有按钮时仅保留精简头部，避免和按钮重复罗列档位） */
 export function formatEffortCard(
   snapshot: ReasoningEffortSnapshot,
   canManage: boolean,
@@ -76,41 +83,41 @@ export function formatEffortCard(
 ): string {
   const modelLabel = snapshot.route ? `${snapshot.route.provider}/${snapshot.route.model}` : '未确定';
   const currentLabel = snapshot.explicitEffort !== undefined
-    ? `${snapshot.explicitEffort}（本会话已指定）`
+    ? snapshot.explicitEffort
     : snapshot.defaultEffort !== undefined
-      ? `${snapshot.defaultEffort}（模型默认）`
-      : '模型默认';
+      ? `${snapshot.defaultEffort}（默认）`
+      : '默认';
 
   const lines: string[] = [
-    '### 🧠 推理强度（Reasoning Effort）',
-    '',
-    `**当前模型:** ${modelLabel}`,
-    `**当前档位:** ${currentLabel}`,
+    `**推理强度：** ${currentLabel}`,
+    `**当前模型：** ${modelLabel}`,
   ];
 
+  if (withButtons) {
+    return lines.join('\n');
+  }
+
   if (snapshot.efforts.length > 0) {
-    lines.push('', withButtons ? '**可选档位（点下方按钮切换）:**' : '**可选档位（点击切换）:**');
+    lines.push('');
     for (const item of snapshot.efforts) {
       const mark = snapshot.effectiveEffort === item.id ? ' ✓' : '';
-      const desc = item.description ? ` — ${item.description}` : '';
-      if (withButtons || !canManage) {
-        lines.push(`- \`${item.id}\`${item.name && item.name !== item.id ? ` (${item.name})` : ''}${mark}${desc}`);
+      const desc = item.description ? ` · ${item.description}` : '';
+      if (!canManage) {
+        lines.push(`- ${formatEffortLabel(item)}${mark}${desc}`);
       } else {
-        const show = item.name && item.name !== item.id ? `/effort ${item.id} (${item.name})` : `/effort ${item.id}`;
-        lines.push(`<qqbot-cmd-input text="/effort ${item.id}" show="${show}${mark}"/>${desc}`);
+        const display = item.name && item.name.toLowerCase() !== item.id.toLowerCase()
+          ? `/effort ${item.id} (${item.name})`
+          : `/effort ${item.id}`;
+        lines.push(`<qqbot-cmd-input text="/effort ${item.id}" show="${display}${mark}"/>${desc}`);
       }
     }
-    if (canManage && !withButtons) {
+    if (canManage) {
       lines.push('<qqbot-cmd-input text="/effort reset" show="/effort reset（恢复默认）"/>');
     }
   } else if (snapshot.metadataKnown) {
-    lines.push('', '当前模型未声明可调节的推理强度档位。');
-  } else {
-    lines.push('', '暂未获取到当前模型的推理档位目录，可手动尝试 `/effort <档位>` 或 `/effort reset`。');
-  }
-
-  if (canManage) {
-    lines.push('', '手动指定: `/effort <档位>`｜恢复默认: `/effort reset`');
+    lines.push('', '当前模型不支持调节推理强度。');
+  } else if (canManage) {
+    lines.push('', '未获取到档位目录，可手动发送 `/effort <档位>` 或 `/effort reset`。');
   }
 
   return lines.join('\n');
@@ -120,20 +127,17 @@ export function formatEffortCard(
 export function formatEffortChangeOutcome(outcome: ReasoningEffortChangeOutcome): string {
   if (!outcome.ok) {
     if (outcome.available && outcome.available.length > 0) {
-      return `❌ ${outcome.message}\n可选档位：${outcome.available.map((id) => `\`${id}\``).join(' · ')}`;
+      return `❌ ${outcome.message}\n可选：${outcome.available.map((id) => `\`${id}\``).join(' · ')}`;
     }
     return `❌ ${outcome.message}`;
   }
 
-  const route = `${outcome.provider}/${outcome.model}`;
-  const timing = outcome.busy
-    ? '当前这一轮跑完后、从下一步起生效，上下文不变。'
-    : '下一条消息起生效，会话和上下文都不动。';
+  const timing = outcome.busy ? '（本轮结束后生效）' : '';
   if (outcome.effort === undefined) {
     const def = outcome.defaultEffort ? `（${outcome.defaultEffort}）` : '';
-    return `✅ 已恢复模型默认推理强度${def}（${route}）\n${timing}`;
+    return `✅ 已恢复默认推理强度${def}${timing}`;
   }
-  return `✅ 推理强度已切换为 \`${outcome.effort}\`（${route}）\n${timing}`;
+  return `✅ 推理强度已切换为 \`${outcome.effort}\`${timing}`;
 }
 
 export class EffortSwitch {

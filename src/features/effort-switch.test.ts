@@ -64,7 +64,7 @@ describe('EffortSwitch 按钮与卡片', () => {
     };
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
-    // 1. 管理员正常带按钮
+    // 1. 管理员正常带按钮：不重复罗列档位列表与手动命令说明
     const sw1 = new EffortSwitch(
       manager,
       { sendMarkdown: vi.fn(async (_t, text, opts) => { sent.push({ text, keyboard: opts?.keyboard }); }) },
@@ -73,7 +73,10 @@ describe('EffortSwitch 按钮与卡片', () => {
     );
     await sw1.sendCard({ scope: 'group', targetId: 'G1' }, 'owner-1');
     expect(sent[0]!.keyboard).toBeDefined();
-    expect(sent[0]!.text).toContain('点下方按钮切换');
+    expect(sent[0]!.text).toContain('**推理强度：** high');
+    expect(sent[0]!.text).toContain('**当前模型：** deepseek-official/deepseek-v4');
+    expect(sent[0]!.text).not.toContain('手动指定');
+    expect(sent[0]!.text).not.toContain('(Low)');
 
     // 2. 按钮发送失败自动降级纯 Markdown 指令
     const fallbackSent: Array<{ text: string; keyboard?: unknown }> = [];
@@ -137,9 +140,23 @@ describe('EffortSwitch 按钮与卡片', () => {
     expect(setReasoningEffort).toHaveBeenLastCalledWith('group', 'G1', undefined);
   });
 
-  it('formatEffortCard 与 formatEffortChangeOutcome 覆盖不支持推理与错误可选档位提示', () => {
+  it('formatEffortCard 与 formatEffortChangeOutcome 覆盖不支持推理、大小写去重与错误可选档位提示', () => {
     const text = formatEffortCard({ route: { provider: 'p', model: 'm' }, efforts: [], metadataKnown: true }, true, false);
-    expect(text).toContain('未声明可调节的推理强度档位');
+    expect(text).toContain('当前模型不支持调节推理强度');
+
+    // 大小写一致的 name 不再拼 `low (Low)`，实质不同时才附括号说明
+    const listText = formatEffortCard(
+      {
+        route: { provider: 'p', model: 'm' },
+        efforts: [{ id: 'low', name: 'Low' }, { id: 'xhigh', name: 'Extra' }],
+        metadataKnown: true,
+      },
+      false,
+      false,
+    );
+    expect(listText).toContain('- `low`');
+    expect(listText).not.toContain('(Low)');
+    expect(listText).toContain('- `xhigh` (Extra)');
 
     const err = formatEffortChangeOutcome({
       ok: false,
@@ -186,7 +203,7 @@ describe('/effort 与 /model 联动命令', () => {
       command: { name: 'effort', args: ['reset'], raw: 'reset' },
       message: { kind: 'c2c', senderId: 'owner-1', messageId: 'm3' },
     };
-    await expect(cmd.handler(c2 as never)).resolves.toContain('已恢复模型默认推理强度');
+    await expect(cmd.handler(c2 as never)).resolves.toContain('已恢复默认推理强度');
     expect(setReasoningEffort).toHaveBeenCalledWith('c2c', 'owner-1', undefined);
   });
 

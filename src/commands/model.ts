@@ -36,9 +36,9 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
           ? await manager.inspectReasoningEffort(scope, peerId)
           : undefined;
         const effortLabel = effortInfo?.explicitEffort !== undefined
-          ? `${effortInfo.explicitEffort}（本会话已指定）`
+          ? effortInfo.explicitEffort
           : effortInfo?.defaultEffort !== undefined
-            ? `${effortInfo.defaultEffort}（模型默认）`
+            ? `${effortInfo.defaultEffort}（默认）`
             : current?.reasoningEffort;
 
         const lines: string[] = [
@@ -159,9 +159,7 @@ ${sameProvider.length > 0 ? `${provider} 下可选` : '全部可选'}: ${near ||
         model,
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       });
-      const effortNote = reasoningEffort !== undefined
-        ? `（推理强度: ${reasoningEffort}）`
-        : '（推理强度: 模型默认）';
+      const effortNote = reasoningEffort !== undefined ? `（推理强度: ${reasoningEffort}）` : '';
       return `✅ 模型已切换: ${provider}/${model}${effortNote}
 下一条消息起生效，会话和上下文都不动。`;
     },
