@@ -7,7 +7,16 @@
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import type { ReplyTarget } from '../types.ts';
 import { getScopePeer } from '../shared/index.ts';
-import { playerStatus } from '../dnd/campaign.ts';
+import { isPrivilegedSender } from '../shared/permissions.ts';
+import {
+  delegationTag,
+  findCharacter,
+  isControlledBy,
+  isDmDelegated,
+  playerStatus,
+  resolveDelegationInput,
+  setCharacterDelegation,
+} from '../dnd/campaign.ts';
 import { buildTextMap } from '../dnd/text-map.ts';
 import { type RenderedMap, mapCaption, renderPartyMap, resolveBattleRoom } from '../dnd/map-view.ts';
 import { join } from 'node:path';
@@ -22,6 +31,7 @@ const USAGE = [
   '/dnd checkpoint [名称|list] — 保存或查看命名检查点（开团与停团均可用，便于整段快速回退）',
   '/dnd undo [list|步数N|cp-编号|检查点名] — 查看可回退记录，或一步回退到检查点/最近 N 步',
   '/dnd checkin — 再发一次签到按钮',
+  '/dnd delegate [角色名] [dm|队友角色名|玩家昵称|none] — 查看或设置临时托管（打上统一托管标记，不填角色名默认改自己的 PC）',
   '/dnd end [摘要] — 原子保存停团交接并唤醒 DM 私有备团（战斗状态保留）；也可直接说「今天先到这」',
   '/dnd dungeons — 列出可用模组',
   '/dnd search <词条> — 查 wiki（法术、技能、职业、专长、怪物…），如 /dnd search 火球术',
@@ -71,7 +81,7 @@ const HELP = [
   '【说行动】',
   '· 要 @我，并说清角色做什么：「卡厄斯用巨剑砍地精3」「恩佐潜行到门口听动静」。',
   '· 不 @ 的话、吐槽、问规则、「查询状态」都不算行动，不会掷骰也不消耗动作。',
-  '· 只能控制自己的角色。想让别人做什么，跟他本人说。',
+  '· 只能控制自己的角色。想让别人做什么，跟他本人说；临时离开可用 /dnd delegate dm 或 /dnd delegate 队友角色名（或直接告诉 DM）统一打上托管标记，回来后 /dnd delegate none 解除。',
   '· 骰子都由我掷，点数会写出来；DC、怪物 AC 和血量不报，只说伤势。',
   '',
   '【战斗】',
@@ -96,14 +106,14 @@ const HELP = [
   '· 回合按钮里的「法术/能力」列出你自己卡上的法术、职业动作与充能能力，带 wiki 链接；卡上还没有就找 DM 补。',
   `· wiki 首页：${RULES_WIKI}`,
   '',
-  '命令：/dnd start｜new｜status｜combat｜map｜checkpoint｜undo｜checkin｜end｜dungeons｜search｜spells｜help',
+  '命令：/dnd start｜new｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
 ].join('\n');
 
-export function dndCommand({ manager, logger }: CommandDeps): CategorizedCommand {
+export function dndCommand({ manager, config, logger }: CommandDeps): CategorizedCommand {
   return {
     name: 'dnd',
     category: 'qqbot',
-    description: '跑团：开团/结团/团况/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|status|combat|map|checkpoint|undo|checkin|end|dungeons|search|spells|help）',
+    description: '跑团：开团/结团/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
     handler: async (cmdCtx) => {
       const service = manager.dndService;
       if (service === undefined) return '跑团功能未启用（配置 dnd.enabled）';
@@ -304,6 +314,70 @@ export function dndCommand({ manager, logger }: CommandDeps): CategorizedCommand
         if (scope !== 'group') return '签到只在群里用。';
         if (await manager.dndButtons?.openCheckIn(key, target, '', false) === true) return { kind: 'noop' as const };
         return '签到按钮没开（配置 dnd.turnButtons，或机器人没有消息按钮权限）。';
+      }
+
+      if (sub === 'delegate') {
+        const active = service.active(key);
+        if (active === undefined) return '现在没有进行中的团，开团后再设置托管（收团后托管会自动解除）。';
+        const args = [arg, ...more].filter((s): s is string => s !== undefined && s.length > 0);
+        if (args.length === 0 || args[0] === 'list') {
+          const pcs = active.campaign.characters.filter((ch) => ch.kind === 'pc');
+          if (pcs.length === 0) return '当前团档里还没有 PC 角色卡。';
+          return [
+            '🤝 当前角色托管状态：',
+            ...pcs.map((ch) => {
+              const owner = ch.player ? `〈${ch.player}〉` : '（未绑玩家）';
+              const tag = delegationTag(ch);
+              return `- ${ch.name}${owner}：${tag !== undefined ? `[${tag}]` : '本人控制'}`;
+            }),
+            '',
+            '用法：/dnd delegate dm｜/dnd delegate 队友角色名｜/dnd delegate none（改他人需管理员：/dnd delegate 角色名 目标）',
+          ].join('\n');
+        }
+        const senderId = cmdCtx.message.senderId;
+        const privileged = config !== undefined && isPrivilegedSender(senderId, config);
+        let charName: string;
+        let targetRaw: string;
+        if (args.length === 1) {
+          const owned = active.campaign.characters.filter((ch) => ch.kind === 'pc' && ch.playerId === senderId);
+          if (owned.length === 0) {
+            return '你还没有绑定 PC，请显式指定角色名：/dnd delegate <角色名> <dm|队友角色名|none>';
+          }
+          if (owned.length > 1) {
+            return `你名下有多个 PC（${owned.map((ch) => ch.name).join('、')}），请指定角色名：/dnd delegate <角色名> <dm|队友角色名|none>`;
+          }
+          charName = owned[0]!.name;
+          targetRaw = args[0]!;
+        } else {
+          charName = args[0]!;
+          targetRaw = args.slice(1).join(' ');
+        }
+        const targetChar = findCharacter(active.campaign, charName);
+        if (targetChar === undefined) return `找不到角色「${charName}」。发送 /dnd delegate 查看当前 PC 列表。`;
+        if (targetChar.kind !== 'pc') return `只有 PC 可以设置托管：「${targetChar.name}」不是 PC。`;
+        if (!privileged && !isControlledBy(targetChar, senderId)) {
+          return `⚠️ 只有「${targetChar.name}」的绑定玩家本人、当前受托玩家或 bot 管理员可以修改其托管状态。`;
+        }
+        try {
+          const reply = service.store.update(key, (c) => {
+            const parsed = resolveDelegationInput(c, targetRaw);
+            const res = setCharacterDelegation(c, targetChar.name, parsed);
+            const updated = res.character;
+            const tag = delegationTag(updated);
+            if (tag !== undefined) {
+              return `🤝 「${updated.name}」已设为 [${tag}]${isDmDelegated(updated)
+                ? '（DM 可直接代为行动、结束回合与触发反应窗口，原玩家绑定保留）'
+                : '（受托玩家与原玩家均可行动、回应反应与点击回合按钮；DM 也可按需 dm_override 覆盖，原玩家绑定保留）'}。`;
+            }
+            return res.changed
+              ? `🤝 「${updated.name}」已解除托管，恢复原玩家控制。`
+              : `「${updated.name}」当前已由原玩家控制，无需解除。`;
+          }, `命令 托管 ${targetChar.name}`);
+          service.forceNextSnapshot(key);
+          return reply;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
       }
 
       if (sub === 'help') return HELP;

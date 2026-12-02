@@ -474,12 +474,18 @@ export function assertWindowClosed(p: ReactionWindow): void {
 }
 
 /** 记下 PC 点了「不用」或说了不用；不是这笔的可反应者就报错，免得记错人 */
-export function declineReaction(p: ReactionWindow, name: string): void {
+export function declineReaction(p: ReactionWindow, name: string, options: { dmOverride?: boolean } = {}): void {
   if (!p.reactors.some((r) => r.character === name)) {
     throw new Error(`${name} 不在这笔的可反应名单里（${optionsText(p)}）`);
   }
   if (p.used.some((r) => r.by === name)) throw new Error(`${name} 的反应已经结算，不能改成不用`);
-  if (p.claimed.some((r) => r.character === name)) throw new Error(`${name} 本人已经选择反应，DM 不能替他改成不用；请等本人改选`);
+  if (p.claimed.some((r) => r.character === name)) {
+    if (options.dmOverride === true) {
+      p.claimed = p.claimed.filter((r) => r.character !== name);
+    } else {
+      throw new Error(`${name} 本人已经选择反应，DM 不能替他改成不用；请等本人改选（确需由 DM 临场覆盖请传 dm_override=true）`);
+    }
+  }
   if (!p.declined.includes(name)) p.declined.push(name);
 }
 
@@ -521,11 +527,19 @@ export function chooseReaction(c: Campaign, p: ReactionWindow, senderId: string,
 
 /**
  * 在资源、随机数和反应名额发生变化之前检查，过期/撤回的排队调用不能扣账。
+ * - 若调用方显式传了 dmOverride=true：允许 DM 覆盖授权直接结算（适用于托管角色、口语未命中解析、临时改判等，机械规则仍由 findReactor 校验）；
  * - 若调用方显式传了 authorization：必须与服务器当前有效凭证严格一致（拦住旧凭证/改选后过期凭证）；
  * - 若调用方漏传 authorization，但服务器 p.claimed 已存在该角色对该技能的当前窗口有效凭证（真实点击或明确口语生成）：自动放行，避免模型忘抄 36 位 UUID 被迫让玩家重按按钮。
  */
-export function assertReactionAuthorized(p: ReactionWindow, ch: Character, name: string, authorization: unknown): void {
-  if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源；需要本人重新确认`);
+export function assertReactionAuthorized(
+  p: ReactionWindow,
+  ch: Character,
+  name: string,
+  authorization: unknown,
+  options: { dmOverride?: boolean } = {},
+): void {
+  if (options.dmOverride === true) return;
+  if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源；需要本人重新确认（确需由 DM 覆盖请传 dm_override=true）`);
   if (ch.kind !== 'pc' || ch.playerId === undefined || isDmDelegated(ch)) return;
   const activeGrant = p.claimed.find((r) => r.character === ch.name && sameReactionName(r.reaction, name) && typeof r.authorization === 'string' && r.authorization.length > 0);
   if (typeof authorization === 'string' && authorization.trim() !== '') {
@@ -533,7 +547,11 @@ export function assertReactionAuthorized(p: ReactionWindow, ch: Character, name:
   } else if (authorization === undefined || authorization === '') {
     if (activeGrant !== undefined) return;
   }
-  throw new Error(`${ch.name} 的「${name}」没有本次窗口的有效授权。请等本人点按钮或直接口头宣告使用；照系统消息传 authorization，declared_by 不能代替同意。遗漏的技能用 dnd_apply ask_reactions=[{by,name}] 询问，不要重掷原骰。`);
+  const actorDesc = ch.delegated?.mode === 'player' ? '本人或受托托管玩家' : '本人';
+  throw new Error(
+    `${ch.name} 的「${name}」没有本次窗口的有效授权。请等${actorDesc}点按钮或直接口头宣告使用；照系统消息传 authorization，declared_by 不能代替同意。`
+    + '若处于托管状态、玩家口头确认未命中解析或确需由 DM 临场覆盖裁定，可传 dm_override=true 直接结算（长期托管请用 dnd_character update delegate="dm"|"队友名" 统一打标）；遗漏的技能用 dnd_apply ask_reactions=[{by,name}] 询问，不要重掷原骰。',
+  );
 }
 
 /** 这个玩家此刻有操作权的角色（原绑定 PC + 托管给他的 PC） */
@@ -821,11 +839,23 @@ export function consumesReaction(c: Campaign, p: PendingRoll, by: string, name: 
   return !(p.kind === 'attack' && by === p.attacker && reactionsOf(requireCharacter(c, by)).some((r) => r.name === name && r.when === 'attacking'));
 }
 
-export function findReactor(c: Campaign, p: PendingRoll, name: string, reactionName: string): Character {
+export function findReactor(
+  c: Campaign,
+  p: PendingRoll,
+  name: string,
+  reactionName: string,
+  options: { dmOverride?: boolean } = {},
+): Character {
   const ch = findCharacter(c, name);
   if (ch === undefined) throw new Error(`找不到角色「${name}」`);
   if (c.initiative !== undefined && !inInitiative(c, ch.name)) throw new Error(`${ch.name} 不在当前战斗的参战名单里，不能结算反应`);
-  if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源`);
+  if (p.declined.includes(ch.name)) {
+    if (options.dmOverride === true) {
+      p.declined = p.declined.filter((n) => n !== ch.name);
+    } else {
+      throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源（确需由 DM 覆盖请传 dm_override=true）`);
+    }
+  }
   if (p.used.some((r) => r.by === ch.name && sameReactionName(r.name, reactionName))) throw new Error(`${ch.name} 已经对这笔用过「${reactionName}」`);
   const blocked = consumesReaction(c, p, ch.name, reactionName) ? reactionBlocked(c, ch.name) : undefined;
   if (blocked !== undefined) throw new Error(blocked);

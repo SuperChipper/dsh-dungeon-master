@@ -746,4 +746,66 @@ describe('领域区域自动绕行与拆分移动（Breaking Up Your Move）提�
     expect(afterOa).toContain('狼');
     expect(t.campaign().initiative!.positions!.狼).toMatchObject({ x: 1, y: 4 });
   });
+
+  it('借机攻击与换位窗口支持 dm_override（含托管给队友时免 declared_by / authorization 与换位开窗后解卡）', async () => {
+    const t = table();
+    t.service.store.update(t.key, (c) => {
+      upsertCharacter(c, { name: '甲', player: 'A', playerId: 'P1', maxHp: 30, weapons: [{ name: '长剑', damage: '1d8' }], reactions: [] });
+      upsertCharacter(c, { name: '乙', player: 'B', playerId: 'P2', maxHp: 30, weapons: [{ name: '短剑', damage: '1d6' }], reactions: [] });
+      upsertCharacter(c, { name: '狼', kind: 'monster', maxHp: 30, speed: 30, room: c.currentRoom, reactions: [] });
+      c.initiative = {
+        round: 1,
+        turn: 0,
+        order: [{ name: '甲', init: 20 }, { name: '乙', init: 15 }, { name: '狼', init: 10 }],
+        positions: {
+          甲: { x: 1, y: 1, room: c.currentRoom },
+          乙: { x: 2, y: 1, room: c.currentRoom },
+          狼: { x: 2, y: 2, room: c.currentRoom },
+        },
+      };
+    });
+    await t.call('dnd_position', { action: 'terrain', width: 6, height: 6, areas: [] });
+
+    // 1) 未托管时开出换位确认窗口：普通 settle 被拦，传 dm_override=true 可直接覆盖同意换位
+    const swapWait = await t.call('dnd_position', { action: 'swap', name: '甲', swap: '乙', declared_by: 'U1' });
+    expect(swapWait).toContain('【换位待确认】');
+    await expect(t.call('dnd_apply', { target: '甲', settle: true })).rejects.toThrow(/还在等 乙/);
+    const swapDone = await t.call('dnd_apply', { target: '甲', settle: true, dm_override: true });
+    expect(swapDone).toContain('与 乙 交换站位');
+    expect(t.campaign().initiative!.positions!.甲).toMatchObject({ x: 2, y: 1 });
+    expect(t.campaign().initiative!.positions!.乙).toMatchObject({ x: 1, y: 1 });
+
+    // 2) 托管给队友（mode='player'）的 乙：DM 用 dm_override=true 触发借机无需 declared_by 和 authorization，也能覆盖先前 decline
+    await t.call('dnd_character', { action: 'update', name: '乙', delegate: '甲' });
+    t.service.store.update(t.key, (c) => {
+      c.initiative!.positions!.甲 = { x: 5, y: 5, room: c.currentRoom };
+      c.initiative!.positions!.狼 = { x: 1, y: 2, room: c.currentRoom };
+      c.initiative!.turn = 2; // 狼
+    });
+    await t.call('dnd_position', { action: 'move', name: '狼', x: 1, y: 4 });
+    // 先 decline 再由 DM dm_override=true 覆盖执行借机攻击
+    await t.call('dnd_apply', { target: '狼', decline: ['乙'] });
+    t.rolls.push(15, 4);
+    const oaOverride = await t.call('dnd_check', {
+      type: 'attack', character: '乙', target: '狼', weapon: '短剑', reaction: true, dm_override: true,
+    });
+    expect(oaOverride).toContain('命中');
+    const finishMove = await t.call('dnd_apply', { target: '狼', settle: true });
+    expect(finishMove).toContain('狼');
+    expect(t.campaign().initiative!.positions!.狼).toMatchObject({ x: 1, y: 4 });
+
+    // 3) 换位窗口打开后现场把 乙 切为 DM 托管：直接 settle（不必传 dm_override）也能自动完成换位不死锁
+    t.service.store.update(t.key, (c) => {
+      c.initiative!.positions!.甲 = { x: 2, y: 1, room: c.currentRoom };
+      c.initiative!.positions!.乙 = { x: 1, y: 1, room: c.currentRoom };
+      c.initiative!.turn = 0; // 甲
+      delete c.initiative!.moved;
+      delete c.characters.find((x) => x.name === '乙')!.delegated;
+    });
+    await t.call('dnd_position', { action: 'swap', name: '甲', swap: '乙', declared_by: 'U1' });
+    await t.call('dnd_character', { action: 'update', name: '乙', delegate: 'dm' });
+    const dmSwapDone = await t.call('dnd_apply', { target: '甲', settle: true });
+    expect(dmSwapDone).toContain('与 乙 交换站位');
+    expect(t.campaign().initiative!.positions!.甲).toMatchObject({ x: 1, y: 1 });
+  });
 });

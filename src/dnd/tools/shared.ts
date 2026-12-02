@@ -1412,14 +1412,19 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     if (p.kind === 'roll' && entry === undefined) {
       throw new Error(`待结算这笔掷骰的是 ${p.rolls.map((r) => r.name).join('、')}，没有 ${named.name}：target 填被改的那个掷骰人`);
     }
+    const dmOverride = args.dm_override === true || reaction?.dm_override === true;
     if (args.ask_reactions !== undefined) {
       if (args.reaction !== undefined || args.decline !== undefined || args.settle === true || args.cancel === true) {
         throw new Error('ask_reactions 只添加询问，不能同时消费反应或关闭窗口');
       }
       const options = manualReactors(c, args.ask_reactions);
       if (options.length === 0) throw new Error('ask_reactions 至少指定一个 {by,name}');
-      if (options.some((o) => p.declined.includes(o.character) || p.used.some((u) => u.by === o.character))) {
-        throw new Error('已拒绝或已结算的反应不能由 DM 重新询问覆盖；改选要由本人发起');
+      if (options.some((o) => p.used.some((u) => u.by === o.character) || (!dmOverride && p.declined.includes(o.character)))) {
+        throw new Error('已拒绝或已结算的反应不能由 DM 重新询问覆盖；改选要由本人发起（确需覆盖已拒用状态请传 dm_override=true）');
+      }
+      if (dmOverride) {
+        const reopenNames = new Set(options.map((o) => o.character));
+        p.declined = p.declined.filter((n) => !reopenNames.has(n));
       }
       const count = p.reactors.length;
       p.reactors = mergeReactors(p.reactors, options);
@@ -1433,7 +1438,7 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     let reopened = false;
     const lines: string[] = [];
     const declineNames = (strList(args.decline) ?? []).map((name) => requireCharacter(c, name).name);
-    if (reaction !== undefined && declineNames.length > 0) {
+    if (reaction !== undefined && declineNames.length > 0 && !dmOverride) {
       const reactorCandidate = findCharacter(c, String(reaction.by ?? ''));
       const isRealPlayerReaction = reactorCandidate !== undefined
         && reactorCandidate.kind === 'pc'
@@ -1453,14 +1458,16 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
         }
       }
     }
-    for (const name of declineNames) declineReaction(p, name);
+    for (const name of declineNames) declineReaction(p, name, { dmOverride });
 
     if (reaction !== undefined) {
       const name = rxNameRaw ?? '反应';
-      const reactor = findReactor(c, p, String(reaction.by ?? ''), name);
+      const reactor = findReactor(c, p, String(reaction.by ?? ''), name, { dmOverride });
       const def = reactionsOf(reactor).find((r) => sameReactionName(r.name, name));
-      assertReactionAuthorized(p, reactor, name, reaction.authorization);
-      if (args.declared_by !== undefined) assertDeclaredByOwner(reactor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
+      const hadActiveGrant = p.claimed.some((r) => r.character === reactor.name && sameReactionName(r.reaction, name) && typeof r.authorization === 'string' && r.authorization.length > 0);
+      assertReactionAuthorized(p, reactor, name, reaction.authorization, { dmOverride });
+      if (args.declared_by !== undefined && !dmOverride) assertDeclaredByOwner(reactor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
+      const usedDmOverride = dmOverride && reactor.kind === 'pc' && reactor.playerId !== undefined && !isDmDelegated(reactor) && !hadActiveGrant;
       if (isShieldReaction(name) && hasActiveShield(c, reactor)) {
         throw new Error(`${reactor.name} 的「护盾术」已在生效中（+5 AC 且免疫魔法飞弹，持续至自己下回合开始），无需重复施放，未扣减法术位与反应`);
       }
@@ -1584,9 +1591,10 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
         spendReaction(c, reactor.name);
         if (counter) (state.counterAttacks ??= []).push({ by: reactor.name, target: p.attacker, name });
       }
-      pushLog(c, `${reactor.name} 用「${name}」（${effect}）`);
+      pushLog(c, `${reactor.name} 用「${name}」（${effect}${usedDmOverride ? '，DM覆盖授权' : ''}）`);
       const spentSuffix = spent !== undefined ? `，用掉「${spent.key}」${spent.before}→${spent.resource.current}/${spent.resource.max}` : '';
-      lines.push(`${reactor.name} 用「${name}」：${effect}${spentSuffix}`);
+      const overrideSuffix = usedDmOverride ? '（DM 覆盖授权，请在回复中简要说明原因）' : '';
+      lines.push(`${reactor.name} 用「${name}」：${effect}${spentSuffix}${overrideSuffix}`);
       if (wantsCounterspell && reactor.kind !== 'monster') {
         lines.push(...hostileSpellcasterHints(c, reactor, { kind: 'spell', spellName: name }));
       }

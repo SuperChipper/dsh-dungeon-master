@@ -1,7 +1,7 @@
 /** 角色卡与资源：dnd_character、dnd_resource、dnd_rest。 */
 import type { Adventure } from '../adventure.ts';
 import {
-type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type DelegationTarget,type PendingSpell,activateShield,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hasActiveShield,hexbladeKillHeal,inInitiative,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,rest,
+type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type PendingSpell,activateShield,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hasActiveShield,hexbladeKillHeal,inInitiative,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,resolveDelegationInput,rest,
 restoreReaction,
 restoreResource,
 roomOf,
@@ -578,40 +578,16 @@ export function registerCharacterTools(kit: ToolKit): void {
           }
         }
         if (action === 'update' && args.delegate !== undefined) {
-          const cleaned = (str(args.delegate) ?? '').trim();
-          let target: DelegationTarget;
-          if (cleaned === '' || /^(none|clear|off|owner|cancel|无|解除|取消|收回)$/i.test(cleaned)) {
-            target = { mode: 'none' };
-          } else if (/^dm$/i.test(cleaned)) {
-            target = { mode: 'dm' };
-          } else {
-            const refChar = findCharacter(c, cleaned);
-            if (refChar !== undefined) {
-              if (refChar.kind !== 'pc' || refChar.playerId === undefined) {
-                throw new Error(`「${refChar.name}」没有绑定玩家，不能作为受托托管玩家；请传已绑玩家的队友角色名、成员编号（如 U2）或 "dm"`);
-              }
-              const nick = str(args.delegate_player) ?? refChar.player;
-              target = {
-                mode: 'player',
-                playerId: refChar.playerId,
-                ...(nick !== undefined ? { player: nick } : {}),
-              };
-            } else {
-              const pid = memberId(exec, cleaned, 'delegate')!;
-              const matchedOwner = c.characters.find((x) => x.kind === 'pc' && x.playerId === pid);
-              const nick = str(args.delegate_player) ?? matchedOwner?.player;
-              target = {
-                mode: 'player',
-                playerId: pid,
-                ...(nick !== undefined ? { player: nick } : {}),
-              };
-            }
-          }
+          const cleaned = str(args.delegate) ?? '';
+          const target = resolveDelegationInput(c, cleaned, {
+            resolveMemberId: (v) => memberId(exec, v, 'delegate'),
+            ...(str(args.delegate_player) !== undefined ? { delegatePlayer: str(args.delegate_player)! } : {}),
+          });
           const delRes = setCharacterDelegation(c, character.name, target);
           const updatedDel = requireCharacter(c, character.name);
           const tag = delegationTag(updatedDel);
           if (tag !== undefined) {
-            lines.unshift(`${character.name} 已设为「${tag}」${isDmDelegated(updatedDel) ? '（DM 可直接代为行动、结束回合与触发反应窗口，原玩家绑定保留）' : '（受托玩家与原玩家均可行动、回应反应与点击回合按钮，原玩家绑定保留）'}。`);
+            lines.unshift(`${character.name} 已设为「${tag}」${isDmDelegated(updatedDel) ? '（DM 可直接代为行动、结束回合与触发反应窗口，原玩家绑定保留）' : '（受托玩家与原玩家均可行动、回应反应与点击回合按钮；DM 需临场代管亦可传 dm_override=true，原玩家绑定保留）'}。`);
           } else if (delRes.changed) {
             lines.unshift(`${character.name} 已解除托管，恢复原玩家控制。`);
           }

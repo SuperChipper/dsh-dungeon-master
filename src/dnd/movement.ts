@@ -48,7 +48,7 @@ export function beginMovement(c: Campaign, name: string, request: MoveRequest, o
 
 export function resolveMovement(
   c: Campaign,
-  args: { target?: unknown; decline?: unknown; settle?: unknown; cancel?: unknown },
+  args: { target?: unknown; decline?: unknown; settle?: unknown; cancel?: unknown; dm_override?: unknown },
   options: MoveGridOptions = {},
 ): string {
   const state = requireInitiative(c);
@@ -56,6 +56,7 @@ export function resolveMovement(
   const p = state.movement;
   if (p === undefined) throw new Error('现在没有待结算的移动');
   if (requireCharacter(c, String(args.target ?? '')).name !== p.target) throw new Error(`待结算移动的是 ${p.target}`);
+  const dmOverride = args.dm_override === true;
   if (args.cancel === true) {
     const dashRefundNote = p.resume.dash === true && state.dashed?.includes(p.target) !== true
       ? '（尚未进入冲刺阶段，冲刺动作未消耗）'
@@ -64,11 +65,25 @@ export function resolveMovement(
     pushLog(c, `${p.target} 取消${p.swapWith !== undefined ? `与 ${p.swapWith} 的换位请求` : '剩余移动'}`);
     return `${p.target} 取消${p.swapWith !== undefined ? `与 ${p.swapWith} 的换位请求` : '剩余移动'}，停在当前格；已经花掉的移动力和反应不退${dashRefundNote}。`;
   }
-  if (Array.isArray(args.decline)) for (const name of args.decline) declineReaction(p, requireCharacter(c, String(name)).name);
+  if (Array.isArray(args.decline)) {
+    for (const name of args.decline) declineReaction(p, requireCharacter(c, String(name)).name, { dmOverride });
+  }
   if (args.settle !== true) {
     return p.swapWith !== undefined
-      ? `还在等 ${p.swapWith} 确认是否同意与 ${p.target} 交换站位；答复后 dnd_apply target=${p.target} settle=true 结算。`
+      ? `还在等 ${p.swapWith} 确认是否同意与 ${p.target} 交换站位；答复后 dnd_apply target=${p.target} settle=true 结算（DM 托管或覆盖可带 dm_override=true 直接结算）。`
       : `${p.target} 仍停在借机触发处；全部答复且借机落账后 dnd_apply target=${p.target} settle=true 继续移动。`;
+  }
+  if (p.swapWith !== undefined && !p.declined.includes(p.swapWith) && !p.used.some((u) => u.by === p.swapWith)) {
+    const swapCh = requireCharacter(c, p.swapWith);
+    if (dmOverride || isDmDelegated(swapCh)) {
+      p.claimed = p.claimed.filter((r) => r.character !== p.swapWith);
+      p.used.push({
+        by: p.swapWith,
+        name: '同意换位',
+        effect: isDmDelegated(swapCh) ? 'DM 托管同意交换站位' : 'DM 覆盖同意交换站位',
+        consumedReaction: false,
+      });
+    }
   }
   assertWindowClosed(p);
   delete state.movement;

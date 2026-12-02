@@ -4,7 +4,7 @@ import {
 type PendingSpell,
 addRoundAlert,assertCanAct,assertDeclaredByOwner,assertNoPending,
 assertCanEndTurn,clearReadiedAction,effectiveControllerId,endInitiative,findCharacter,gotoTurn,fightRooms,
-inInitiative,isOut,joinInitiative,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
+inInitiative,isOut,joinInitiative,isDelegated,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
 resumeInitiative,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
 requireInitiative,startInitiative,spendReaction,useResource
 } from '../campaign.ts';
@@ -757,8 +757,11 @@ export function registerCombatTools(kit: ToolKit): void {
       if (action === 'move' || action === 'swap') {
         const ch = requireCharacter(c, String(args.name ?? ''));
         assertNoPending(c, action === 'swap' ? '交换站位' : '移动');
-        if (args.dm_override === true && str(args.declared_by) === undefined) {
-          throw new Error('dnd_position: dm_override 还要给 declared_by（委托的玩家编号，如 U4），并在回复里写明是谁委托的');
+        const overrideExemptFromDeclaredBy = args.reaction === true
+          || args.use_reaction === true
+          || isDelegated(ch);
+        if (args.dm_override === true && str(args.declared_by) === undefined && !overrideExemptFromDeclaredBy) {
+          throw new Error('dnd_position: dm_override 还要给 declared_by（委托的玩家编号，如 U4），并在回复里写明是谁委托的（若角色已打托管标记或为反应移动则免填 declared_by）');
         }
         assertCanAct(c, ch, {
           declaredBy: memberId(exec, args.declared_by, 'declared_by'),
@@ -770,7 +773,7 @@ export function registerCombatTools(kit: ToolKit): void {
         });
         if (args.reaction === true) requireInitiative(c).rebrief = true;
         if (args.use_reaction === true) {
-          assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应移动');
+          assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true }, '反应移动');
           spendReaction(c, ch.name);
         }
         const swapTargetRaw = str(args.swap) ?? (action === 'swap' ? (str(args.to) ?? str(args.adjacent_to)) : undefined);

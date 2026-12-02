@@ -1609,6 +1609,11 @@ export function isDmDelegated(ch: Character): boolean {
   return ch.kind === 'pc' && ch.delegated?.mode === 'dm';
 }
 
+/** 该 PC 当前是否处于任意托管状态（托管给其他玩家或托管给 DM） */
+export function isDelegated(ch: Character): boolean {
+  return ch.kind === 'pc' && ch.delegated !== undefined;
+}
+
 export function effectiveControllerId(ch: Character): string | undefined {
   if (ch.kind !== 'pc' || isDmDelegated(ch)) return undefined;
   if (ch.delegated?.mode === 'player' && ch.delegated.playerId !== undefined) return ch.delegated.playerId;
@@ -1629,6 +1634,57 @@ export function delegationTag(ch: Character): string | undefined {
     return `托管→${ch.delegated.player ?? ch.delegated.playerId}`;
   }
   return undefined;
+}
+
+/**
+ * 统一解析托管目标：支持 "dm"/系统/主持、"none"/解除/取消、队友角色名、队友玩家昵称或成员编号（如 U2）。
+ * 供 dnd_character 工具与 /dnd delegate 斜杠命令共用，确保所有声明托管的入口写入完全一致的 delegated 标记。
+ */
+export function resolveDelegationInput(
+  c: Campaign,
+  raw: string,
+  options: { resolveMemberId?: (value: string) => string | undefined; delegatePlayer?: string } = {},
+): DelegationTarget {
+  const cleaned = raw.trim();
+  if (cleaned === '' || /^(none|clear|off|owner|cancel|无|解除|取消|收回)$/i.test(cleaned)) {
+    return { mode: 'none' };
+  }
+  if (/^(dm|bot|ai|系统|主持|主持人|代管)$/i.test(cleaned)) {
+    return { mode: 'dm' };
+  }
+  const refChar = findCharacter(c, cleaned);
+  if (refChar !== undefined) {
+    if (refChar.kind !== 'pc' || refChar.playerId === undefined) {
+      throw new Error(`「${refChar.name}」没有绑定玩家，不能作为受托托管玩家；请传已绑玩家的队友角色名、玩家昵称、成员编号（如 U2）或 "dm"`);
+    }
+    const nick = options.delegatePlayer ?? refChar.player;
+    return {
+      mode: 'player',
+      playerId: refChar.playerId,
+      ...(nick !== undefined ? { player: nick } : {}),
+    };
+  }
+  const lower = cleaned.toLowerCase();
+  const byNick = c.characters.find((x) => x.kind === 'pc' && x.playerId !== undefined && x.player?.trim().toLowerCase() === lower);
+  if (byNick !== undefined) {
+    const nick = options.delegatePlayer ?? byNick.player;
+    return {
+      mode: 'player',
+      playerId: byNick.playerId!,
+      ...(nick !== undefined ? { player: nick } : {}),
+    };
+  }
+  const pid = options.resolveMemberId?.(cleaned);
+  if (pid === undefined) {
+    throw new Error(`找不到托管目标「${cleaned}」；请传已绑玩家的队友角色名、玩家昵称、成员编号（如 U2）、"dm" 或 "none"`);
+  }
+  const matchedOwner = c.characters.find((x) => x.kind === 'pc' && x.playerId === pid);
+  const nick = options.delegatePlayer ?? matchedOwner?.player;
+  return {
+    mode: 'player',
+    playerId: pid,
+    ...(nick !== undefined ? { player: nick } : {}),
+  };
 }
 
 function syncWindowDelegation(win: ReactionWindow | undefined, characterName: string, dmManaged: boolean): void {
@@ -2826,9 +2882,9 @@ export interface ActOptions {
   recentSenders?: readonly string[];
 }
 
-/** PC 必须由绑定的玩家本人（或受托托管玩家）宣告，且这个人最近确实发过消息；DM 托管中的 PC 由 DM 直接接管 */
+/** PC 必须由绑定的玩家本人（或受托托管玩家）宣告，且这个人最近确实发过消息；DM 托管或显式 dmOverride 放行 */
 export function assertDeclaredByOwner(ch: Character, options: ActOptions, what: string): void {
-  if (ch.kind !== 'pc' || ch.playerId === undefined || isDmDelegated(ch)) return;
+  if (ch.kind !== 'pc' || ch.playerId === undefined || isDmDelegated(ch) || options.dmOverride === true) return;
   const owner = `〈${ch.player ?? ch.playerId}〉`;
   const delegate = ch.delegated?.mode === 'player' && ch.delegated.playerId !== undefined
     ? `〈${ch.delegated.player ?? ch.delegated.playerId}〉`
@@ -3589,7 +3645,8 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
     for (const [roomId, members] of positions) {
       const where = positions.size > 1 ? `${findRoom(graph, roomId)?.name ?? roomId}：` : '';
       lines.push(`${where}${members.map((ch) => {
-        const tags = [...ch.conditions, ...externalConcentrationTags(c, ch)];
+        const del = delegationTag(ch);
+        const tags = [...(del !== undefined ? [del] : []), ...ch.conditions, ...externalConcentrationTags(c, ch)];
         return `${ch.name} ${ch.hp}/${ch.maxHp}${tags.length > 0 ? `[${tags.join(',')}]` : ''}${resourceTag(ch)}`;
       }).join('；')}`);
     }
@@ -3607,7 +3664,10 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
   if (activeRooms.size === 0) activeRooms.add(c.currentRoom);
   const combatAllies = c.characters.filter((ch) => ch.kind !== 'monster' && !isAbsent(ch) && (inInitiative(c, ch.name) || activeRooms.has(roomOf(c, ch) ?? '')));
   if (combatAllies.length > 0) {
-    lines.push(`我方：${combatAllies.map((ch) => `${ch.name} ${ch.hp}/${ch.maxHp}${(ch.tempHp ?? 0) > 0 ? `(+${ch.tempHp})` : ''}`).join('、')}`);
+    lines.push(`我方：${combatAllies.map((ch) => {
+      const del = delegationTag(ch);
+      return `${ch.name}${del !== undefined ? `[${del}]` : ''} ${ch.hp}/${ch.maxHp}${(ch.tempHp ?? 0) > 0 ? `(+${ch.tempHp})` : ''}`;
+    }).join('、')}`);
   }
   const foes = c.characters.filter(
     (ch) => ch.kind === 'monster' && !isOut(ch)

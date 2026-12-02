@@ -7,7 +7,7 @@ type PendingCheck,
 type PendingSpell,activateShield,applyDamage,applyEffectConditions,
 armorClass,assertCanAct,assertDeclaredByOwner,assertNoPending,attackModifier,
 changeCondition,checkAllAirborneCrashes,checkModifier,deathSave,findCharacter,
-findWeapon,grantTempHp,hasActiveShield,heal,hexbladeCurseOn,inInitiative,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
+findWeapon,grantTempHp,hasActiveShield,heal,hexbladeCurseOn,inInitiative,isDelegated,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
 requireInitiative,requireResource,setPendingRoll,usesElvenAccuracy,useResource,weaponAttackModifier,spendReaction,wakeFromEffect
 } from '../campaign.ts';
 import {
@@ -371,8 +371,12 @@ export function registerDiceTools(kit: ToolKit): void {
     return mutate(exec, (c) => {
       const type = String(args.type);
       if (args.on_hit !== undefined && type !== 'attack') throw new Error('on_hit 只用于攻击');
-      if (args.dm_override === true && str(args.declared_by) === undefined) {
-        throw new Error('dnd_check: dm_override 还要给 declared_by（提出委托的玩家编号，如 U4），并在回复里写明是谁委托的');
+      const actorForOverride = findCharacter(c, String(args.character ?? ''));
+      const overrideExemptFromDeclaredBy = args.reaction === true
+        || args.use_reaction === true
+        || (actorForOverride !== undefined && isDelegated(actorForOverride));
+      if (args.dm_override === true && str(args.declared_by) === undefined && !overrideExemptFromDeclaredBy) {
+        throw new Error('dnd_check: dm_override 还要给 declared_by（提出委托的玩家编号，如 U4），并在回复里写明是谁委托的（若角色已打托管标记或为反应覆盖则免填 declared_by）');
       }
       const actOptions = (combatOnly = false) => ({
         declaredBy: memberId(exec, args.declared_by, 'declared_by'),
@@ -400,7 +404,7 @@ export function registerDiceTools(kit: ToolKit): void {
           if (args.reaction === true && c.initiative !== undefined) c.initiative.rebrief = true;
           assertCanAct(c, source, actOptions(true));
           if (args.use_reaction === true) {
-            assertDeclaredByOwner(source, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
+            assertDeclaredByOwner(source, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true }, '反应');
             spendReaction(c, source.name);
           }
         }
@@ -437,9 +441,10 @@ export function registerDiceTools(kit: ToolKit): void {
         if (movement !== undefined && movement.swapWith !== undefined) {
           throw new Error(`先处理 ${movement.target} 与 ${movement.swapWith} 的换位确认窗口（用 dnd_apply target="${movement.target}" settle=true 或 decline=["${movement.swapWith}"]），换位确认不是借机攻击`);
         }
+        const dmOverride = args.dm_override === true;
         if (movement !== undefined && !(args.reaction === true && movement.target === target.name
           && movement.reactors.some((r) => r.character === ch.name)
-          && !movement.declined.includes(ch.name) && !movement.used.some((r) => r.by === ch.name))) {
+          && (!movement.declined.includes(ch.name) || dmOverride) && !movement.used.some((r) => r.by === ch.name))) {
           throw new Error(`先处理 ${movement.target} 的借机窗口，只能由名单中的角色对移动者进行借机攻击`);
         }
         if (args.reaction === true && state !== undefined) {
@@ -462,28 +467,29 @@ export function registerDiceTools(kit: ToolKit): void {
                 && typeof r.authorization === 'string'
                 && r.authorization.length > 0
                 && (args.authorization === undefined || args.authorization === '' || r.authorization === args.authorization))
-              ?? (isDmDelegated(ch) ? movement.reactors.find((r) => r.character === ch.name) : undefined))
+              ?? (isDmDelegated(ch) || dmOverride ? movement.reactors.find((r) => r.character === ch.name) : undefined))
             : undefined;
           if (!prepaid && movement !== undefined) {
-            assertReactionAuthorized(movement, ch, chosen?.reaction ?? '借机攻击', args.authorization);
+            assertReactionAuthorized(movement, ch, chosen?.reaction ?? '借机攻击', args.authorization, { dmOverride });
+            if (dmOverride) movement.declined = movement.declined.filter((n) => n !== ch.name);
           }
-          if (!prepaid && movement === undefined && ch.kind === 'pc' && ch.playerId !== undefined && !isDmDelegated(ch)) {
+          if (!prepaid && movement === undefined && ch.kind === 'pc' && ch.playerId !== undefined && !isDmDelegated(ch) && !dmOverride) {
             // 不能绕过窗口，直接用 reaction=true + 玩家编号替本人宣告。
             const blocked = state.reacted?.includes(ch.name);
-            throw new Error(blocked ? `${ch.name} 的反应已经用过` : 'PC 反应攻击需要本次借机窗口授权，或已授权的还击；declared_by 不能代替同意');
+            throw new Error(blocked ? `${ch.name} 的反应已经用过` : 'PC 反应攻击需要本次借机窗口授权，或已授权的还击；declared_by 不能代替同意（若已托管或需 DM 覆盖，请设 delegate="dm" 或传 dm_override=true）');
           }
-          if (args.declared_by !== undefined) assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应攻击');
+          if (args.declared_by !== undefined && !dmOverride) assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应攻击');
           if (prepaid) state.counterAttacks = state.counterAttacks?.filter((r) => r !== counter);
           else spendReaction(c, ch.name);
           if (movement !== undefined) {
-            movement.used.push({ by: ch.name, name: chosen?.reaction ?? '借机攻击', effect: '已宣告并消耗反应' });
+            movement.used.push({ by: ch.name, name: chosen?.reaction ?? '借机攻击', effect: dmOverride && !isDmDelegated(ch) ? 'DM 覆盖授权并消耗反应' : '已宣告并消耗反应' });
             movement.claimed = movement.claimed.filter((r) => r.character !== ch.name);
           }
         }
       }
       if (args.use_reaction === true && !(type === 'attack' && args.reaction === true)) {
         assertNoPending(c, '单独消耗反应；当前窗口请用带 authorization 的 dnd_apply reaction 处理');
-        assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) }, '反应');
+        assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true }, '反应');
         spendReaction(c, ch.name);
       }
       const spendKey = str(args.spend);
@@ -937,6 +943,7 @@ export function registerDiceTools(kit: ToolKit): void {
           by: { type: 'string' },
           name: { type: 'string' },
           authorization: { type: 'string', description: 'One-use server authorization for this PC, exact skill and pending window; copy from player/button notice.' },
+          dm_override: { type: 'boolean', description: 'Bypass auth/declined for delegated PC or ruling; explain in reply.' },
           attack_mod: { type: 'string', description: 'Added to the pending d20 total (attack roll, or the `target`\'s save/check), e.g. "-1d6" or "+10". The tool rolls it.' },
           ac_mod: { type: 'integer', description: 'Attacks only: added to the target AC, e.g. 5.' },
           damage_mod: { type: 'string', description: 'Added to the damage, e.g. "-1d6". The tool rolls it.' },
@@ -970,17 +977,18 @@ export function registerDiceTools(kit: ToolKit): void {
       cancel: { type: 'boolean', description: 'Drop the pending roll without applying it. Spent resources stay spent; if it should not have happened at all, use dnd_undo roll=.' },
       ignore_state_mods: { type: 'boolean', description: 'Escape hatch: bypass automatic resistance from 狂暴/石化 and automatic half-speed cost when removing 倒地 on own turn.' },
       declared_by: { type: 'string', description: 'Optional ownership cross-check (the #U member id). Does not grant reaction consent; PC reaction.authorization is required.' },
+      dm_override: { type: 'boolean', description: 'Bypass PC reaction/swap auth/locks for delegated PC or ruling; explain in reply.' },
     },
     [],
     (args, exec) => mutate(exec, (c) => {
       const wakeBy = str(args.wake_by);
       if (wakeBy !== undefined) {
-        if (Object.keys(args).some((key) => !['wake_by', 'wake_effect', 'target', 'declared_by'].includes(key))) {
+        if (Object.keys(args).some((key) => !['wake_by', 'wake_effect', 'target', 'declared_by', 'dm_override'].includes(key))) {
           throw new Error('wake_by 不能与伤害、状态或反应参数混用');
         }
         const actor = requireCharacter(c, wakeBy);
         const target = requireCharacter(c, String(args.target ?? ''));
-        assertCanAct(c, actor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec) });
+        assertCanAct(c, actor, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true });
         const turn = ensureTurnState(c);
         assertTurnActionAllowed(turn, actor, 'action');
         if (turn?.actor === actor.name && (turn.actionUsed !== undefined || turn.attacks > 0)) {

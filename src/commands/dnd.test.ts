@@ -228,6 +228,60 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
     expect(service.store.load(key)!.currentRoom).toBe('ossuary');
     expect(service.store.load(key)!.active).toBe(false);
   });
+
+  it('/dnd delegate 统一自助托管入口：查看、本人设为 DM/队友托管、同步待结算窗口、拦截陌生人并允许管理员代管', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-del-'));
+    const service = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
+    const manager = { dndService: service, sessionKey: (s: string, id: string) => `${s}:${id}` };
+    const cmd = dndCommand({ manager, config: { ownerOpenid: 'ADMIN' } } as never);
+    const runAs = (senderId: string, raw: string) => cmd.handler({
+      message: { kind: 'group', groupOpenid: 'G1', senderId, messageId: 'M1' },
+      command: { raw },
+    } as never);
+    const key = 'group:G1';
+
+    await runAs('U1', 'start sunken-bell');
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '卡厄斯', kind: 'pc', player: '小卡', playerId: 'U1', maxHp: 30 });
+      upsertCharacter(c, { name: 'Kriv', kind: 'pc', player: '小龙', playerId: 'U2', maxHp: 24 });
+      c.initiative = {
+        round: 1,
+        turn: 0,
+        order: [{ name: '卡厄斯', init: 18 }, { name: 'Kriv', init: 12 }],
+        pending: {
+          kind: 'attack', seq: 1, at: Date.now(), attacker: '狼', target: '卡厄斯',
+          natural: 14, rollDetail: 'd20=14+4=18', total: 18, ac: 16, crit: false,
+          attackMod: 0, acMod: 0, damageMod: 0,
+          reactors: [{ character: '卡厄斯', reaction: '护盾术' }],
+          declined: [], claimed: [], used: [],
+        },
+      };
+    });
+
+    // 列表查看
+    const list1 = await runAs('U1', 'delegate');
+    expect(list1).toContain('卡厄斯〈小卡〉：本人控制');
+
+    // 本人不写角色名默认修改自己 PC，并立即同步打开中的反应窗口 dmManaged
+    const toDm = await runAs('U1', 'delegate dm');
+    expect(toDm).toContain('[DM托管]');
+    expect(service.active(key)!.campaign.initiative!.pending!.reactors[0]!.dmManaged).toBe(true);
+
+    // 支持按玩家昵称托管给队友
+    const toPeer = await runAs('U1', 'delegate 小龙');
+    expect(toPeer).toContain('[托管→小龙]');
+    expect(service.active(key)!.campaign.initiative!.pending!.reactors[0]!.dmManaged).toBeUndefined();
+
+    // 陌生人 U3 无权改他人托管；管理员 ADMIN 可以代改
+    expect(await runAs('U3', 'delegate 卡厄斯 dm')).toContain('只有「卡厄斯」的绑定玩家本人');
+    const byAdmin = await runAs('ADMIN', 'delegate 卡厄斯 dm');
+    expect(byAdmin).toContain('[DM托管]');
+
+    // 本人随时解除托管
+    const released = await runAs('U1', 'delegate none');
+    expect(released).toContain('已解除托管');
+    expect(service.active(key)!.campaign.characters.find((x) => x.name === '卡厄斯')!.delegated).toBeUndefined();
+  });
 });
 
 function setupWithService(logger?: { warn: ReturnType<typeof vi.fn> }) {

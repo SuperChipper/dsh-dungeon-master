@@ -17,8 +17,10 @@
 - **独立战斗代理可配置人设（`dnd.combatAgent.persona`）与设置面板指引完善**：
   - `dnd.combatAgent` 新增 `persona` 配置（支持 `default` 默认肥鱼、`inherit` 跟随当前群激活人设、`none` 不加载人设、或 `standalone` 指定固定人设 ID），精简 DM `STYLE_COMMON_RULES` 避免与人设卡说话风格冲突；
   - Web 设置页将战斗人设升级为下拉单选（仅 `standalone` 展开人设 ID 填空项），修复下拉控件样式，并补全全站设置项与人设管理区的操作说明。
-- **D&D 反应窗口口语授权放宽与多反应共存叠加**：
+- **D&D 反应窗口口语授权放宽、DM Override 覆盖与统一托管入口**：
   - 放宽玩家本人文本表态识别：支持口语前缀/后缀、常用简称（如「开盾」「反制」「尖刻」「借机」）与前半句宣告+后半句提问的分句表达；当服务器已为该角色签发有效授权时，即使模型调用 `dnd_apply` / 借机攻击漏传 `authorization` UUID 也可自动匹配结算（仍严格拦截纯提问、闲聊、他人代喊、已拒用与伪造/过期口令）；
+  - 全链路打通反应与托管状态下的 `dm_override=true`：`dnd_apply`（支持顶层及 `reaction.dm_override`）、`dnd_check(reaction=true / use_reaction=true)`、`dnd_position(use_reaction=true)` 与换位确认窗口均支持 DM 覆盖授权（含覆盖已拒用/已选/托管给队友状态且免强求 `declared_by`，并修复换位窗口开窗后切 DM 托管的死锁及 `assertDeclaredByOwner` 忽略 `dmOverride` 的问题）；
+  - 统一托管入口与标记：新增玩家/管理员自助斜杠命令 `/dnd delegate [角色名] [dm|队友角色名|玩家昵称|none]`，与 `dnd_character update delegate` 共用 `resolveDelegationInput`（支持队友角色名、玩家昵称、成员编号、`dm`/系统/主持别名及批量 `names`），并在探索/战斗共用守则、`/dnd status` 与开战快照中统一展示 `[DM托管]` / `[托管→X]` 标记；
   - 修复多个可共存反应（如「尖刻言语 + 护盾术」）点了一个就跳过其他的问题：拦截在结算 A 反应同一次调用里顺手 `decline` 未表态队友、按需自动重发仅含剩余待表态反应的精简按钮卡，并支持多人已同时点按钮时链式继续结算。
 
 ### 变更与破坏性调整

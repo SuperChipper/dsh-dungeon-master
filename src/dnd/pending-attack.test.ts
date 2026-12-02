@@ -1862,4 +1862,81 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
     expect(end).toContain('未命中');
     expect(t.hp('卡厄斯')).toBe(29);
   });
+
+  it('反应权限支持 dm_override（含托管给队友/未授权/覆盖已拒用与已选），且统一托管入口支持玩家昵称、DM 别名与批量打标', async () => {
+    const t = setup();
+    t.service.store.update(t.key, (c) => {
+      const kd = findCharacter(c, '刻德温')!;
+      kd.player = '老刻';
+      kd.playerId = 'P4';
+      kd.weapons = [{ name: '银锤', damage: '1d8' }];
+      kd.reactions = [{ name: '导引打击', when: 'attacking', resource: '引导神力' }];
+      kd.resources = { '引导神力': { current: 2, max: 2, reset: 'short' } };
+      c.initiative!.order = [{ name: '刻德温', init: 22 }, { name: '狼', init: 20 }, { name: 'Kriv', init: 15 }, { name: '卡厄斯', init: 10 }];
+      c.initiative!.turn = 0;
+    });
+
+    // 1) 通过玩家昵称（而非角色名）设置托管，同样打上统一 delegated 标记，并在 playerStatus 展示
+    const byNick = await t.call('dnd_character', { action: 'update', name: '刻德温', delegate: 'tty' });
+    expect(byNick).toContain('托管→tty');
+    expect(findCharacter(t.campaign(), '刻德温')!.delegated).toMatchObject({ mode: 'player', playerId: 'P2', player: 'tty' });
+    const statusText = playerStatus(t.campaign(), t.service.active(t.key)!.adventure);
+    expect(statusText).toContain('刻德温[托管→tty]');
+
+    // 2) 托管给队友状态：DM 用 dm_override=true 行动与覆盖反应均无需 declared_by / authorization
+    t.rolls.push(2, 5); // d20=2+2=4 未命中 -> 弹出 刻德温·导引打击
+    const miss = await t.call('dnd_check', { type: 'attack', character: '刻德温', target: '狼', weapon: '银锤', dm_override: true });
+    expect(miss).toContain('刻德温·导引打击');
+    // 未传 dm_override 时仍先等受托玩家授权
+    await expect(t.call('dnd_apply', {
+      target: '狼',
+      reaction: { by: '刻德温', name: '导引打击', attack_mod: '+10' },
+    })).rejects.toThrow(/dm_override/);
+    // 传 reaction.dm_override=true 直接覆盖结算
+    const overriddenHit = await t.call('dnd_apply', {
+      target: '狼',
+      reaction: { by: '刻德温', name: '导引打击', attack_mod: '+10', dm_override: true },
+      settle: true,
+    });
+    expect(overriddenHit).toContain('DM 覆盖授权');
+    expect(overriddenHit).toContain('命中');
+
+    // 3) 未托管 PC：无 dm_override 依然硬拦截；带顶层 dm_override=true 可覆盖已拒用状态直接开盾，也可覆盖已点按钮状态改 decline
+    await t.call('dnd_initiative', { action: 'next', dm_override: true }); // -> 狼
+    t.rolls.push(12, 4); // 12+6=18 vs Kriv AC 16
+    await t.biteKriv();
+    await t.call('dnd_apply', { target: 'Kriv', decline: ['Kriv'] });
+    expect(t.campaign().initiative!.pending!.declined).toContain('Kriv');
+    // 已拒用后无 dm_override 拒绝；带 dm_override=true 自动清除 declined 并结算护盾术
+    await expect(t.call('dnd_apply', {
+      target: 'Kriv',
+      reaction: { by: 'Kriv', name: '护盾术', ac_mod: 5, spend: '防御法杖充能' },
+    })).rejects.toThrow(/已选择不用/);
+    const overrideDeclined = await t.call('dnd_apply', {
+      target: 'Kriv',
+      reaction: { by: 'Kriv', name: '护盾术', ac_mod: 5, spend: '防御法杖充能' },
+      dm_override: true,
+      settle: true,
+    });
+    expect(overrideDeclined).toContain('未命中');
+    expect(t.hp('Kriv')).toBe(20);
+
+    // 4) 已点按钮（claimed）后，无 dm_override 不能替改不用；带 dm_override=true 可覆盖清掉 claimed 并跳过落账
+    t.service.store.update(t.key, (c) => {
+      delete c.initiative!.reacted;
+      delete c.initiative!.shielded;
+    });
+    t.rolls.push(15, 4);
+    await t.biteKriv();
+    expect(t.press({ a: 'react', i: 0, r: t.campaign().initiative!.pending!.seq }, 'P2')).toBe(ACK.ok);
+    await expect(t.call('dnd_apply', { target: 'Kriv', decline: ['Kriv'], settle: true })).rejects.toThrow(/已经选择反应/);
+    const forceSkip = await t.call('dnd_apply', { target: 'Kriv', decline: ['Kriv'], dm_override: true, settle: true });
+    expect(forceSkip).toContain('落账');
+
+    // 5) 批量 names + 中文 DM 别名统一打上 DM托管 标记
+    const batchRes = await t.call('dnd_character', { action: 'update', names: ['Kriv', '卡厄斯'], delegate: '系统' });
+    expect(batchRes).toContain('DM托管');
+    expect(findCharacter(t.campaign(), 'Kriv')!.delegated?.mode).toBe('dm');
+    expect(findCharacter(t.campaign(), '卡厄斯')!.delegated?.mode).toBe('dm');
+  });
 });

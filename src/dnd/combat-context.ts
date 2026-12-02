@@ -1,4 +1,4 @@
-import { armorClass, fightRooms, initBonusOf, isAbsent, reactionBlocked, roomOf, weaponAttackModifier, weaponDamage, type Campaign, type Character } from './campaign.ts';
+import { armorClass, delegationTag, fightRooms, initBonusOf, isAbsent, reactionBlocked, roomOf, weaponAttackModifier, weaponDamage, type Campaign, type Character } from './campaign.ts';
 import { canReact } from './battlefield.ts';
 import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf } from './size.ts';
 
@@ -13,8 +13,9 @@ export function combatParticipantCard(campaign: Campaign, ch: Character) {
   const resourceKeys = Object.entries(ch.resources ?? {})
     .filter(([k, r]) => r.max > 0 && !k.startsWith('生命骰'))
     .map(([k]) => k);
+  const delTag = delegationTag(ch);
   return {
-    name: ch.name, kind: ch.kind, player: ch.player, className: ch.className, level: ch.level,
+    name: ch.name, kind: ch.kind, player: ch.player, ...(delTag !== undefined ? { delegated: delTag } : {}), className: ch.className, level: ch.level,
     participating: true,
     ...(effSize !== 'medium' || ch.size !== undefined ? { size: SIZE_NAMES[effSize], span: effSpan } : {}),
     ...(ch.reach !== undefined ? { reach: ch.reach } : {}),
@@ -49,9 +50,10 @@ export function combatPartyContext(campaign: Campaign): string {
   const cards = campaign.characters.filter((ch) => ch.kind !== 'monster' && !isAbsent(ch)).map((ch) => {
     const initiative = campaign.initiative?.order.find((entry) => entry.name === ch.name);
     const chRoom = roomOf(campaign, ch);
+    const delTag = delegationTag(ch);
     if (initiative === undefined && activeRooms.size > 0 && (chRoom === undefined || !activeRooms.has(chRoom))) {
       return {
-        name: ch.name, kind: ch.kind, player: ch.player, className: ch.className, level: ch.level,
+        name: ch.name, kind: ch.kind, player: ch.player, ...(delTag !== undefined ? { delegated: delTag } : {}), className: ch.className, level: ch.level,
         participating: false, hp: ch.hp, maxHp: ch.maxHp, conditions: ch.conditions, room: chRoom,
       };
     }
@@ -60,7 +62,7 @@ export function combatPartyContext(campaign: Campaign): string {
         ...weapon, baseAttackModifier: weaponAttackModifier(ch, weapon), baseDamage: weaponDamage(ch, weapon),
       }));
       return {
-        name: ch.name, kind: ch.kind, player: ch.player, className: ch.className, level: ch.level,
+        name: ch.name, kind: ch.kind, player: ch.player, ...(delTag !== undefined ? { delegated: delTag } : {}), className: ch.className, level: ch.level,
         participating: false,
         abilities: ch.abilities, saves: ch.saves,
         ac: armorClass(campaign, ch), baseAc: ch.ac, hp: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, speed: ch.speed ?? 30,
