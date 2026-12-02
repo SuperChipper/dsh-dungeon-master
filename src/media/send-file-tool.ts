@@ -39,19 +39,10 @@ export function withFreshReplyTarget(target: ReplyTarget): ReplyTarget {
 export const SEND_FILE_TOOL_NAME = 'qqbot_send_file';
 
 const DESCRIPTION =
-  'Send a local file (image, video, voice, or generic file) to the QQ user or group '
-  + 'of the current conversation. Pass the absolute path of a file that already exists on disk. '
-  + 'Use this when the user asks you to deliver a generated file (chart, report, exported data, '
-  + 'screenshot, etc.) or to send an existing media/file back to them. '
-  + 'For an image/video/file, put the entire short companion reply in `caption`: at most two sentences, '
-  + 'no line breaks and no lists. Send any longer explanation as a separate text message. Do not repeat '
-  + 'the caption as a separate reply; QQ sends it in the same rich-media message. '
-  // 以前写「空回复就行」：听话的模型真的什么都不输出，宿主把零内容的回复判成 EMPTY_RESPONSE，
-  // 重试几次后整轮报错。纯标点的回复会在出站时丢掉（text-guard 的 isBlankReply），拿它当收尾。
-  + 'After a captioned send, if you have nothing new to say, reply with a single `。` to end the turn: '
-  + 'a punctuation-only reply is dropped and never shown to anyone. Never end with a completely empty reply: '
-  + 'the runtime rejects it as a failed response and the turn errors out. '
-  + 'For audio files sent as voice messages: ' + VOICE_REPLY_TOOL_HINT;
+  'Send an existing local file (image/video/voice/file) to QQ. '
+  + 'For image/video/file, put short companion text in `caption` (<=2 sentences, no line breaks/lists; do not repeat it). '
+  + 'If nothing else to say after a captioned send, reply with a single `。` (dropped silently; never send an empty reply). '
+  + 'Voice audio: ' + VOICE_REPLY_TOOL_HINT;
 
 /** 发送器最小接口（QQBot 实例满足） */
 interface MediaSendResult {
@@ -162,19 +153,19 @@ export function registerSendFileTool(
       properties: {
         file_path: {
           type: 'string',
-          description: 'Absolute path to the local file to send (image/video/voice/generic file).',
+          description: 'Absolute local file path.',
         },
         target: {
           type: 'string',
-          description: 'Optional send target as "c2c:openid" or "group:openid". Omit to send to the current conversation.',
+          description: '"c2c:openid" or "group:openid" (omit for current chat).',
         },
         caption: {
           type: 'string',
-          description: 'Optional short reply for an image/video/generic file in the SAME message: at most two sentences, no line breaks, no lists. Put all companion text here; send longer explanations separately, without repeating the caption. Not supported for voice bubbles; omit caption when sending as voice.',
+          description: 'Short reply for image/video/file (<=2 sentences, 1 line; omit for voice).',
         },
         as_voice: {
           type: 'boolean',
-          description: 'Optional: set true to deliver an audio file as a QQ voice bubble (auto-converts non-mp3/silk/amr audio via ffmpeg when needed, <=20MB); set false to send an audio file as a regular file attachment (supporting caption). Omit to auto-detect by file extension.',
+          description: 'true = QQ voice bubble (<=20MB); false = regular file; omit = auto.',
         },
       },
       required: ['file_path'],

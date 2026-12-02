@@ -30,21 +30,11 @@ import { VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
 export const SPEAK_TOOL_NAME = 'qqbot_speak';
 
 const DESCRIPTION =
-  'Synthesize speech and send it as a real QQ voice bubble (`qqbot_speak`), automatically using the current persona\'s voice. '
-  + 'Call this whenever the user asks you to speak out loud, send a voice message, shout/yell/call out, read/recite text aloud, or voice-act a line '
-  + '(e.g. "发语音", "说句话听听", "开麦/出声", "大喊/喊一声/吼一声/叫一声", "喵/汪一声", "念一下/读出来/朗读/背一段", "配音/用你的声音说/讲故事给我听") — '
-  + 'do NOT substitute plain-text onomatopoeia or copy-pasted text when the user wants to hear your voice. '
-  + 'Do NOT put code, shell commands, URLs, raw error logs, or text meant for copy-pasting inside `text`. '
+  'Send a real QQ voice bubble using the active persona voice. Call whenever asked to 发语音/开麦/大喊/念/朗读/配音 (never substitute plain text; omit code/URLs/logs). '
   + VOICE_REPLY_TOOL_HINT;
 
 /** 常用 edge-tts 音色（只是提示，允许传任意音色名） */
-const VOICE_HINTS = [
-  'zh-CN-XiaoyiNeural（少女音，默认）',
-  'zh-CN-XiaoxiaoNeural（通用女声）',
-  'zh-CN-XiaomoNeural（偏温柔）',
-  'zh-CN-XiaoshuangNeural（更幼）',
-  'zh-CN-YunxiNeural（男声）',
-].join('、');
+const VOICE_HINTS = 'zh-CN-XiaoyiNeural/XiaoxiaoNeural/XiaomoNeural/XiaoshuangNeural/YunxiNeural';
 
 interface VoiceSenderLike {
   sendVoice(target: ReplyTarget, source: { localPath?: string }): Promise<{ upload: { file_uuid: string }; message?: { id?: string } }>;
@@ -426,36 +416,32 @@ export function registerSpeakTool(
         text: {
           type: 'string',
           description:
-            `Only the exact spoken words/interjections to say out loud (plain text, up to ${speak.maxChars} chars; markdown/code blocks are stripped). `
-            + 'Use natural punctuation/elongation for emotion (e.g. "喂——！听见没有！"), and NEVER include bracketed or asterisk stage directions '
-            + 'like "（大声喊）", "[大喊]", or "*深吸一口气*" in `text` because TTS will read them literally. Put delivery cues in `style` instead.',
+            `Spoken words only (<= ${speak.maxChars} chars); NEVER include stage directions like "（大声喊）" or "*...*" (put delivery cues in \`style\`).`,
         },
         voice: {
           type: 'string',
-          description: `Optional voice ID / edge-tts voice name. Omit to use the active persona voice or default (${VOICE_HINTS}).`,
+          description: `Voice ID override (omit for persona default; e.g. ${VOICE_HINTS}).`,
         },
         rate: {
           type: 'string',
-          description: 'Optional speech-rate delta such as "+10%" or "-5%". Defaults to config.speak.rate.',
+          description: 'Rate delta (e.g. "+10%", "-5%").',
         },
         lang: {
           type: 'string',
           enum: ['zh', 'ja', 'en'],
-          description: 'Optional language hint for external/webhook voice services. Ignored by edge-tts.',
+          description: 'External TTS language hint.',
         },
         role: {
           type: 'string',
-          description: 'Optional voice role only outside QQ sessions (e.g. Web with an explicit target). '
-            + 'In QQ, omit it: the current conversation persona chooses the voice.',
+          description: 'Voice role outside QQ only (omit in QQ).',
         },
         style: {
           type: 'string',
-          description: `Optional one-line delivery direction, e.g. "放开嗓子大声喊出来" or "忍着笑自嘲，句尾收住" (up to ${MAX_STYLE_CODE_POINTS} chars, single line). `
-            + 'Keep it separate from text; external/webhook TTS services may use it and edge-tts ignores it safely.',
+          description: `1-line delivery direction (<= ${MAX_STYLE_CODE_POINTS} chars, separate from \`text\`).`,
         },
         target: {
           type: 'string',
-          description: 'Optional send target as "c2c:openid" or "group:openid". Omit to speak into the current conversation.',
+          description: '"c2c:openid" or "group:openid" (omit for current chat).',
         },
       },
       required: ['text'],

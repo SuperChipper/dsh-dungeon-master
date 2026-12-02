@@ -87,25 +87,10 @@ export const DESCRIBE_VIDEO_TOOL_NAME = 'qqbot_describe_video';
 export const DEFAULT_VIDEO_CALL_TIME_BUDGET_MS = 90_000;
 
 const DESCRIPTION =
-  'Unified video understanding and keyframe inspection tool. Pass `video` as either an absolute local '
-  + 'video path (downloaded by the QQ bot) OR a Bilibili video URL / b23.tv short link / BVID (e.g. BV1qbn16kEFh; '
-  + 'fetches metadata/subtitles and video automatically, with optional `include_comments`/`comments_limit` and `include_subtitle`). '
-  + 'For Bilibili text-only lookups (e.g. only reading top comments or fetching subtitles without watching visuals), pass `skip_video=true` '
-  + 'with `include_comments=true` and/or `include_subtitle=true` (supports `start_seconds`/`end_seconds` to slice long subtitles without downloading video). '
-  + 'For long/large Bilibili videos in describe mode, only the requested time window (up to 5 minutes per call when end_seconds is omitted) '
-  + 'is fetched via HTTP range instead of downloading the whole file. '
-  + 'Default mode (omit `timestamps` and `skip_video`): on models that natively support video input (e.g. Google Gemini), attaches the video '
-  + '(with original audio) directly into your context alongside Bilibili title/description/subtitles (and optional comments) without calling an external '
-  + 'vision/ASR model; on other models, splits long videos into timestamped segments, reads visuals and transcribes audio '
-  + 'in parallel per segment, returning a text observation. '
-  + 'Pass a precise `prompt` for specific questions (used by fallback external vision models). '
-  + 'The result is raw material for your own reply: answer what the user actually wanted instead of relaying it. '
-  + 'Inspect coverage/partial/truncated before claiming the whole video was read; optional start_seconds/end_seconds select '
-  + 'a range, and long multi-segment calls may stop early before timing out and return `analyzedEnd` so you can continue '
-  + 'with `start_seconds=analyzedEnd` (when invoking via run_code on long videos, pass timeoutMs >= 180000). '
-  + 'Frame-inspect mode (pass `timestamps`, 1–6 original-video seconds, optional pixel `crop`): extracts '
-  + 'individual high-resolution frames (up to 1920px longest side, <=24MiB total; crop rejected on rotated video) '
-  + 'directly into your image context for OCR, UI, or small details without calling another vision model or sending to QQ.';
+  'Video understanding & keyframe inspection for a local video path or Bilibili URL / b23.tv / BVID. '
+  + 'Default (describe mode): native-video models receive video+audio directly with Bilibili metadata/subtitles/comments; other models run segmented vision+ASR (long Bilibili fetches <=5-min window via HTTP range; continue via `start_seconds=analyzedEnd`; check coverage/partial/truncated before claiming full read). '
+  + 'Bilibili text-only: `skip_video=true` with `include_comments`/`include_subtitle` (no video download). '
+  + 'Frame-inspect: pass `timestamps` (1-6 s, optional `crop`, rejected on rotated video) to inspect high-res frames directly.';
 
 /**
  * 整段视频的硬约束，每次都拼在用户问题后面。
@@ -551,37 +536,37 @@ export async function registerDescribeVideoTool(
       properties: {
         video: {
           type: 'string',
-          description: 'Absolute path to a local video file, or a Bilibili video URL / b23.tv link / BVID (e.g. BV1qbn16kEFh).',
+          description: 'Local absolute path or Bilibili URL / b23.tv / BVID.',
         },
         prompt: {
           type: 'string',
-          description: 'Describe mode: your precise instruction for the vision model about this video.',
+          description: 'Describe: question/focus for fallback vision model.',
         },
-        start_seconds: { type: 'number', minimum: 0, description: 'Describe mode: start offset in the original video; default 0.' },
-        end_seconds: { type: 'number', minimum: 0, description: 'Describe mode: exclusive end offset; default video end. Use to read a specific range.' },
-        page: { type: 'integer', minimum: 1, description: 'Bilibili source only: multi-part video page number (1-based, default from URL ?p= or 1).' },
-        quality: { type: 'integer', minimum: 16, description: 'Bilibili source only: quality code 16/32/64/80 (default 64 = 720P).' },
-        max_mb: { type: 'number', minimum: 1, description: 'Bilibili source only: download size limit in MB (default 200).' },
+        start_seconds: { type: 'number', minimum: 0, description: 'Start offset s (default 0).' },
+        end_seconds: { type: 'number', minimum: 0, description: 'Exclusive end offset s.' },
+        page: { type: 'integer', minimum: 1, description: 'Bili: 1-based part number.' },
+        quality: { type: 'integer', minimum: 16, description: 'Bili: 16/32/64(default 720P)/80.' },
+        max_mb: { type: 'number', minimum: 1, description: 'Bili: max MB (default 200).' },
         include_subtitle: {
           type: 'boolean',
-          description: 'Bilibili source only: fetch official/AI subtitles (default true in describe mode, omitted in frame-inspect mode; when skip_video=true, defaults to true unless only comments are requested).',
+          description: 'Bili: fetch subtitles (default true in describe/skip_video).',
         },
         include_comments: {
           type: 'boolean',
-          description: 'Bilibili source only: fetch pinned and top comments sorted by popularity (default false).',
+          description: 'Bili: fetch pinned & top comments (default false).',
         },
         comments_limit: {
           type: 'integer', minimum: 1, maximum: 30,
-          description: 'Bilibili source only: max top comments to fetch (1–30, default 10; implies include_comments=true unless include_comments is explicitly false).',
+          description: 'Bili: top comments count (1-30, default 10; implies include_comments).',
         },
         skip_video: {
           type: 'boolean',
-          description: 'Bilibili source only: skip downloading/analyzing video and audio, returning only metadata plus requested subtitles/comments (fast text-only mode; supports start_seconds/end_seconds to slice subtitles).',
+          description: 'Bili: text-only metadata/subtitles/comments (no video download).',
         },
         timestamps: {
           type: 'array', minItems: 1, maxItems: 6,
           items: { type: 'number', minimum: 0 },
-          description: 'Frame-inspect mode: 1–6 original-video offsets in seconds (< duration) to extract directly as images into your context; omit for video understanding.',
+          description: 'Frame-inspect: 1-6 offsets (s) to extract high-res images into context.',
         },
         crop: {
           type: 'object',
@@ -591,7 +576,7 @@ export async function registerDescribeVideoTool(
           },
           required: ['x', 'y', 'width', 'height'],
           additionalProperties: false,
-          description: 'Frame-inspect mode only: optional original-pixel rectangle applied before scaling (rejected for rotated videos).',
+          description: 'Frame-inspect: pixel crop before scaling.',
         },
       },
       required: ['video'],

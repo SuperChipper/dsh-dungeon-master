@@ -11,15 +11,15 @@ const NARRATIVE_VIEWS: Record<string, { keys: string[]; description: string; typ
   dnd_check: {
     keys: ['character', 'type', 'skill', 'ability', 'dc', 'targets', 'on_save', 'on_fail_conditions', 'rounds', 'defense', 'damage', 'damage_type', 'advantage', 'bonus', 'bonus_dice', 'spend', 'secret', 'concentration', 'ignore_state_mods', 'hold', 'hold_for', 'declared_by', 'dm_override'],
     types: ['skill', 'ability', 'save', 'death'],
-    description: 'Exploration skill/ability checks, saves, traps and death saves; roll honestly, keep DCs secret. For a save effect use targets, dc and damage (rolled once), with per-target bonus_dice/defense and failure conditions. When a PC may react to an exploration check/save (e.g. Chronal Shift, Silvery Barbs, Flash of Genius), pass hold_for=[{by,name}] to open a reaction window and settle it via dnd_apply. Player-declared actions need declared_by; spend consumes before rolling. Attacks and combat positioning belong to the combat agent: start with dnd_initiative, then stop and let it take over.',
+    description: 'Exploration skill/ability checks, saves, traps & death saves (DC secret). AoE save: `targets`+`dc`+`damage` (rolled once). PC reaction window: `hold_for=[{by,name}]`, settle via `dnd_apply`. PC actions need `declared_by`; `spend` before rolling. Combat belongs to combat agent (`dnd_initiative start`, then stop).',
   },
   dnd_apply: {
     keys: ['target', 'targets', 'damage', 'damage_roll', 'heal', 'heal_roll', 'temp_hp', 'caster', 'slot_level', 'preserve_life', 'drop_concentration', 'concentration', 'rounds', 'damage_type', 'defense', 'crit', 'add_conditions', 'remove_conditions', 'override_size', 'override_footprint', 'size_delta', 'ignore_state_mods', 'reaction', 'ask_reactions', 'decline', 'settle', 'cancel', 'declared_by', 'dm_override'],
-    description: 'Apply already-decided damage/healing, temporary HP or conditions during exploration, or resolve an exploration pending check/save opened by dnd_check(hold_for) via reaction/decline/settle/cancel/ask_reactions. target for one, targets=[{name,...}] for an atomic batch. damage_roll/heal_roll roll once; per-target values override defaults. Do not use this to simulate attacks or resolve combat turns; the combat agent owns those.',
+    description: 'Exploration damage/heal/temp_hp/conditions (`target` or atomic `targets` batch; `damage_roll`/`heal_roll` roll once), or resolve pending check/save (`reaction`/`decline`/`settle`/`cancel`/`ask_reactions`). Do not simulate attacks/combat turns.',
   },
   dnd_initiative: {
     keys: ['action', 'participants', 'room', 'bonus', 'surprised', 'rehearsal', 'rehearsal_hp', 'temporary_monsters', 'alerts'],
-    description: 'Start combat for the combat agent. action=start; give participants, room, surprised and optional round `alerts` ([{at_round,text,from_room?}]) as appropriate. For dream/illusion/sparring fights that should not permanently alter HP, resources or the real room map, pass rehearsal=true (plus optional rehearsal_hp and temporary_monsters). Check each sheet: init_bonus is the fixed TOTAL, temporary dice go in bonus={name:"1d8"}; never add a fixed bonus twice. After success, narrate the opening and stop; the combat agent prepares positions and handles all turns/reactions automatically after your reply.',
+    description: 'Start combat for combat agent (`action=start`; optional `rehearsal`, `alerts`). Fixed total uses sheet `init_bonus`; temp dice go in `bonus={name:"1d8"}` (never double-add). Narrate opening and stop; combat agent takes over automatically.',
   },
 };
 

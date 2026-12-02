@@ -12,10 +12,7 @@ import { StickerStore, type SaveStickerResult } from './sticker-store.ts';
 export const STICKER_TOOL_NAME = 'qqbot_sticker';
 
 const DESCRIPTION =
-  'Manage and look up your own sticker/meme collection. '
-  + 'action="save": save a user-sent image when it genuinely captures a mood you would reuse later (deduplicates by SHA-256, updates stickers/index.json; never write <qqbot_sticker> or <qqbot_save_sticker> tags in reply text). '
-  + 'If you also want to reply after saving, call this tool first with empty text and write the reply after the result. '
-  + 'action="match": read-only SHA-256 lookup against your sticker library for quoted/earlier/downloaded images outside the current message (current-message images are already matched on arrival).';
+  'Sticker collection: "save" stores a reusable mood image (SHA-256 dedup; never output XML sticker tags in text; call with empty text first if also replying); "match" checks earlier/quoted images against the library.';
 
 interface ToolsRegistryLike {
   register(definition: unknown): unknown;
@@ -60,27 +57,26 @@ export function registerStickerTool(
         action: {
           type: 'string',
           enum: ['save', 'match'],
-          description: '"save" to add an image to your sticker collection; "match" to check whether an image is already in it.',
         },
         image: {
           type: 'string',
-          description: "Absolute local path of the image; copy it from the user message's `- Image:` line.",
+          description: 'Absolute image path (from `- Image:` line).',
         },
         emotion: {
           type: 'string',
-          description: '(action="save" required) Your own mood/reaction at this moment as a short label (e.g. 破防, 被萌到, 无语, 骄傲).',
+          description: 'save(req): short mood label.',
         },
         look: {
           type: 'string',
-          description: '(action="save" required) What the image actually shows in a short Chinese phrase (at most 40 chars).',
+          description: 'save(req): visual summary (<=40 Chinese chars).',
         },
         note: {
           type: 'string',
-          description: '(action="save") Optional one-sentence reason why this sticker is worth keeping.',
+          description: 'save: optional 1-sentence note.',
         },
         file: {
           type: 'string',
-          description: '(action="save") Optional preferred file name (e.g. fish_破防.png). Omit to derive from emotion.',
+          description: 'save: optional filename.',
         },
       },
       required: ['action', 'image'],

@@ -87,10 +87,7 @@ interface FanartToolArgs extends PickArgs {
 }
 
 const UNIFIED_DESCRIPTION =
-  'Yuri fan-art finder returning local image path(s) ready for qqbot_send_file (sent images are automatically marked seen). '
-  + 'Choose action: '
-  + '"pick" — fetch several couple-matched candidates (pixiv + safebooru) with a numbered contact sheet so you can pick the best one; '
-  + '"booru" — search safebooru by tag query (`tags`, e.g. "shinosawa_hiro rating:general -ai-generated") and download ONE unseen image (mode="latest"|"random") for recurring character drops.';
+  'Fan-art finder returning local path(s) for `qqbot_send_file` (auto-marked seen): "pick" fetches couple candidates + contact sheet; "booru" downloads 1 unseen safebooru image by `tags`.';
 
 /** L1 合并入口 `qqbot_fanart`：将候选挑图（pick）与按 tag 单抽（booru）按 action 收口 */
 export function registerFanartTool(
@@ -115,15 +112,14 @@ export function registerFanartTool(
         action: {
           type: 'string',
           enum: ['pick', 'booru'],
-          description: '"pick" to fetch multiple candidates + contact sheet; "booru" to fetch one safebooru image by tags.',
         },
-        count: { type: 'integer', description: `action="pick": how many candidates to fetch (1-${MAX_COUNT}, default ${DEFAULT_COUNT}).` },
-        cp: { type: 'string', description: 'action="pick": optional couple name from the pool (e.g. "芙星"); omit to mix several couples.' },
-        source: { type: 'string', enum: ['mix', 'pixiv', 'booru'], description: 'action="pick": which site to search (default mix).' },
-        cp_only: { type: 'boolean', description: 'action="pick": booru only searches the couple pool (default false).' },
-        tags: { type: 'string', description: 'action="booru" required: safebooru/danbooru tag query, e.g. "shinosawa_hiro rating:general -ai-generated".' },
-        mode: { type: 'string', enum: ['latest', 'random'], description: 'action="booru": "latest" = newest unseen post; "random" = random unseen post (default).' },
-        min_edge: { type: 'integer', description: `action="booru": reject images whose shorter side is below this many pixels (default ${MIN_EDGE_DEFAULT}).` },
+        count: { type: 'integer', description: `pick: 1-${MAX_COUNT} (default ${DEFAULT_COUNT}).` },
+        cp: { type: 'string', description: 'pick: couple name from pool (omit to mix).' },
+        source: { type: 'string', enum: ['mix', 'pixiv', 'booru'], description: 'pick: default mix.' },
+        cp_only: { type: 'boolean', description: 'pick: booru couple pool only (default false).' },
+        tags: { type: 'string', description: 'booru: required safebooru tag query.' },
+        mode: { type: 'string', enum: ['latest', 'random'], description: 'booru: default random.' },
+        min_edge: { type: 'integer', description: `booru: min shorter side px (default ${MIN_EDGE_DEFAULT}).` },
       },
       required: ['action'],
       additionalProperties: false,

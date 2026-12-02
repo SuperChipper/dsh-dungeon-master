@@ -13,33 +13,25 @@ export function registerSaveTools(kit: ToolKit): void {
 
   register(
     'dnd_progress',
-    'Save where the campaign stands without ending it: after a scene wraps up, a deal or quest changes, players '
-    + 'say they will stop soon, or they ask to save (存档). Progress is organised in sections 【位置】【队伍】'
-    + '【物品与欠账】【任务与线头】【待办】. Send ONLY what changed: `set` replaces whole sections, `append` adds '
-    + 'items, `remove` deletes items (any line containing the text); the tool merges them into the latest save. '
-    + 'At a session handoff also record 【刚刚发生】【已定行动】【同行与留守】【未结事项】【下次接续】: '
-    + 'the exact narrative stopping point, last event, choices already made, NPC whereabouts, open matters and next step. '
-    + 'Use `summary` for the first save or a full rewrite. Unsectioned old saves become 【旧进度】, removable with set={"旧进度":""} '
-    + 'after keeping unresolved matters. The entire merged save must fit 1500 characters; oversized writes are rejected and the old save stays intact. '
-    + 'Only the merged latest one is injected next time. '
-    + 'Player-known information only: no DCs, monster stats or DM-only notes. Use this instead of '
-    + 'qqbot_notes(action="save") for campaign progress.',
+    'Save campaign progress without pausing (max 1500 chars merged; player-known facts only, no DCs/DM notes; use instead of `qqbot_notes`). '
+    + 'Sections: 【位置】【队伍】【物品与欠账】【任务与线头】【待办】 (handoff also 【刚刚发生】【已定行动】【同行与留守】【未结事项】【下次接续】). '
+    + 'Prefer incremental `set`/`append`/`remove`; use `summary` for full rewrite.',
     {
-      summary: { type: 'string', description: 'Full rewrite (replaces the whole save). Prefer set/append/remove.' },
+      summary: { type: 'string', description: 'Full rewrite; prefer set/append/remove.' },
       set: {
         type: 'object',
         additionalProperties: { type: 'string' },
-        description: 'Section → new content, e.g. {"位置":"修道院地窖门口"}. "" deletes the section.',
+        description: 'Section -> new content ("" deletes section).',
       },
       append: {
         type: 'object',
         additionalProperties: { type: 'array', items: { type: 'string' } },
-        description: 'Section → items to add, e.g. {"待办":["给铁匠还 5gp"]}.',
+        description: 'Section -> items to add.',
       },
       remove: {
         type: 'object',
         additionalProperties: { type: 'array', items: { type: 'string' } },
-        description: 'Section → items to drop (finished to-dos, paid debts), matched by contained text.',
+        description: 'Section -> substrings of lines to drop.',
       },
     },
     [],
@@ -64,19 +56,12 @@ export function registerSaveTools(kit: ToolKit): void {
 
   register(
     'dnd_prepare',
-    'Private DM preparation for the upcoming session; works both while active and paused. Prepare upcoming content in '
-    + 'advance instead of summarizing past events (past progress belongs in dnd_progress / dnd_end). Call `show` first to see '
-    + 'current recorded state, full recent logs, candidate next rooms/sites, and the module\'s read-only source directory (if any); '
-    + 'pass `brief=true` on `show` for a compact view (location, prep status, candidate next scenes and source entry) without dumping full logs/chronicle. '
-    + 'Inspect likely next rooms/NPCs with dnd_lookup and, when cards only summarize tables or mechanics, prefer dnd_lookup(kind="source", query/id) '
-    + '(bounded to 3000 chars) instead of raw full-directory grep. `save` stores a concise DM-only forward-looking plan (max 2000 characters): '
-    + 'candidate next scenes, key module tables/trap DCs/mechanics, NPCs, hooks and questions to verify, so the next session runs without last-minute lookups. '
-    + '`clear` removes the plan. This never starts play or changes characters, quests or resources. Plans are NOT events that '
-    + 'happened; never send the plan or tool output to players.',
+    'Private DM forward-looking prep for upcoming scenes (active or paused; never send to players or recap past events). '
+    + '`show` (`brief=true` omits full logs); inspect tables via `dnd_lookup(kind="source")`; `save` stores private plan (max 2000 chars); `clear` deletes it.',
     {
       action: { type: 'string', enum: ['show', 'save', 'clear'] },
-      brief: { type: 'boolean', description: 'For show: compact view (location, prep status, candidate next scenes, source directory) omitting full logs and chronicle.' },
-      plan: { type: 'string', description: 'For save: forward-looking private plan for upcoming scenes/tables/mechanics, never a recap of past events.' },
+      brief: { type: 'boolean', description: 'show: compact view without full logs.' },
+      plan: { type: 'string', description: 'save: private forward-looking plan (max 2000 chars).' },
     },
     ['action'],
     (args, exec) => {
@@ -94,13 +79,8 @@ export function registerSaveTools(kit: ToolKit): void {
 
   register(
     'dnd_end',
-    'Pause tonight\'s session using the SAME end operation as the player command /dnd end. Combat initiative, positions '
-    + 'and pending reactions are preserved. Optional summary (max 1500 characters) is a full handoff: 【位置】【刚刚发生】'
-    + '【已定行动】【同行与留守】【未结事项】【下次接续】, player-known facts only. Without summary, keeps the last save '
-    + 'and adds a separate handoff of later tool facts. Oversized summaries reject the whole operation; nothing is truncated. '
-    + 'May also supplement a handoff after players already paused; this does not restart play. For a save without pausing '
-    + 'use dnd_progress. For private future plans use dnd_prepare.',
-    { summary: { type: 'string', description: 'Optional complete handoff, at most 1500 characters. Not DM future plans.' } },
+    'Pause session (same as `/dnd end`, preserving combat/positions/pending). Optional `summary` (max 1500 chars, player-known handoff only; oversized rejects). Also supplements handoff while paused.',
+    { summary: { type: 'string', description: 'Optional complete player-known handoff (<=1500 chars).' } },
     [],
     (args, exec) => {
       const record = recordOf(exec);
@@ -122,20 +102,14 @@ export function registerSaveTools(kit: ToolKit): void {
 
   register(
     'dnd_undo',
-    'Manage named checkpoints and roll back the game state when the table agrees an action was resolved wrongly ("卷回到…"). Works while active OR paused. '
-    + 'list: show saved checkpoints (newest first) and recent fine-grained changes. '
-    + 'checkpoint: save a named milestone checkpoint (not evicted by fine-grained steps) before risky negotiations, traps or key scenes. '
-    + 'undo: revert in one go by `checkpoint` (id like "cp-2" or name, fastest for whole-scene rollback; pre-restore state is pushed to undo history), '
-    + 'or to just before a roll (`roll`, preferred in combat: the roll and everything after it, its damage, conditions and spent resources included), '
-    + 'or the newest `steps` changes. Never fake a rollback by healing dead monsters or restarting initiative. '
-    + 'For a missed reaction on the CURRENT pending roll use dnd_apply ask_reactions instead of undoing; do not undo across another player\'s join or settled subsequent rolls unless the whole table agrees.',
+    'Manage named checkpoints and revert game state (active or paused; never fake rollbacks). list: show checkpoints & steps. checkpoint: save named milestone. undo: revert by `checkpoint`, `roll` (#R id, preferred in combat), or `steps`. Missed reaction on current pending roll uses `dnd_apply ask_reactions`.',
     {
       action: { type: 'string', enum: ['list', 'undo', 'checkpoint'] },
-      name: { type: 'string', description: 'For checkpoint: milestone name, e.g. "谈判前" or "进王座厅前".' },
-      checkpoint: { type: 'string', description: 'For undo: checkpoint id (e.g. "cp-2") or name to jump back to in one step.' },
-      roll: { type: 'string', description: 'For undo: the roll id from a dnd_check result, e.g. "R12". Reverts to just before it.' },
-      steps: { type: 'integer', description: 'For undo without roll/checkpoint: how many changes to revert (see list).' },
-      confirm: { type: 'boolean', description: 'For undo roll=: required when the rollback crosses a turn change, mid-combat join/move, or subsequent rolls.' },
+      name: { type: 'string', description: 'checkpoint: milestone name.' },
+      checkpoint: { type: 'string', description: 'undo: checkpoint id/name.' },
+      roll: { type: 'string', description: 'undo: roll id (e.g. "R12"); reverts to before it.' },
+      steps: { type: 'integer', description: 'undo: change count to revert.' },
+      confirm: { type: 'boolean', description: 'undo(roll): required if crossing turn/join/subsequent rolls.' },
     },
     ['action'],
     (args, exec) => {

@@ -82,15 +82,9 @@ interface ImageGenOutput {
 }
 
 const DESCRIPTION =
-  'Generate or edit images using OpenAI GPT Image (defaults to gpt-image-2.6-sunburst for high-precision '
-  + 'generation and multi-reference editing, or variant="standard" for standard speed). '
-  + 'Omit `images` for text-to-image; pass 1-16 local image paths in `images` for character-consistent '
-  + 'editing/remixing (plus optional PNG `mask` when editing a single image). '
-  + 'Use background="transparent" with png/webp for stickers or cutouts. '
-  + 'By default (`send=false`), files are saved to disk and their paths are returned so you can inspect '
-  + 'or post-process them, or deliver them via qqbot_send_file. Set `send=true` (and optional short `caption`) '
-  + 'to immediately send the generated image(s) to the current QQ chat. If a group user asks to enable image generation, '
-  + 'use qqbot_access(capability="image_gen", action="grant") when available and wait for owner approval; do not request terminal access.';
+  'Generate or edit images via OpenAI GPT Image (default sunburst; variant="standard" faster). '
+  + 'Pass 1-16 local paths in `images` to edit/remix (optional `mask` for 1 image); `background="transparent"` with png/webp for stickers. '
+  + 'Default `send=false` saves and returns paths; `send=true` delivers directly to QQ. To enable in a group, use `qqbot_access(capability="image_gen", action="grant")`.';
 
 const SIZE_RE = /^(\d+)x(\d+)$/;
 
@@ -212,73 +206,71 @@ export function registerImageGenTool(
       properties: {
         prompt: {
           type: 'string',
-          description: 'Detailed prompt describing the image to generate or edit instructions for reference images.',
+          description: 'Generation or edit prompt.',
         },
         images: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
           maxItems: MAX_REF_IMAGES,
-          description: 'Optional local paths (1-16) to reference/source images. When provided, uses /images/edits.',
+          description: '1-16 local reference image paths (switches to edits).',
         },
         mask: {
           type: 'string',
-          description: 'Optional local path to a transparent PNG mask (only allowed when editing a single image).',
+          description: 'Transparent PNG mask path (single-image edit only).',
         },
         variant: {
           type: 'string',
           enum: ['sunburst', 'standard'],
-          description: 'Model preset: "sunburst" (default high precision) or "standard" (faster/standard tier).',
+          description: 'sunburst(default) or standard.',
         },
         model: {
           type: 'string',
-          description: 'Optional explicit model ID overriding `variant`.',
+          description: 'Explicit model ID overriding `variant`.',
         },
         size: {
           type: 'string',
-          description: 'Output dimensions: "auto" or "WIDTHxHEIGHT" (multiples of 16 in 256..3840, aspect ratio <= 3:1).',
+          description: '"auto" or "WxH" (multiples of 16, 256..3840, ratio <= 3:1).',
         },
         quality: {
           type: 'string',
           enum: [...IMAGE_GEN_QUALITIES],
-          description: 'Rendering quality: auto, low, medium, high, xhigh, max.',
         },
         background: {
           type: 'string',
           enum: [...BACKGROUNDS],
-          description: 'Background mode: auto, transparent (requires png/webp), or opaque.',
+          description: 'transparent requires png/webp.',
         },
         output_format: {
           type: 'string',
           enum: [...OUTPUT_FORMATS],
-          description: 'Image format: png (default), jpeg, or webp.',
+          description: 'Default png.',
         },
         complexity: {
           type: 'string',
           enum: ['low', 'medium', 'high'],
-          description: 'GPT Image 2.6 detail complexity: low, medium, or high.',
         },
         n: {
           type: 'integer',
           minimum: 1,
           maximum: MAX_BATCH,
-          description: 'Number of images to generate (1-4, default 1).',
+          description: 'Count 1-4 (default 1).',
         },
         out_dir: {
           type: 'string',
-          description: 'Optional directory to save generated files; defaults to tmp/imagegen.',
+          description: 'Save dir (default tmp/imagegen).',
         },
         send: {
           type: 'boolean',
-          description: 'When true, immediately sends generated image(s) to QQ; default false (save and return paths).',
+          description: 'true sends to QQ immediately; default false.',
         },
         caption: {
           type: 'string',
-          description: 'Optional short companion message attached when `send` is true (at most two sentences, no repetition).',
+          description: 'Short caption when `send=true` (<=2 sentences).',
         },
         target: {
           type: 'string',
-          description: 'Optional explicit target ("c2c:openid" or "group:openid") when `send` is true.',
+          description: '"c2c:openid" or "group:openid" when `send=true`.',
         },
       },
       required: ['prompt'],

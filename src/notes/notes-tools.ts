@@ -31,20 +31,10 @@ export const NOTES_MANAGE_TOOL_NAME = 'qqbot_notes_manage';
 const SEARCH_SNIPPET_CHARS = 800;
 
 const NOTES_DESCRIPTION =
-  'Shared notes library (long-term memory with scope isolation and lifecycle metadata). Choose action: '
-  + '"search" — look up relevant sections by query (optional `project` / `persona`, or `all_scopes=true` in owner private chat / local sessions); '
-  + '"save" — record distilled long-term knowledge. For /learn, search for the same scoped decision first. Use a question title, '
-  + 'then a 召回正文： paragraph (conditions, action, exceptions) and a separate 依据： paragraph with references. '
-  + 'General lessons leave `projects`/`personas` empty; project lessons set `projects`; '
-  + 'roleplay notes set `personas`/`scenes`; chat-private affairs (TRPG/group plans) set scope="chat". Never save DM-only stats or secrets.';
+  'Scoped long-term notes library. "search": query sections; "save": store distilled notes (for /learn search first; use question title + `召回正文：` + `依据：` paragraphs; set `projects`/`personas`/`scenes` or `scope="chat"` for private chat/TRPG; never save DM secrets).';
 
 const MANAGE_DESCRIPTION =
-  'Owner-only housekeeping for the shared notes library; works only in a private chat with the owner or local sessions. '
-  + 'action="stats": show injection ledger and relevance scores (view="low"|"top"|"muted"). '
-  + 'action="mute" / "unmute": stop or resume auto-injecting a section (remains searchable). '
-  + 'action="revise": apply an approved clarification to an existing section using its exact reviewed body. Preserve scope and evidence. '
-  + 'action="supersede": mark an outdated note/section as superseded in place while preserving its date, source and text. '
-  + 'action="archive": move a file or section into .archive/ (not indexed, nothing is deleted).';
+  'Owner-only (owner c2c/local) notes maintenance: stats (injection/relevance ledger), mute/unmute (auto-injection), revise (exact `expected_content` -> `content`), supersede, archive (moves to .archive/).';
 
 interface ManageArgs {
   action: 'stats' | 'mute' | 'unmute' | 'archive' | 'supersede' | 'revise';
@@ -170,54 +160,54 @@ export function registerNotesTools(
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['search', 'save'], description: '"search" to query notes; "save" to store a note.' },
-        query: { type: 'string', description: 'action="search" required: what to look for, e.g. "大肥鱼小课堂 第四集" or "voice-lab 破音".' },
-        limit: { type: 'integer', description: 'action="search": max sections to return (1-8, default 4).' },
-        project: { type: 'string', description: 'action="search": optional project name filter, e.g. "voice-lab" or "dsh-qqbot".' },
-        persona: { type: 'string', description: 'action="search": optional persona name/id filter, e.g. "哈基米" or "大肥鱼".' },
-        all_scopes: { type: 'boolean', description: 'action="search" (owner private chat / local session only): search across project/persona/scene scopes.' },
-        title: { type: 'string', description: 'action="save" required: short title of the note or section.' },
-        content: { type: 'string', description: 'action="save" required: markdown body (distilled; lists are fine).' },
-        file: { type: 'string', description: 'action="save": optional existing note file name to append to (e.g. 大肥鱼小课堂-课堂笔记.md).' },
+        action: { type: 'string', enum: ['search', 'save'] },
+        query: { type: 'string', description: 'search: required keywords.' },
+        limit: { type: 'integer', description: 'search: 1-8 (default 4).' },
+        project: { type: 'string', description: 'search: project filter.' },
+        persona: { type: 'string', description: 'search: persona filter.' },
+        all_scopes: { type: 'boolean', description: 'search (owner/local): search all scopes.' },
+        title: { type: 'string', description: 'save: required short title.' },
+        content: { type: 'string', description: 'save: required distilled markdown body.' },
+        file: { type: 'string', description: 'save: existing filename to append.' },
         scope: {
           type: 'string',
           enum: ['shared', 'chat'],
-          description: 'action="save": "shared" = cross-chat eligible (subject to projects/personas/scenes); "chat" = only this group/private chat.',
+          description: 'save: shared (cross-chat) or chat (this chat only).',
         },
         projects: {
           type: 'array',
           items: { type: 'string' },
-          description: 'action="save": restrict to specific project(s) (e.g. ["voice-lab"], ["dsh-qqbot"]). Omit for general lessons.',
+          description: 'save: project scope filter.',
         },
         personas: {
           type: 'array',
           items: { type: 'string' },
-          description: 'action="save": restrict roleplay notes to specific persona(s) (e.g. ["哈基米"], ["大肥鱼"]).',
+          description: 'save: persona scope filter.',
         },
         scenes: {
           type: 'array',
           items: { type: 'string', enum: ['group', 'c2c', 'dnd', 'local'] },
-          description: 'action="save": restrict to specific scene(s): group, c2c, dnd, local.',
+          description: 'save: scene filter.',
         },
-        operations: { type: 'array', items: { type: 'string' }, description: 'action="save": optional operation tags, e.g. ["notes.search"].' },
+        operations: { type: 'array', items: { type: 'string' }, description: 'save: operation tags.' },
         triggers: {
           type: 'array',
           items: { type: 'string' },
-          description: 'action="save": explicit trigger words/phrases that activate this note reliably.',
+          description: 'save: explicit trigger words.',
         },
         inject: {
           type: 'string',
           enum: ['auto', 'search-only'],
-          description: 'action="save": "auto" (default) = eligible for prompt injection; "search-only" = only retrieved by explicit search.',
+          description: 'save: auto(default) or search-only.',
         },
         budget_chars: {
           type: 'integer',
-          description: 'action="save": optional max characters allocated when auto-injected (60-2000).',
+          description: 'save: auto-inject char budget (60-2000).',
         },
         supersedes: {
           type: 'array',
           items: { type: 'string' },
-          description: 'action="save": older note file(s) or "file.md › heading" sections replaced by this new conclusion.',
+          description: 'save: replaced note file(s) or "file.md › heading".',
         },
       },
       required: ['action'],
@@ -361,15 +351,15 @@ export function registerNotesTools(
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['stats', 'mute', 'unmute', 'archive', 'supersede', 'revise'], description: 'What to do.' },
-        expected_content: { type: 'string', description: 'revise: complete original body as reviewed, excluding the heading and metadata line.' },
-        content: { type: 'string', description: 'revise: complete replacement body starting with 召回正文：, followed by 依据： and the retained and new evidence.' },
-        view: { type: 'string', enum: ['low', 'top', 'muted'], description: 'stats only: low = lowest relevance among sections currently eligible for auto-injection (default), top = most injected historically, muted = recorded mutes.' },
-        limit: { type: 'integer', description: 'stats only: how many rows (1-30, default 10).' },
-        file: { type: 'string', description: 'mute/unmute/archive/supersede: note path relative to the notes root, exactly as shown by stats or search.' },
-        heading: { type: 'string', description: 'mute/unmute: full heading path ("一级 › 二级"). archive/supersede: target section; omit for whole file / first section.' },
-        occurrence: { type: 'integer', description: 'archive/supersede only: which one (1-based) when several sections share the same heading path.' },
-        superseded_by: { type: 'string', description: 'supersede only: the newer note file or "file.md › heading" replacing this note.' },
+        action: { type: 'string', enum: ['stats', 'mute', 'unmute', 'archive', 'supersede', 'revise'] },
+        expected_content: { type: 'string', description: 'revise: exact original body (excluding heading/meta).' },
+        content: { type: 'string', description: 'revise: replacement body (`召回正文：` + `依据：`).' },
+        view: { type: 'string', enum: ['low', 'top', 'muted'], description: 'stats: low(default)/top/muted.' },
+        limit: { type: 'integer', description: 'stats: 1-30 (default 10).' },
+        file: { type: 'string', description: 'Relative note path (from stats/search).' },
+        heading: { type: 'string', description: 'Heading path ("一级 › 二级"); omit for whole file on archive/supersede.' },
+        occurrence: { type: 'integer', description: 'archive/supersede: 1-based index for duplicate headings.' },
+        superseded_by: { type: 'string', description: 'supersede: replacing file or "file.md › heading".' },
       },
       required: ['action'],
       additionalProperties: false,

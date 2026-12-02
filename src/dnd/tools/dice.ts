@@ -107,41 +107,31 @@ export function registerDiceTools(kit: ToolKit): void {
 
   register(
     'dnd_check',
-    'Resolve a d20 roll for a character: skill check, ability check, saving throw, attack, or death save. '
-    + 'The DC (or the target\'s AC) stays hidden from players. For attacks with a known damage expression the hit '
-    + 'damage is rolled (crits double the dice) and applied to the target automatically. '
-    + 'Save effects (fireball, breath weapon, sacred flame, a trap on several PCs): ONE call with type=save, '
-    + '`character` = the caster/source, `targets` = everyone who saves, plus dc, ability, damage; the tool rolls '
-    + 'damage once, rolls each save, halves on success (on_save), applies resistance/immunity and HP, and adds '
-    + 'on_fail_conditions to whoever fails. Never loop one call per target, pre-roll the damage, or add the failure '
-    + 'condition with a separate dnd_apply. Spell attacks: type=attack with the casting `ability`, `damage`, `damage_type` '
-    + 'and `spend` for the slot. A PC acting on another PC (shove, grab, steal): ask that player first; contested rolls '
-    + 'are rolled for both, the passive side with reaction=true. Every result carries a roll id (#R12): dnd_undo roll=R12 '
-    + 'reverts that roll and everything after it. Out-of-combat rerolls after seeing the number (Chronal Shift, Lucky): '
-    + 'dnd_undo roll=R12 first, then call dnd_check again (with `spend`). '
-    + 'For a player-authorized "if the final hit lands, use Divine Smite", pass on_hit with damage/type/spend; it is resolved only after defensive reactions and costs nothing on a final miss. Never infer permission to spend from merely knowing the ability.',
+    'Resolve a d20 roll (skill/ability/save/attack/death); DC/AC stay hidden. Hits auto-roll/apply damage (crit doubles dice). '
+    + 'Save AoE: ONE call with `type=save`, `character`=source, `targets`, `dc`, `ability`, `damage`, `on_save`, `on_fail_conditions` (never loop or pre-roll). '
+    + 'Spell attacks: pass casting `ability` + `damage`/`damage_type`/`spend`. Contested/OA/off-turn: `reaction=true`. '
+    + 'Returns `#R` roll id (undo via `dnd_undo roll=R12`). Pre-authorized conditional rider (e.g. Smite on hit): use `on_hit` (0 cost on final miss; never assume consent).',
     {
-      character: { type: 'string', description: 'Who rolls (character name or the player\'s nickname).' },
+      character: { type: 'string', description: 'Roller name (or source for save `targets`).' },
       type: { type: 'string', enum: ['skill', 'ability', 'save', 'attack', 'death'] },
-      skill: { type: 'string', description: 'For type=skill, e.g. "察觉" or "stealth".' },
+      skill: { type: 'string', description: 'skill: e.g. "察觉"/"stealth".' },
       ability: {
         type: 'string',
-        description: 'For ability/save, e.g. "敏捷". For attack: override the attack ability; spell attacks MUST pass the '
-          + 'casting ability (wis cleric/druid/ranger, int wizard, cha bard/paladin/sorcerer/warlock).',
+        description: 'ability/save name, or attack override (required for spell attacks).',
       },
-      dc: { type: 'integer', description: 'Difficulty class for skill/ability/save. Secret.' },
-      target: { type: 'string', description: 'For type=attack: the character being attacked.' },
+      dc: { type: 'integer', description: 'Secret DC.' },
+      target: { type: 'string', description: 'attack: target name.' },
       attacks: {
         type: 'array', minItems: 2, maxItems: MAX_BATCH_ATTACKS,
-        description: 'Same-turn attack sequence with one attacker, target and weapon, already legally declared. One independent attack roll per item; stops at reactions, concentration saves or a downed target. Only continue unrolled strikes after resolving the stop. Use single attacks for resource spends, manual reaction windows and player choices.',
+        description: 'Batch same-turn strikes (same attacker/target/weapon); stops on reaction, conc save or downed target. Use single calls for resource spends/choices.',
         items: {
           type: 'object', additionalProperties: false,
           properties: {
-            damage: { type: 'string', description: 'This strike’s damage expression (extra dice if a weapon is set; omit to use the sheet).' },
-            damage_type: { type: 'string', description: 'This strike’s main damage type, overriding the shared damage_type.' },
+            damage: { type: 'string', description: 'Strike damage (extra dice if weapon set).' },
+            damage_type: { type: 'string' },
             riders: {
               type: 'array', minItems: 1, maxItems: MAX_BATCH_RIDERS,
-              description: 'Unconditional extra damage on the same hit, with separate defenses. Do not repeat riders already on the sheet or spend resources here.',
+              description: 'Unconditional extra damage (separate defense; no resource spend).',
               items: {
                 type: 'object', additionalProperties: false, required: ['damage', 'damage_type'],
                 properties: { damage: { type: 'string' }, damage_type: { type: 'string' } },
@@ -152,8 +142,7 @@ export function registerDiceTools(kit: ToolKit): void {
       },
       targets: {
         type: 'array',
-        description: 'For type=save: creatures that make the save (then `character` is the caster or source, e.g. '
-          + 'a trap name). Only `name` is required per item. Use it even for one target.',
+        description: 'save: saving creatures (use even for 1 target; `character`=source).',
         // 只用对象形式：不确定宿主/模型端是否支持 anyOf；运行时仍兼容纯字符串
         items: {
           type: 'object',
@@ -161,93 +150,82 @@ export function registerDiceTools(kit: ToolKit): void {
             name: { type: 'string' },
             advantage: { type: 'string', enum: ['none', 'advantage', 'disadvantage'] },
             bonus: { type: 'integer' },
-            bonus_dice: { type: 'string', description: 'Extra dice for THIS target\'s save, rolled by the tool (e.g. Bless "1d4"). Overrides global bonus_dice; "" means no bonus dice for this target. Never pre-roll with dnd_roll.' },
-            defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'], description: 'Against this damage type.' },
+            bonus_dice: { type: 'string', description: 'Per-target save dice (overrides global; ""=none; never pre-roll).' },
+            defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'] },
           },
           required: ['name'],
           additionalProperties: false,
         },
       },
-      on_save: { type: 'string', enum: ['half', 'none'], description: 'For type=save with damage: what a successful save takes (default half).' },
+      on_save: { type: 'string', enum: ['half', 'none'], description: 'save: default half.' },
       on_fail_conditions: {
         type: 'array',
         items: { type: 'string' },
-        description: 'For type=save with dc: conditions each failing target gets, e.g. ["麻痹"] for hold person, ["倒地"] for '
-          + 'thunderwave. Applied in the same step as the damage, so one undo takes both back.',
+        description: 'save: conditions applied to failing targets.',
       },
       defense: {
         type: 'string',
         enum: ['resistant', 'immune', 'vulnerable'],
-        description: 'The attack target (or the lone saver when there are no `targets`) resists / is immune / vulnerable to this damage type.',
+        description: 'Target damage defense.',
       },
       weapon: {
         type: 'string',
-        description: 'For type=attack: weapon name from the attacker\'s sheet; damage and ability come from it. Weapon missing from '
-          + 'the sheet: add it with dnd_character update weapons first, never improvise damage dice.',
+        description: 'attack: sheet weapon name (if missing, add via `dnd_character` first).',
       },
       damage: {
         type: 'string',
-        description: 'For type=attack: damage expression for spells/special attacks, or extra dice such as sneak attack "1d6". '
-          + 'With `weapon` it is ADDED to the weapon damage. For type=save: the effect\'s full damage, rolled once for all targets.',
+        description: 'attack: spell/special damage or extra dice added to `weapon`; save: full damage rolled once.',
       },
-      damage_type: { type: 'string', description: 'For attack/save damage: damage type, e.g. 光耀/穿刺/火焰 (radiant beats Undead Fortitude).' },
+      damage_type: { type: 'string', description: 'e.g. 光耀/火焰 (radiant beats Undead Fortitude).' },
       advantage: { type: 'string', enum: ['none', 'advantage', 'disadvantage'] },
       crit_on: {
         type: 'integer',
-        description: 'For type=attack: minimum natural d20 for a critical hit (18-20), e.g. 19 for Champion / Hexblade\'s Curse. Applied automatically when 咒剑诅咒 is recorded via dnd_resource.',
+        description: 'attack: min natural d20 for crit (18-20).',
       },
       bonus: {
         type: 'integer',
-        description: 'Extra situational flat modifier (e.g. cover). Magic weapons, fighting styles and expertise on the '
-          + 'sheet are applied automatically; never add them here.',
+        description: 'Situational flat mod only (sheet bonuses are automatic).',
       },
       bonus_dice: {
         type: 'string',
-        description: 'Extra dice added to THIS d20 roll, rolled by the tool: guidance/bless "1d4", bardic inspiration "1d6". '
-          + 'Never pre-roll these with dnd_roll.',
+        description: 'Extra d20 dice rolled by tool (e.g. "1d4"; never pre-roll).',
       },
       spend: {
         type: 'string',
-        description: 'Spent BEFORE rolling, including on a miss. Not conditional on hit: use on_hit for pre-authorized Divine Smite/on-hit spending. Resource for this roll, e.g. "1环法术位" for guiding bolt, "诗人激励" (spent by '
-          + 'the character it is on). Fails if none left. Only when the player said they use it.',
+        description: 'Resource spent BEFORE rolling (even on miss; player-declared only).',
       },
       spell_name: {
         type: 'string',
-        description: 'Optional spell name when resolving a spell attack or save spell (enables 法术反制 / 护盾术 reactions and enemy spellcaster DM reminders).',
+        description: 'Spell name (enables Counterspell/Shield reactions).',
       },
       spell_level: {
         type: 'integer',
-        description: 'Optional spell slot level (0-9; auto-inferred from `spend` if omitted). Used for Counterspell DC 10 + spell_level.',
+        description: 'Spell level 0-9 (inferred from `spend`; Counterspell DC).',
       },
       is_spell: {
         type: 'boolean',
-        description: 'Set false for monster abilities like dragon breath or traps so Counterspell does not trigger.',
+        description: 'false for non-spells (breath/traps; skips Counterspell).',
       },
       on_hit: {
         type: 'object',
-        description: 'A PRE-AUTHORIZED rider, e.g. {name:"至圣斩",damage:"2d8",damage_type:"光耀",spend:"1环法术位"}. Waits for the FINAL hit after all defensive reactions; then spends once, rolls separately without Great Weapon Fighting, doubles dice on crit, applies its own defense, and combines HP loss as one hit. Final miss spends/rolls nothing. Not permission to choose for the player after rolling.',
+        description: 'Pre-authorized conditional rider (e.g. Smite): resolves after final hit, doubles on crit, 0 cost on miss.',
         properties: {
           name: { type: 'string' }, damage: { type: 'string' }, damage_type: { type: 'string' }, spend: { type: 'string' },
-          critical_only: { type: 'boolean', description: 'Player explicitly said to spend only on a final critical hit.' },
-          defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'], description: 'Against this rider\'s damage type, independently of the weapon damage.' },
+          critical_only: { type: 'boolean', description: 'Spend only on final crit.' },
+          defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'] },
         }, required: ['damage', 'damage_type', 'spend'], additionalProperties: false,
       },
       secret: {
         type: 'boolean',
-        description: 'Hidden check (passive perception, insight): do not reveal the roll or DC, but say the outcome in this reply '
-          + '(noticed / did not notice); never resolve it silently.',
+        description: 'Hidden roll/DC; still narrate outcome in reply.',
       },
       hold: {
         type: 'boolean',
-        description: 'In combat: roll but do not settle yet, leaving a reaction window (attack, save or check). Attacks hold '
-          + 'automatically when a PC with a registered reaction can respond. Pass it yourself for an NPC or monster reaction.',
+        description: 'Combat: hold settlement for NPC/monster reaction (PC reactions auto-hold).',
       },
       hold_for: {
         type: 'array',
-        description: 'In combat: hold this roll and ask these players, with buttons and the timer. For reactions decided after '
-          + 'seeing the result that the tool does not detect, e.g. a foe saving against 奇塔露\'s spell when she has 时间变幻: '
-          + '[{by:"奇塔露", name:"时间变幻"}]. Only when the rules let them react (in range, can see it, reaction unused): '
-          + 'you decide, the tool does not.',
+        description: 'Hold and prompt specific players with buttons (DM checks eligibility).',
         items: {
           type: 'object',
           properties: { by: { type: 'string' }, name: { type: 'string' } },
@@ -257,24 +235,20 @@ export function registerDiceTools(kit: ToolKit): void {
       },
       declared_by: {
         type: 'string',
-        description: 'Member id of the player whose message declared this action: the #U number in their tag "[昵称 #U3]" (pass "U3"). '
-          + 'Required for a PC acting on their own; omit for monsters/NPCs.',
+        description: 'PC action owner #U id (e.g. "U3"); omit for monsters/NPCs.',
       },
       reaction: {
         type: 'boolean',
-        description: 'A roll you (the DM) call for outside the actor\'s own declaration: contested checks, '
-          + 'opportunity attacks, reactions, a perception or knowledge check off-turn. PC opportunity attacks spend a reaction and require the one-use server authorization from the owner\'s explicit choice. Passive saves/checks do not spend a reaction by default.',
+        description: 'Off-turn/OA/contested roll (PC OA spends reaction & needs authorization).',
       },
-      use_reaction: { type: 'boolean', description: 'Explicitly spend a reaction for a save/check feature. reaction=true attack already spends it automatically. Passive/off-turn checks alone do not cost one.' },
-      concentration: { type: 'boolean', description: 'For type=save: (1) Constitution concentration check: if failed against dc, breaks active concentration and clears concentrated buffs/zones; (2) Concentration control spell with on_fail_conditions (e.g. Hold Person, Fear): binds failing targets\' applied conditions to the caster\'s concentration.' },
-      rounds: { type: 'integer', description: 'For type=save with on_fail_conditions: duration in rounds for the applied conditions (e.g. 10 for 1-minute control spells).' },
-      ignore_state_mods: { type: 'boolean', description: 'Escape hatch: bypass automatic 5e condition modifiers (advantage/disadvantage, incapacitation block, charm block, auto-crit, resistance) when a specific feature/immunity overrides standard rules.' },
-      authorization: { type: 'string', description: 'For a PC opportunity attack: copy the one-use authorization from the server player/button notice for this movement window. declared_by is not consent. Sentinel counterattacks already authorized through dnd_apply need no second token.' },
+      use_reaction: { type: 'boolean', description: 'Explicitly spend reaction for a check/save feature.' },
+      concentration: { type: 'boolean', description: 'save: conc check (breaks on fail) or bind `on_fail_conditions` to caster concentration.' },
+      rounds: { type: 'integer', description: 'save: duration rounds for `on_fail_conditions`.' },
+      ignore_state_mods: { type: 'boolean', description: 'Bypass automatic 5e condition mods.' },
+      authorization: { type: 'string', description: 'PC OA one-use server token (auto-matched if already granted).' },
       dm_override: {
         type: 'boolean',
-        description: 'Roll for a PC whose player has not spoken because another player explicitly delegated it '
-          + '(e.g. "让 Kriv 去谈"): skips the "only the owner may declare" check but still respects turn order. '
-          + 'Requires declared_by (who delegated) and must be explained in the reply.',
+        description: 'Override delegated PC / reaction / OA authorization; explain in reply.',
       },
     },
     ['character', 'type'],
@@ -885,20 +859,14 @@ export function registerDiceTools(kit: ToolKit): void {
 
   register(
     'dnd_apply',
-    'Apply already-decided damage, healing, temporary HP or conditions to one target or a batch. For a common damage/healing roll, '
-    + 'pass damage_roll/heal_roll here: the tool rolls once for the whole batch; target overrides and defense are applied per creature. '
-    + 'Use targets=[{name,...}] for several creatures, never one call per target. This does not make attack rolls or save rolls; use dnd_check for those. '
-    + 'Also resolves a pending roll (attack, save or check) or paused movement: '
-    + '`reaction` changes the numbers or rerolls the d20 (the tool rolls the dice), `decline` records who passed, `settle` '
-    + 'applies the result once everyone answered (no timeout), `cancel` drops it. A counter-attack reaction '
-    + '(Sentinel) only registers {by,name} here; after settling, roll the strike with dnd_check reaction=true. Never fake a '
-    + 'reaction with heal or compensation afterwards. Undead Fortitude and similar traits are handled from damage_type: never '
-    + 'remove 死亡 or heal a dead monster by hand.',
+    'Apply decided damage/heal/temp_hp/conditions (`target` or atomic `targets` batch; `damage_roll`/`heal_roll` roll once; no attack/save rolls—use `dnd_check`). '
+    + 'Also resolves pending roll/movement: `reaction`, `ask_reactions`, `decline`, `settle` (once all answered), `cancel`. '
+    + 'Sentinel counter: register `{by,name}` here, then `dnd_check reaction=true` after settle. Never manually remove 死亡 or heal dead monsters.',
     {
-      target: { type: 'string', description: 'One creature, or the target of a pending roll/movement. Use either target or targets.' },
+      target: { type: 'string', description: 'Single target or pending roll/move target (mutually exclusive with `targets`).' },
       targets: {
         type: 'array', minItems: 1, maxItems: 20,
-        description: 'Batch of already-decided effects; each item inherits top-level damage/heal/temp_hp/conditions unless overridden. Entire batch is atomic. Cannot combine with a pending reaction or movement.',
+        description: 'Atomic batch (inherits top-level fields unless overridden; cannot combine with pending reaction/move).',
         items: {
           type: 'object', properties: {
             name: { type: 'string' }, damage: { type: 'integer' }, heal: { type: 'integer' }, temp_hp: { type: 'integer' },
@@ -910,73 +878,67 @@ export function registerDiceTools(kit: ToolKit): void {
         },
       },
       damage: { type: 'integer' },
-      damage_roll: { type: 'string', description: 'Roll damage once for all targets, e.g. "2d6". Instead of top-level damage. Each target can override with its own final integer damage.' },
-      heal_roll: { type: 'string', description: 'Roll healing once for all targets, e.g. "1d4+3". Instead of top-level heal.' },
-      defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'], description: 'Against this damage type; override per target in a batch.' },
-      damage_type: { type: 'string', description: 'e.g. 光耀/心灵/钝击. Radiant damage beats Undead Fortitude.' },
-      crit: { type: 'boolean', description: 'The damage came from a critical hit.' },
+      damage_roll: { type: 'string', description: 'Roll damage once for all targets (instead of `damage`).' },
+      heal_roll: { type: 'string', description: 'Roll heal once for all targets (instead of `heal`).' },
+      defense: { type: 'string', enum: ['resistant', 'immune', 'vulnerable'] },
+      damage_type: { type: 'string', description: 'e.g. 光耀/心灵 (radiant beats Undead Fortitude).' },
+      crit: { type: 'boolean' },
       heal: { type: 'integer' },
       temp_hp: { type: 'integer' },
-      caster: { type: 'string', description: 'Optional healer/caster character name (enables automatic 生命门徒/神佑医者 bonuses on leveled heals and concentration source binding).' },
-      spell_name: { type: 'string', description: 'Optional spell name when applying direct spell damage (e.g. "魔法飞弹"; enables 护盾术 immunity & 法术反制 reactions and enemy DM reminders).' },
-      slot_level: { type: 'integer', description: 'Optional spell slot level (1-9) when applying a leveled healing or direct-damage spell.' },
-      preserve_life: { type: 'boolean', description: 'True when applying 保全生命 (Preserve Life): caps each target\'s restored HP at half its effective max HP.' },
-      drop_concentration: { type: 'boolean', description: 'Drop active concentration of the target creature(s), clearing their concentrated buffs/debuffs and battlefield zones.' },
-      concentration: { type: 'boolean', description: 'Bind add_conditions to `caster`\'s concentration.' },
-      rounds: { type: 'integer', description: 'Duration in rounds for add_conditions.' },
-      add_conditions: { type: 'array', items: { type: 'string' }, description: 'e.g. ["中毒", "倒地", "变形术", "变巨术"]' },
+      caster: { type: 'string', description: 'Healer/caster name (auto heal bonuses & conc binding).' },
+      spell_name: { type: 'string', description: 'Direct spell name (e.g. 魔法飞弹; triggers Shield/Counterspell).' },
+      slot_level: { type: 'integer', description: 'Spell slot level 1-9.' },
+      preserve_life: { type: 'boolean', description: '保全生命: cap heal at half effective max HP.' },
+      drop_concentration: { type: 'boolean', description: 'Break target concentration & clear bound effects/zones.' },
+      concentration: { type: 'boolean', description: 'Bind `add_conditions` to `caster` concentration.' },
+      rounds: { type: 'integer', description: 'Duration rounds for `add_conditions`.' },
+      add_conditions: { type: 'array', items: { type: 'string' } },
       remove_conditions: { type: 'array', items: { type: 'string' } },
-      override_size: { type: 'string', description: 'Dynamic size override attached to add_conditions (e.g. "huge"/"巨型" when casting Polymorph into T-Rex; reverts automatically when condition/concentration ends).' },
-      override_footprint: { type: 'integer', description: 'Optional custom square footprint width (1-8) paired with override_size.' },
-      size_delta: { type: 'integer', description: 'Optional relative size step shift attached to add_conditions (e.g. +1 or -1; 变巨术/缩小术 already apply ±1 automatically).' },
-      save_dc: { type: 'integer', minimum: 1, description: 'Original DC for a directly applied ongoing effect with repeated saves. Prefer dnd_check with spell_name if the effect has an initial save.' },
-      wake_by: { type: 'string', description: 'Creature spending its action to wake target from an effect such as Hypnotic Pattern. Use with target, optional wake_effect, and declared_by.' },
-      wake_effect: { type: 'string', description: 'Effect to wake the target from, if multiple effects qualify.' },
+      override_size: { type: 'string', description: 'Dynamic size tied to `add_conditions` (auto-reverts).' },
+      override_footprint: { type: 'integer', description: 'Custom footprint width (1-8) with `override_size`.' },
+      size_delta: { type: 'integer', description: 'Relative size step shift (+/-; 变巨术/缩小术 auto-apply).' },
+      save_dc: { type: 'integer', minimum: 1, description: 'DC for directly applied ongoing repeat-save effect.' },
+      wake_by: { type: 'string', description: 'Action spent to wake `target` (use with `declared_by`).' },
+      wake_effect: { type: 'string', description: 'Specific effect to wake from.' },
       reaction: {
         type: 'object',
-        description: 'For a pending roll. `target` names whose roll it changes (attack: the one attacked; save/check: the roller). '
-          + 'e.g. cutting words {by:"Kriv",name:"尖刻言语",attack_mod:"-1d6",spend:"诗人激励"}; shield '
-          + '{by:"Kriv",name:"护盾术",ac_mod:5,spend:"防御法杖充能"}; guided strike {by:"刻德温",name:"导引打击",attack_mod:"+10",spend:"引导神力"}; '
-          + 'chronal shift {by:"奇塔露",name:"时间变幻",reroll:"d20",spend:"时间变幻"}. '
-          + 'PCs require authorization copied from the server notice after their real button click or explicit message. It binds this window and skill, and is revoked by a later refusal. Questions and declared_by are not consent.',
+        description: 'Pending roll reaction (`target`=attacked or roller): attack_mod/ac_mod/damage_mod/reroll/counterspell/spend. PCs need authorization (auto-matched) or `dm_override=true`.',
         properties: {
           by: { type: 'string' },
           name: { type: 'string' },
-          authorization: { type: 'string', description: 'One-use server authorization for this PC, exact skill and pending window; copy from player/button notice.' },
+          authorization: { type: 'string', description: 'One-use server token (optional if granted or dm_override).' },
           dm_override: { type: 'boolean', description: 'Bypass auth/declined for delegated PC or ruling; explain in reply.' },
-          attack_mod: { type: 'string', description: 'Added to the pending d20 total (attack roll, or the `target`\'s save/check), e.g. "-1d6" or "+10". The tool rolls it.' },
-          ac_mod: { type: 'integer', description: 'Attacks only: added to the target AC, e.g. 5.' },
-          damage_mod: { type: 'string', description: 'Added to the damage, e.g. "-1d6". The tool rolls it.' },
+          attack_mod: { type: 'string', description: 'Added to pending d20 total (e.g. "-1d6", "+10").' },
+          ac_mod: { type: 'integer', description: 'Attacks: added to target AC (e.g. 5).' },
+          damage_mod: { type: 'string', description: 'Added to damage (e.g. "-1d6").' },
           reroll: {
             type: 'string',
             enum: ['d20'],
-            description: 'Reroll the whole d20 (same advantage, same modifiers); the new result must be used and the old one is '
-              + 'void. Success, crit and damage are recomputed.',
+            description: 'Reroll d20 (replaces old roll & recomputes outcome).',
           },
-          spend: { type: 'string', description: 'Resource the reactor spends.' },
-          spend_amount: { type: 'integer', description: 'Charges/units spent for this reaction (default: ReactionDef.cost or 1, e.g. 2 for Staff of Defense Shield).' },
-          counterspell: { type: 'boolean', description: 'True when resolving Counterspell (法术反制) against a pending spell.' },
-          spell_ability: { type: 'string', description: 'Optional casting ability for Counterspell ability checks (int/wis/cha; auto-inferred if omitted).' },
-          slot_level: { type: 'integer', description: 'Spell slot level (1-9) used for this reaction (e.g. 3 or 4 for Counterspell).' },
+          spend: { type: 'string', description: 'Resource spent.' },
+          spend_amount: { type: 'integer', description: 'Units spent (default ReactionDef.cost or 1).' },
+          counterspell: { type: 'boolean', description: 'Resolve 法术反制 against pending spell.' },
+          spell_ability: { type: 'string', description: 'Counterspell casting ability (int/wis/cha; auto-inferred).' },
+          slot_level: { type: 'integer', description: 'Reaction spell slot level 1-9.' },
         },
         required: ['by', 'name'],
         additionalProperties: false,
       },
       ask_reactions: {
         type: 'array',
-        description: 'Add a missed/manual PC reaction option to the CURRENT pending roll without rerolling or spending. Use [{by:"奇塔露",name:"时间变幻"}], then stop and wait for the owner. Cannot override a refusal or be combined with reaction/decline/settle/cancel. For a future roll use dnd_check hold_for instead.',
+        description: 'Add manual PC reaction to CURRENT pending roll (cannot combine with reaction/decline/settle/cancel).',
         items: { type: 'object', properties: { by: { type: 'string' }, name: { type: 'string' } }, required: ['by', 'name'], additionalProperties: false },
       },
       decline: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Characters who will not react: their player said no, or the player is away and has not answered for a while '
-          + '(the window has no time limit, so skipping an absent player is your call; say so in the reply).',
+        description: 'Characters declining reaction (or skipped if absent; say in reply).',
       },
-      settle: { type: 'boolean', description: 'Apply the pending roll. Refused while someone has not answered (no time limit).' },
-      cancel: { type: 'boolean', description: 'Drop the pending roll without applying it. Spent resources stay spent; if it should not have happened at all, use dnd_undo roll=.' },
-      ignore_state_mods: { type: 'boolean', description: 'Escape hatch: bypass automatic resistance from 狂暴/石化 and automatic half-speed cost when removing 倒地 on own turn.' },
-      declared_by: { type: 'string', description: 'Optional ownership cross-check (the #U member id). Does not grant reaction consent; PC reaction.authorization is required.' },
+      settle: { type: 'boolean', description: 'Apply pending roll once all answered.' },
+      cancel: { type: 'boolean', description: 'Drop pending roll (spent resources remain; full revert uses `dnd_undo`).' },
+      ignore_state_mods: { type: 'boolean', description: 'Bypass automatic 狂暴/石化 resistance & 倒地 stand-up cost.' },
+      declared_by: { type: 'string', description: 'Optional #U owner cross-check (not reaction consent).' },
       dm_override: { type: 'boolean', description: 'Bypass PC reaction/swap auth/locks for delegated PC or ruling; explain in reply.' },
     },
     [],

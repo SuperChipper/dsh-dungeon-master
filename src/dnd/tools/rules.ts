@@ -129,37 +129,37 @@ export function registerRuleTools(kit: ToolKit): void {
 
   register(
     'dnd_rule',
-    '查询或热注册扩展规则/村规/专武机制（define / list / show / remove）。注册后的规则只要与角色卡 traits（常驻被动）或 activeStates/conditions（限时状态）同名，战斗检定、命中附伤、豁免、光环与治疗工具即自动精确结算，无需重启。',
+    '查询/热注册扩展规则与村规（define/list/show/remove）；与 traits 或状态同名即自动结算。公式变量：level/class_level/prof/str_mod..cha_mod/slot_level/hp/max_hp/target_hp/target_max_hp/min/max/floor/ceil。',
     {
-      action: { type: 'string', enum: ['define', 'list', 'show', 'remove'], description: 'define 注册/更新规则；list 列出全部内置+全局+本团规则；show 查看单条规则 JSON；remove 删除规则' },
-      scope: { type: 'string', enum: ['campaign', 'global'], description: 'campaign 仅写入当前团档（专武、个人宿命、本桌村规，默认）；global 写入 dnd/custom-effects.json 跨团共用（如魔兽 5e 职业扩展）' },
-      name: { type: 'string', description: '规则/特性/状态标准名（如 "风暴遗誓·二阶"、"段云·雷鸣斩"、"虔诚光环"）' },
-      aliases: { type: 'array', items: { type: 'string' }, description: '可选同义词/英文名列表' },
-      description: { type: 'string', description: '规则效果简述（方便核对）' },
-      passive: { type: 'boolean', description: '设为 true 表示常驻被动特性（除 traits 外，还可从卡面被动能力与非否定备注安全激活；切勿给法术位消耗类法术设 true）' },
-      class_filter: { type: 'string', description: '可选职业正则（如 "游荡者|rogue"），用于在兼职角色中提取 class_level 及校验备注被动归属' },
-      concentration: { type: 'boolean', description: '作为状态挂载时是否默认需要维持专注' },
-      transferable: { type: 'boolean', description: '作为专注状态挂载时，原目标倒下或战斗结束后专注是否保留在施法者身上并支持免费转移目标（如脆弱诅咒、猎人印记）' },
-      default_rounds: { type: 'integer', description: '作为状态挂载时的默认持续轮数（如 1 分钟填 10，1 小时填 600）' },
+      action: { type: 'string', enum: ['define', 'list', 'show', 'remove'] },
+      scope: { type: 'string', enum: ['campaign', 'global'], description: 'campaign 本团（默认）；global 跨团。' },
+      name: { type: 'string', description: '规则/特性/状态标准名。' },
+      aliases: { type: 'array', items: { type: 'string' }, description: '同义词/英文名。' },
+      description: { type: 'string', description: '简述。' },
+      passive: { type: 'boolean', description: '常驻被动（勿给法术位法术设 true）。' },
+      class_filter: { type: 'string', description: '职业正则（提取 class_level）。' },
+      concentration: { type: 'boolean', description: '状态默认专注。' },
+      transferable: { type: 'boolean', description: '目标倒下后可免费转移专注。' },
+      default_rounds: { type: 'integer', description: '默认持续轮数。' },
       attack_mod: {
         type: 'object',
-        description: '攻击检定修正：{to_hit_formula, bonus_dice, advantage, crit_on, weapon_only, melee_only, ranged_only, target_below_max_hp, target_half_hp, target_conditions, ally_adjacent_to_target, first_round_only, requires_states}。公式可用 level / class_level / prof / str_mod..cha_mod / slot_level / hp / max_hp / target_hp / target_max_hp / min() / max() / floor() / ceil()',
+        description: '{to_hit_formula, bonus_dice, advantage, crit_on, weapon_only, melee_only, ranged_only, target_below_max_hp, target_half_hp, target_conditions, ally_adjacent_to_target, first_round_only, requires_states}',
       },
       hit_rider: {
         type: 'object',
-        description: '命中自动附伤：{damage_dice, scaling_dice:{count_formula,sides}, weapon_die, bonus_formula, damage_type, marked_target_only, weapon_only, melee_only, ranged_only, finesse_or_ranged_only, str_attack_only, advantage_only, no_disadvantage, target_below_max_hp, target_half_hp, target_conditions, ally_adjacent_to_target, advantage_or_ally_adjacent, first_round_only, crit_only, own_turn_only, requires_states, once_per_turn}',
+        description: '{damage_dice, scaling_dice:{count_formula,sides}, weapon_die, bonus_formula, damage_type, marked_target_only, weapon_only, melee_only, ranged_only, finesse_or_ranged_only, str_attack_only, advantage_only, no_disadvantage, target_below_max_hp, target_half_hp, target_conditions, ally_adjacent_to_target, advantage_or_ally_adjacent, first_round_only, crit_only, own_turn_only, requires_states, once_per_turn}',
       },
       defense_mod: {
         type: 'object',
-        description: '防御与抗性修正：{ac_bonus, resistant: ["毒素"], immune: [...], vulnerable: [...], attacker_advantage, while_alive: ["护盾符石"]}（传 while_alive 时，仅当同场存在任一匹配的存活节点卡时生效，节点全毁后自动解除）',
+        description: '{ac_bonus, resistant, immune, vulnerable, attacker_advantage, while_alive}',
       },
       save_mod: {
         type: 'object',
-        description: '豁免检定修正：{abilities: ["con"] | "all", bonus_formula, bonus_dice, advantage, vs_tags: ["concentration", "毒素"]}',
+        description: '{abilities:["con"]|"all", bonus_formula, bonus_dice, advantage, vs_tags}',
       },
       ongoing: {
         type: 'object',
-        description: '挂在目标身上的效果。conditions 为失败时施加的状态；requires_condition 被免疫时整个效果不生效。repeat_save 使用本次原始 DC，timing 为 target_turn_start 或 target_turn_end，ability 为 str/dex/con/int/wis/cha。end_on_damage、wake_as_action、zero_speed 为可选布尔值。',
+        description: '目标持续状态（repeat_save 用原始 DC；requires_condition 被免疫则整体不生效）。',
         properties: {
           conditions: { type: 'array', minItems: 1, items: { type: 'string' } },
           requires_condition: { type: 'string' },
@@ -178,15 +178,15 @@ export function registerRuleTools(kit: ToolKit): void {
       },
       aura: {
         type: 'object',
-        description: '光环效果：{radius, radius_at_18, target: "allies"|"enemies"|"all", include_self, save_bonus_formula, slow_factor, hazard: {damage_dice, upcast_per_slot, base_slot, damage_type, save_ability, half_on_save}}',
+        description: '{radius, radius_at_18, target:"allies"|"enemies"|"all", include_self, save_bonus_formula, slow_factor, hazard:{damage_dice, upcast_per_slot, base_slot, damage_type, save_ability, half_on_save}}',
       },
       heal_mod: {
         type: 'object',
-        description: '治疗增强：{bonus_formula, self_heal_on_other_formula, pool_formula, cap_at_half_max_hp}',
+        description: '{bonus_formula, self_heal_on_other_formula, pool_formula, cap_at_half_max_hp}',
       },
       phase_shift: {
         type: 'object',
-        description: 'Boss 神话特性/转阶段：{trigger: "zero_hp"|"half_hp", restore_hp_formula, temp_hp_formula, clear_conditions, add_states, uses, note}。zero_hp 为 5e 神话转阶段（归零不死、清负面并换新血条），half_hp 在首次跌破半血时挂载状态/临时护盾而不吞伤害。',
+        description: '{trigger:"zero_hp"|"half_hp", restore_hp_formula, temp_hp_formula, clear_conditions, add_states, uses, note}',
       },
     },
     ['action'],

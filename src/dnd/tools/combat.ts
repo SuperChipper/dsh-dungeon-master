@@ -51,35 +51,23 @@ export function registerCombatTools(kit: ToolKit): void {
 
   register(
     'dnd_initiative',
-    'Combat rounds. start: roll initiative for everyone alive in the current room (or the given participants) and '
-    + 'sort. Pass `surprised` with everyone caught off guard (the ambushed side, sleeping guards): the tool skips their '
-    + 'round-1 turn by itself and they cannot react until it has passed, so never ask those players to click end turn. '
-    + 'Before rolling, check every participant\'s sheet and table agreements. Fixed total initiative is saved with '
-    + 'dnd_character init_bonus (otherwise Dexterity only); notes do not automatically apply class passives. '
-    + 'Collect remaining active effects (灵敏之赐 +1d8, an unsaved fixed bonus) in `bonus` as {name: dice expression}. '
-    + 'Never repeat a bonus already included in init_bonus or add it by hand afterwards. '
-    + 'next: end the current creature\'s turn (on a PC turn only that player can end it: pass declared_by). '
-    + 'join: add late arrivals (teammates who caught up, newly spawned monsters) to the running fight: rolls '
-    + 'initiative only for `participants` and slots them in, keeping the round and everyone else\'s order; never '
-    + 'end+start just to add someone. '
-    + 'reinforce: pull reinforcements from an adjacent room (`from_room`, auto-spawning an unvisited room\'s module encounter so it will not double-spawn later) or fire a module room trigger (`trigger`), move them into the fight room, and join initiative atomically. '
-    + 'alert: add (`at_round`, `text`, optional `from_room`), remove (`remove_alert_id`), or list DM-only round reminders fired automatically when a new round begins. '
-    + 'pause / resume: suspend combat for mid-fight parley, hostage threats or fake surrenders without losing initiative order, positions, zones or buffs (non-attack skill/ability checks are unlocked and turn buttons pause; call `resume` before attacks/moves or `end` if settled). '
-    + 'ready: record a 5e Ready Action (`name`, `trigger`, `ready_action`; or `clear_ready=true`), automatically expiring at the start of that creature\'s next turn. '
-    + 'goto: fix the pointer when it disagrees with the story (name, optional round). end: leave combat and clear '
-    + 'defeated monsters. status: show the order.',
+    'Combat initiative. start: roll room/participants (`surprised` skips R1 & blocks reactions; fixed total uses sheet `init_bonus`, temp dice go in `bonus={name:"1d8"}`, never double-add). '
+    + 'next: end current turn (PC turn needs `declared_by`). join: add latecomers without end+start. '
+    + 'reinforce: pull guards from `from_room` (auto-spawns unvisited encounter) or fire `trigger` into fight room and join. '
+    + 'alert: manage DM-only round reminders. pause/resume: suspend combat for parley without losing state. '
+    + 'ready: record/clear Ready Action (expires next turn start). goto/end/status: move pointer, exit combat, show order.',
     {
       action: { type: 'string', enum: ['start', 'join', 'reinforce', 'alert', 'pause', 'resume', 'ready', 'next', 'goto', 'end', 'status'] },
-      participants: { type: 'array', items: { type: 'string' }, description: 'Optional for start or reinforce(from_room); required for join.' },
-      room: { type: 'string', description: 'For start or reinforce: room id where the fight happens (default: the party\'s main room / current fight room).' },
-      from_room: { type: 'string', description: 'For reinforce or alert: adjacent/source room id or name whose guards reinforce the fight.' },
-      trigger: { type: 'string', description: 'For reinforce: module trigger id to fire and join its spawned monsters; for ready: trigger condition text (e.g. "敌人再前进一步").' },
-      ready_action: { type: 'string', description: 'For ready: readied action description (e.g. "挟持割喉" or "发射火焰箭").' },
-      clear_ready: { type: 'boolean', description: 'For ready: clear the stored readied action for `name`.' },
-      reason: { type: 'string', description: 'For pause: short reason for mid-combat parley/standoff (e.g. "头目挟持人质喊话谈判").' },
+      participants: { type: 'array', items: { type: 'string' }, description: 'start/reinforce optional; join required.' },
+      room: { type: 'string', description: 'start/reinforce: fight room id (default party/fight room).' },
+      from_room: { type: 'string', description: 'reinforce/alert: source room id/name.' },
+      trigger: { type: 'string', description: 'reinforce: module trigger id; ready: trigger condition.' },
+      ready_action: { type: 'string', description: 'ready: readied action.' },
+      clear_ready: { type: 'boolean', description: 'ready: clear readied action for `name`.' },
+      reason: { type: 'string', description: 'pause: short parley/standoff reason.' },
       alerts: {
         type: 'array',
-        description: 'For start: preset DM-only round alerts fired automatically when that round begins.',
+        description: 'start: preset DM-only round alerts.',
         items: {
           type: 'object',
           properties: {
@@ -91,37 +79,37 @@ export function registerCombatTools(kit: ToolKit): void {
           additionalProperties: false,
         },
       },
-      at_round: { type: 'integer', minimum: 1, description: 'For alert: round number when the reminder fires.' },
-      text: { type: 'string', description: 'For alert: DM-only reminder text.' },
-      remove_alert_id: { type: 'integer', minimum: 1, description: 'For alert: remove an existing round alert by id.' },
+      at_round: { type: 'integer', minimum: 1, description: 'alert: trigger round.' },
+      text: { type: 'string', description: 'alert: DM reminder text.' },
+      remove_alert_id: { type: 'integer', minimum: 1, description: 'alert: delete by id.' },
       bonus: {
         type: 'object',
         additionalProperties: { type: 'string' },
-        description: 'For start or join: initiative bonuses already in effect, {name: dice expression}, e.g. {"奇塔露":"1d8"} for 灵敏之赐 or {"卡厄斯":"5"}. Rolled into the total by the tool.',
+        description: 'start/join: extra initiative dice/mods `{name: expr}`, e.g. {"奇塔露":"1d8"}.',
       },
-      surprised: { type: 'array', items: { type: 'string' }, description: 'For start: participants who are surprised; the tool skips their first turn.' },
+      surprised: { type: 'array', items: { type: 'string' }, description: 'start: surprised participants (R1 skipped).' },
       rehearsal: {
         type: 'boolean',
-        description: 'For start: dream/illusion/sparring rehearsal fight. Snapshots party HP/resources/conditions, room battlemap and module state before combat, suppresses permanent chronicle/story triggers during the fight, and automatically restores everything and removes temporary_monsters on action=end.',
+        description: 'start: dream/sparring rehearsal; snapshots HP/resources/map/state and auto-restores on end.',
       },
       rehearsal_hp: {
         type: 'object',
         additionalProperties: { type: 'integer' },
-        description: 'For start or join when rehearsal=true: temporary starting HP inside the rehearsal/dream, e.g. {"丛云": 49}, restored to pre-rehearsal values when combat ends.',
+        description: 'start/join (rehearsal): temp starting HP `{name: hp}`.',
       },
       temporary_monsters: {
         type: 'array',
         items: { type: 'string' },
-        description: 'For start or join when rehearsal=true: improvised dream/sparring monster names to auto-remove when the rehearsal ends.',
+        description: 'start/join (rehearsal): temp monster names removed on end.',
       },
       keep_changes: {
         type: 'boolean',
-        description: 'For end on a rehearsal fight: keep HP/resource/map changes instead of restoring the pre-rehearsal snapshot (default false).',
+        description: 'end (rehearsal): keep changes instead of restoring snapshot (default false).',
       },
-      name: { type: 'string', description: 'For goto.' },
-      round: { type: 'integer', description: 'For goto.' },
-      declared_by: { type: 'string', description: 'For next on a PC turn: member id (the #U number in "[昵称 #U3]", pass "U3") of that PC\'s player, who said they are done.' },
-      dm_override: { type: 'boolean', description: 'For next: skip an absent player\'s turn. Say so in the reply.' },
+      name: { type: 'string', description: 'goto/ready: creature name.' },
+      round: { type: 'integer', description: 'goto: round number.' },
+      declared_by: { type: 'string', description: 'next (PC turn): player #U id (e.g. "U3").' },
+      dm_override: { type: 'boolean', description: 'next: skip absent player turn; explain in reply.' },
     },
     ['action'],
     (args, exec) => mutate(exec, (c, adventure) => {
@@ -393,62 +381,45 @@ export function registerCombatTools(kit: ToolKit): void {
 
   register(
     'dnd_position',
-    'Battlefield positions inside a room during combat; one cell is 5 ft, x grows east, y grows south, diagonals cost 5 ft. '
-    + 'The stored grid is the only source for distance, adjacency and opportunity attacks; never rule on those from memory. '
-    + 'terrain: draw the room\'s battle map once (walls, doors, the corridor outside each door, obstacles, difficult '
-    + 'ground); it is kept for the room and reused next time. Moves then route around walls and enemies, and the '
-    + 'players\' map shows the scene. '
-    + 'set: place combatants at the start of a fight, when someone joins or enters the room, or for forced movement (shove, '
-    + 'teleport: no movement cost, no opportunity attack). For fast opening setup, pass `formation` ({ entry?, front:[...], mid:[...], back:[...], auto_rest?, enemies? }) '
-    + 'together with enemy `placements` (x/y or `near`) — the engine automatically arranges front/mid/back ranks facing the enemies around walls & doors without manual coordinate math! '
-    + 'Set formation.spacing to compact / normal / spread for a 5 / 10 / 15 ft preferred gap; enemies.spacing is independent. For a single correction use set with name and x/y or near. '
-    + '`near` places someone next to a door, landmark or creature without counting cells; `rank` ("front"/"mid"/"back") on a placement item also auto-ranks it; mark=true places a landmark or an uncarded creature (captive). '
-    + 'move / swap: one creature moves on its own turn (or swaps cells with a consenting ally via swap="队友名" or action="swap"). Prefer intent over coordinates: `to` a creature (ends adjacent), a '
-    + 'door, the corridor outside, an obstacle; `away_from` a creature; `swap` an ally (approaches an adjacent free cell if >5 ft away, then swaps cells once the ally\'s player consents — pass `ally_declared_by` if the ally\'s player already agreed in chat, otherwise the tool pauses and opens a 0-reaction consent button window); `feet` caps the distance; `keep_adjacent` '
-    + 'when the player says to stay next to someone; dash / drag / disengage as declared. Moves automatically detour around damaging/restraining zones & hostile auras (火墙术, 荆棘丛生, 蛛网术, 毒雾, 灵体卫士) when reachable within available speed, and emit a split-move (拆分移动) reminder whenever passing through a domain/zone; pass `enter_hazards=true` only when the creature intentionally charges straight through a hazard. NEVER eyeball coordinates to claim someone cannot reach or bypass a zone — always call `move` (`to="目标"`) and let the pathfinder check! Use x/y only when the '
-    + 'player named a cell. Movement pauses at an opportunity-attack trigger BEFORE the remaining route is applied; '
-    + 'ask the listed players, resolve dnd_check attack reaction=true (spends their reaction), then dnd_apply target=mover settle=true. '
-    + 'Never bypass this with set; set is only for initial placement, correction or actual forced movement. '
-    + 'area: before an area spell or breath (fireball, hypnotic pattern, lightning bolt), list who the '
-    + 'shape covers so the placement is checked on the grid instead of guessed; tell the players honestly if an ally is in it. '
-    + 'show: everyone\'s positions; with `from`, distances from that creature. Use dnd_map for an image; text_grid=true requests a character grid only when needed. remove: drop a mark '
-    + 'or placement (never remove someone who just stepped outside: move them `to` the corridor outside). '
-    + 'zone / remove_zone: place or clear persistent battlefield zones (黑暗术, 毒雾, 云雾术, 蛛网术, 荆棘丛生, 月华之光, 火墙术 or custom ground hazards); pass `spend` (e.g. "4环法术位") to spend the spell slot atomically; rendered on /dnd status map, integrated with move/nextTurn saves & obscurement, and auto-cleared on round expiry, concentration break or combat end. '
-    + 'clear_terrain: clear an improvised/temporary arena map for the room, restoring the module\'s authored map if one exists.',
+    'Combat battle grid (5 ft/cell, x east, y south, diagonals 5 ft); sole truth for distance/adjacency/OA. '
+    + 'terrain/clear_terrain: define room map (persisted, replaces room map) or clear custom map back to module art. '
+    + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements` for auto front/mid/back setup, or `name`+`x/y`/`near`. '
+    + 'move/swap: creature movement or consenting ally cell-swap (`swap`). Prefer intent (`to`/`away_from`/`feet`/`keep_adjacent`); auto-detours hazards unless `enter_hazards=true` (always call `move`, never eyeball reach). '
+    + 'Pauses before OA -> resolve `dnd_check attack reaction=true` -> `dnd_apply target=mover settle=true`; `swap` pauses for 0-reaction consent unless `ally_declared_by` given. '
+    + 'area: preview AoE coverage. zone/remove_zone: persistent hazard/obscurement zones (optional `spend`, auto-expires). '
+    + 'show/remove: list positions/distances (use `dnd_map` for image) or drop mark/placement (stepping outside uses `move to` outside, not `remove`).',
     {
       action: { type: 'string', enum: ['terrain', 'clear_terrain', 'set', 'move', 'swap', 'area', 'zone', 'remove_zone', 'show', 'remove'] },
       shape: {
         type: 'string',
         enum: ['sphere', 'cube', 'line', 'rect'],
-        description: 'For area (sphere/cube/line) or zone (sphere/rect): sphere = radius around x/y or `at`; cube/rect = north-west corner x/y.',
+        description: 'area(sphere/cube/line) / zone(sphere/rect): sphere=radius around x/y or `at`; cube/rect=NW corner x/y.',
       },
-      size: { type: 'integer', description: 'For area: radius / side / length in feet.' },
-      at: { type: 'string', description: 'For area or zone: centre on this creature or mark instead of x/y.' },
-      caster: { type: 'string', description: 'For area or zone: who casts/creates it; binds concentration and spell save DC automatically.' },
-      room: { type: 'string', description: 'For terrain / zone: room id (default: the room of the fight / the party).' },
-      width: { type: 'integer', description: 'For terrain: map width in cells, including walls and corridor cells (max 40).' },
-      height: { type: 'integer', description: 'For terrain: map height in cells (max 40).' },
-      grid: { type: 'string', enum: ['square', 'hex'], description: 'For terrain: optional grid geometry ("square" default 5-ft square grid; "hex" optional DMG 5-ft pointy-top odd-r hexagonal grid for wilderness/caverns/open arenas without square module art).' },
-      ceiling: { type: 'integer', description: 'For terrain: optional room ceiling height in feet (multiple of 5, e.g. 20 or 40); caps flying altitude z.' },
+      size: { type: 'integer', description: 'area: radius/side/length in ft.' },
+      at: { type: 'string', description: 'area/zone: center on creature/mark instead of x/y.' },
+      caster: { type: 'string', description: 'area/zone: caster name (auto-binds concentration & spell DC).' },
+      room: { type: 'string', description: 'terrain/zone: room id (default fight/party room).' },
+      width: { type: 'integer', description: 'terrain: width in cells (max 40).' },
+      height: { type: 'integer', description: 'terrain: height in cells (max 40).' },
+      grid: { type: 'string', enum: ['square', 'hex'], description: 'terrain: "square" (default) or "hex" (5-ft odd-r).' },
+      ceiling: { type: 'integer', description: 'terrain: ceiling height in ft (multiple of 5); caps z.' },
       areas: {
         type: 'array',
-        description: 'For terrain: rectangles; later ones override earlier ones (draw a wall, then cut a door into it). '
-          + 'Cells not covered are open floor. Replaces the whole map of that room.',
+        description: 'terrain: rectangles (later overrides earlier; uncovered=floor; replaces room map).',
         items: {
           type: 'object',
           properties: {
             kind: {
               type: 'string',
               enum: ['wall', 'object', 'difficult', 'door', 'outside'],
-              description: 'wall/object block movement; difficult costs double (rubble, a dry channel); door is a walkable '
-                + 'opening; outside is the corridor or room beyond a door (people there still count for distance).',
+              description: 'wall/object block; difficult 2x cost; door walkable; outside=corridor beyond door.',
             },
             x: { type: 'integer' },
             y: { type: 'integer' },
-            w: { type: 'integer', description: 'Width in cells (default 1).' },
-            h: { type: 'integer', description: 'Height in cells (default 1).' },
-            name: { type: 'string', description: 'Required for object (熔炉, 石柱); useful for door/outside ("门(通11)", "门外(通11)").' },
-            to: { type: 'string', description: 'For door/outside: the room id it leads to.' },
+            w: { type: 'integer', description: 'cells (default 1).' },
+            h: { type: 'integer', description: 'cells (default 1).' },
+            name: { type: 'string', description: 'Required for object; label for door/outside.' },
+            to: { type: 'string', description: 'door/outside: target room id.' },
           },
           required: ['kind', 'x', 'y'],
           additionalProperties: false,
@@ -456,17 +427,17 @@ export function registerCombatTools(kit: ToolKit): void {
       },
       placements: {
         type: 'array',
-        description: 'For set: explicit placements (e.g. enemies by x/y or `near`, landmarks with mark=true, or individual rank="front"/"mid"/"back"). Can be combined with `formation` in one call.',
+        description: 'set: explicit placements (x/y, `near`, `rank`, or `mark=true`); combinable with `formation`.',
         items: {
           type: 'object',
           properties: {
             name: { type: 'string' },
             x: { type: 'integer' },
             y: { type: 'integer' },
-            z: { type: 'integer', description: 'Altitude in feet (multiple of 5, default 0 ground).' },
-            near: { type: 'string', description: 'Instead of x/y: use a nearby free cell. With rank, use this door, landmark or creature as the entry anchor for this group.' },
-            rank: { type: 'string', enum: ['front', 'mid', 'back', '前排', '中排', '后排'], description: 'Instead of x/y: auto-place in front / mid / back rank relative to opposing forces.' },
-            mark: { type: 'boolean', description: 'Not a character sheet: landmark or uncarded captive (needs x/y).' },
+            z: { type: 'integer', description: 'Altitude ft (multiple of 5, default 0).' },
+            near: { type: 'string', description: 'Free cell near door/landmark/creature (or anchor with rank).' },
+            rank: { type: 'string', enum: ['front', 'mid', 'back', '前排', '中排', '后排'], description: 'Auto-rank relative to foes.' },
+            mark: { type: 'boolean', description: 'Landmark/uncarded captive (needs x/y).' },
           },
           required: ['name'],
           additionalProperties: false,
@@ -474,24 +445,24 @@ export function registerCombatTools(kit: ToolKit): void {
       },
       formation: {
         type: 'object',
-        description: 'For set: automatic rank-priority formation! Pass party `front` / `mid` / `back` character lists (plus optional `entry` door/landmark or x/y, `auto_rest:true`, and optional `enemies` rank lists) alongside enemy `placements`. Automatically arranges frontline closest to enemies and backline safely behind without manual coordinate counting.',
+        description: 'set: auto rank formation (front/mid/back facing enemies); combine with enemy `placements` or `enemies`.',
         properties: {
-          entry: { type: 'string', description: 'Optional party entry door / landmark name (auto-inferred from room entrance if omitted).' },
-          x: { type: 'integer', description: 'Optional party anchor x cell.' },
-          y: { type: 'integer', description: 'Optional party anchor y cell.' },
-          spacing: { type: 'string', enum: ['compact', 'normal', 'spread'], description: 'Preferred allied spacing: compact 5 ft, normal 10 ft (default), spread 15 ft. Tight rooms may force a smaller gap.' },
-          front: { type: 'array', items: { type: 'string' }, description: 'Frontline party members (e.g. fighters, paladins, barbarians).' },
-          mid: { type: 'array', items: { type: 'string' }, description: 'Midline party members (e.g. bards, clerics, rogues, monks).' },
-          back: { type: 'array', items: { type: 'string' }, description: 'Backline party members (e.g. wizards, sorcerers, warlocks, archers).' },
-          auto_rest: { type: 'boolean', description: 'If true, any unplaced participating allies in the room omitted from front/mid/back are auto-assigned a default rank by class/weapons.' },
+          entry: { type: 'string', description: 'Entry door/landmark (auto-inferred if omitted).' },
+          x: { type: 'integer' },
+          y: { type: 'integer' },
+          spacing: { type: 'string', enum: ['compact', 'normal', 'spread'], description: '5/10(default)/15 ft.' },
+          front: { type: 'array', items: { type: 'string' } },
+          mid: { type: 'array', items: { type: 'string' } },
+          back: { type: 'array', items: { type: 'string' } },
+          auto_rest: { type: 'boolean', description: 'Auto-rank omitted participating allies.' },
           enemies: {
             type: 'object',
-            description: 'Optional enemy formation by rank (alternatively pass enemy coordinates or `near` in `placements`).',
+            description: 'Optional enemy rank formation.',
             properties: {
-              entry: { type: 'string', description: 'Optional enemy anchor landmark / door name.' },
+              entry: { type: 'string' },
               x: { type: 'integer' },
               y: { type: 'integer' },
-              spacing: { type: 'string', enum: ['compact', 'normal', 'spread'], description: 'Preferred enemy spacing: compact 5 ft, normal 10 ft (default), spread 15 ft.' },
+              spacing: { type: 'string', enum: ['compact', 'normal', 'spread'] },
               front: { type: 'array', items: { type: 'string' } },
               mid: { type: 'array', items: { type: 'string' } },
               back: { type: 'array', items: { type: 'string' } },
@@ -501,52 +472,52 @@ export function registerCombatTools(kit: ToolKit): void {
         },
         additionalProperties: false,
       },
-      name: { type: 'string', description: 'For move / remove: creature or mark name. For zone / remove_zone: zone name (e.g. "黑暗术", "毒雾", "蛛网术", "荆棘丛生", "月华之光").' },
-      x: { type: 'integer', description: 'For set / move / area / zone: grid x cell.' },
-      y: { type: 'integer', description: 'For set / move / area / zone: grid y cell.' },
-      near: { type: 'string', description: 'For single-creature set with name: use a nearby free cell by this door, landmark or creature instead of x/y.' },
-      z: { type: 'integer', description: 'For move: target flying altitude in feet (multiple of 5, e.g. 15 or 30; 0 to land).' },
-      radius: { type: 'integer', description: 'For zone (sphere): radius in feet (multiple of 5, e.g. 15 for 黑暗术, 20 for 毒雾/云雾术).' },
-      w: { type: 'integer', description: 'For zone (rect): width in 5-ft cells.' },
-      h: { type: 'integer', description: 'For zone (rect): height in 5-ft cells.' },
-      zone_height: { type: 'integer', description: 'For zone: vertical height in feet (creatures flying higher than this are unaffected).' },
-      obscured: { type: 'string', enum: ['light', 'heavy', 'darkness'], description: 'For zone: obscurement level (darkness/heavy blocks sight-based opportunity attacks).' },
-      difficult: { type: 'boolean', description: 'For zone: true if entering cells costs double movement.' },
-      damage: { type: 'string', description: 'For zone: hazard damage dice expression, e.g. "2d4" or "5d8".' },
-      damage_type: { type: 'string', description: 'For zone: hazard damage type, e.g. "毒素", "火焰", "光耀", "穿刺".' },
-      save_ability: { type: 'string', description: 'For zone: saving throw ability, e.g. "体质", "敏捷", "感知".' },
-      save_dc: { type: 'integer', description: 'For zone: saving throw DC (auto-inferred from `caster` if omitted).' },
-      on_save: { type: 'string', enum: ['half', 'none'], description: 'For zone: damage taken on successful save (default half).' },
-      on_fail_conditions: { type: 'array', items: { type: 'string' }, description: 'For zone: conditions applied on failed save (e.g. ["束缚"]).' },
-      triggers: { type: 'array', items: { type: 'string', enum: ['enter', 'turn_start', 'turn_end'] }, description: 'For zone: hazard trigger timings (default ["enter", "turn_start"]).' },
-      per_step: { type: 'boolean', description: 'For zone: true to deal damage for every 5 ft moved inside the zone (e.g. 荆棘丛生).' },
-      rounds: { type: 'integer', description: 'For zone: duration in rounds (auto-ticks and clears on expiry or combat end).' },
-      concentration: { type: 'boolean', description: 'For zone: bind to `caster`\'s concentration.' },
-      spend: { type: 'string', description: 'For zone: optional resource key to spend atomically when casting this zone spell (e.g. "4环法术位").' },
-      is_spell: { type: 'boolean', description: 'For zone: set false for non-spell environmental zones so Counterspell does not trigger.' },
-      spell_level: { type: 'integer', description: 'For zone: optional spell level (1-9) used for Counterspell checks.' },
-      target_side: { type: 'string', enum: ['all', 'enemies', 'allies'], description: 'For zone: which side is affected (default "all").' },
-      to: { type: 'string', description: 'For move: a creature (ends adjacent), a door, the corridor outside, an obstacle or a landmark, by name. For action="swap": alias for `swap`.' },
-      adjacent_to: { type: 'string', description: 'For move: same as `to` with a creature.' },
-      away_from: { type: 'string', description: 'For move: get as far from this creature as the movement allows (or `feet`).' },
-      swap: { type: 'string', description: 'For move / swap: friendly creature name to swap positions with (approaches if >5 ft away, checks movement cost & opportunity attacks, and requires teammate consent without spending their reaction).' },
-      feet: { type: 'integer', description: 'For move with to/away_from: walk at most this many feet ("往门口挪 10 尺").' },
-      keep_adjacent: { type: 'string', description: 'For move: the mover must still be next to this creature afterwards.' },
-      dash: { type: 'boolean', description: 'For move: the mover took the Dash action; movement doubles for this turn.' },
-      drag: { type: 'string', description: 'For move: drag this adjacent creature along (costs double, ends right behind).' },
-      disengage: { type: 'boolean', description: 'For move: the mover took Disengage; no opportunity attacks.' },
-      crawl: { type: 'boolean', description: 'For move while 倒地 (prone): crawl along the ground (costs double movement, keeps 倒地) instead of automatically spending half speed to stand up first.' },
-      squeeze: { type: 'boolean', description: 'For move of Large/Huge/Gargantuan creatures: squeeze through narrow corridors/doors using a 1-step smaller footprint (costs double movement and tracks the 挤压 condition).' },
-      enter_hazards: { type: 'boolean', description: 'For move: allow taking a direct path straight through damaging/restraining zones or hostile auras instead of automatically detouring around them within available movement.' },
-      ignore_state_mods: { type: 'boolean', description: 'For move: bypass automatic condition restrictions (speed=0, prone auto-stand, fear source block) when a special feature/immunity overrides standard 5e rules.' },
-      from: { type: 'string', description: 'For show: list distances from this creature.' },
-      text_grid: { type: 'boolean', description: 'For show: include a player-visible character grid when an image cannot be sent or players request a text map.' },
-      declared_by: { type: 'string', description: 'For move / swap of a PC: member id of the player who declared it (the #U number, pass "U3").' },
-      ally_declared_by: { type: 'string', description: 'For move with `swap` (or action="swap") when swapping with another player\'s PC: member id (#U) of that teammate\'s player IF they already explicitly agreed to swap in recent chat. Omit to pause and open an interactive swap-consent button window.' },
-      ally_dm_override: { type: 'boolean', description: 'For swap: true ONLY when the swapped teammate\'s player explicitly delegated control of their PC (must also pass `ally_declared_by` of the delegating player).' },
-      reaction: { type: 'boolean', description: 'For move: movement off-turn (a reaction, a feature); not counted against this turn\'s speed.' },
-      use_reaction: { type: 'boolean', description: 'For move: this feature actually spends the mover\'s reaction (e.g. a readied move). Records 0/1 until their next turn. Off-turn movement alone need not cost a reaction.' },
-      dm_override: { type: 'boolean', description: 'For move: a player explicitly delegated this PC\'s move. Say so in the reply.' },
+      name: { type: 'string', description: 'move/remove/set: creature/mark; zone/remove_zone: zone name.' },
+      x: { type: 'integer', description: 'Grid x.' },
+      y: { type: 'integer', description: 'Grid y.' },
+      near: { type: 'string', description: 'set (single): free cell near door/landmark/creature.' },
+      z: { type: 'integer', description: 'move: altitude ft (multiple of 5; 0 to land).' },
+      radius: { type: 'integer', description: 'zone(sphere): radius ft (multiple of 5).' },
+      w: { type: 'integer', description: 'zone(rect): width cells.' },
+      h: { type: 'integer', description: 'zone(rect): height cells.' },
+      zone_height: { type: 'integer', description: 'zone: vertical height ft.' },
+      obscured: { type: 'string', enum: ['light', 'heavy', 'darkness'], description: 'zone: heavy/darkness blocks sight OA.' },
+      difficult: { type: 'boolean', description: 'zone: 2x movement cost.' },
+      damage: { type: 'string', description: 'zone: hazard dice (e.g. "2d4").' },
+      damage_type: { type: 'string', description: 'zone: damage type.' },
+      save_ability: { type: 'string', description: 'zone: save ability.' },
+      save_dc: { type: 'integer', description: 'zone: save DC (inferred from `caster` if omitted).' },
+      on_save: { type: 'string', enum: ['half', 'none'], description: 'zone: default half.' },
+      on_fail_conditions: { type: 'array', items: { type: 'string' }, description: 'zone: conditions on failed save.' },
+      triggers: { type: 'array', items: { type: 'string', enum: ['enter', 'turn_start', 'turn_end'] }, description: 'zone: default ["enter","turn_start"].' },
+      per_step: { type: 'boolean', description: 'zone: damage per 5 ft moved inside.' },
+      rounds: { type: 'integer', description: 'zone: duration in rounds.' },
+      concentration: { type: 'boolean', description: 'zone: bind to `caster` concentration.' },
+      spend: { type: 'string', description: 'zone: resource key spent atomically.' },
+      is_spell: { type: 'boolean', description: 'zone: false for non-spell hazards (no Counterspell).' },
+      spell_level: { type: 'integer', description: 'zone: 1-9 for Counterspell.' },
+      target_side: { type: 'string', enum: ['all', 'enemies', 'allies'], description: 'zone: default "all".' },
+      to: { type: 'string', description: 'move: creature(adjacent)/door/outside/obstacle/landmark; swap alias.' },
+      adjacent_to: { type: 'string', description: 'move: alias for `to` creature.' },
+      away_from: { type: 'string', description: 'move: move away from creature (up to speed/`feet`).' },
+      swap: { type: 'string', description: 'move/swap: ally name to swap cells with (0-reaction consent).' },
+      feet: { type: 'integer', description: 'move: max distance ft.' },
+      keep_adjacent: { type: 'string', description: 'move: stay adjacent to this creature.' },
+      dash: { type: 'boolean', description: 'move: Dash (2x speed).' },
+      drag: { type: 'string', description: 'move: drag adjacent creature (2x cost).' },
+      disengage: { type: 'boolean', description: 'move: Disengage (no OA).' },
+      crawl: { type: 'boolean', description: 'move (倒地): crawl at 2x cost instead of auto-standing.' },
+      squeeze: { type: 'boolean', description: 'move (Large+): squeeze 1 size smaller (2x cost, adds 挤压).' },
+      enter_hazards: { type: 'boolean', description: 'move: walk straight through hazards instead of detouring.' },
+      ignore_state_mods: { type: 'boolean', description: 'move: bypass automatic condition move restrictions.' },
+      from: { type: 'string', description: 'show: list distances from creature.' },
+      text_grid: { type: 'boolean', description: 'show: include ASCII grid.' },
+      declared_by: { type: 'string', description: 'move/swap (PC): player #U id (e.g. "U3").' },
+      ally_declared_by: { type: 'string', description: 'swap (PC ally): ally player #U id if already agreed; omit to open consent buttons.' },
+      ally_dm_override: { type: 'boolean', description: 'swap: ally explicitly delegated PC (needs `ally_declared_by`).' },
+      reaction: { type: 'boolean', description: 'move: off-turn movement (does not use turn speed).' },
+      use_reaction: { type: 'boolean', description: 'move: spends mover reaction (0/1).' },
+      dm_override: { type: 'boolean', description: 'move: delegated PC move; explain in reply.' },
     },
     ['action'],
     async (args, exec) => {

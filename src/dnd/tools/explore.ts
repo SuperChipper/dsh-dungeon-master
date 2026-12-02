@@ -23,36 +23,22 @@ export function registerExploreTools(kit: ToolKit): void {
 
   register(
     'dnd_move',
-    'Move characters to an adjacent room, or fast-travel in one step across already-revealed, unlocked, check-free, monster-free cleared dungeon rooms '
-    + '(including exiting a cleared dungeon directly to another known site). Moving inside the same room is dnd_position. '
-    + 'Omit `who` when the WHOLE active party goes (stationed/retired NPCs and legacy NPCs left in other rooms are skipped automatically); '
-    + 'when one or a few PCs split off (scouting, sneaking, fetching something) pass `who` so the others stay put. '
-    + 'During combat, first dnd_position move to the mapped door/outside leading there and resolve opportunity attacks; this tool cannot skip the battlefield route. '
-    + 'Returns the player-facing description (narrate from this) and DM-only notes (use for rulings, never read aloud). First visit reveals '
-    + 'the room and spawns its monsters. In combat, characters in the initiative order move only on their own turn (with `who`); '
-    + 'those not in the fight yet (catching up) can move any time, then join with dnd_initiative join. '
-    + 'On a revisit (no 「（首次）」) the description is the first-entry script: describe the room as it is now from the '
-    + 'state and foe list; do not replay cleared fights or fired events. '
-    + 'Pass discover_hidden=true only after a successful check found a secret passage. Exits that need a check '
-    + '(climbing, swimming) are rolled by the tool for each mover; those who fail stay behind. If the table already '
-    + 'resolved that crossing with dnd_check, pass `check_done` so it is not rolled twice. In a town you can go '
-    + 'to any location the players know. From a dungeon\'s entry (or via a cleared path to it), or anywhere in a town, you can travel to another '
-    + 'known site by its name or id.',
+    'Move to an adjacent room, fast-travel across revealed/cleared rooms, or travel to another known site (in-room movement uses `dnd_position`). '
+    + 'Omit `who` for whole active party; pass `who` for split-offs (combatants move on own turn; in combat, `dnd_position move` to door/outside first). '
+    + 'Returns player view + DM-only notes (never read DM notes aloud; on revisits narrate current state, not first-entry script). '
+    + '`discover_hidden=true` only after finding a secret exit; pass `check_done` (#R ids) if exit check was already rolled via `dnd_check`.',
     {
-      room: { type: 'string', description: 'Room id or name, or another site\'s id/name (from that site\'s entry).' },
-      who: { type: 'array', items: { type: 'string' }, description: 'Characters who move; omit for the whole party.' },
+      room: { type: 'string', description: 'Target room or site id/name.' },
+      who: { type: 'array', items: { type: 'string' }, description: 'Movers; omit for whole party.' },
       discover_hidden: { type: 'boolean' },
       check_done: {
         type: 'array',
         items: { type: 'integer' },
-        description: 'Roll ids (#R149 → 149) of the dnd_check rolls that already settled this exit\'s check. The tool then '
-          + 'skips its own roll and moves everyone listed in `who` (or the whole party): leave out whoever failed.',
+        description: 'Already-resolved exit roll ids (#R149 -> 149); omit failed movers from `who`.',
       },
       dm_override: {
         type: 'boolean',
-        description: 'Move a PC whose player has not spoken this turn: explicit delegation ("Kriv 先过去探路") or '
-          + 'forced movement (pushed, dragged, grappled). Say who delegated it / what forced it in the reply. Not for '
-          + 'quietly repositioning someone else\'s character.',
+        description: 'Move silent PC via delegation or forced movement; explain in reply.',
       },
     },
     ['room'],

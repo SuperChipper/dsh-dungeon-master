@@ -33,31 +33,23 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_story',
-    'Change story state written into the adventure, by id (ids come from 【团况】 and dnd_lookup). '
-    + 'begin (no id): the opening is done and the party enters the first scene; returns what to narrate. '
-    + 'trigger: an event listed as "可能发生" now happens (applies its flags, leads, reinforcements). '
-    + 'fact: an NPC or captive reveals a piece of information (checks with a DC: dnd_check first, then passed=true); '
-    + 'say only what the tool returns. lead: players learn a lead. flag: set/clear a declared flag. '
-    + 'quest: offered/active/completed/rewarded/failed (rewarded pays gp/items to `to`). '
-    + 'npc: attitude/room/met, or join=true (joins the party) / fight=true (fights the party), which creates the '
-    + 'character sheet. chapter: move to another chapter.',
+    'Update adventure story state by id (from 【团况】/`dnd_lookup`): begin (first scene), trigger, fact (`dnd_check` first then `passed=true`), lead, flag, quest (`rewarded` pays `to`), npc (attitude/room/met/alive, `join`/`fight` spawns sheet), chapter.',
     {
       action: { type: 'string', enum: ['begin', 'trigger', 'fact', 'lead', 'flag', 'quest', 'npc', 'chapter'] },
-      id: { type: 'string', description: 'Trigger / fact / lead / flag / quest / npc / chapter id.' },
-      on: { type: 'boolean', description: 'For flag: true sets (default), false clears.' },
-      passed: { type: 'boolean', description: 'For fact with a DC: the required check succeeded.' },
-      status: { type: 'string', enum: ['offered', 'active', 'completed', 'rewarded', 'failed'], description: 'For quest.' },
-      to: { type: 'string', description: 'For quest status=rewarded: character who receives the gp and items.' },
-      attitude: { type: 'string', enum: ['friendly', 'indifferent', 'hostile'], description: 'For npc.' },
-      room: { type: 'string', description: 'For npc: where the NPC is now (room id).' },
-      met: { type: 'boolean', description: 'For npc.' },
-      alive: { type: 'boolean', description: 'For npc that never entered play: dies (or survives) off-screen.' },
-      join: { type: 'boolean', description: 'For npc: joins the party (creates a companion sheet).' },
-      fight: { type: 'boolean', description: 'For npc: fights the party (creates a monster sheet in their room).' },
+      id: { type: 'string', description: 'Target id.' },
+      on: { type: 'boolean', description: 'flag: true set (default), false clear.' },
+      passed: { type: 'boolean', description: 'fact: required check passed.' },
+      status: { type: 'string', enum: ['offered', 'active', 'completed', 'rewarded', 'failed'] },
+      to: { type: 'string', description: 'quest(rewarded): recipient.' },
+      attitude: { type: 'string', enum: ['friendly', 'indifferent', 'hostile'] },
+      room: { type: 'string', description: 'npc: room id.' },
+      met: { type: 'boolean' },
+      alive: { type: 'boolean', description: 'npc: off-screen alive/dead.' },
+      join: { type: 'boolean', description: 'npc: join party (creates ally sheet).' },
+      fight: { type: 'boolean', description: 'npc: fight party (creates monster sheet).' },
       hp: {
         type: 'integer',
-        description: 'For npc with join/fight: current HP when the sheet is created or updated (e.g. a wounded captive '
-          + 'at 0 or 1). Default: full.',
+        description: 'npc(join/fight): starting HP (default full).',
       },
     },
     ['action'],
@@ -85,23 +77,13 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_lookup',
-    'Read adventure content (DM eyes only, never read it aloud wholesale): npc (who they are, what they know and '
-    + 'whether it was said, quests they offer), quest, site (rules, rooms, what groups there know), room (notes, '
-    + 'events, NPCs), leads (all leads and which the players know). Omit id to list everything of that kind. '
-    + 'brief=true (npc/room) returns one line: who is there with HP/conditions, attitude, unfired event and '
-    + 'unsaid fact ids. Use it for quick checks; read the full card before revealing facts or ruling on DM notes. '
-    + 'character: a PC or companion sheet (items, gold, resources, spells), also while paused: a player asking what '
-    + 'their own character carries is not a spoiler. Omit id to list the party. '
-    + 'source: controlled read-only lookup of the module\'s source text/tables directory (output strictly capped at 3000 chars '
-    + 'to prevent context blowup). Always check room/npc cards first; use source only for unexpanded tables/spellbooks/mechanics. '
-    + 'Omit id & query to list available source files and index; pass query (and optional file id / line offset) to fetch exact sections. '
-    + 'Read-only access also works while paused for explicitly requested DM preparation; never use it to spoil future scenes in chat.',
+    'Read adventure data (DM-only, never read aloud wholesale): npc/quest/site/room/leads/character (party sheets, also while paused)/source (bounded 3000-char read-only module source lookup; check room/npc cards first). Omit `id` to list.',
     {
       kind: { type: 'string', enum: ['npc', 'quest', 'site', 'room', 'leads', 'character', 'source'] },
-      id: { type: 'string', description: 'Id or name (for kind=source: optional relative file path or filename keyword); omit to list.' },
-      query: { type: 'string', description: 'For kind=source: keywords or section title to locate matching excerpts (output capped at 3000 chars).' },
-      offset: { type: 'integer', minimum: 1, description: 'For kind=source with id: 1-based starting line number when continuing to read a section.' },
-      brief: { type: 'boolean', description: 'npc/room only: one-line summary instead of the full card (default false).' },
+      id: { type: 'string', description: 'Id/name (or source file keyword); omit to list.' },
+      query: { type: 'string', description: 'source: keywords/section title (capped at 3000 chars).' },
+      offset: { type: 'integer', minimum: 1, description: 'source(with id): 1-based start line.' },
+      brief: { type: 'boolean', description: 'npc/room: 1-line summary.' },
     },
     ['kind'],
     (args, exec) => {
@@ -134,19 +116,14 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_chronicle',
-    'The campaign\'s long-term plot ledger (DM eyes only). Visited rooms, defeated foes, quest changes, leads, facts and '
-    + 'PC items are recorded automatically. add: record what the tools cannot see: improvised people and events, captives, '
-    + 'promises and debts, loose threads, backstory, standing table rulings (while paused, add allows kind="ruling" or '
-    + 'kind="backstory" only so house rules and PC backstory can be recorded without restarting play). search: look up the '
-    + 'past by keywords before answering questions about it or denying something happened. list: unresolved entries and '
-    + 'recent ones. close: an unresolved entry is settled.',
+    'Long-term DM-only plot ledger. add: record improvised events/captives/promises/threads/backstory/rulings (paused: ruling/backstory only). search: keyword lookup before answering/denying past facts. list/close: view or settle open entries.',
     {
       action: { type: 'string', enum: ['add', 'search', 'list', 'close'] },
-      text: { type: 'string', description: 'For add: one fact in a sentence, with names.' },
-      kind: { type: 'string', enum: [...CHRONICLE_KINDS], description: 'For add (default event). promise/captive/thread start unresolved. While paused, only ruling/backstory are allowed.' },
-      query: { type: 'string', description: 'For search: keywords separated by spaces; any match counts, e.g. "矮人 地图".' },
-      id: { type: 'integer', description: 'For close: the entry number.' },
-      outcome: { type: 'string', description: 'For close: how it ended.' },
+      text: { type: 'string', description: 'add: 1-sentence fact with names.' },
+      kind: { type: 'string', enum: [...CHRONICLE_KINDS], description: 'add: default event (paused: ruling/backstory only).' },
+      query: { type: 'string', description: 'search: space-separated keywords (any match).' },
+      id: { type: 'integer', description: 'close: entry id.' },
+      outcome: { type: 'string', description: 'close: resolution.' },
     },
     ['action'],
     (args, exec) => {
@@ -191,23 +168,16 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_hook',
-    'Backstory hooks on PC sheets: unresolved things from a character\'s past that the PLAYER told you (someone they '
-    + 'look for, a debt, a place they fled). Never invent one for them. add: the player\'s words plus trigger words '
-    + '(names, places, groups, objects, 2+ characters); from then on room entries, NPC meetings and found items that '
-    + 'mention a trigger word carry a 【DM · 背景钩子】 note. Whether to use it is your call. Tiers: 1 a detail in the '
-    + 'scene, 2 an NPC line (both at will); 3 a message arrives, 4 a dilemma (plan first, play it a scene or a session '
-    + 'later); 5 the person shows up (plan, ask the player, then player_ok=true). use: after you played a tier, with '
-    + 'response bit/ignored once the player reacted. If a player ignored it, wait before pushing again. list: all hooks, '
-    + 'least recently touched first. close: the matter is settled.',
+    'Player-provided PC backstory hooks (never invent). add: matter + trigger words (2+ chars); matches surface 【DM · 背景钩子】. Tiers: 1 detail, 2 NPC line, 3 message, 4 dilemma (plan first), 5 person appears (plan + ask player + `player_ok=true`). use/plan/update/list/close.',
     {
       action: { type: 'string', enum: ['add', 'update', 'list', 'plan', 'use', 'close'] },
-      character: { type: 'string', description: 'PC name (not needed for list).' },
-      id: { type: 'integer', description: 'Hook number on that PC (update/plan/use/close).' },
-      text: { type: 'string', description: 'add/update: the unresolved matter, in the player\'s words. plan: how and when you will play it.' },
-      keys: { type: 'array', items: { type: 'string' }, description: 'add/update: trigger words, e.g. ["拉西亚","红袍法师"].' },
-      tier: { type: 'integer', description: 'plan/use: 1-5 (see the tool description).' },
-      response: { type: 'string', enum: ['bit', 'ignored'], description: 'use: whether the player picked it up.' },
-      player_ok: { type: 'boolean', description: 'use tier 5: the player agreed to this person appearing.' },
+      character: { type: 'string', description: 'PC name (omit for list).' },
+      id: { type: 'integer', description: 'Hook id.' },
+      text: { type: 'string', description: 'add/update: hook text; plan: how/when.' },
+      keys: { type: 'array', items: { type: 'string' }, description: 'add/update: trigger words.' },
+      tier: { type: 'integer', description: 'plan/use: 1-5.' },
+      response: { type: 'string', enum: ['bit', 'ignored'], description: 'use: player reaction.' },
+      player_ok: { type: 'boolean', description: 'use(tier 5): player agreed.' },
     },
     ['action'],
     (args, exec) => {
@@ -268,20 +238,17 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_clock',
-    'DM-only world / faction clocks stored in the campaign and auto-settled by dnd_rest (works while active or paused, never shown in player status). '
-    + 'Use for traps that reset at dawn, dungeon factions shifting guards during rests, or day-based countdowns/curses. '
-    + 'add: register a clock (cadence: long_rest default / short_rest / any_rest / manual; ticks default 1; repeat=true auto-resets after firing). '
-    + 'tick: manually advance a clock by `steps` (default 1). list: show active clocks (include_closed=true for all). remove: delete a clock by id or name.',
+    'DM-only world/faction clocks auto-settled by `dnd_rest` (works active or paused). add/tick/list/remove.',
     {
       action: { type: 'string', enum: ['add', 'tick', 'list', 'remove'] },
-      id: { type: 'integer', description: 'Clock id (for tick/remove).' },
-      name: { type: 'string', description: 'Clock name (required for add; optional lookup key for tick/remove).' },
-      effect: { type: 'string', description: 'For add: DM-only consequence/event when the clock fires.' },
-      ticks: { type: 'integer', minimum: 1, description: 'For add: total ticks before firing (default 1).' },
-      cadence: { type: 'string', enum: [...CLOCK_CADENCES], description: 'For add: long_rest (default), short_rest, any_rest, or manual.' },
-      repeat: { type: 'boolean', description: 'For add: true to auto-reset remaining=ticks after each trigger (e.g. daily dawn reset).' },
-      steps: { type: 'integer', minimum: 1, description: 'For tick: ticks to advance (default 1).' },
-      include_closed: { type: 'boolean', description: 'For list: include closed one-shot clocks.' },
+      id: { type: 'integer', description: 'tick/remove: clock id.' },
+      name: { type: 'string', description: 'Clock name (required for add).' },
+      effect: { type: 'string', description: 'add: DM-only event on trigger.' },
+      ticks: { type: 'integer', minimum: 1, description: 'add: total ticks (default 1).' },
+      cadence: { type: 'string', enum: [...CLOCK_CADENCES], description: 'add: default long_rest.' },
+      repeat: { type: 'boolean', description: 'add: auto-reset after firing.' },
+      steps: { type: 'integer', minimum: 1, description: 'tick: default 1.' },
+      include_closed: { type: 'boolean', description: 'list: include closed clocks.' },
     },
     ['action'],
     (args, exec) => {

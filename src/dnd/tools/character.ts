@@ -259,149 +259,126 @@ export function registerCharacterTools(kit: ToolKit): void {
 
   register(
     'dnd_character',
-    'Use whenever a player asks to see/check their character sheet, inventory, spells or resources, or to create/edit/level up a character. '
-    + 'For existing sheets, read current data with show before answering or editing (reuse a show result already obtained this turn); never reconstruct a sheet from chat memory. '
-    + 'Full sheet: action=show name="角色名"; quick HP/resources: also brief=true; unknown name: action=list first. '
-    + 'Tool results are DM-only, NOT automatically sent to the group: send the requested PC sheet/content in your reply after reading it. '
-    + 'Edits must be persisted with update (new sheets: create); only confirm saved after success. update returns a compact change summary (pass full=true or call show if you need the full sheet). '
-    + 'Create, update, show, list or remove character sheets (PCs, NPCs, extra monsters). Ability scores default to 10. '
-    + 'Bind a PC to the player\'s group nickname with `player` and `player_id` so they can only act for their own character. '
-    + 'New PC: ask name and class, then create with weapons, hit_die and the reactions that change attacks (standard array '
-    + '15/14/13/12/10/8 if they want help), and set spell slots / class resources with dnd_resource set. '
-    + 'While paused, create/update/show/list work for PCs only (no remove, SRD, multiple copies or room changes); '
-    + 'no need to start the adventure. Use the player tag as player_id (e.g. U7); never edit campaign JSON. '
-    + 'For updates, omit unchanged fields. Prefer `append_notes` / `remove_notes` for incremental note edits instead of rewriting the full `notes` block; '
-    + 'arrays such as weapons/traits/reactions/skills/saves/spells REPLACE existing values (prefer add_spells/remove_spells and add_items/remove_items for incremental changes). '
-    + 'Use structured fields for supported mechanics (e.g. init_bonus, traits, reactions); notes alone do not enable automatic bonuses. '
-    + 'Set spell slots/class-resource limits with dnd_resource set, not just notes. '
-    + 'Improvised monsters: pass `srd` (e.g. "goblin") to take real stats from the SRD and `count` for several '
-    + '(named 地精1, 地精2…); they are placed in the party\'s current room unless `room` is given. '
-    + 'The same change for several characters (handing everyone an amulet, moving the party by hand, Aid on three people): '
-    + 'ONE update with `names`, never one call each.',
+    'Manage PC/NPC/monster sheets (create/update/show/list/remove; ability default 10). '
+    + 'Always `show` current sheet before answering/editing (never from memory); results are DM-only, so relay requested info in reply. '
+    + 'Persist edits via `update` (omit unchanged fields); use `names` for batch update/brief show. '
+    + 'Bind PCs with `player`+`player_id` (#U tag); record player/DM delegation immediately via `delegate`. '
+    + 'Paused: PC create/update/show/list only (no remove/srd/count/room); never edit campaign JSON. '
+    + 'Arrays (weapons/traits/reactions/skills/saves/spells) REPLACE existing values—prefer `append_notes`/`remove_notes`, `add_spells`/`remove_spells`, `add_items`/`remove_items`. '
+    + 'Use structured fields for automatic bonuses and `dnd_resource set` for spell slots/resources. `srd`+`count` creates numbered SRD monsters.',
     {
-      action: { type: 'string', enum: ['create', 'update', 'show', 'list', 'remove'], description: 'show: read a current sheet before displaying/editing; update: persist changes to an existing sheet; create: a new sheet; list: find names; remove: delete.' },
-      name: { type: 'string', description: 'Exact character name for create/update/show/remove. If unknown, use list first; names is for batch update or brief show.' },
+      action: { type: 'string', enum: ['create', 'update', 'show', 'list', 'remove'] },
+      name: { type: 'string', description: 'Exact name (create/update/show/remove); unknown -> list first.' },
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'For update/show: several characters at once instead of `name`. update applies the same fields to each '
-          + '(room, add_items, remove_items, gp_change, max_hp_change, ac, speed…) and returns one line per character.',
+        description: 'update/show: batch multiple characters instead of `name`.',
       },
-      srd: { type: 'string', description: 'For create: SRD monster index; fills AC/HP/abilities/attack and condition immunities.' },
-      condition_immunities: { type: 'array', items: { type: 'string' }, description: 'Condition immunities, e.g. ["中毒", "魅惑"]. Replaces the list, including when empty.' },
-      count: { type: 'integer', description: 'For create: how many copies (numbered names).' },
+      srd: { type: 'string', description: 'create: SRD monster index (fills stats & immunities).' },
+      condition_immunities: { type: 'array', items: { type: 'string' }, description: 'Replaces list, e.g. ["中毒","魅惑"].' },
+      count: { type: 'integer', description: 'create: number of copies.' },
       room: {
         type: 'string',
-        description: 'Room id the character is in (monsters; PCs that split off). Moving a monster in combat to a room '
-          + 'outside the fight also takes it out of initiative. Voluntary fleeing must first use dnd_position move to the mapped exit and resolve opportunity attacks.',
+        description: 'Room id. Moving combat monster outside removes from initiative; voluntary flee must use `dnd_position move` first.',
       },
-      forced_move: { type: 'boolean', description: 'With room: actual teleport/forced movement or correction only, bypassing the voluntary exit-route check. Never for voluntary fleeing. Explain the cause in the reply.' },
-      speed: { type: 'integer', description: 'Walking speed in feet (default 30). dnd_position warns when a turn\'s movement exceeds it.' },
-      fly_speed: { type: 'integer', description: 'Flying speed in feet (e.g. 60 for Young Green Dragon); enables 2.5D vertical movement (z > 0) in dnd_position.' },
-      hover: { type: 'boolean', description: 'True if the creature can hover (immune to falling/crash damage when prone or speed=0 while airborne).' },
-      size: { type: 'string', description: 'Creature size category: tiny/small/medium/large/huge/gargantuan (or 微型/小型/中型/大型/巨型/超巨型; default medium). Large=2×2, Huge=3×3 (e.g. T-Rex, Adult Dragon), Gargantuan=4×4.' },
-      footprint: { type: 'integer', description: 'Optional custom square footprint width in 5-ft cells (1-8) for extra-large Gargantuan bosses (e.g. 5 for 25×25 ft).' },
-      reach: { type: 'integer', description: 'Default melee reach in feet for natural attacks/monsters (default 5; e.g. 10 for T-Rex bite, 15 for Adult Dragon tail).' },
+      forced_move: { type: 'boolean', description: 'With room: teleport/forced/correction only (bypasses exit check; explain in reply).' },
+      speed: { type: 'integer', description: 'Walk speed ft (default 30).' },
+      fly_speed: { type: 'integer', description: 'Fly speed ft (enables z>0).' },
+      hover: { type: 'boolean', description: 'Immune to airborne fall/crash when prone or speed=0.' },
+      size: { type: 'string', description: 'tiny/small/medium(default)/large/huge/gargantuan (or 中文).' },
+      footprint: { type: 'integer', description: 'Custom square width in 5-ft cells (1-8).' },
+      reach: { type: 'integer', description: 'Default melee reach ft (default 5).' },
       reactions: {
         type: 'array',
-        description: 'Reactions that can change an attack or spell; attacks/spells pause for the player when one applies (replaces the list). '
-          + 'when: foe_attacks (a foe hits an ally or self: 尖刻言语), attacked (self is hit before damage: 护盾术), '
-          + 'damaged (after taking damage is confirmed: 迷雾逃生, 炼狱叱喝), enemy_crit (a foe lands a crit: 时间变幻), '
-          + 'attacking (own attack misses: 导引打击), foe_casts (a foe casts a spell within 60 ft: 法术反制). resource: what it spends; cost: units spent per use (default 1, e.g. 2 for Staff of Defense Shield).',
+        description: 'Replaces list; pauses attacks/spells for player. when: foe_attacks/attacked/attacking/damaged/enemy_crit/foe_casts.',
         items: {
           type: 'object',
           properties: {
             name: { type: 'string' },
             when: { type: 'string', enum: ['foe_attacks', 'attacked', 'attacking', 'damaged', 'enemy_crit', 'foe_casts'] },
             resource: { type: 'string' },
-            cost: { type: 'integer', description: 'Resource units spent per reaction (default 1).' },
-            range: { type: 'integer', description: 'Trigger range in feet (e.g. 哨兵 5, 长柄大师 10).' },
-            counter: { type: 'boolean', description: 'Reaction grants a separate counterattack (e.g. 哨兵); record it with dnd_apply reaction, then dnd_check attack reaction=true after settling.' },
-            enter: { type: 'boolean', description: 'Triggers when an enemy enters reach (长柄大师); movement pauses at this boundary.' },
+            cost: { type: 'integer', description: 'Units spent (default 1).' },
+            range: { type: 'integer', description: 'Trigger range ft.' },
+            counter: { type: 'boolean', description: 'Grants counterattack (settle then `dnd_check reaction=true`).' },
+            enter: { type: 'boolean', description: 'Triggers on entering reach (e.g. 长柄大师).' },
           },
           required: ['name'],
           additionalProperties: false,
         },
       },
-      hit_die: { type: 'string', description: 'PCs: hit die, e.g. d10 (fighter/paladin/ranger), d8 (cleric/rogue/bard).' },
+      hit_die: { type: 'string', description: 'PC hit die, e.g. "d10".' },
       traits: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Auto-handled traits (replaces the list): "不死坚韧", fighting styles "巨武器战斗"/"箭术", feats "精灵精准"/"战地施法者", '
-          + 'and conditional combat passives "巨兽杀手" (once/turn +1d8 when target < maxHp), "偷袭", "精通至圣斩", "祝福打击", "神圣狂怒", "凶蛮攻击", '
-          + '"精通重击"/"卓越重击", "集群战术", "血腥狂乱", "守护灵光", "生命门徒"/"神佑医者". With these set, never add them by hand.',
+        description: 'Replaces list; auto-handled passives/feats (不死坚韧/巨武器战斗/箭术/精灵精准/战地施法者/巨兽杀手/偷袭/精通至圣斩/祝福打击/神圣狂怒/凶蛮攻击/精通重击/卓越重击/集群战术/血腥狂乱/守护灵光/生命门徒/神佑医者). Never double-add.',
       },
-      expertise: { type: 'array', items: { type: 'string' }, description: 'Skills with expertise (double proficiency), e.g. ["巧手","隐匿"].' },
+      expertise: { type: 'array', items: { type: 'string' }, description: 'Double-proficiency skills.' },
       spells: {
         type: 'array',
-        description: 'Spells AND class/item abilities on the character\'s sheet, replacing the list. Players open it from the '
-          + '「法术/能力」 turn button. For spells (kind="spell" or omitted), give level (0-9) and `en` when the Chinese name '
-          + 'is not in the SRD table (脆弱诅咒 → Hex). For class features/actions or magic item abilities, pass kind="feature" '
-          + 'or "item" (level optional, no English wiki check) with optional action/resource/cost/summary so players see their full kit.',
+        description: 'Replaces list (shown on 「法术/能力」 button). Spells: level 0-9 + `en` if non-SRD; class/item abilities: kind="feature"|"item".',
         items: {
           type: 'object',
           properties: {
-            name: { type: 'string', description: 'Chinese name as the table says it.' },
-            level: { type: 'integer', description: '0 for cantrips; 1-9 for leveled spells; optional (default 0) when kind is feature/item.' },
-            kind: { type: 'string', enum: ['spell', 'feature', 'item'], description: 'Default "spell"; pass "feature" for class actions/features or "item" for item charges.' },
-            action: { type: 'string', enum: ['action', 'bonus', 'reaction', 'free', 'passive'], description: 'Action economy cost.' },
-            resource: { type: 'string', description: 'Linked resource key in dnd_resource (displays live current/max).' },
-            cost: { type: 'integer', description: 'Units of resource spent per use (default 1).' },
-            summary: { type: 'string', description: 'Concise 1-line summary for players.' },
-            en: { type: 'string', description: 'English spell name, when the Chinese spell is not in the SRD table.' },
+            name: { type: 'string' },
+            level: { type: 'integer', description: '0-9 (default 0 for feature/item).' },
+            kind: { type: 'string', enum: ['spell', 'feature', 'item'] },
+            action: { type: 'string', enum: ['action', 'bonus', 'reaction', 'free', 'passive'] },
+            resource: { type: 'string', description: 'Linked `dnd_resource` key.' },
+            cost: { type: 'integer', description: 'Units per use (default 1).' },
+            summary: { type: 'string', description: '1-line player summary.' },
+            en: { type: 'string', description: 'English name if non-SRD.' },
           },
           required: ['name'],
           additionalProperties: false,
         },
       },
-      add_spells: { type: 'array', description: 'Spells learned (same shape as spells); replaces one of the same name.', items: { type: 'object' } },
-      remove_spells: { type: 'array', items: { type: 'string' }, description: 'Spells forgotten or swapped out, by name.' },
-      add_items: { type: 'array', items: { type: 'string' }, description: 'Items picked up. For non-module/homebrew magic items, cap rarity by party level (L1-4 Common/Uncommon, L5-6 Uncommon max +1, L7-10 Rare) and check existing party gear first; never stack +2/+3 with extra spell effects at low-mid levels.' },
-      remove_items: { type: 'array', items: { type: 'string' }, description: 'Items used up or handed over.' },
-      gp_change: { type: 'integer', description: 'Gold gained (+) or spent (-).' },
+      add_spells: { type: 'array', description: 'Add/replace spells by name (same shape as `spells`).', items: { type: 'object' } },
+      remove_spells: { type: 'array', items: { type: 'string' }, description: 'Remove spells by name.' },
+      add_items: { type: 'array', items: { type: 'string' }, description: 'Add items (cap homebrew rarity by party level: L1-4 Uncommon, L5-6 max +1, L7-10 Rare).' },
+      remove_items: { type: 'array', items: { type: 'string' }, description: 'Remove items.' },
+      gp_change: { type: 'integer', description: 'Gold delta (+/-).' },
       kind: {
         type: 'string',
         enum: ['pc', 'npc', 'monster'],
-        description: 'npc = on the party\'s side. Anyone fighting the party, named villains included, is monster: npc cards count as allies, so their AC and HP show and reactions against them are not offered.',
+        description: 'npc=party ally (AC/HP shown); ALL foes (incl. named villains) must be monster.',
       },
-      player: { type: 'string', description: 'Player nickname in the group (PCs).' },
-      player_id: { type: 'string', description: 'Player member id from their tag "[昵称 #U3]" (pass "U3") (PCs). Binds the PC so only this player can act for it.' },
-      class_name: { type: 'string', description: 'e.g. 战士 / 法师 / 游荡者' },
+      player: { type: 'string', description: 'PC player nickname.' },
+      player_id: { type: 'string', description: 'PC owner #U id (e.g. "U3").' },
+      class_name: { type: 'string' },
       level: { type: 'integer' },
       str: { type: 'integer' }, dex: { type: 'integer' }, con: { type: 'integer' },
       int: { type: 'integer' }, wis: { type: 'integer' }, cha: { type: 'integer' },
-      skills: { type: 'array', items: { type: 'string' }, description: 'Proficient skills, e.g. ["察觉","隐匿"].' },
-      saves: { type: 'array', items: { type: 'string' }, description: 'Proficient saves, e.g. ["力量","体质"].' },
+      skills: { type: 'array', items: { type: 'string' }, description: 'Proficient skills (replaces list).' },
+      saves: { type: 'array', items: { type: 'string' }, description: 'Proficient saves (replaces list).' },
       max_hp: { type: 'integer' },
       max_hp_change: {
         type: 'integer',
-        description: 'Raise or lower max HP by this much (Aid +5, ending it -5). A raise also adds the same to current HP; '
-          + 'current HP never exceeds the new max. Use this with `names`, since each character\'s max differs.',
+        description: 'Delta to max HP (raise also adds to current HP); use with `names`.',
       },
       ac: { type: 'integer' },
       init_bonus: {
         type: 'integer',
-        description: 'Fixed TOTAL initiative modifier, replacing Dexterity-only calculation (e.g. dex + Temporal Awareness/Jack of All Trades/Alert). Persist after checking the sheet; do not add it again via initiative bonus. Temporary dice such as Gift of Alacrity go in dnd_initiative start bonus, never here. Changing this does not rewrite already-rolled initiative.',
+        description: 'Fixed TOTAL initiative mod (replaces DEX; never put temp dice here or double-add in `dnd_initiative`).',
       },
-      attack_bonus: { type: 'integer', description: 'Monsters/NPCs; PCs use ability + proficiency.' },
-      damage: { type: 'string', description: 'Monsters/NPCs: default attack damage, e.g. "1d8+3".' },
+      attack_bonus: { type: 'integer', description: 'Monsters/NPCs only.' },
+      damage: { type: 'string', description: 'Monsters/NPCs default attack damage.' },
       weapons: {
         type: 'array',
-        description: 'PC weapons (replaces the list). damage is the weapon die only: 巨斧 1d12, 长剑 1d8, 刺剑 1d8 (dex), 短弓 1d6 (dex).',
+        description: 'Replaces list. `damage` = weapon die only (e.g. 1d8).',
         items: {
           type: 'object',
           properties: {
             name: { type: 'string' },
             damage: { type: 'string' },
             ability: { type: 'string', enum: ['str', 'dex', 'con', 'int', 'wis', 'cha'] },
-            notes: { type: 'string', description: 'damage type, properties, range' },
-            magic: { type: 'integer', description: '+N magic weapon: added to hit AND damage automatically.' },
-            proficient: { type: 'boolean', description: 'false when the wielder lacks proficiency (no proficiency bonus to hit).' },
-            ranged: { type: 'boolean', description: 'Ranged weapon (Archery applies). Default: name contains 弓/弩.' },
-            two_handed: { type: 'boolean', description: 'Wielded two-handed (Great Weapon Fighting applies). Default: notes contain 双手.' },
+            notes: { type: 'string', description: 'Type/properties/range.' },
+            magic: { type: 'integer', description: '+N added to hit & damage.' },
+            proficient: { type: 'boolean', description: 'false = no proficiency bonus.' },
+            ranged: { type: 'boolean', description: 'Default: name has 弓/弩.' },
+            two_handed: { type: 'boolean', description: 'Default: notes have 双手.' },
             riders: {
               type: 'array',
-              description: 'Multi-part extra damage on hit (e.g. [{damage:"2d6", damage_type:"火焰"}]), rolled separately with its own resistance/immunity and doubled on crit.',
+              description: 'Extra on-hit damage (separate defense, doubled on crit).',
               items: {
                 type: 'object',
                 properties: {
@@ -417,15 +394,15 @@ export function registerCharacterTools(kit: ToolKit): void {
           additionalProperties: false,
         },
       },
-      notes: { type: 'string', description: 'Replaces ALL notes (cannot combine with append_notes/remove_notes). Prefer append_notes/remove_notes for incremental edits. Notes alone do not apply mechanical bonuses; use supported structured fields too.' },
-      append_notes: { type: 'string', description: 'For update: append new note text to existing notes without rewriting the entire block (avoids dropping old passives and saves tokens).' },
-      remove_notes: { type: 'array', items: { type: 'string' }, description: 'For update: remove lines/segments in notes containing these texts.' },
-      full: { type: 'boolean', description: 'For update: return the full character sheet instead of the compact change summary (default false).' },
-      absent: { type: 'boolean', description: 'PC only (active session): true temporarily removes an absent player\'s PC from the party (and initiative); false returns them to the party at the current room.' },
-      companion_status: { type: 'string', enum: ['following', 'stationed', 'retired'], description: 'NPC allies only: following (default, moves with party), stationed (stays at its room, excluded from whole-party dnd_move and split warnings), retired (left the party).' },
-      delegate: { type: 'string', description: 'PC only (active session, update): temporarily transfer control to another player without overwriting original player_id, hand over to DM to prevent AFK lost reactions, or clear. Pass a teammate character name (e.g. "奇塔露"), member id ("U2"), "dm", or "none"/"clear".' },
-      delegate_player: { type: 'string', description: 'Optional display nickname when `delegate` is a raw member id (#U2) with no PC sheet name to infer from.' },
-      brief: { type: 'boolean', description: 'For show: one line (HP, AC, conditions, resources, room) instead of the full sheet.' },
+      notes: { type: 'string', description: 'Replaces ALL notes (mutually exclusive with append/remove_notes); prefer incremental edits.' },
+      append_notes: { type: 'string', description: 'update: append text to notes.' },
+      remove_notes: { type: 'array', items: { type: 'string' }, description: 'update: remove matching lines/segments.' },
+      full: { type: 'boolean', description: 'update: return full sheet instead of compact diff.' },
+      absent: { type: 'boolean', description: 'PC (active): true hides absent PC from party/initiative; false returns.' },
+      companion_status: { type: 'string', enum: ['following', 'stationed', 'retired'], description: 'NPC allies: following(default)/stationed/retired.' },
+      delegate: { type: 'string', description: 'PC update (active): teammate PC/nickname/#U/"dm", or "none"/"clear".' },
+      delegate_player: { type: 'string', description: 'Optional display name when `delegate` is raw #U id.' },
+      brief: { type: 'boolean', description: 'show: 1-line summary.' },
     },
     ['action'],
     async (args, exec) => {
@@ -698,36 +675,33 @@ export function registerCharacterTools(kit: ToolKit): void {
 
   register(
     'dnd_resource',
-    'Track limited-use resources and transferable concentration: spell slots (e.g. "1环法术位", "契约法术位（3环）"), lay on hands pool ("圣疗池"), bardic inspiration '
-    + '("诗人激励"), class features ("战争祭司"), potions. set: create or change max (increasing max on level-up automatically adds the newly gained uses); use: spend (fails if not enough); '
-    + 'restore: give back (omit amount to refill); transfer: move an active transferable concentration spell (脆弱诅咒 Hex, 猎人印记 Hunter\'s Mark) to a new target at ZERO spell-slot cost after the previous target dropped to 0 HP. '
-    + 'Set the max the first time a resource comes up. Spend only when the owning player says they use it. '
-    + 'Reactions are a built-in 0/1 combat resource, shown on dnd_character show and restored at the actor\'s next turn; do not create a second resource or spend it separately. Reaction tools account for it automatically. '
-    + 'While paused, only set on a PC is allowed, to configure a sheet without starting play; use/restore/transfer require an active adventure.',
+    'Track limited resources (spell slots, lay on hands, inspiration, class features, potions) & transferable concentration. '
+    + 'set: create/update max (+Δmax adds uses); use: spend (player-declared only); restore: refill; transfer: move Hex/Hunter\'s Mark to new target at 0 slot cost after previous target drops to 0 HP. '
+    + 'Reactions are built-in 0/1 (never create a resource). Paused: PC `set` only.',
     {
       action: { type: 'string', enum: ['set', 'use', 'restore', 'transfer'] },
       character: { type: 'string' },
       resource: { type: 'string', description: 'Resource key (required for set/use/restore; optional for transfer).' },
-      amount: { type: 'integer', description: 'use/restore: how much (default 1 / refill). For lay on hands, the HP spent.' },
-      target: { type: 'string', description: 'For transfer, targeted class features (e.g. "咒剑诅咒"), or single-target apply_state: the target creature name.' },
-      targets: { type: 'array', items: { type: 'string' }, description: 'For use with apply_state on multiple creatures (e.g. 祝福术 on 3 allies, 灾祸术 on foes).' },
+      amount: { type: 'integer', description: 'use/restore amount (default 1 / full refill).' },
+      target: { type: 'string', description: 'transfer/targeted feature/single `apply_state` target.' },
+      targets: { type: 'array', items: { type: 'string' }, description: 'Multi-target `apply_state`.' },
       apply_state: {
         type: 'string',
-        description: 'For use/transfer: atomically attach or transfer a structured active state/buff (e.g. "脆弱诅咒", "猎人印记", "祝福术", "灾祸术", "护盾信仰", "加速术", "狂暴", "神圣武器", "闪避", "妖火", "无痕步", "朦胧术"). Automatically applies attack/save/AC/speed modifiers, concentration binding, cross-combat retention and round countdowns.',
+        description: 'use/transfer: attach/transfer structured buff/state (e.g. 脆弱诅咒/祝福术/护盾信仰/加速术/狂暴/闪避/妖火/无痕步/朦胧术).',
       },
-      concentration: { type: 'boolean', description: 'For apply_state: whether this effect requires concentration (auto-breaks previous concentration). Auto-detected for standard spells like 祝福术/护盾信仰/加速术/脆弱诅咒/猎人印记/无痕步.' },
-      drop_concentration: { type: 'boolean', description: 'Drop active concentration for this character (pass resource="专注" drop_concentration=true to drop without spending a resource).' },
-      slot_level: { type: 'integer', description: 'Optional spell slot level (1-9; auto-inferred when resource is like "3环法术位" or "契约法术位（3环）", used for upcast 灵体卫士 or 8h/24h 脆弱诅咒/猎人印记).' },
-      rounds: { type: 'integer', description: 'For apply_state: duration in 6-second combat rounds. Omit to use standard 5e spell duration automatically (600 for 1h Hex/Hunter\'s Mark/Pass without Trace, 4800 for 3-4 slot Hex/Hunter\'s Mark, 100 for 10-min Shield of Faith, 10 for 1-min buffs).' },
-      hit_bonus: { type: 'integer', description: 'For apply_state: flat attack bonus while active (神圣武器 auto-computes max(1, CHA mod) if omitted).' },
-      ac_bonus: { type: 'integer', description: 'For apply_state: flat AC bonus while active (护盾信仰/加速术 auto-apply +2 if omitted).' },
-      action_cost: { type: 'string', enum: ['action', 'bonus', 'reaction', 'free'], description: 'Optional turn action-economy slot spent in combat (records 主动作/附赠动作 and warns on duplicate usage).' },
-      save_dc: { type: 'integer', minimum: 1, description: 'Original spell DC for an ongoing effect. Defaults to the caster’s spell save DC. Use dnd_check for effects requiring an initial target save.' },
-      temp_hp: { type: 'integer', description: 'Optional temporary HP override for features like "战斗英姿" (computed automatically from fighter level if omitted).' },
-      ignore_state_mods: { type: 'boolean', description: 'For transfer: allow transferring before the previous target drops to 0 HP when a special feature permits.' },
-      max: { type: 'integer', description: 'For set.' },
-      current: { type: 'integer', description: 'For set: current value (omit to fill new resource or add +Δmax on level-up).' },
-      reset: { type: 'string', enum: ['short', 'long', 'none'], description: 'For set: which rest refills it.' },
+      concentration: { type: 'boolean', description: 'apply_state: requires concentration (auto-detected for standard spells).' },
+      drop_concentration: { type: 'boolean', description: 'Drop active concentration (use resource="专注" for 0 cost).' },
+      slot_level: { type: 'integer', description: 'Spell slot level 1-9 (auto-inferred from resource name).' },
+      rounds: { type: 'integer', description: 'apply_state: duration in 6s rounds (omit for standard 5e duration).' },
+      hit_bonus: { type: 'integer', description: 'apply_state: flat attack bonus.' },
+      ac_bonus: { type: 'integer', description: 'apply_state: flat AC bonus.' },
+      action_cost: { type: 'string', enum: ['action', 'bonus', 'reaction', 'free'], description: 'Turn action slot spent.' },
+      save_dc: { type: 'integer', minimum: 1, description: 'Ongoing effect DC (default caster spell DC).' },
+      temp_hp: { type: 'integer', description: 'Optional temp HP override.' },
+      ignore_state_mods: { type: 'boolean', description: 'transfer: allow before target reaches 0 HP.' },
+      max: { type: 'integer', description: 'set: max uses.' },
+      current: { type: 'integer', description: 'set: current uses (omit to refill / add +Δmax).' },
+      reset: { type: 'string', enum: ['short', 'long', 'none'], description: 'set: rest reset rule.' },
     },
     ['action', 'character'],
     (args, exec) => mutate(exec, (c) => {
