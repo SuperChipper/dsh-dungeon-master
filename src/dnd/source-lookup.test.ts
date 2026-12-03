@@ -36,6 +36,13 @@ function buildFixture() {
     '## 奥博拉卡 Obo\'laka',
     '阵营：守序中立；宿敌：安珂。赋予同调上限 +1。',
   ].join('\n'));
+  writeFileSync(join(modDir, 'text-zh', '九神之墓', '无子标题长章.md'), [
+    '# 第四层墓室长篇正文',
+    ...Array.from({ length: 160 }, (_, idx) => `第 ${idx + 1} 行墓穴走廊描写与普通背景铺垫，不含目标词条。`),
+    '48. 莎根比之墓：附身者获得额外攻击，性格缺点为“从不向弱者妥协”。',
+    '若佩戴活力护符（3发），每发可消耗动作恢复 6d10 点生命值。',
+    ...Array.from({ length: 40 }, (_, idx) => `末尾第 ${idx + 1} 行收尾说明。`),
+  ].join('\n'));
   writeFileSync(join(modDir, 'data', 'bestiary.json'), JSON.stringify({
     monsters: [
       { name: '扎格米拉 Zagmira', spellbook: ['火球术', '解除魔法', '法师护甲', '法术反制'] },
@@ -137,5 +144,19 @@ describe('dnd_lookup(kind="source") 与 dnd_prepare(brief=true)', () => {
     expect(brief).toContain('dnd_lookup(kind="source"');
     expect(brief).not.toContain('近期完整日志');
     expect(brief.length).toBeLessThan(full.length);
+  });
+
+  it('无二级标题的大段落文件按关键词命中行切上下文窗口，不再从第 1 行截断', async () => {
+    const { call } = buildFixture();
+    const crossHit = await call('dnd_lookup', { kind: 'source', query: '活力护符 6d10' });
+    expect(crossHit).toContain('活力护符（3发）');
+    expect(crossHit).toContain('6d10');
+    expect(crossHit).not.toContain('第 1 行墓穴走廊描写');
+    expect(crossHit.length).toBeLessThanOrEqual(MAX_SOURCE_CHARS);
+
+    const fileHit = await call('dnd_lookup', { kind: 'source', id: '无子标题长章', query: '莎根比 附身' });
+    expect(fileHit).toContain('48. 莎根比之墓：附身者获得额外攻击');
+    expect(fileHit).toContain('offset=');
+    expect(fileHit.length).toBeLessThanOrEqual(MAX_SOURCE_CHARS);
   });
 });

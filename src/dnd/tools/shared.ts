@@ -29,7 +29,7 @@ isTwoHandedWeapon,outsideRooms,nextRollId,pushCombatLedger,pushLog,
 recordDeathFailures,resourceTag,reactionBlocked,
 requireCharacter,
 requireResource,
-requireInitiative,restoreReaction,restoreResource,roomOf,setPendingRoll,spawnEncounter,
+requireInitiative,resolveFightRoom,restoreReaction,restoreResource,roomOf,setPendingRoll,spawnEncounter,
 spendReaction,
 spawnMonsters,upsertCharacter,
 useResource,
@@ -40,11 +40,13 @@ weaponDamage
 } from '../campaign.ts';
 import {
 formatEntry,
+formatSummaryHit,
 markChronicle,
 openEntries,
 recentEntries,
 recordChanges,
 searchEntries,
+searchSummaries,
 seedChronicle
 } from '../chronicle.ts';
 import type { DndService } from '../dnd-service.ts';
@@ -483,10 +485,15 @@ export function readChronicle(c: Campaign, action: 'search' | 'list', query: str
   if (action === 'search') {
     if (query === undefined) throw new Error('dnd_chronicle search 要给 query');
     const found = searchEntries(c, query);
-    return found.length > 0
-      ? found.map(formatEntry).join('\n')
-      // 账本有开账时间，查不到不等于没发生：别让模型据此否认玩家
-      : `账本里没搜到「${query}」。没记录不等于没发生，换个词再搜，或问玩家。`;
+    const summaryHits = searchSummaries(c, query);
+    const lines = [
+      ...found.map(formatEntry),
+      ...summaryHits.map(formatSummaryHit),
+    ];
+    return lines.length > 0
+      ? lines.join('\n')
+      // 账本与进度都有记录边界，查不到不等于没发生：别让模型据此否认玩家
+      : `账本与进度存档里都没搜到「${query}」。没记录不等于没发生，换个词再搜，或问玩家。`;
   }
   const open = openEntries(c);
   const recent = recentEntries(c, 15).filter((e) => e.open !== true);
@@ -923,18 +930,18 @@ export function lookup(c: Campaign, adventure: Adventure, kind: string, id: stri
     return (id === undefined ? '' : `没有场景「${id}」，模组里的场景：\n`) + adventure.sites.map((s) => `- ${s.id} ${s.name}${c.knownSites.includes(s.id) ? '' : '（玩家还不知道）'}${s.summary ? `：${s.summary}` : ''}`).join('\n');
   }
   if (kind === 'room') {
-    const room = resolveRoom(roomGraph(adventure), id ?? c.currentRoom);
+    const room = resolveRoom(roomGraph(adventure), id ?? resolveFightRoom(c));
     if (room === undefined) throw new Error(`没有这个房间: ${id}`);
     return brief ? roomBrief(c, adventure, room) : roomCard(c, adventure, room);
   }
   throw new Error(`dnd_lookup 不认识的 kind: ${kind}`);
 }
 
-/** dnd_position terrain 不给 room 时画哪间：当前行动者所在的房间，没开战就是队伍所在 */
+/** dnd_position terrain 不给 room 时画哪间：当前行动者所在的房间，兜底主交战房，没开战就是队伍所在 */
 export function fightRoom(c: Campaign): string {
   const current = c.initiative?.order[c.initiative.turn]?.name;
   const ch = current === undefined ? undefined : findCharacter(c, current);
-  return (ch === undefined ? undefined : roomOf(c, ch)) ?? c.currentRoom;
+  return (ch === undefined ? undefined : roomOf(c, ch)) ?? resolveFightRoom(c);
 }
 
 /**

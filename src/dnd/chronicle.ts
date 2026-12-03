@@ -86,6 +86,47 @@ export function searchEntries(c: Campaign, query: string, limit = SEARCH_LIMIT):
     .map((r) => r.entry);
 }
 
+export interface SummarySearchHit {
+  at: number;
+  room?: string;
+  text: string;
+}
+
+/** 联合检索进度存档（c.summaries）：按行匹配关键词，命中词多且较新的在前，避免只在进度存档记过的事实查不到 */
+export function searchSummaries(c: Campaign, query: string, limit = 5): SummarySearchHit[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const scored: Array<{ hit: SummarySearchHit; score: number; order: number }> = [];
+  const seen = new Set<string>();
+  const summaries = c.summaries ?? [];
+  for (let i = summaries.length - 1; i >= 0; i--) {
+    const s = summaries[i]!;
+    for (const rawLine of s.text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const lower = line.toLowerCase();
+      const score = words.filter((w) => lower.includes(w)).length;
+      if (score === 0 || seen.has(line)) continue;
+      seen.add(line);
+      scored.push({
+        hit: { at: s.at, ...(s.room ? { room: s.room } : {}), text: line.slice(0, 300) },
+        score,
+        order: i,
+      });
+    }
+  }
+  return scored
+    .sort((a, b) => b.score - a.score || b.order - a.order)
+    .slice(0, limit)
+    .map((r) => r.hit);
+}
+
+export function formatSummaryHit(hit: SummarySearchHit): string {
+  const d = new Date(hit.at);
+  const date = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `[进度存档 ${date}${hit.room ? ` @${hit.room}` : ''}] ${hit.text}`;
+}
+
 export function openEntries(c: Campaign): ChronicleEntry[] {
   return (c.chronicle ?? []).filter((e) => e.open === true);
 }

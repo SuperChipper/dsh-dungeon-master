@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { roomGraph } from '../adventure.ts';
 import {
-  assertNoPending, isAbsent, isControlledBy, isDmDelegated, isOut, isStationedNpc, moveParty, partyPositions, requireCharacter, roomOf,
+  assertNoPending, fightRooms, inInitiative, isAbsent, isControlledBy, isDmDelegated, isOut, isStationedNpc, moveParty, partyPositions, requireCharacter, roomOf,
 } from '../campaign.ts';
 import { findRoom,resolveRoom } from '../dungeon.ts';
 import { assertCombatExit } from '../battlefield.ts';
@@ -10,7 +10,7 @@ import { mapCaption, renderPartyMap, resolveBattleRoom } from '../map-view.ts';
 import {
 npcAlive,npcCharacter,npcRoom,
 npcsIn,
-pendingTriggers,shopLine
+pendingTriggers,roomActiveFlags,shopLine
 } from '../story.ts';
 import { hookHint } from '../hooks.ts';
 import {
@@ -50,6 +50,18 @@ export function registerExploreTools(kit: ToolKit): void {
         const movers = who === undefined
           ? c.characters.filter((ch) => ch.kind !== 'monster' && !isOut(ch) && !isAbsent(ch) && !isStationedNpc(ch))
           : who.map((name) => requireCharacter(c, name));
+        if (
+          c.initiative !== undefined
+          && manager.combatAgents?.isChild?.(recordOf(exec).agent) === true
+          && movers.length > 0
+          && !movers.some((ch) => inInitiative(c, ch.name))
+          && !fightRooms(c).has(destination.id)
+        ) {
+          throw new Error(
+            `当前处于战斗代理接管期：${movers.map((ch) => ch.name).join('、')} 不在先攻表里，非战斗区域的跨房间探索或交涉请留待本场战斗结束交回主 DM 后推进`
+            + '（若其赶往当前交战房间增援参战，请直接移动到当前交战房）。',
+          );
+        }
         for (const ch of movers) assertCombatExit(c, ch, destination.id);
       }
       if (who !== undefined && args.dm_override !== true) {
@@ -108,6 +120,10 @@ export function registerExploreTools(kit: ToolKit): void {
         if (result.firstSiteVisit && result.site.arrival) lines.push(`【抵达「${result.site.name}」，可以念】${result.site.arrival}`);
         if (result.firstSiteVisit && result.site.features) lines.push(`【DM】「${result.site.name}」通用规则：${result.site.features}`);
         lines.push(`【玩家视角，可以描述】${result.view.playerView}`, `【DM 机密，勿念】${result.view.dmNotes}`);
+        const activeFlags = roomActiveFlags(c, adventure, result.room.id);
+        if (activeFlags.length > 0) {
+          lines.push(`【本房已生效状态（务必优先于首次进房剧本）】${activeFlags.join('；')}`);
+        }
         // 剧本写着他在这儿，可他已经在别处死了（黑蜘蛛在洞外被打死，神庙的剧本还让他开打）
         const goneHere = adventure.npcs.filter((n) => npcRoom(c, n) === result.room.id && !npcAlive(c, n.id) && npcCharacter(c, n.id) === undefined);
         if (goneHere.length > 0) {

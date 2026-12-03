@@ -113,7 +113,7 @@ dnd:
 | 掷骰 | `dnd_roll` / `dnd_check` / `dnd_apply` | 骰子表达式、检定/攻击/群体豁免（含 `attacks` / `on_hit` / `bonus_dice`）、批量伤害治疗与反应结算 |
 | 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显、`append_notes`/`remove_notes` 增量备注、体型 `size`/`reach`）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪（自动导入体型与触及）、法术位/专长次数管理、`transfer` 转移专注、短休/长休（联动世界时钟自动结算） |
 | 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（含 `defense_mod.while_alive` 节点护盾与 `phase_shift` Boss 神话转阶段，安全无 `eval` 公式求值） |
-| 战斗 | `dnd_initiative` / `dnd_position` | 先攻推进与演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone` |
+| 战斗 | `dnd_initiative` / `dnd_position` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone` |
 | 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节与暗门）、地图推送、互斥触发器与施法者 `spellbook`/`escort` 刷怪、受控原书检索（`source` 限流 3000 字）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、世界/派系时钟（绑定休息推进） |
 | 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览）、停团收尾、5e SRD 查询 |
 

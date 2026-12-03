@@ -13,8 +13,15 @@ function stopped(c: Campaign, name: string, ignoreStateMods = false): boolean {
 }
 
 export function beginMovement(c: Campaign, name: string, request: MoveRequest, options: MoveGridOptions = {}): string {
-  if (stopped(c, name, request.ignoreStateMods === true)) throw new Error(`${name} 现在不能移动（速度为 0、失去意识或被限制移动），先结算对应状态`);
-  const result = moveOnGrid(c, name, { ...request, interrupt: true }, options);
+  if (request.teleport === true) {
+    const ch = requireCharacter(c, name);
+    if (ch.hp <= 0 || ch.conditions.includes('死亡')) {
+      throw new Error(`${name} 现在已倒下或死亡，无法瞬移`);
+    }
+  } else if (stopped(c, name, request.ignoreStateMods === true)) {
+    throw new Error(`${name} 现在不能移动（速度为 0、失去意识或被限制移动），先结算对应状态`);
+  }
+  const result = moveOnGrid(c, name, { ...request, interrupt: request.teleport !== true }, options);
   if (result.opportunity !== undefined) {
     const p: PendingMovement = {
       kind: 'move', seq: nextRollId(c), at: Date.now(), attacker: result.name, target: result.name,

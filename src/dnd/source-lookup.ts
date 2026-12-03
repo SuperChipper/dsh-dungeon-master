@@ -144,6 +144,77 @@ function parseQueryTerms(query: string): string[] {
   return [...new Set(query.trim().split(/[\s,，、|/]+/).map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0))];
 }
 
+/**
+ * 从超长章节中围绕关键词命中行抽取上下文窗口，避免无二级标题的大章从第 1 行截断后只剩引言。
+ * 返回窗口文本及建议续读的 1-based 行号。
+ */
+function extractKeywordSnippet(
+  sec: MarkdownSection,
+  terms: readonly string[],
+  maxChars: number,
+  fileRel: string,
+): string {
+  const cap = Math.max(200, maxChars);
+  if (sec.text.length <= cap) return sec.text;
+  const lines = sec.text.split(/\r?\n/);
+  const scoredLines: Array<{ idx: number; matchedTerms: number; hits: number }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const lower = lines[i]!.toLowerCase();
+    let matchedTerms = 0;
+    let hits = 0;
+    for (const term of terms) {
+      if (!lower.includes(term)) continue;
+      matchedTerms += 1;
+      let pos = 0;
+      while ((pos = lower.indexOf(term, pos)) !== -1) {
+        hits += 1;
+        pos += term.length;
+      }
+    }
+    if (matchedTerms > 0) scoredLines.push({ idx: i, matchedTerms, hits });
+  }
+  if (scoredLines.length === 0) {
+    return `${sec.text.slice(0, cap).trimEnd()}\n…（本节未完，可传 id="${fileRel}" offset=${sec.startLine + 25} 续读）`;
+  }
+  scoredLines.sort((a, b) => b.matchedTerms - a.matchedTerms || b.hits - a.hits || a.idx - b.idx);
+  const windows: Array<{ start: number; end: number }> = [];
+  const addWindow = (idx: number): void => {
+    const start = Math.max(0, idx - 3);
+    const end = Math.min(lines.length - 1, idx + 5);
+    windows.push({ start, end });
+  };
+  for (const hit of scoredLines.slice(0, 6)) addWindow(hit.idx);
+  windows.sort((a, b) => a.start - b.start);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const w of windows) {
+    const prev = merged.at(-1);
+    if (prev !== undefined && w.start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, w.end);
+    } else {
+      merged.push({ ...w });
+    }
+  }
+  // 优先展示得分最高的命中窗口，再按行号顺序补其他窗口直至触及字符预算
+  const primaryIdx = scoredLines[0]!.idx;
+  const primaryWin = merged.find((w) => primaryIdx >= w.start && primaryIdx <= w.end) ?? merged[0]!;
+  const ordered = [primaryWin, ...merged.filter((w) => w !== primaryWin)];
+  const chunks: Array<{ start: number; end: number; text: string }> = [];
+  let used = 0;
+  for (const w of ordered) {
+    const tag = w.start > 0 ? `[L${sec.startLine + w.start}-L${sec.startLine + w.end}]\n` : '';
+    const body = lines.slice(w.start, w.end + 1).join('\n');
+    const piece = `${tag}${body}`;
+    if (chunks.length > 0 && used + piece.length + 6 > cap) continue;
+    const bounded = piece.length > cap ? `${piece.slice(0, cap).trimEnd()}…` : piece;
+    chunks.push({ start: w.start, end: w.end, text: bounded });
+    used += bounded.length + 6;
+    if (used >= cap) break;
+  }
+  chunks.sort((a, b) => a.start - b.start);
+  const nextOffset = sec.startLine + primaryWin.end + 1;
+  return `${chunks.map((c) => c.text).join('\n…\n')}\n…（精读续看传 id="${fileRel}" offset=${nextOffset}）`;
+}
+
 function scoreSection(sec: MarkdownSection, terms: readonly string[]): { score: number; matchedTerms: number } {
   const headingLower = sec.heading.toLowerCase();
   const bodyLower = sec.text.toLowerCase();
@@ -313,9 +384,7 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
         const blockHead = `\n--- [${item.sec.heading}] (L${item.sec.startLine}-L${item.sec.endLine}) ---\n`;
         const remain = limit - used - blockHead.length - 120;
         if (remain < 160 && shown.length > 0) break;
-        const snippet = item.sec.text.length > Math.max(200, remain)
-          ? `${item.sec.text.slice(0, Math.max(200, remain)).trimEnd()}\n…（本节未完，可传 id="${entry.rel}" offset=${item.sec.startLine + 25} 续读）`
-          : item.sec.text;
+        const snippet = extractKeywordSnippet(item.sec, terms, Math.max(200, remain), entry.rel);
         parts.push(`${blockHead}${snippet}`);
         used += blockHead.length + snippet.length;
         shown.push(item.sec.startLine);
@@ -386,9 +455,7 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
     const blockHead = `\n--- ${item.file.rel} [${item.sec.heading}] (L${item.sec.startLine}-L${item.sec.endLine}) ---\n`;
     const perCap = Math.min(1150, limit - used - blockHead.length - 140);
     if (perCap < 180 && shownCount > 0) break;
-    const snippet = item.sec.text.length > perCap
-      ? `${item.sec.text.slice(0, perCap).trimEnd()}\n…（精读传 id="${item.file.rel}" offset=${item.sec.startLine}）`
-      : item.sec.text;
+    const snippet = extractKeywordSnippet(item.sec, terms, perCap, item.file.rel);
     parts.push(`${blockHead}${snippet}`);
     used += blockHead.length + snippet.length;
     shownCount += 1;

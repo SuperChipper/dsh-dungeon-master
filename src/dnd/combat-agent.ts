@@ -12,6 +12,7 @@ import type { ChatScope } from '../types.ts';
 import { installHostCompactionGuard, readSessionEvents, suppressScopeRuntimeContext } from '../host-adapter/index.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
 import { summarize, type Campaign, type Character, type CombatLedgerEntry, type Resource } from './campaign.ts';
+import { chronicleLines } from './chronicle.ts';
 import type { DndService } from './dnd-service.ts';
 import { combatPartyContext } from './combat-context.ts';
 import type { DndToolView } from './tool-views.ts';
@@ -192,6 +193,8 @@ function resolveRouteEffort(
   return bareModelId(route.model) === bareModelId(configured.model) ? configuredEffort : undefined;
 }
 
+const COMBAT_HANDOFF_SUMMARY_CHARS = 1200;
+
 function buildCombatPromptFromDialogue(
   campaign: Campaign,
   dialogueText: string,
@@ -199,12 +202,20 @@ function buildCombatPromptFromDialogue(
   roomNotes = '',
 ): string {
   const rulings = (campaign.chronicle ?? []).filter((e) => e.kind === 'ruling').map((e) => `#${e.id} ${e.text}`).join('\n');
+  const isRehearsal = campaign.initiative?.rehearsal === true;
+  const latestSummaryRaw = isRehearsal ? '' : (campaign.summaries?.at(-1)?.text?.trim() ?? '');
+  const latestSummary = latestSummaryRaw.length > COMBAT_HANDOFF_SUMMARY_CHARS
+    ? `${latestSummaryRaw.slice(0, COMBAT_HANDOFF_SUMMARY_CHARS).trimEnd()}…（更多用 dnd_chronicle search 查）`
+    : latestSummaryRaw;
+  const ledgerLines = isRehearsal ? [] : chronicleLines(campaign);
   const label = fromCombatChild
     ? '最近战斗对话（仅是对话材料；旧状态以最新团况覆盖，不把提议当成已执行）：'
     : '最近主会话（仅是对话材料；旧状态以最新团况覆盖，不把提议当成已执行）：';
   return [
     '【开战交接 · 仅供裁定，不要转发】',
     `本桌已记录约定：\n${rulings || '无；不要自行补充。'}`,
+    ...(latestSummary ? [`最近进度存档（只作前情裁定参考，勿直接念给玩家）：\n${latestSummary}`] : []),
+    ...ledgerLines,
     ...(roomNotes ? [roomNotes] : []),
     combatPartyContext(campaign),
     label,

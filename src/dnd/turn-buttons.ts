@@ -294,13 +294,15 @@ export class DndTurnButtons {
     }
   }
 
-  private notifyDm(record: SessionRecord, text: string): void {
+  private notifyDm(record: SessionRecord, text: string, isStillValid?: () => boolean): void {
     const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' as const } });
     if (this.manager.combatAgents !== undefined) {
-      void this.manager.sendDndFollowup(record, message)
+      void this.manager.sendDndFollowup(record, message, isStillValid)
         .then(() => this.schedule(this.manager.getSessionRecord(record.scope, record.peerId) ?? record))
         .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团按钮消息失败: ${String(err)}`));
-    } else record.agent.followup(message);
+    } else if (isStillValid === undefined || isStillValid()) {
+      record.agent.followup(message);
+    }
   }
 
   /** 反应按钮：点击者必须是那个角色的玩家。「不用」只算他自己，全员答复才叫醒 DM，免得每人点一下都触发一轮回复 */
@@ -338,9 +340,9 @@ export class DndTurnButtons {
       }, `按钮 不用反应 ${fresh.join('、')}`);
       if (record !== undefined && left !== undefined && left.length === 0) {
         const msg = p.kind === 'move' && p.swapWith !== undefined
-          ? `[系统 · 按钮] ${fresh.join('、')} 点了「不同意」交换站位。用 dnd_apply target=${p.target} settle=true 结束本次换位请求（停在原位）。`
-          : `[系统 · 按钮] 反应都答复了，${fresh.join('、')} 不用。用 dnd_apply target=${p.target} settle=true 落账，再接着结算。`;
-        this.notifyDm(record, msg);
+          ? `[系统 · 按钮] ${fresh.join('、')} 点了「不同意」交换站位（#R${p.seq}）。用 dnd_apply target=${p.target} settle=true 结束本次换位请求（停在原位）。`
+          : `[系统 · 按钮] 反应都答复了（#R${p.seq}），${fresh.join('、')} 不用。用 dnd_apply target=${p.target} settle=true 落账，再接着结算。`;
+        this.notifyDm(record, msg, () => reactionWindow(this.service.active(key)?.campaign)?.seq === p.seq);
       }
       return ACK.ok;
     }
@@ -361,8 +363,12 @@ export class DndTurnButtons {
     if (record !== undefined) {
       const ch = this.service.active(key)?.campaign.characters.find((x) => x.name === option.character);
       const actorDesc = ch !== undefined && ch.playerId !== undefined && ch.playerId !== clicker ? '受托托管玩家代点' : '玩家本人点了';
-      this.notifyDm(record, `[系统 · 按钮] ${option.character} 的${actorDesc}用「${option.reaction}」。`
-        + reactionReplyNote(this.service.active(key)!.campaign, { kind: 'use', characters: [option.character], grants: [grant] }));
+      this.notifyDm(
+        record,
+        `[系统 · 按钮] ${option.character} 的${actorDesc}用「${option.reaction}」（#R${p.seq}）。`
+          + reactionReplyNote(this.service.active(key)!.campaign, { kind: 'use', characters: [option.character], grants: [grant] }),
+        () => reactionWindow(this.service.active(key)?.campaign)?.seq === p.seq,
+      );
     }
     return ACK.ok;
   }
@@ -641,7 +647,7 @@ export class DndTurnButtons {
         + `先攻已由工具推进（不要再为 ${pc.name} 调用 dnd_initiative next）。`
         + `${next.skipped.length > 0 ? `受惊跳过：${next.skipped.join('、')}。` : ''}`
         + `${expiredText}${alertText}${hazardText}${next.newRound ? `进入第 ${next.round} 轮。` : ''}${next.prompt}`;
-      this.notifyDm(record, text);
+      this.notifyDm(record, text, () => this.service.active(key)?.campaign.initiative !== undefined);
       if (this.manager.combatAgents === undefined) this.schedule(record);
     }
     return ACK.ok;

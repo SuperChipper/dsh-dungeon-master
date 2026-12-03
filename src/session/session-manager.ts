@@ -1443,10 +1443,19 @@ export class SessionManager {
     return this.combatAgents?.select(main) ?? main;
   }
 
-  async sendDndFollowup(record: SessionRecord, message: unknown): Promise<void> {
+  async sendDndFollowup(record: SessionRecord, message: unknown, isStillValid?: () => boolean): Promise<void> {
     const main = this.sessions.get(record.sessionKey);
     if (main !== undefined) main.lastActivity = Date.now();
-    const target = await this.routeDndRecord(record);
+    let target = await this.routeDndRecord(record);
+    // 目标代理正忙时，等当前轮次落账后再校验按钮事件是否仍有效并拼最新团况快照，避免入队瞬间冻结旧快照或唤醒已过期的反应按钮。
+    for (let guard = 0; guard < 4 && target.agent.status !== 'idle'; guard++) {
+      await target.agent.whenIdle();
+      target = await this.routeDndRecord(record);
+    }
+    if (isStillValid !== undefined && !isStillValid()) {
+      this.logger.info(`im-qqbot: 跳过已过期的跑团按钮通知 key=${record.sessionKey}`);
+      return;
+    }
     const decorated = this.combatAgents?.decorateFollowupMessage(target, message) ?? message;
     target.agent.followup(decorated);
     await target.agent.whenIdle();

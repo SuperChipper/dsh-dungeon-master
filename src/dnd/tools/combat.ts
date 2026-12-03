@@ -4,8 +4,8 @@ import {
 type PendingSpell,
 addRoundAlert,assertCanAct,assertDeclaredByOwner,assertNoPending,
 assertCanEndTurn,clearReadiedAction,effectiveControllerId,endInitiative,findCharacter,gotoTurn,fightRooms,
-inInitiative,isOut,joinInitiative,isDelegated,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
-resumeInitiative,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
+inInitiative,isOut,joinInitiative,leaveInitiative,isDelegated,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
+resolveFightRoom,resumeInitiative,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
 requireInitiative,startInitiative,spendReaction,useResource
 } from '../campaign.ts';
 import { combatSurroundingContext, fireTrigger } from '../story.ts';
@@ -52,13 +52,13 @@ export function registerCombatTools(kit: ToolKit): void {
   register(
     'dnd_initiative',
     'Combat initiative. start: roll room/participants (`surprised` skips R1 & blocks reactions; fixed total uses sheet `init_bonus`, temp dice go in `bonus={name:"1d8"}`, never double-add). '
-    + 'next: end current turn (PC turn needs `declared_by`). join: add latecomers without end+start. '
+    + 'next: end current turn (PC turn needs `declared_by`). join/leave: add latecomers or remove fleeing/off-battle combatants without ending combat. '
     + 'reinforce: pull guards from `from_room` (auto-spawns unvisited encounter) or fire `trigger` into fight room and join. '
     + 'alert: manage DM-only round reminders. pause/resume: suspend combat for parley without losing state. '
     + 'ready: record/clear Ready Action (expires next turn start). goto/end/status: move pointer, exit combat, show order.',
     {
-      action: { type: 'string', enum: ['start', 'join', 'reinforce', 'alert', 'pause', 'resume', 'ready', 'next', 'goto', 'end', 'status'] },
-      participants: { type: 'array', items: { type: 'string' }, description: 'start/reinforce optional; join required.' },
+      action: { type: 'string', enum: ['start', 'join', 'leave', 'reinforce', 'alert', 'pause', 'resume', 'ready', 'next', 'goto', 'end', 'status'] },
+      participants: { type: 'array', items: { type: 'string' }, description: 'start/reinforce optional; join required; leave optional (or use `name`).' },
       room: { type: 'string', description: 'start/reinforce: fight room id (default party/fight room).' },
       from_room: { type: 'string', description: 'reinforce/alert: source room id/name.' },
       trigger: { type: 'string', description: 'reinforce: module trigger id; ready: trigger condition.' },
@@ -106,7 +106,7 @@ export function registerCombatTools(kit: ToolKit): void {
         type: 'boolean',
         description: 'end (rehearsal): keep changes instead of restoring snapshot (default false).',
       },
-      name: { type: 'string', description: 'goto/ready: creature name.' },
+      name: { type: 'string', description: 'goto/ready/leave: creature name.' },
       round: { type: 'integer', description: 'goto: round number.' },
       declared_by: { type: 'string', description: 'next (PC turn): player #U id (e.g. "U3").' },
       dm_override: { type: 'boolean', description: 'next: skip absent player turn; explain in reply.' },
@@ -165,9 +165,10 @@ export function registerCombatTools(kit: ToolKit): void {
         const surpriseNote = surprised.length === 0 ? ''
           : `\n【突袭】受惊的人第 1 轮整回合由工具跳过，跳过之前也不能反应：${surprised.join('、')}。不用叫他们点结束回合。`
             + (skipped.length > 0 ? `已跳过：${skipped.join('、')}。` : '');
-        const away = positionNote(c, adventure, rolls.map((r) => r.name), new Set([room ?? c.currentRoom]));
-        const field = battlemapHint(c, adventure, room ?? c.currentRoom);
-        const surrounding = state.rehearsal === true ? '' : combatSurroundingContext(c, adventure, room ?? c.currentRoom);
+        const battleRoomId = room ?? resolveFightRoom(c);
+        const away = positionNote(c, adventure, rolls.map((r) => r.name), new Set([battleRoomId]));
+        const field = battlemapHint(c, adventure, battleRoomId);
+        const surrounding = state.rehearsal === true ? '' : combatSurroundingContext(c, adventure, battleRoomId);
         const surroundingNote = surrounding ? `\n${surrounding}` : '';
         const alertsNote = state.roundAlerts?.length
           ? `\n【DM · 已登记轮次提醒】${state.roundAlerts.map((a) => `#${a.id}[第${a.atRound}轮] ${a.text}`).join('；')}`
@@ -221,6 +222,54 @@ export function registerCombatTools(kit: ToolKit): void {
           + (unplaced(c).length > 0 ? `\n【站位】还没摆位：${unplaced(c).join('、')}，用 dnd_position set。` : '')
           + warn
           + hydratedCards;
+      }
+      if (action === 'leave') {
+        assertNoPending(c, '移出先攻');
+        const state = requireInitiative(c);
+        const rawNames = [
+          ...(strList(args.participants) ?? []),
+          ...(str(args.name) !== undefined ? [str(args.name)!] : []),
+        ];
+        if (rawNames.length === 0) throw new Error('dnd_initiative leave 需要传 name 或 participants');
+        const targets = [...new Set(rawNames.map((n) => requireCharacter(c, n).name))];
+        const notIn = targets.filter((n) => !inInitiative(c, n));
+        if (notIn.length > 0) throw new Error(`${notIn.join('、')} 当前不在先攻表里`);
+        if (state.order.length - targets.length <= 0) {
+          throw new Error('先攻表里不能没人；若战斗已结束请用 dnd_initiative action="end"');
+        }
+        const prevActor = state.order[state.turn]?.name;
+        for (const n of targets) {
+          leaveInitiative(c, n);
+          if (state.surprised !== undefined) {
+            state.surprised = state.surprised.filter((x) => x !== n);
+            if (state.surprised.length === 0) delete state.surprised;
+          }
+          if (state.readied !== undefined) {
+            state.readied = state.readied.filter((r) => r.actor !== n);
+            if (state.readied.length === 0) delete state.readied;
+          }
+          if (state.moved !== undefined) delete state.moved[n];
+          if (state.dashed !== undefined) {
+            state.dashed = state.dashed.filter((x) => x !== n);
+            if (state.dashed.length === 0) delete state.dashed;
+          }
+          if (state.disengaged !== undefined) {
+            state.disengaged = state.disengaged.filter((x) => x !== n);
+            if (state.disengaged.length === 0) delete state.disengaged;
+          }
+        }
+        const header = `已移出先攻（不计击败，已清理站位）：${targets.join('、')}\n`;
+        if (prevActor !== undefined && targets.includes(prevActor)) {
+          const { round, current, newRound, skipped, expired, hazardNotes, roundAlerts } = nextTurn(c, service.roller, service.globalEffects());
+          turnChanged();
+          const skippedNote = skipped.length > 0 ? `受惊跳过：${skipped.join('、')}。\n` : '';
+          const expiredNote = expired.length > 0 ? `【状态/区域到期】${expired.join('；')}\n` : '';
+          const alertBlock = roundAlerts.length > 0 ? `【DM · 第 ${round} 轮战场提醒（勿直接剧透，按剧情推进）】\n${roundAlerts.map((a) => `- ${a}`).join('\n')}\n` : '';
+          const hazardBlock = hazardNotes.length > 0 ? `【回合切换自动结算（回复里照实播报掷骰过程）】\n${hazardNotes.map((h) => `- ${h}`).join('\n')}\n` : '';
+          return `${header}${skippedNote}${expiredNote}${alertBlock}${hazardBlock}${newRound ? `进入第 ${round} 轮：${orderLine(c)}\n` : `第 ${state.round} 轮：${orderLine(c)}\n`}${combatTurnPrompt(c, current.name, { recentSenders: sendersOf(exec), globalEffects: service.globalEffects() })}`;
+        }
+        const current = state.order[state.turn]?.name;
+        return `${header}第 ${state.round} 轮：${orderLine(c)}\n${current === undefined ? '调用 dnd_initiative next 轮到下一位。' : `仍是 ${current} 的回合。`}`;
       }
       if (action === 'reinforce') {
         assertNoPending(c, '拉入增援');
@@ -384,7 +433,7 @@ export function registerCombatTools(kit: ToolKit): void {
     'Combat battle grid (5 ft/cell, x east, y south, diagonals 5 ft); sole truth for distance/adjacency/OA. '
     + 'terrain/clear_terrain: define room map (persisted, replaces room map) or clear custom map back to module art. '
     + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements` for auto front/mid/back setup, or `name`+`x/y`/`near`. '
-    + 'move/swap: creature movement or consenting ally cell-swap (`swap`). Prefer intent (`to`/`away_from`/`feet`/`keep_adjacent`); auto-detours hazards unless `enter_hazards=true` (always call `move`, never eyeball reach). '
+    + 'move/swap: creature movement or consenting ally cell-swap (`swap`). Prefer intent (`to`/`away_from`/`feet`/`keep_adjacent`); auto-detours hazards unless `enter_hazards=true` (always call `move`, never eyeball reach). Pass `teleport=true` (with optional `feet` range) for Misty Step/Dimension Door to bypass walls/enemies/OA without spending walk speed. '
     + 'Pauses before OA -> resolve `dnd_check attack reaction=true` -> `dnd_apply target=mover settle=true`; `swap` pauses for 0-reaction consent unless `ally_declared_by` given. '
     + 'area: preview AoE coverage. zone/remove_zone: persistent hazard/obscurement zones (optional `spend`, auto-expires). '
     + 'show/remove: list positions/distances (use `dnd_map` for image) or drop mark/placement (stepping outside uses `move to` outside, not `remove`).',
@@ -506,6 +555,7 @@ export function registerCombatTools(kit: ToolKit): void {
       dash: { type: 'boolean', description: 'move: Dash (2x speed).' },
       drag: { type: 'string', description: 'move: drag adjacent creature (2x cost).' },
       disengage: { type: 'boolean', description: 'move: Disengage (no OA).' },
+      teleport: { type: 'boolean', description: 'move: teleportation (Misty Step/Dimension Door/etc.); bypasses walls/enemies/OA and spends 0 walk speed (use `feet` for max range).' },
       crawl: { type: 'boolean', description: 'move (倒地): crawl at 2x cost instead of auto-standing.' },
       squeeze: { type: 'boolean', description: 'move (Large+): squeeze 1 size smaller (2x cost, adds 挤压).' },
       enter_hazards: { type: 'boolean', description: 'move: walk straight through hazards instead of detouring.' },
@@ -792,6 +842,7 @@ export function registerCombatTools(kit: ToolKit): void {
         if (feet !== undefined) request.feet = feet;
         if (args.dash === true) request.dash = true;
         if (args.disengage === true) request.disengage = true;
+        if (args.teleport === true) request.teleport = true;
         if (args.crawl === true) request.crawl = true;
         if (args.squeeze === true) request.squeeze = true;
         if (args.enter_hazards === true) request.enterHazards = true;

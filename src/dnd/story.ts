@@ -456,10 +456,48 @@ export function npcsIn(c: Campaign, adv: Adventure, roomId: string): Npc[] {
   return adv.npcs.filter((npc) => npcRoom(c, npc) === roomId && npcAlive(c, npc.id) && npcCharacter(c, npc.id) === undefined);
 }
 
-/** 某房间里还能触发的事件（已触发的一次性事件与被互斥锁定的事件不再列出） */
+/** 某房间里还能触发的事件（已触发的一次性事件、被互斥锁定或前置 requires 未满足的事件不再列出） */
 export function pendingTriggers(c: Campaign, adv: Adventure, roomId: string): Trigger[] {
   const room = siteOfRoom(adv, roomId)?.rooms.find((r) => r.id === roomId);
-  return (room?.triggers ?? []).filter((t) => (t.once === false || !c.firedTriggers.includes(t.id)) && mutexConflict(c, adv, t) === undefined);
+  return (room?.triggers ?? []).filter((t) =>
+    (t.once === false || !c.firedTriggers.includes(t.id))
+    && mutexConflict(c, adv, t) === undefined
+    && (t.requires === undefined || evalCondition(c, adv, t.requires)),
+  );
+}
+
+/** 与指定房间（条件、变体、触发器、线索知识）相关且当前已生效的剧情 flag 标签，防止重访或战斗接管忽略已解除的机关/状态 */
+export function roomActiveFlags(c: Campaign, adv: Adventure, roomId: string): string[] {
+  const room = siteOfRoom(adv, roomId)?.rooms.find((r) => r.id === roomId);
+  if (room === undefined || c.flags.length === 0) return [];
+  const referenced = new Set<string>();
+  const addRef = (id: string): void => { referenced.add(id); };
+  collectConditionFlags(room.knownWhen, addRef);
+  for (const v of room.variants ?? []) collectConditionFlags(v.when, addRef);
+  for (const t of room.triggers ?? []) {
+    collectConditionFlags(t.requires, addRef);
+    for (const id of t.set ?? []) addRef(id);
+    for (const id of t.clear ?? []) addRef(id);
+  }
+  for (const block of room.knowledge ?? []) {
+    for (const f of block.facts) {
+      collectConditionFlags(f.requires, addRef);
+      for (const id of f.set ?? []) addRef(id);
+    }
+  }
+  if (referenced.size === 0) return [];
+  const labelById = new Map<string, string>();
+  for (const f of adv.flags) {
+    if (f.label !== undefined) labelById.set(f.id, f.label);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of c.flags) {
+    if (!referenced.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(labelById.get(id) ?? id);
+  }
+  return out;
 }
 
 export function shopLine(shop: NonNullable<DungeonRoom['shop']>): string {
@@ -692,10 +730,12 @@ export function siteCard(c: Campaign, adv: Adventure, siteId: string): string {
 
 export function roomCard(c: Campaign, adv: Adventure, room: DungeonRoom): string {
   const view = roomView(c, adv, room);
+  const activeFlags = roomActiveFlags(c, adv, room.id);
   const lines = [
     `${room.name}｜${room.id}｜${siteOfRoom(adv, room.id)?.name ?? ''}${c.revealed.includes(room.id) ? '' : '｜未探索'}`,
     `【玩家视角】${view.playerView}`,
     `【DM】${view.dmNotes}`,
+    ...(activeFlags.length > 0 ? [`【本房已生效状态】${activeFlags.join('；')}`] : []),
   ];
   if (room.shop !== undefined) lines.push(`店铺：${shopLine(room.shop)}`);
   if (room.knownWhen !== undefined) lines.push(`${locationKnown(c, adv, room) ? '玩家已知' : '玩家还不知道'}这个地方（需要 ${describeCondition(adv, room.knownWhen)}）`);

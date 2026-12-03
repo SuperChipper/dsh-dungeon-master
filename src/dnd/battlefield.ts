@@ -1155,6 +1155,8 @@ export interface MoveRequest {
   swapApproved?: boolean;
   /** 撤离动作：这次移动不触发借机 */
   disengage?: boolean;
+  /** 瞬移（迷踪步、任意门、妖精步等）：跳过路径堵路与借机、不扣步行移动力，仅校验落点合法与可选射程 feet */
+  teleport?: boolean;
   /** 倒地时保持爬行（不自动扣半速起身，每格按双倍移动力计算） */
   crawl?: boolean;
   /** 挤压通过狭窄空间（大/巨/超巨型按小一档占格穿行，每格耗双倍移动力，并自动同步「挤压」状态） */
@@ -1190,6 +1192,8 @@ export interface MoveResult {
   /** 这一步「进入」了谁的长柄触及范围（长柄大师这类反向触发） */
   enters: Array<{ name: string; reach: number; reaction: string }>;
   disengaged: boolean;
+  /** 本次为瞬移（不触发借机、不计入本回合步行移动力） */
+  teleported?: boolean;
   /** 起点就贴着、一路没出过触及的敌人：贴身挪位不吃借机，明说出来免得 DM 误报 */
   stayedIn: string[];
   /** 被墙、障碍、敌人挡着绕了路 */
@@ -1285,6 +1289,14 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       }
     }
   }
+  const teleport = request.teleport === true;
+  if (teleport) {
+    if (swapPartner !== undefined) throw new Error('teleport（瞬移）与 swap（交换站位）不能同时使用');
+    if (request.drag !== undefined) throw new Error('teleport（瞬移）不能与 drag（拖带）同时使用');
+    if (request.dash === true || request.disengage === true || request.crawl === true) {
+      throw new Error('teleport（瞬移）本身不触发借机且不消耗步行移动力，无需同时传 dash/disengage/crawl');
+    }
+  }
   const allyZ = swapAllyCell?.z ?? 0;
   const targetZ = swapPartner !== undefined
     ? (request.swapApproved !== true && distanceFeet(from, swapAllyCell!, grid) <= MELEE_REACH_FEET ? fromZ : allyZ)
@@ -1292,24 +1304,28 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const isAirborneMove = fromZ > 0 || targetZ > 0 || allyZ > 0;
   const canFly = (ch.flySpeed ?? 0) > 0 || ch.hover === true || hasCondition(ch, '飞行术');
   if ((targetZ > 0 || (swapPartner !== undefined && allyZ > 0)) && !canFly && request.ignoreStateMods !== true) {
-    throw new Error(`${ch.name} 没有飞行速度（fly_speed）也未处于「飞行术」状态，无法升空到 z=${Math.max(targetZ, allyZ)} 尺`);
+    if (teleport) {
+      sizeNotes.push(`${ch.name} 瞬移至离地 z=${targetZ} 尺（无飞行速度，若无攀爬/蛛行/高台支撑请按坠落结算）`);
+    } else {
+      throw new Error(`${ch.name} 没有飞行速度（fly_speed）也未处于「飞行术」状态，无法升空到 z=${Math.max(targetZ, allyZ)} 尺`);
+    }
   }
 
   const reaction = request.reaction === true;
-  if (!reaction && request.ignoreStateMods !== true && (request.disengage === true || request.dash === true)) {
+  if (!teleport && !reaction && request.ignoreStateMods !== true && (request.disengage === true || request.dash === true)) {
     assertTurnActionAllowed(ensureTurnState(c), ch, 'action');
   }
-  if (request.disengage === true) {
+  if (!teleport && request.disengage === true) {
     state.disengaged = [...new Set([...(state.disengaged ?? []), ch.name])];
     if (!reaction) {
       const ts = ensureTurnState(c);
       if (ts?.actor === ch.name) ts.actionUsed ??= '撤离';
     }
   }
-  const disengaged = state.disengaged?.includes(ch.name) === true;
+  const disengaged = teleport || state.disengaged?.includes(ch.name) === true;
 
   const alreadyDashed = state.dashed?.includes(ch.name) === true;
-  const wantsDash = request.dash === true && !reaction;
+  const wantsDash = !teleport && request.dash === true && !reaction;
   const plannedDash = alreadyDashed || wantsDash;
   const rawBaseSpeed = isAirborneMove
     ? (ch.flySpeed ?? (hasCondition(ch, '飞行术') ? 60 : (ch.speed ?? DEFAULT_SPEED)))
@@ -1320,7 +1336,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const baseSpeed = moveInfo.zeroSpeed ? rawBaseSpeed : moveInfo.baseSpeed;
   const plannedSpeed = baseSpeed * (plannedDash ? 2 : 1);
   const usedBefore = reaction ? 0 : state.moved?.[ch.name] ?? 0;
-  const isProne = !reaction && request.ignoreStateMods !== true && hasCondition(ch, '倒地');
+  const isProne = !teleport && !reaction && request.ignoreStateMods !== true && hasCondition(ch, '倒地');
   const crawling = isProne && request.crawl === true;
   const ts = ensureTurnState(c);
   const autoStandUp = isProne && !crawling && ts?.stoodUp !== true;
@@ -1406,7 +1422,108 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const target = request.to ?? request.adjacentTo;
   const pureVertical = swapPartner === undefined && !explicit && target === undefined && request.awayFrom === undefined && request.z !== undefined;
 
-  if (swapPartner !== undefined && swapAllyCell !== undefined) {
+  if (teleport) {
+    const maxTeleportFeet = request.feet;
+    if (maxTeleportFeet !== undefined && maxTeleportFeet < 0) {
+      throw new Error('teleport 射程 feet 不能为负数');
+    }
+    if (pureVertical) {
+      dest = { x: from.x, y: from.y };
+      if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 无法落脚`);
+      const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
+      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度`);
+      const jumpFeet = distanceFeet(from, { ...dest, z: targetZ }, grid);
+      if (maxTeleportFeet !== undefined && jumpFeet > maxTeleportFeet) {
+        throw new Error(`瞬移距离 ${jumpFeet} 尺超过上限 ${maxTeleportFeet} 尺（起点 ${fmtCoord(from)} → 目标 ${fmtCoord({ ...dest, z: targetZ })}）`);
+      }
+      path = [{ x: from.x, y: from.y }];
+      horizFeet = jumpFeet;
+    } else if (explicit) {
+      if (target !== undefined || request.awayFrom !== undefined) throw new Error('x/y 和 to/away_from 二选一');
+      dest = { x: requireCoord(request.x ?? from.x, 'x'), y: requireCoord(request.y ?? from.y, 'y') };
+      const destOob = grid === 'hex'
+        ? footprintCells(dest, moveSpan, 'hex').some((fc) => fc.x < 0 || fc.y < 0 || fc.x > MAX_COORD || fc.y > MAX_COORD)
+        : (dest.x + moveSpan - 1 > MAX_COORD || dest.y + moveSpan - 1 > MAX_COORD);
+      if (destOob) {
+        throw new Error(`${ch.name}（${sizeLabel(moverSize, moveSpan, grid)}）在 (${dest.x},${dest.y}) 超出坐标范围 0-${MAX_COORD}`);
+      }
+      if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) {
+        const blockedCell = footprintCells(dest, moveSpan, grid).find((fc) => blocksMove(map, fc, targetZ >= 15)) ?? dest;
+        throw new Error(`(${blockedCell.x},${blockedCell.y}) 是${terrainHere(map!, blockedCell)}，无法瞬移落脚；换一格或传 to`);
+      }
+      const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
+      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，无法瞬移到已被占用的格子`);
+      const jumpFeet = distanceFeet(from, { ...dest, z: targetZ }, grid);
+      if (maxTeleportFeet !== undefined && jumpFeet > maxTeleportFeet) {
+        throw new Error(`瞬移距离 ${jumpFeet} 尺超过上限 ${maxTeleportFeet} 尺（起点 ${fmtCoord(from)} → 目标 ${fmtCoord({ ...dest, z: targetZ })}）`);
+      }
+      path = [{ x: from.x, y: from.y }, dest];
+      horizFeet = jumpFeet;
+    } else {
+      if (target === undefined && request.awayFrom === undefined) throw new Error('teleport 要给 x/y/z，或者 to / adjacent_to / away_from 之一');
+      if (target !== undefined && request.awayFrom !== undefined) throw new Error('to 和 away_from 二选一');
+      let score: (at: Cell) => number;
+      let goal: string;
+      if (target !== undefined) {
+        const spot = spotCells(c, from.room, target);
+        if (spot === undefined) throw unknownSpot(c, from.room, target);
+        score = spot.blocking
+          ? (at) => Math.max(0, minFeetFootprint(spot.cells, at, moveSpan, grid) - MELEE_REACH_FEET)
+          : (at) => minFeetFootprint(spot.cells, at, moveSpan, grid);
+        goal = spot.label;
+      } else {
+        const away = requireCharacter(c, request.awayFrom!);
+        const awayCell = cellOf(c, away);
+        if (awayCell === undefined || awayCell.room !== from.room) throw new Error(`${away.name} 不在这个房间的站位上`);
+        const awaySpan = effectiveSpanOf(away);
+        score = (at) => -footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, awayCell, awaySpan, grid);
+        goal = `远离 ${away.name}`;
+      }
+      const rangeLimit = maxTeleportFeet ?? (map !== undefined ? Math.max(map.width, map.height) * CELL_FEET : 30);
+      const radiusCells = Math.ceil(rangeLimit / CELL_FEET);
+      const x0 = map !== undefined ? 0 : Math.max(0, from.x - radiusCells);
+      const y0 = map !== undefined ? 0 : Math.max(0, from.y - radiusCells);
+      const x1 = map !== undefined ? map.width - 1 : Math.min(MAX_COORD, from.x + radiusCells);
+      const y1 = map !== undefined ? map.height - 1 : Math.min(MAX_COORD, from.y + radiusCells);
+      const keepSpan = keep === undefined ? 1 : effectiveSpanOf(keep);
+      let best: { at: Cell; s: number; dist: number; hazardous: boolean } | undefined;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const at = { x, y };
+          const oob = grid === 'hex'
+            ? footprintCells(at, moveSpan, 'hex').some((fc) => fc.x < 0 || fc.y < 0 || fc.x > MAX_COORD || fc.y > MAX_COORD)
+            : (at.x + moveSpan - 1 > MAX_COORD || at.y + moveSpan - 1 > MAX_COORD);
+          if (oob) continue;
+          const dist = distanceFeet(from, { ...at, z: targetZ }, grid);
+          if (maxTeleportFeet !== undefined && dist > maxTeleportFeet) continue;
+          if (footprintBlocksMove(map, at, moveSpan, targetZ >= 15)) continue;
+          if (taken(at) && !(at.x === from.x && at.y === from.y && targetZ === fromZ)) continue;
+          if (keepCell !== undefined && footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, keepCell, keepSpan, grid) > MELEE_REACH_FEET) continue;
+          const s = score(at);
+          const hazardous = request.enterHazards !== true
+            && stepHazardNamesAt(c, ch, from, { ...at, z: targetZ }, from.room, options.globalEffects, moveSpan).length > 0;
+          if (
+            best === undefined
+            || s < best.s
+            || (s === best.s && Number(hazardous) < Number(best.hazardous))
+            || (s === best.s && hazardous === best.hazardous && dist < best.dist)
+          ) {
+            best = { at, s, dist, hazardous };
+          }
+        }
+      }
+      if (best === undefined) {
+        throw new Error(`${maxTeleportFeet !== undefined ? `${maxTeleportFeet} 尺射程内` : '房间内'}没有可瞬移落脚的空格`);
+      }
+      dest = best.at;
+      path = [{ x: from.x, y: from.y }, dest];
+      horizFeet = best.dist;
+      if (target !== undefined && best.s > 0) {
+        const limit = keep !== undefined ? `要贴着 ${keep.name}，最多` : maxTeleportFeet !== undefined ? `限 ${maxTeleportFeet} 尺射程，最近只够` : '最近只够';
+        short = `${limit}瞬移到这里，离 ${goal} 还有 ${best.s} 尺`;
+      }
+    }
+  } else if (swapPartner !== undefined && swapAllyCell !== undefined) {
     const remaining = reaction ? baseSpeed : plannedSpeed - used;
     const maxFeet = request.feet ?? remaining;
     const stepHigh = allyZ >= 15;
@@ -1668,12 +1785,16 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     throw new Error(`走到 ${fmtCoord({ ...dest, z: targetZ })} 就不贴着 ${keep!.name} 了；不给坐标、传 to + keep_adjacent，工具会挑贴着他的格子`);
   }
 
-  // 生成完整 3D 轨迹（支持原地升空/俯冲与斜飞）
+  // 生成完整 3D 轨迹（瞬移只有起点与落点两步，不经过中间格；普通移动支持原地升空/俯冲与斜飞）
   const horizSteps = path.length - 1;
   const vertSteps = Math.abs(targetZ - fromZ) / CELL_FEET;
   const totalSteps = Math.max(horizSteps, vertSteps);
   let path3d: BattleCell[];
-  if (totalSteps === 0) {
+  if (teleport) {
+    const startCell: BattleCell = { x: from.x, y: from.y, ...(fromZ > 0 ? { z: fromZ } : {}), room: from.room };
+    const endCell: BattleCell = { x: dest.x, y: dest.y, ...(targetZ > 0 ? { z: targetZ } : {}), room: from.room };
+    path3d = dest.x === from.x && dest.y === from.y && targetZ === fromZ ? [startCell] : [startCell, endCell];
+  } else if (totalSteps === 0) {
     path3d = [{ x: from.x, y: from.y, ...(fromZ > 0 ? { z: fromZ } : {}), room: from.room }];
   } else {
     path3d = Array.from({ length: totalSteps + 1 }, (_, k) => {
@@ -1684,11 +1805,13 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     });
   }
 
-  let feet = horizSteps === 0
-    ? path3d.slice(1).reduce((sum, step) => sum + CELL_FEET * factor * extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects, moveSpan), 0)
-    : Math.max(horizFeet, Math.abs(targetZ - fromZ) * factor);
+  let feet = teleport
+    ? horizFeet
+    : (horizSteps === 0
+      ? path3d.slice(1).reduce((sum, step) => sum + CELL_FEET * factor * extraCellCostMultiplier(c, ch, step, from.room, options.globalEffects, moveSpan), 0)
+      : Math.max(horizFeet, Math.abs(targetZ - fromZ) * factor));
 
-  if (!reaction && request.ignoreStateMods !== true && moveInfo.fearSources.length > 0) {
+  if (!teleport && !reaction && request.ignoreStateMods !== true && moveInfo.fearSources.length > 0) {
     for (const srcName of moveInfo.fearSources) {
       const srcCh = findCharacter(c, srcName);
       const srcCell = srcCh === undefined ? undefined : cellOf(c, srcCh);
@@ -1904,16 +2027,18 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       notes.push(`${ch.name} 以挤压姿态（${sqDesc}）穿行，每格按双倍耗速`);
     }
   }
-  const passedHostiles = [
-    ...new Set(
-      path3d.slice(1).flatMap((step) =>
-        foes
-          .filter(({ ch: foe, cell }) => canPassThroughHostile(moverSize, effectiveSizeOf(foe))
-            && footprintsOverlap3D(step, moveSpan, cell, effectiveSpanOf(foe), grid))
-          .map(({ ch: foe }) => foe.name),
+  const passedHostiles = teleport
+    ? []
+    : [
+      ...new Set(
+        path3d.slice(1).flatMap((step) =>
+          foes
+            .filter(({ ch: foe, cell }) => canPassThroughHostile(moverSize, effectiveSizeOf(foe))
+              && footprintsOverlap3D(step, moveSpan, cell, effectiveSpanOf(foe), grid))
+            .map(({ ch: foe }) => foe.name),
+        ),
       ),
-    ),
-  ];
+    ];
   if (passedHostiles.length > 0) {
     notes.push(`${ch.name} 穿过体型悬殊敌方空间（${passedHostiles.join('、')}），途经格按难行地形（双倍耗速）结算`);
   }
@@ -1927,7 +2052,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   } else if (crawling) {
     notes.push(`${ch.name} 保持倒地爬行（每格算双倍耗速）`);
   }
-  if (!reaction) moved[ch.name] = (moved[ch.name] ?? 0) + standCost + feet;
+  if (!teleport && !reaction) moved[ch.name] = (moved[ch.name] ?? 0) + standCost + feet;
   state.moved = moved;
 
   const hazardLines = settleMovementHazards(c, ch, path3d, options.roller ?? cryptoRoller, options.globalEffects, moveSpan);
@@ -1969,7 +2094,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       `已自动绕开领域/区域「${avoidedHazards.join('、')}」（走安全路线耗 ${feet} 尺，未触发区域效果${!reaction ? `；本回合还剩 ${leftAfterMove}/${speed} 尺移动力，可在攻击/动作后继续拆分移动` : ''}；若玩家本意是直线穿行该区域可 dnd_undo 后传 enter_hazards=true）`,
     );
   }
-  if (crossedDomains.length > 0 && path3d.length >= 2) {
+  if (!teleport && crossedDomains.length > 0 && path3d.length >= 2) {
     const splitTips: string[] = [];
     if (firstDomainEntryIdx !== undefined && !reaction) {
       const edgeCell = path3d[firstDomainEntryIdx - 1]!;
@@ -2120,8 +2245,8 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
 
   // 若区域伤害导致高空坠机（z 已清零），同步返回值中的 to
   const postPos = state.positions[ch.name] ?? to;
-  if (moveInfo.hasUnboundFear) notes.push(`${ch.name} 处于恐慌：不能主动移向恐惧源`);
-  if (moveInfo.zeroReasons.length > 0) notes.push(`${ch.name} 处于${moveInfo.zeroReasons.join('、')}，速度应为 0`);
+  if (!teleport && moveInfo.hasUnboundFear) notes.push(`${ch.name} 处于恐慌：不能主动移向恐惧源`);
+  if (!teleport && moveInfo.zeroReasons.length > 0) notes.push(`${ch.name} 处于${moveInfo.zeroReasons.join('、')}，速度应为 0`);
   const area = map === undefined || (postPos.z ?? 0) >= 15 ? undefined : areaAt(map, postPos);
   return {
     name: ch.name,
@@ -2135,9 +2260,10 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     dashed: committedDash,
     provokes,
     enters,
-    disengaged,
+    disengaged: !teleport && disengaged,
+    ...(teleport ? { teleported: true } : {}),
     stayedIn,
-    detour: swapped === undefined && feet > distanceFeet(from, postPos, grid) * factor,
+    detour: !teleport && swapped === undefined && feet > distanceFeet(from, postPos, grid) * factor,
     ...(area !== undefined && area.kind !== 'wall' ? { where: areaName(area) } : {}),
     adjacent: adjacentFoes(c, ch, postPos),
     ...(draggedTo !== undefined ? { dragged: draggedTo } : {}),
@@ -2157,7 +2283,9 @@ export function moveResultText(r: MoveResult): string {
   ].filter(Boolean).join('，');
   const fromStr = (r.span ?? 1) > 1 ? formatFootprintCoord(r.from, r.span, r.size, r.grid) : fmtCoord(r.from);
   const toStr = (r.span ?? 1) > 1 ? formatFootprintCoord(r.to, r.span, r.size, r.grid) : fmtCoord(r.to);
-  const lines = [`${r.name} ${fromStr}→${toStr}，走 ${r.feet} 尺${how ? `（${how}）` : ''}，本回合累计 ${r.totalFeet}/${r.speed} 尺${r.dashed ? '（冲刺）' : ''}`];
+  const lines = r.teleported === true
+    ? [`${r.name} 瞬移 ${fromStr}→${toStr}（直线 ${r.feet} 尺，不触发借机、不消耗步行移动力；本回合已走 ${r.totalFeet}/${r.speed} 尺）`]
+    : [`${r.name} ${fromStr}→${toStr}，走 ${r.feet} 尺${how ? `（${how}）` : ''}，本回合累计 ${r.totalFeet}/${r.speed} 尺${r.dashed ? '（冲刺）' : ''}`];
   const now = [
     (r.to.z ?? 0) > 0 ? `离地 ${r.to.z} 尺` : '',
     r.where !== undefined ? `站在${r.where}` : '',

@@ -567,6 +567,8 @@ export interface ReadiedAction {
 
 export interface InitiativeState {
   battleId?: string;
+  /** 开战时锁定的主交战房间（分队开战时不随 c.currentRoom 偏移；旧档缺省时由参战者所在房间推断） */
+  room?: string;
   round: number;
   /** 当前行动者在 order 里的下标 */
   turn: number;
@@ -1882,8 +1884,26 @@ export function startInitiative(
       ...(raw.fromRoom !== undefined && raw.fromRoom.trim().length > 0 ? { fromRoom: raw.fromRoom.trim() } : {}),
     });
   }
+  const inferredRoom = (() => {
+    if (room !== undefined) return room;
+    const counts = new Map<string, number>();
+    for (const ch of members) {
+      const r = roomOf(c, ch);
+      if (r !== undefined) counts.set(r, (counts.get(r) ?? 0) + 1);
+    }
+    let best: string | undefined;
+    let bestCount = 0;
+    for (const [r, n] of counts) {
+      if (n > bestCount || (n === bestCount && r === c.currentRoom)) {
+        best = r;
+        bestCount = n;
+      }
+    }
+    return best ?? c.currentRoom;
+  })();
   c.initiative = {
     battleId: randomUUID(),
+    room: inferredRoom,
     round: 1,
     turn: 0,
     order: rolls.map(({ name, init }) => ({ name, init })),
@@ -2093,6 +2113,31 @@ export function fightRooms(c: Campaign): Set<string> {
     if (room !== undefined) rooms.add(room);
   }
   return rooms;
+}
+
+/** 本场战斗的主交战房间：优先开战锁定房，旧存档按参战者多数房间推断，未开战退回 c.currentRoom */
+export function resolveFightRoom(c: Campaign): string {
+  const state = c.initiative;
+  if (state === undefined) return c.currentRoom;
+  if (state.room !== undefined) return state.room;
+  const counts = new Map<string, number>();
+  for (const e of state.order) {
+    const ch = findCharacter(c, e.name);
+    const room = ch === undefined ? undefined : roomOf(c, ch);
+    if (room !== undefined) counts.set(room, (counts.get(room) ?? 0) + 1);
+  }
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [room, count] of counts) {
+    if (count > bestCount || (count === bestCount && room === c.currentRoom)) {
+      best = room;
+      bestCount = count;
+    }
+  }
+  if (best !== undefined) return best;
+  const current = state.order[state.turn]?.name;
+  const ch = current === undefined ? undefined : findCharacter(c, current);
+  return (ch === undefined ? undefined : roomOf(c, ch)) ?? c.currentRoom;
 }
 
 /** names 里不在 rooms 中的人及其位置（给模型的提醒，不拦：远程隔着房间打也是可能的） */
@@ -3537,13 +3582,14 @@ export function summarizeCombat(
   globalEffects?: Record<string, CustomEffectDef>,
 ): string {
   const graph = roomGraph(adv);
-  const room = findRoom(graph, c.currentRoom);
+  const mainRoomId = resolveFightRoom(c);
+  const room = findRoom(graph, mainRoomId);
   const lines: string[] = [];
-  lines.push(`当前战场：${room?.name ?? c.currentRoom}（${c.currentRoom}）`);
+  lines.push(`当前战场：${room?.name ?? mainRoomId}（${mainRoomId}）`);
 
   const s = c.initiative;
   const activeRooms = fightRooms(c);
-  if (activeRooms.size === 0) activeRooms.add(c.currentRoom);
+  if (activeRooms.size === 0) activeRooms.add(mainRoomId);
   const participantSet = new Set([
     ...(s?.order.map((e) => e.name) ?? []),
     ...(s?.allParticipants ?? []),

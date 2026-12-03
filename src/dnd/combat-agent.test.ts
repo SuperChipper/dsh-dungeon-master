@@ -8,7 +8,8 @@ import { DND_COMBAT_AGENT_DEFAULTS } from '../config.ts';
 import { SessionManager, dndStateText } from '../session/session-manager.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { AdventureLibrary } from './adventure.ts';
-import { CampaignStore, applyDamage, endInitiative, startInitiative, upsertCharacter } from './campaign.ts';
+import { CampaignStore, addSummary, applyDamage, endInitiative, startInitiative, upsertCharacter } from './campaign.ts';
+import { addEntry } from './chronicle.ts';
 import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, resolveCombatPersonaPrompt, type CombatFallbackState } from './combat-agent.ts';
 import { DndService } from './dnd-service.ts';
 import { registerDndTools } from './dnd-tools.ts';
@@ -962,4 +963,89 @@ it('战斗代理支持按配置加载人设（default/inherit/指定ID/none）�
   expect(plainPrompt).not.toContain('你是「大肥鱼」');
   expect(plainPrompt.startsWith('【跑团模式 · 专用战斗代理】')).toBe(true);
   await routerNoPersona.dispose();
+});
+
+it('开战交接固定前缀包含最近进度存档与未了结账本，演练模式自动隔离', async () => {
+  const h = harness();
+  h.service.store.update(h.key, (c) => {
+    addSummary(c, '【位置】48 号房\n【进展】全队每人已交 13 gp 买通 45 号房石像鬼；50 号房生命禁锢之镜已被「科玛拉」关掉。');
+    addEntry(c, { kind: 'promise', text: '石像鬼承诺放行已付 13 gp 的全队成员' });
+    addEntry(c, { kind: 'ruling', text: '曼陀林提供额外附赠动作' });
+  });
+  await h.router.select(h.main);
+  const prompt = h.prompts.at(-1)!.text;
+  expect(prompt).toContain('曼陀林提供额外附赠动作');
+  expect(prompt).toContain('最近进度存档');
+  expect(prompt).toContain('各交 13 gp'.slice(2));
+  expect(prompt).toContain('生命禁锢之镜已被「科玛拉」关掉');
+  expect(prompt).toContain('石像鬼承诺放行已付 13 gp 的全队成员');
+  await h.router.dispose();
+
+  // 演练模式不向战斗子代理泄漏真实主线进度存档与未了结账本
+  const hRehearsal = harness();
+  hRehearsal.service.store.update(hRehearsal.key, (c) => {
+    endInitiative(c);
+    addSummary(c, '真实主线绝密进度：镜子背后藏着真Boss');
+    addEntry(c, { kind: 'thread', text: '真实主线未了结线头' });
+    startInitiative(c, () => 10, undefined, undefined, {}, [], { rehearsal: true });
+  });
+  await hRehearsal.router.select(hRehearsal.main);
+  const rehearsalPrompt = hRehearsal.prompts.at(-1)!.text;
+  expect(rehearsalPrompt).not.toContain('真实主线绝密进度');
+  expect(rehearsalPrompt).not.toContain('真实主线未了结线头');
+  await hRehearsal.router.dispose();
+});
+
+it('sendDndFollowup 在子代理忙碌时等待空闲后再校验有效性并拼接最新快照，过期反应按钮直接丢弃', async () => {
+  const h = harness();
+  const child = await h.router.select(h.main);
+  let resolveIdle!: () => void;
+  const idleGate = new Promise<void>((resolve) => { resolveIdle = resolve; });
+  (child.agent as { status: string }).status = 'running';
+  (child.agent.whenIdle as ReturnType<typeof vi.fn>).mockImplementationOnce(() => idleGate);
+
+  const fakeManager = {
+    sessions: new Map([[h.key, h.main]]),
+    combatAgents: h.router,
+    logger: h.logger,
+    routeDndRecord: async (rec: SessionRecord) => h.router.select(rec),
+  };
+
+  // 情形 1：等待期间原反应已落账（isStillValid 返回 false），过期按钮直接跳过且不入队
+  let pendingSeq: number | undefined = 1259;
+  const stalePromise = SessionManager.prototype.sendDndFollowup.call(
+    fakeManager as never,
+    h.main,
+    createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 反应都答复了（#R1259），不用。' }], source: { kind: 'user' } }),
+    () => pendingSeq === 1259,
+  );
+  // 模拟正在执行的轮次已结算 #R1259 并把战士打到 18 HP
+  h.service.store.update(h.key, (c) => applyDamage(c, '战士', 12));
+  pendingSeq = undefined;
+  (child.agent as { status: string }).status = 'idle';
+  resolveIdle();
+  await stalePromise;
+  expect(child.agent.followup).not.toHaveBeenCalled();
+
+  // 情形 2：等待期间仍有效，出队时按最新 HP(18/30) 拼接动态快照，不带旧快照
+  let resolveIdle2!: () => void;
+  const idleGate2 = new Promise<void>((resolve) => { resolveIdle2 = resolve; });
+  (child.agent as { status: string }).status = 'running';
+  (child.agent.whenIdle as ReturnType<typeof vi.fn>).mockImplementationOnce(() => idleGate2);
+  pendingSeq = 1261;
+  const freshPromise = SessionManager.prototype.sendDndFollowup.call(
+    fakeManager as never,
+    h.main,
+    createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 反应都答复了（#R1261），不用。' }], source: { kind: 'user' } }),
+    () => pendingSeq === 1261,
+  );
+  h.service.store.update(h.key, (c) => applyDamage(c, '战士', 5));
+  (child.agent as { status: string }).status = 'idle';
+  resolveIdle2();
+  await freshPromise;
+  expect(child.agent.followup).toHaveBeenCalledOnce();
+  const sent = (child.agent.followup as ReturnType<typeof vi.fn>).mock.calls[0]![0] as { content: Array<{ text: string }> };
+  expect(sent.content[0]!.text).toContain('战士 13/30');
+  expect(sent.content[0]!.text).toContain('#R1261');
+  await h.router.dispose();
 });
