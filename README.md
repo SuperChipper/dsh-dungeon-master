@@ -20,14 +20,14 @@
 请帮我在本地安装或升级 DSH 插件 dsh-dungeon-master（插件 ID：im-qqbot）：
 1. 先阅读本仓库的 docs/AGENT_GUIDE.md；如果当前目录还没有该文件，请在安装后读取 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md，或先查看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md，严格遵守其中的操作红线。
 2. 向我确认要使用的 DSH profile（未指定时默认 web），检查 Node（>= 20.3.0）与 dsh 版本；如发现同一 profile 已装过冲突包 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml 再平滑卸载旧包并保留已有凭据。
-3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.10.0（含 0.9.x 或 <0.9.0）升级到 0.10.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
+3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.11.0（含 0.10.x、0.9.x 或 <0.9.0）升级到 0.11.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
 4. 绝不在聊天或日志中回显 appSecret、apiKey 或私人 voice_id；也不要编造未确认的第三方网关、模型 ID 或 Key 环境变量名。
 5. 完成后提醒我重启一次 dsh 进程以加载新版后端代码，并引导我打开 DSH Web「插件 → QQ 机器人」安全扫码绑定，用 /bot-me、/bot-doctor 和 /dnd start 完成验收。
 ```
 
 完整迁移细则见 **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)**（已随 npm 包附带）。
 
-`0.10.0+` 将本地视频与 B 站视频理解统一收口为 `qqbot_describe_video`（移除独立 `config.bili`，旧配置安全兼容并在保存设置时自动清理），新增 D&D 生物体型/六边形战棋、世界时钟与 Boss 机制、随包 [`dnd-combat-stats` skill](./skills/dnd-combat-stats/SKILL.md) 及 DM 上下文瘦身；向后兼容 `0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
+`0.11.0+` 开放 Cordis 伴生扩展接口 `ctx.qqbot` 并将语音合成收口为三层通用协议（剥离私人 TTS 与 `qqbot_sing`，旧配置安全兼容并自动清理），新增战斗代理独立人设、`/effort` 与 `/dnd delegate`、反应窗口口语授权与 `dm_override`、战术瞬移 `teleport` 与先攻脱战 `leave`，并修复触发器 `requires` 校验、分队交战房、战斗交接上下文、原书关键词切窗与按钮竞态；向后兼容 `0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
 
 #### 方式二：手动命令行安装
 

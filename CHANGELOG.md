@@ -6,7 +6,9 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
-## [Unreleased]
+## [0.11.0] - 2026-12-04
+
+> 本版本向后兼容 `0.10.x` 团档、角色卡与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。私人厂商 TTS（`speak.elevenlabs`/`deepseek`/`gsvUrl`）与点歌工具 `qqbot_sing` 已从公共包迁出，统一由 `ctx.qqbot` 伴生插件与通用 `speak.mode="openai"|"webhook"` 承接（旧配置残留字段可安全加载，保存一次设置自动清理）。
 
 ### 新功能与增强
 
@@ -14,14 +16,25 @@
   - `im-qqbot` 现通过 Cordis 服务容器向外暴露 `ctx.qqbot`（`resolveSession`、`registerTtsProvider`、`listTtsProviders`、`sendVoice` / `sendImage` / `sendVideo` / `sendFile` / `sendText` 与 `paths`），允许同 profile 下的独立伴生插件无侵入扩展私人语音服务、自定义音频或点歌工具；
   - `qqbot_speak` 收口为统一三层合成链：外部 Cordis TTS Provider（默认 `priority=100`）→ 内置通用协议 `mode="openai"`（`/audio/speech`）或 `mode="webhook"`（通用 HTTP `tts/v1` 协议，`X-QQBot-Protocol: tts/v1`，返回音频二进制或 `204/404/501` 跳过）→ 免费 `edge-tts` 兜底；
   - `qqbot_send_file` 新增可选 `as_voice` 布尔参数：`as_voice=true` 支持任意音频自动经 `ffmpeg` 转 MP3 作为 QQ 语音泡发出，`as_voice=false` 可将 `.mp3`/`.wav` 等强制按普通文件附件发送并附带 `caption`。
-- **独立战斗代理可配置人设（`dnd.combatAgent.persona`）与设置面板指引完善**：
+- **独立战斗代理可配置人设（`dnd.combatAgent.persona`）、命令卡片精简与设置指引完善**：
   - `dnd.combatAgent` 新增 `persona` 配置（支持 `default` 默认肥鱼、`inherit` 跟随当前群激活人设、`none` 不加载人设、或 `standalone` 指定固定人设 ID），精简 DM `STYLE_COMMON_RULES` 避免与人设卡说话风格冲突；
+  - 新增 `/effort` 思考强度命令与宿主命令桥接，精简 `/effort`、`/model`、`/dsh`、`/permission` 输出卡片，瘦身全量 D&D 与 QQBot 工具 schema 描述以节约工具定义上下文；
   - Web 设置页将战斗人设升级为下拉单选（仅 `standalone` 展开人设 ID 填空项），修复下拉控件样式，并补全全站设置项与人设管理区的操作说明。
-- **D&D 反应窗口口语授权放宽、DM Override 覆盖与统一托管入口**：
+- **D&D 反应窗口口语授权放宽、DM Override 覆盖、统一托管与多房间/空地战棋图**：
   - 放宽玩家本人文本表态识别：支持口语前缀/后缀、常用简称（如「开盾」「反制」「尖刻」「借机」）与前半句宣告+后半句提问的分句表达；当服务器已为该角色签发有效授权时，即使模型调用 `dnd_apply` / 借机攻击漏传 `authorization` UUID 也可自动匹配结算（仍严格拦截纯提问、闲聊、他人代喊、已拒用与伪造/过期口令）；
   - 全链路打通反应与托管状态下的 `dm_override=true`：`dnd_apply`（支持顶层及 `reaction.dm_override`）、`dnd_check(reaction=true / use_reaction=true)`、`dnd_position(use_reaction=true)` 与换位确认窗口均支持 DM 覆盖授权（含覆盖已拒用/已选/托管给队友状态且免强求 `declared_by`，并修复换位窗口开窗后切 DM 托管的死锁及 `assertDeclaredByOwner` 忽略 `dmOverride` 的问题）；
   - 统一托管入口与标记：新增玩家/管理员自助斜杠命令 `/dnd delegate [角色名] [dm|队友角色名|玩家昵称|none]`，与 `dnd_character update delegate` 共用 `resolveDelegationInput`（支持队友角色名、玩家昵称、成员编号、`dm`/系统/主持别名及批量 `names`），并在探索/战斗共用守则、`/dnd status` 与开战快照中统一展示 `[DM托管]` / `[托管→X]` 标记；
-  - 修复多个可共存反应（如「尖刻言语 + 护盾术」）点了一个就跳过其他的问题：拦截在结算 A 反应同一次调用里顺手 `decline` 未表态队友、按需自动重发仅含剩余待表态反应的精简按钮卡，并支持多人已同时点按钮时链式继续结算。
+  - 支持无底图空地战与跨多房间战棋出图（`dnd_map(room=...)` 与 `/dnd status` 优先输出战棋图），并完善 DM 守则中的 NPC 主动扮演与 `dnd_prepare` 导演笔记指引。
+- **D&D 战术移动瞬移（`teleport`）与离场脱战（`leave`）**：
+  - `dnd_position(action="move")` 新增 `teleport=true`（支持 `x/y/z`、`to`、`away_from` 与可选射程 `feet`），迷踪步/任意门/妖精步等瞬移能力自动跳过墙体与敌群包围、不触发借机、不扣步行移动力，并允许在擒抱（速度 0）或升至高处时直接脱困落脚；
+  - `dnd_initiative` 新增 `action="leave"`（支持 `name` / `participants`），可将离房或脱战角色干净移出先攻并清理站位；移出当前行动者时自动安全推进到下一顺位。
+
+### 修复与加固
+
+- **修复多个可共存反应互相跳过的问题**：拦截在结算 A 反应同一次调用里顺手 `decline` 未表态队友、按需自动重发仅含剩余待表态反应的精简按钮卡，并支持多人已同时点按钮时链式继续结算。
+- **修复重访房间机关误触与已生效状态缺失**：`pendingTriggers()` 补齐 `t.requires` 条件校验（已通过 `flag` 关闭的陷阱如 50 号房镜子不再列为待触发）；新增 `roomActiveFlags()` 在 `dnd_move`、`roomCard` 与开战房间笔记中紧贴 DM 笔记显式提示本房已生效状态。
+- **修复分队开战战场错位与战斗代理前情失忆**：`InitiativeState` 持久化主交战房 `room` 并收口 `resolveFightRoom()`，统一 `summarizeCombat()`、`roomCombatNotes()`、无参 `dnd_lookup(kind="room")` 与开战场地提示口径；非演练战斗子代理开战固定前缀增补最近进度存档、当前章已达成 `flags` 与未了结/近期账本；`dnd_chronicle search` 扩展为同时检索 `chronicle` 与 `summaries`。
+- **修复超长单节原书截断、按钮滞后旧快照竞态与非参战离场探索**：`dnd_lookup(kind="source")` 对大段落文档改为围绕关键词命中行抽取上下文窗口并给出精确续读 `offset`；`sendDndFollowup` 在目标代理忙碌时等待 `whenIdle()` 后再校验按钮 `#R` / 先攻有效性并基于最新团况拼接快照，直接丢弃已落账的过期反应按钮；战斗子代理接管期间拦截非参战 PC 向非交战房间的跨房探索。
 
 ### 变更与破坏性调整
 

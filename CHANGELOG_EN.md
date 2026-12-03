@@ -6,7 +6,9 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-04
+
+> Backwards-compatible with `0.10.x` campaign saves, character sheets, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. Vendor-specific TTS fields (`speak.elevenlabs`, `speak.deepseek`, `speak.gsvUrl`/`gsvSpeed`) and `qqbot_sing` have been moved out of the public package in favor of `ctx.qqbot` companion plugins and generic `speak.mode="openai"|"webhook"` (leftover keys load safely and auto-clean on Settings save).
 
 ### Added & Enhanced
 
@@ -14,13 +16,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Exposed `QQBotService` (`ctx.qqbot`) to companion Cordis plugins in the same profile (`resolveSession`, `registerTtsProvider`, `listTtsProviders`, `sendVoice` / `sendImage` / `sendVideo` / `sendFile` / `sendText`, and `paths`), allowing private TTS engines and custom audio/singing tools to live cleanly outside the public package;
   - Unified `qqbot_speak` into a three-tier synthesis chain: external Cordis `QQBotTtsProvider`s (default `priority=100`) → built-in `mode="openai"` (`/audio/speech`) or generic `mode="webhook"` (`X-QQBot-Protocol: tts/v1`, returning binary audio or `204/404/501` skip) → built-in `edge-tts` fallback;
   - Added optional `as_voice` boolean to `qqbot_send_file`: `as_voice=true` auto-transcodes non-MP3/SILK/AMR audio via `ffmpeg` into a QQ voice bubble, while `as_voice=false` forces file attachment delivery with caption support.
-- **Configurable Combat Subagent Persona (`dnd.combatAgent.persona`) & Settings Guidance**:
-  - Added `dnd.combatAgent.persona` (`default` | `inherit` | `none` | `<persona-id>`), trimmed redundant tone rules in `STYLE_COMMON_RULES` in favor of persona files, upgraded the Settings panel selector (`standalone` conditionally reveals the ID field), fixed `SelectRow` styling, and filled in missing help hints across Settings.
-- **D&D Reaction Window Natural-Speech Auth, DM Override, Multi-Reaction Coexistence & Unified Delegation**:
+- **Configurable Combat Subagent Persona (`dnd.combatAgent.persona`), Slimmer Tool Schemas & Streamlined Commands**:
+  - Added `dnd.combatAgent.persona` (`default` | `inherit` | `none` | `<persona-id>`), trimmed redundant tone rules in `STYLE_COMMON_RULES` in favor of persona files, upgraded the Settings panel selector (`standalone` conditionally reveals the ID field), fixed `SelectRow` styling, and filled in missing help hints across Settings;
+  - Added `/effort` reasoning control and host-command bridging, streamlined `/effort`, `/model`, `/dsh`, and `/permission` output cards, and slimmed DnD & QQBot tool schema descriptions without structural changes.
+- **D&D Reaction Natural-Speech Auth, DM Override, Unified Delegation & Open-Ground / Multi-Room Battlemaps**:
   - Relaxed real-player chat reaction parsing to recognize natural prefixes/suffixes, common aliases (e.g. `开盾`, `反制`, `尖刻`, `借机`), and multi-clause declarations followed by a question; when the server already holds an active grant for the character/reaction, omitting the `authorization` UUID in `dnd_apply` / opportunity-attack calls now matches that active grant instead of forcing a button click (while keeping strict blocks on pure questions, bystander speech, already-declined reactors, and wrong/stale tokens);
   - Wired `dm_override=true` across all reaction, opportunity-attack, swap-consent, and delegated-PC paths (`dnd_apply` top-level & `reaction.dm_override`, `dnd_check`, `dnd_position`, `resolveMovement`, `assertDeclaredByOwner`), allowing DM to override reaction authorization / declined / claimed states (including player-delegated PCs) without demanding `declared_by`, and eliminating swap-window deadlocks when switched to DM delegation mid-window;
   - Unified delegation entry & tagging: added `/dnd delegate [character] [dm|teammate|nickname|none]`, shared `resolveDelegationInput` with `dnd_character update delegate` (supporting teammate PC names, player nicknames, member IDs, DM aliases, and batch `names`), lifted the delegation rule into shared exploration+combat DM rules, and surfaced `[DM托管]` / `[托管→X]` tags in `/dnd status` and combat party snapshots;
-  - Fixed multi-reaction coexistence (e.g., Cutting Words + Shield): blocked piggybacking `decline` for unanswered teammates in the same `dnd_apply` call, surfaced already-granted teammates for chained settlement, and automatically re-sent filtered reaction buttons showing only remaining unanswered options.
+  - Added open-ground and multi-room battlemap rendering (`dnd_map(room=...)`, `/dnd status` battlemap priority), proactive NPC roleplay guidance in DM rules, and director-notes guidance for `dnd_prepare`.
+- **D&D Grid Teleportation (`teleport`) & Leave Initiative (`leave`)**:
+  - Added `teleport=true` to `dnd_position(action="move")` (supporting `x/y/z`, `to`, `away_from`, and optional `feet` range cap) so Misty Step / Dimension Door / Fey Step bypass walls, enemy surrounds, opportunity attacks, walk-speed consumption, and zero-speed grapples while still validating landing legality and landing-zone effects;
+  - Exposed `dnd_initiative(action="leave")` (accepting `name` or `participants`) to cleanly remove fleeing or off-battle combatants and clear their grid cells without ending combat, safely advancing the turn pointer when removing the active actor.
+
+### Fixed & Hardened
+
+- **Multi-Reaction Coexistence**: Blocked piggybacking `decline` for unanswered teammates in the same `dnd_apply` call, surfaced already-granted teammates for chained settlement, and automatically re-sent filtered reaction buttons showing only remaining unanswered options.
+- **Room Trigger `requires` Filtering & Active Room Flags**: Updated `pendingTriggers()` to evaluate `t.requires` (preventing disabled traps such as deactivated Room 50 mirrors from resurfacing on revisit) and added `roomActiveFlags()` to surface active room-scoped flags immediately below DM notes in `dnd_move`, `roomCard`, and combat handoff notes.
+- **Split-Party Fight Room & Combat Handoff Memory**: Persisted `InitiativeState.room` and unified `resolveFightRoom()` across `summarizeCombat()`, `roomCombatNotes()`, default `dnd_lookup(kind="room")`, and `dnd_initiative start`; enriched non-rehearsal combat handoff prefixes with the latest progress summary, active-chapter flags, and open/recent chronicle entries; extended `dnd_chronicle search` to search both `chronicle` and `summaries`.
+- **Bounded Source Keyword Snippets, Stale Button Race Guard & Combat-Child Explore Guard**: Switched large-section `dnd_lookup(kind="source")` hits to keyword-centered line windows with accurate continuation `offset`s; updated `sendDndFollowup()` to wait for `whenIdle()` before re-checking button `#R` / initiative validity and attaching fresh snapshots (discarding already-settled reaction clicks); blocked non-combatant PCs from exploring non-battle rooms during combat subagent takeover.
 
 ### Changed & Removed
 

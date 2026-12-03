@@ -1,6 +1,6 @@
 # Agent 安装与版本迁移指引（`dsh-dungeon-master`）
 
-本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `0.9.x / < 0.9.0 → 0.10.x`（含 `0.8.x` 及更早版本）迁移清单。
+本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `0.10.x / 0.9.x / < 0.9.0 → 0.11.x`（含 `0.8.x` 及更早版本）迁移清单。
 
 ---
 
@@ -91,7 +91,9 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ---
 
-### 未发布变更（`0.10.0 → 下一版本` 预迁指引）
+### `0.10.x → 0.11.0` 迁移检查表（向后兼容团档，无数据迁移）
+
+`0.11.0` 完全兼容既有 `0.10.x` / `0.9.x` 团档、角色卡与共享笔记；升级后**重启一次 `dsh` 进程**并核对以下 3 项即可：
 
 1. **语音合成收口与 `ctx.qqbot` 扩展口**：
    - `config.speak` 移除 `elevenlabs`、`deepseek`、`gsvUrl`/`gsvSpeed`，统一为 `mode: 'edge' | 'openai' | 'webhook'` + `endpoint`/`apiKey`/`apiKeyEnv`/`model`/`defaultVoice`/`roleVoices`/`speed`/`timeoutMs`/`fallbackToEdge`。
@@ -99,8 +101,9 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
    - 残留的 `sing` 与旧 `speak` 私有字段可安全加载；插件启动日志与 `/bot-doctor` 会主动输出迁移提醒，在设置页保存一次配置即自动清理。
 2. **`qqbot_send_file` 新增可选 `as_voice` 开关**：
    - `as_voice: true` 支持任意音频自动经 `ffmpeg` 转 MP3 按 QQ 语音泡发出；`as_voice: false` 可将 `.mp3`/`.wav` 等强制按普通文件附件发送并附带 `caption`。
-3. **战斗代理独立人设（`dnd.combatAgent.persona`）**：
+3. **战斗代理独立人设（`dnd.combatAgent.persona`）与 D&D 战斗加固**：
    - 默认 `'default'`（加载默认人设），支持 `'inherit'`（跟随当前群激活人设）、`'none'`（纯战斗主持）或指定人设 ID（设置页以单选呈现，选 `standalone` 时展开独立人设 ID 填空项）。
+   - 新增 `/dnd delegate` 统一托管命令、`dnd_position move(teleport=true)` 瞬移、`dnd_initiative leave` 离场脱战、重访房间 `requires` 触发过滤与已生效状态展示、分队开战 `initiative.room` 锁定、战斗交接前情摘要/账本联合检索、原书关键词切窗及按钮旧快照竞态防护（旧团档自动兼容，无需迁移）。
 
 ---
 
@@ -177,13 +180,17 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 - [ ] `~/.dsh/profiles/<profile>/cordis.patch.yml` 可正常解析为 YAML 数组，且 `id: im-qqbot` 的既有凭据、`ownerOpenid` 与白名单完整保留；
 - [ ] `package.json`（profile 侧）不存在 `@tencent-connect/dsh-qqbot` 与 `dsh-dungeon-master` 并存冲突；
-- [ ] 从 `0.9.x` 升级至 `0.10.0` 时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.10.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
+- [ ] 从 `0.10.x` 升级至 `0.11.0` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.11.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
 - [ ] 原跑团存档目录（`<dnd.root>/campaigns/` 或 `<cwd>/dnd/campaigns/`）完好；
 - [ ] 已重启 `dsh` 进程使新版后端生效，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
 
 ---
 
 ## 五、常见升级排障速查
+
+**0.11.0+ 增量说明（`ctx.qqbot` 伴生接口与可插拔 TTS、战斗人设与反应/托管加固、战术瞬移与先攻脱战）：** 向后兼容 `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
+- **插件扩展与 TTS 收口**：新增对外 Cordis 服务 `ctx.qqbot`（`QQBotService`），`qqbot_speak` 统一为外部 Provider / `openai` / `webhook`（`tts/v1`）/ `edge-tts` 三层链路，`qqbot_send_file` 支持 `as_voice`；移除私有厂商 TTS 字段与 `qqbot_sing`（旧键安全兼容并自动清理）。
+- **D&D 战斗可靠性与体验升级**：新增 `dnd.combatAgent.persona`、`/effort`、`/dnd delegate`、反应窗口口语授权与全链路 `dm_override`、多反应共存保护、空地/多房间战棋出图、`dnd_position move(teleport=true)` 瞬移、`dnd_initiative leave` 脱战；修复重访触发器 `requires` 校验与本房已生效状态回显、分队交战房锁定、战斗交接前情与账本联合查进度、超长单节原书关键词切窗、按钮滞后旧快照竞态与非参战离场探索拦截。
 
 **0.10.0+ 增量说明（视频理解接口统一、D&D 体型/六边形/世界时钟与 DM 上下文瘦身）：** 向后兼容 `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
 - **D&D 战斗与地下城增强**：新增生物体型/多格占格/边缘测距与动态变形（`size`/`footprint`/`reach`、`override_size`/`size_delta`、`squeeze` 窄道挤压）、按房间可选的 DMG 六边形宫格战棋（`grid="hex"`）与 `npm run validate:adventures` 模组校验命令；新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；随包新增 `skills/dnd-combat-stats/`（骰运与 DPS/DPR 统计 skill）。所有新字段均为可选，完全向后兼容旧团档。
