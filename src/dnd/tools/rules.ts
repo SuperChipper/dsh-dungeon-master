@@ -2,7 +2,7 @@
  * dnd_rule 工具：支持在确认村规/第三方扩展（如魔兽 5e、自制神器、个人宿命特性）时，
  * 直接通过声明式钩子与安全公式热注册进当前团档或全局规则库，无需改代码重启。
  */
-import { pushLog } from '../campaign.ts';
+import { parseRuleset, pushLog, rulesetLabel, rulesetOf, setRuleset } from '../campaign.ts';
 import {
   BUILTIN_EFFECTS,
   type CustomEffectDef,
@@ -129,9 +129,10 @@ export function registerRuleTools(kit: ToolKit): void {
 
   register(
     'dnd_rule',
-    '查询/热注册扩展规则与村规（define/list/show/remove）；与 traits 或状态同名即自动结算。公式变量：level/class_level/prof/str_mod..cha_mod/slot_level/hp/max_hp/target_hp/target_max_hp/min/max/floor/ceil。',
+    '查询/热注册扩展规则与村规（define/list/show/remove），或查看/切换本团规则版本（ruleset: 5e|5r，战斗中禁止切换）；与 traits 或状态同名即自动结算。公式变量：level/class_level/prof/str_mod..cha_mod/slot_level/hp/max_hp/target_hp/target_max_hp/min/max/floor/ceil。',
     {
-      action: { type: 'string', enum: ['define', 'list', 'show', 'remove'] },
+      action: { type: 'string', enum: ['define', 'list', 'show', 'remove', 'ruleset'] },
+      ruleset: { type: 'string', enum: ['5e', '5r'], description: 'ruleset: 目标规则版本（"5e" 为 2014，"5r" 为 2024）；省略则查看当前版本。' },
       scope: { type: 'string', enum: ['campaign', 'global'], description: 'campaign 本团（默认）；global 跨团。' },
       name: { type: 'string', description: '规则/特性/状态标准名。' },
       aliases: { type: 'array', items: { type: 'string' }, description: '同义词/英文名。' },
@@ -195,6 +196,28 @@ export function registerRuleTools(kit: ToolKit): void {
       const scope = args.scope === 'global' ? 'global' : 'campaign';
       const key = recordOf(exec).sessionKey;
       const globalMap = service.globalEffects();
+
+      if (action === 'ruleset') {
+        const rawTarget = str(args.ruleset);
+        if (rawTarget === undefined) {
+          const found = service.active(key) ?? service.saved(key);
+          if (found === undefined) throw new Error('这个群还没有团档，请先 /dnd start 开团');
+          const cur = rulesetOf(found.campaign);
+          const combatTip = found.campaign.initiative !== undefined
+            ? '（当前战斗中不可切换，结束战斗后可切换）'
+            : '（非战斗/停团期可传 ruleset="5e"|"5r" 或用 /dnd ruleset 5e|5r 切换）';
+          return `当前团档规则版本：${rulesetLabel(cur)}（${cur}）${combatTip}`;
+        }
+        const target = parseRuleset(rawTarget);
+        if (target === undefined) {
+          throw new Error(`不认识的规则版本「${rawTarget}」，请传 "5e"（2014）或 "5r"（2024）`);
+        }
+        return mutate(exec, (c) => {
+          const res = setRuleset(c, target);
+          if (!res.changed) return `当前团档已是 ${rulesetLabel(res.after)}（${res.after}），无需切换。`;
+          return `已切换规则版本：${rulesetLabel(res.before)} → ${rulesetLabel(res.after)}（${res.after}）。`;
+        }, { allowPaused: true });
+      }
 
       if (action === 'list') {
         const found = service.active(key) ?? service.saved(key);

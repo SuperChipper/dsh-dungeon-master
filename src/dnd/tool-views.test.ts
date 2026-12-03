@@ -123,7 +123,8 @@ describe('主 DM 的探索工具视图', () => {
     t.tools.register.mockImplementation((d) => { if (d.name === 'dnd_apply') throw new Error('unsupported'); return register(d); });
     t.scope.sync(t.record);
     expect(t.own.size).toBe(0);
-    expect(t.visible().size).toBe(t.full.size);
+    expect(t.visible().has('dnd_consult_dm')).toBe(false);
+    expect(t.visible().size).toBe(t.full.size - 1);
     const other = table();
     other.scope.sync(other.record);
     other.scope.disposeAll();

@@ -6,6 +6,8 @@ import type { ImQQBotConfig } from '../config.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
 import { PeerSendQueue } from './peer-send-queue.ts';
 import { AUTO_STEER_CANCEL_REASON, TurnSteerTracker } from './turn-steer.ts';
+import { getEngagementTracker } from '../features/reply-desire.ts';
+import type { SilentCaptureChannel, SilentCaptureResult } from './index.ts';
 
 function createLogger(): Logger {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -675,6 +677,444 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(session.update).toHaveBeenLastCalledWith('结合补充后的完整回答');
       expect(session.complete).toHaveBeenCalledTimes(1);
       expect(bot.sendMarkdown).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('主 DM 静默捕获通道 (SilentCaptureChannel)', () => {
+    const sess = { header: { id: 'sess-qq' } };
+    const endSuccess = { type: 'turn/end', data: { reason: { kind: 'completed' } } };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('流式帧与旧 assistant/chunk 零外发，不触发 turnSteer.onStreamStart 且不建 buffer', async () => {
+      const turnSteer = new TurnSteerTracker();
+      const onStreamStartSpy = vi.spyOn(turnSteer, 'onStreamStart');
+      const onSessionEventSpy = vi.spyOn(turnSteer, 'onSessionEvent');
+      const observe = vi.fn(() => false);
+      const env = setup();
+      const channel: SilentCaptureChannel = env.outbound;
+      Object.assign(env.manager, { turnSteer, combatAgents: { observe } });
+
+      expect(channel.isSilentCapturing('sess-qq')).toBe(false);
+      const pending: Promise<SilentCaptureResult> = channel.armSilentCapture('sess-qq');
+      expect(channel.isSilentCapturing('sess-qq')).toBe(true);
+
+      env.outbound.routeStreamFrame('sess-qq', start('a1'));
+      env.outbound.routeStreamFrame('sess-qq', delta('a1', '流式草稿绝不能发出去'));
+      env.outbound.routeSessionEvent(sess, {
+        type: 'assistant/chunk',
+        data: { chunk: { type: 'text-delta', text: '旧通道增量也绝不外发' } },
+      });
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(onStreamStartSpy).not.toHaveBeenCalled();
+      expect(env.bot.openStream).not.toHaveBeenCalled();
+      expect(env.session.update).not.toHaveBeenCalled();
+      expect(env.bot.sendMarkdown).not.toHaveBeenCalled();
+
+      env.outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '私下裁定：允许法师利用柱子掩护。' }] } },
+      });
+      expect(onSessionEventSpy).not.toHaveBeenCalled();
+      expect(observe).toHaveBeenCalledTimes(2);
+
+      env.outbound.routeSessionEvent(sess, endSuccess);
+      expect(observe).toHaveBeenCalledTimes(3);
+      const result = await pending;
+      expect(result).toEqual({ ok: true, text: '私下裁定：允许法师利用柱子掩护。' });
+      expect(channel.isSilentCapturing('sess-qq')).toBe(false);
+    });
+
+    it('durable 文本静默捕获：更新 contextTokens/usage 日志，过滤 💭 调工具思考并清洗伪工具块，不调 addSkippedCalls', async () => {
+      const record = createRecord(groupTarget);
+      const { outbound, bot, manager, logger } = setup({ record });
+      const turnSteer = new TurnSteerTracker();
+      vi.spyOn(turnSteer, 'isSteerAborted').mockReturnValue(true);
+      Object.assign(manager, { turnSteer });
+
+      const pending = outbound.armSilentCapture('sess-qq');
+
+      // 1) interrupted && steerAborted 消息被忽略
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: {
+          interrupted: true,
+          message: { content: [{ type: 'text', text: '被打断的半截草稿' }] },
+        },
+      });
+
+      // 2) 调工具同一跳以 💭 开头的思考被整段丢弃
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              { type: 'text', text: '  💭先查一下战前约定再回答' },
+              { type: 'tool-call', id: 'tc1', name: 'dnd_chronicle', arguments: '{"action":"list"}' },
+            ],
+          },
+          usage: { inputTokens: 120, outputTokens: 30, cacheReadTokens: 200 },
+        },
+      });
+
+      // 3) 无 tool-call 的泄露 💭 CoT 与伪工具块被 sanitizePseudoToolText 清洗，且不写 addSkippedCalls
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [{
+              type: 'text',
+              text: '💭Let us check the rule. 裁定如下：该通道未坍塌。[::dnd_move::]{"room":"r1"}[::/dnd_move::]',
+            }],
+          },
+          usage: { inputTokens: 150, outputTokens: 40, cacheReadTokens: 250 },
+        },
+      });
+
+      outbound.routeSessionEvent(sess, endSuccess);
+      const result = await pending;
+
+      expect(result).toEqual({ ok: true, text: '裁定如下：该通道未坍塌。' });
+      expect(record.contextTokens).toBe(150 + 40 + 250);
+      const usageLogs = vi.mocked(logger.info).mock.calls.map(([m]) => m).filter((m) => m.includes('usage'));
+      expect(usageLogs).toHaveLength(2);
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(manager.addSkippedCalls).not.toHaveBeenCalled();
+    });
+
+    it('tool/call 与 tool/result（含报错与 caption）零外发且不污染 captions / turnTools', async () => {
+      const record = createRecord(c2cTarget);
+      const { outbound, bot, manager } = setup({
+        record,
+        config: createConfig({ showToolResults: true }),
+      });
+
+      const pending = outbound.armSilentCapture('sess-qq');
+      const leakedCaption = '这是咨询期间不该进 captions 的文本';
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/call',
+        data: { callId: 'c-file', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/x.png', caption: leakedCaption }) },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/result',
+        data: { message: { source: { callId: 'c-file' } } },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/call',
+        data: { callId: 'c-err', name: 'web_fetch', arguments: '{"url":"http://example.com"}' },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/result',
+        data: { message: { source: { callId: 'c-err' } }, error: { name: 'WebError', code: 'FETCH_FAILED' } },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '仅私下可见裁定' }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+
+      expect(await pending).toEqual({ ok: true, text: '仅私下可见裁定' });
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(manager.settleNoteInjection).not.toHaveBeenCalled();
+
+      // 下一轮普通回复若说出相同文本，不应被上一轮静默捕获中的 caption 错误去重
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: leakedCaption }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, leakedCaption);
+      expect(manager.settleNoteInjection).toHaveBeenLastCalledWith(
+        expect.anything(),
+        true,
+        { reply: leakedCaption },
+      );
+    });
+
+    it('turn/end 不触达 settleNoteInjection、getEngagementTracker().touch、bot.sendMarkdown，也不清 voiceReplySentAt', async () => {
+      const record = createRecord(groupTarget);
+      Object.assign(record, { scope: 'group', peerId: 'group-1', voiceReplySentAt: 999_000 });
+      const { outbound, bot, manager } = setup({
+        record,
+        config: createConfig({
+          replyDesire: { engagedMs: 60_000 } as unknown as ImQQBotConfig['replyDesire'],
+          groupTrigger: { mode: 'desire' } as unknown as ImQQBotConfig['groupTrigger'],
+        }),
+      });
+      const touchSpy = vi.spyOn(getEngagementTracker(), 'touch');
+
+      const pending = outbound.armSilentCapture('sess-qq');
+      // auto-steer turn/end 不应提前结束静默捕获
+      outbound.routeSessionEvent(sess, {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
+      });
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
+
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '正常裁定文本' }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+
+      expect(await pending).toEqual({ ok: true, text: '正常裁定文本' });
+      expect(manager.settleNoteInjection).not.toHaveBeenCalled();
+      expect(touchSpy).not.toHaveBeenCalled();
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(record.voiceReplySentAt).toBe(999_000);
+    });
+
+    it('错误轮次返回 { ok: false, text, error } 且绝不往群发异常提示', async () => {
+      const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
+      const pending = outbound.armSilentCapture('sess-qq');
+
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '半截裁定' }] } },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'turn/end',
+        data: { reason: { kind: 'error', error: { code: 'UPSTREAM', message: 'gateway timeout' } } },
+      });
+
+      expect(await pending).toEqual({
+        ok: false,
+        text: '半截裁定',
+        error: 'UPSTREAM: gateway timeout',
+      });
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(manager.settleNoteInjection).not.toHaveBeenCalled();
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
+    });
+
+    it.each([
+      {
+        label: 'aborted',
+        reason: { kind: 'aborted', reason: { kind: 'user', reason: 'dnd_consult_timeout' } },
+        expectedError: 'ABORTED: dnd_consult_timeout',
+      },
+      {
+        label: 'cancelled',
+        reason: { kind: 'cancelled', message: 'manual stop' },
+        expectedError: 'CANCELLED: manual stop',
+      },
+      {
+        label: 'failed',
+        reason: { kind: 'failed', failure: { code: 'LLM_FAIL', message: 'broken stream' } },
+        expectedError: 'LLM_FAIL: broken stream',
+      },
+    ])('非 auto-steer 的 $label turn/end 与 interrupted 消息均不外泄并判为 ok: false', async ({ reason, expectedError }) => {
+      const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
+      const pending = outbound.armSilentCapture('sess-qq');
+
+      // 非 steer 取消（steerAborted === false）产生的 interrupted: true 半截消息也必须丢弃
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: {
+          interrupted: true,
+          message: { content: [{ type: 'text', text: '被中断的半截私下草稿' }] },
+        },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'turn/end',
+        data: { reason },
+      });
+
+      expect(await pending).toEqual({
+        ok: false,
+        text: '',
+        error: expectedError,
+      });
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(manager.settleNoteInjection).not.toHaveBeenCalled();
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
+    });
+
+    it('运行态 clearSilentCapture 立即解挂并在残余轮次 turn/end 前持续排空静默拦截，零外发', async () => {
+      const record = createRecord(groupTarget);
+      Object.assign(record, { scope: 'group', peerId: 'group-drain', agent: { status: 'running' } });
+      const { outbound, bot, manager } = setup({
+        record,
+        config: createConfig({
+          showToolResults: true,
+          replyDesire: { engagedMs: 60_000 } as unknown as ImQQBotConfig['replyDesire'],
+          groupTrigger: { mode: 'desire' } as unknown as ImQQBotConfig['groupTrigger'],
+        }),
+      });
+      const turnSteer = new TurnSteerTracker();
+      const onSessionEventSpy = vi.spyOn(turnSteer, 'onSessionEvent');
+      const touchSpy = vi.spyOn(getEngagementTracker(), 'touch');
+      Object.assign(manager, { turnSteer });
+
+      const pending = outbound.armSilentCapture('sess-qq');
+      outbound.clearSilentCapture('sess-qq');
+
+      // Promise 立即解挂，但 agent 仍处于 running，drainingSilentCaptures 继续维持静默拦截
+      expect(await pending).toEqual({ ok: false, text: '', error: 'CAPTURE_CLEARED' });
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
+      expect(() => outbound.armSilentCapture('sess-qq')).toThrow('already armed');
+      expect(() => outbound.armMediaReview('sess-qq', { evidence: {}, fallbackText: 'fallback' })).toThrow('Silent capture is active');
+
+      // 残余轮次的流式帧、工具报错、interrupted/普通 assistant/message 与 aborted turn/end 全部零外发
+      outbound.routeStreamFrame('sess-qq', start('drain-1'));
+      outbound.routeStreamFrame('sess-qq', delta('drain-1', '迟到的私密流式碎片'));
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/call',
+        data: { callId: 't-drain', name: 'web_fetch', arguments: '{"url":"https://example.com"}' },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/result',
+        data: { message: { source: { callId: 't-drain' } }, error: { name: 'Err', code: 'ABORTED' } },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { interrupted: true, message: { content: [{ type: 'text', text: '迟到半截裁定' }] } },
+      });
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '迟到完整裁定' }] } },
+      });
+      // auto-steer turn/end 不应提前解除 draining
+      outbound.routeSessionEvent(sess, {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
+      });
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
+
+      // 非 auto-steer 的残余 turn/end 到来后才真正解除 draining，且不触达群发/笔记结算/engagement
+      outbound.routeSessionEvent(sess, {
+        type: 'turn/end',
+        data: { reason: { kind: 'aborted', reason: { kind: 'user', reason: 'dnd_consult_timeout' } } },
+      });
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
+      expect(bot.openStream).not.toHaveBeenCalled();
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(manager.settleNoteInjection).not.toHaveBeenCalled();
+      expect(touchSpy).not.toHaveBeenCalled();
+      expect(onSessionEventSpy).not.toHaveBeenCalled();
+
+      // 下一轮普通回复恢复正常
+      Object.assign(record.agent, { status: 'idle' });
+      outbound.routeSessionEvent(sess, { type: 'turn/start', data: {} });
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '排空后的正常群聊回复' }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '排空后的正常群聊回复');
+      expect(manager.settleNoteInjection).toHaveBeenCalledWith(
+        expect.anything(),
+        true,
+        { reply: '排空后的正常群聊回复' },
+      );
+    });
+
+    it('运行态 draining 若残余 turn/end 缺失，新 turn/start 到来自动解除并恢复正常出站', async () => {
+      const record = createRecord(groupTarget);
+      Object.assign(record, { scope: 'group', peerId: 'group-new-turn', agent: { status: 'running' } });
+      const { outbound, bot, manager } = setup({ record });
+      const turnSteer = new TurnSteerTracker();
+      const onSessionEventSpy = vi.spyOn(turnSteer, 'onSessionEvent');
+      Object.assign(manager, { turnSteer });
+
+      const pending = outbound.armSilentCapture('sess-qq');
+      outbound.clearSilentCapture('sess-qq');
+      await pending;
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
+
+      // 残余 turn/end 丢失，宿主直接开启新一轮 turn/start
+      outbound.routeSessionEvent(sess, { type: 'turn/start', data: {} });
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
+      expect(onSessionEventSpy).toHaveBeenCalledWith('sess-qq', { type: 'turn/start', data: {} });
+
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '新回合正常回复' }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '新回合正常回复');
+    });
+
+    it('重复 arm 与冲突 arm 立即同步抛错 (fail-fast)', async () => {
+      const env1 = setup();
+      const p1 = env1.outbound.armSilentCapture('sess-qq');
+      expect(() => env1.outbound.armSilentCapture('sess-qq')).toThrow('already armed');
+      expect(() => env1.outbound.armMediaReview('sess-qq', { evidence: {}, fallbackText: 'fallback' })).toThrow('Silent capture is active');
+      env1.outbound.clearSilentCapture('sess-qq');
+      await p1;
+
+      const env2 = setup();
+      env2.outbound.armMediaReview('sess-qq', { evidence: {}, fallbackText: 'fallback' });
+      expect(() => env2.outbound.armSilentCapture('sess-qq')).toThrow('active outbound turn');
+
+      const env3 = setup();
+      env3.outbound.routeStreamFrame('sess-qq', delta('a1', 'already streaming'));
+      expect(() => env3.outbound.armSilentCapture('sess-qq')).toThrow('active outbound turn');
+
+      const env4 = setup();
+      env4.outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'already published' }] } },
+      });
+      expect(() => env4.outbound.armSilentCapture('sess-qq')).toThrow('active outbound turn');
+    });
+
+    it('clearSilentCapture 幂等收敛并解挂 Promise，解除后下一轮普通回复恢复正常发送', async () => {
+      const { outbound, bot, session, manager } = setup();
+      const pending = outbound.armSilentCapture('sess-qq');
+
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '未完成咨询' }] } },
+      });
+      outbound.clearSilentCapture('sess-qq');
+      expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
+      // 再次调用保持幂等，不抛错
+      expect(() => outbound.clearSilentCapture('sess-qq')).not.toThrow();
+
+      expect(await pending).toEqual({
+        ok: false,
+        text: '未完成咨询',
+        error: 'CAPTURE_CLEARED',
+      });
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+      expect(bot.openStream).not.toHaveBeenCalled();
+
+      // 下一轮普通回复恢复正常流式 + 笔记结算
+      outbound.routeStreamFrame('sess-qq', start('normal-1'));
+      outbound.routeStreamFrame('sess-qq', delta('normal-1', '恢复正常群聊回复'));
+      await vi.advanceTimersByTimeAsync(200);
+      outbound.routeSessionEvent(sess, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: '恢复正常群聊回复' }] } },
+      });
+      outbound.routeSessionEvent(sess, endSuccess);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(bot.openStream).toHaveBeenCalledTimes(1);
+      expect(session.update).toHaveBeenCalledWith('恢复正常群聊回复');
+      expect(session.complete).toHaveBeenCalledTimes(1);
+      expect(manager.settleNoteInjection).toHaveBeenCalledWith(
+        expect.anything(),
+        true,
+        { reply: '恢复正常群聊回复' },
+      );
     });
   });
 });

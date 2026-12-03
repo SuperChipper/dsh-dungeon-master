@@ -11,17 +11,21 @@ import type { Logger } from '../types.ts';
 import type { ChatScope } from '../types.ts';
 import { installHostCompactionGuard, readSessionEvents, suppressScopeRuntimeContext } from '../host-adapter/index.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
-import { summarize, type Campaign, type Character, type CombatLedgerEntry, type Resource } from './campaign.ts';
+import { resolveFightRoom, summarize, type Campaign, type Character, type CombatLedgerEntry, type Resource } from './campaign.ts';
+import { roomGraph } from './adventure.ts';
 import { chronicleLines } from './chronicle.ts';
+import { findRoom } from './dungeon.ts';
 import type { DndService } from './dnd-service.ts';
 import { combatPartyContext } from './combat-context.ts';
 import type { DndToolView } from './tool-views.ts';
+import type { SilentCaptureChannel, SilentCaptureResult } from '../transport/outbound.ts';
 import { isAutoSteerTurnEnd } from '../transport/turn-steer.ts';
 
 /** 不继承终端、文件、任意委派或剧情推进能力，群权限不因战斗委派扩大。 */
 export const COMBAT_TOOLS = [
   'dnd_roll', 'dnd_check', 'dnd_apply', 'dnd_initiative', 'dnd_position', 'dnd_move', 'dnd_map',
   'dnd_lookup', 'dnd_srd', 'dnd_resource', 'dnd_character', 'dnd_undo', 'dnd_chronicle', 'dnd_clock', 'dnd_end', 'dnd_rule',
+  'dnd_consult_dm',
 ] as const;
 
 interface Usage {
@@ -93,6 +97,40 @@ interface ActiveCombat {
   lastForceSeq?: number;
   lastPrompt?: string;
   pendingTurnEnd?: Promise<void>;
+  consulting?: boolean;
+  consultInFlight?: boolean;
+  consultCountThisTurn?: number;
+}
+
+const CONSULT_IDLE_WAIT_MS = 3_000;
+const CONSULT_PROMPT_PREFIX = '[系统 · 战斗代理私下咨询，回复仅传给战斗代理不会发群]';
+
+function isAgentIdle(agent: DshAgent): boolean {
+  return agent.status === 'idle';
+}
+
+async function waitForAgentIdle(agent: DshAgent, maxMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (isAgentIdle(agent)) return true;
+  if (signal?.aborted) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const racers: Array<Promise<unknown>> = [
+      agent.whenIdle().catch(() => {}),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); }),
+    ];
+    if (signal !== undefined) {
+      racers.push(new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }));
+    }
+    await Promise.race(racers);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal !== undefined && onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
+  return isAgentIdle(agent);
 }
 
 const TURN_SNAPSHOT_PREFIX_RE = /^【团况 · DM 视角（本轮最新快照，旧快照作废）】\n[\s\S]*?\n\n/;
@@ -125,6 +163,7 @@ export function recentCombatDialogue(agent: DshAgent, maxChars: number, fromComb
       ? stripTurnSnapshotPrefix(rawText).trim()
       : rawText;
     if (!text) continue;
+    if (event.type === 'user/message' && text.startsWith('[系统 · 战斗代理私下咨询')) continue;
     lines.unshift(`${event.type === 'user/message' ? '玩家' : '主 DM'}：${text.slice(-left)}`);
     left -= text.length;
     if (left <= 0) break;
@@ -445,6 +484,8 @@ export class DndCombatAgents {
     private readonly fallback?: (main: SessionRecord) => CombatFallbackState | undefined,
     private readonly snapshotIntervalTurns: () => number = () => 4,
     private readonly resolvePersona?: (main: SessionRecord, personaId: string) => string | undefined,
+    private readonly silentCapture?: SilentCaptureChannel,
+    private readonly consultTimeoutMs = 45_000,
   ) {}
 
   private candidateFallbacks(main: SessionRecord, excludeKeys: ReadonlySet<string>): CombatRoute[] {
@@ -588,6 +629,7 @@ export class DndCombatAgents {
   public decorateInboundText(record: SessionRecord, text: string): string {
     const active = this.active.get(record.sessionKey);
     if (active === undefined || active.child.agent !== record.agent) return text;
+    active.consultCountThisTurn = 0;
     active.lastPrompt = text;
     return this.decorateTurnText(record, text);
   }
@@ -595,6 +637,7 @@ export class DndCombatAgents {
   public decorateFollowupMessage(record: SessionRecord, message: unknown): unknown {
     const active = this.active.get(record.sessionKey);
     if (active === undefined || active.child.agent !== record.agent) return message;
+    active.consultCountThisTurn = 0;
     if (typeof message !== 'object' || message === null || !Array.isArray((message as { content?: unknown }).content)) {
       return message;
     }
@@ -640,10 +683,189 @@ export class DndCombatAgents {
 
   public current(key: string): SessionRecord | undefined { return this.active.get(key)?.child; }
   public toolView(record: { sessionKey: string; agent: object }): DndToolView {
+    if (this.isChild(record.agent as DshAgent)) return 'combat';
+    const active = this.active.get(record.sessionKey);
+    if (active !== undefined) return active.consulting === true ? 'consult' : 'waiting';
     const config = this.settings();
     if (!config?.enabled || !config.provider.trim() || !config.model.trim() || this.failed.has(record.sessionKey)) return 'full';
-    if (this.isChild(record.agent as DshAgent)) return 'full';
-    return this.active.has(record.sessionKey) ? 'waiting' : 'narrative';
+    return 'narrative';
+  }
+
+  public isConsulting(sessionKey: string, agent: DshAgent): boolean {
+    const active = this.active.get(sessionKey);
+    return active !== undefined && active.consulting === true && active.main.agent === agent;
+  }
+
+  private abortActiveConsultSync(active: ActiveCombat, reason: string): boolean {
+    const hadConsult = active.consulting === true || this.silentCapture?.isSilentCapturing(active.main.sessionId) === true;
+    if (!hadConsult) return false;
+    try {
+      active.main.agent.cancel({ kind: 'user', reason });
+    } catch {
+      // best effort
+    }
+    this.silentCapture?.clearSilentCapture(active.main.sessionId);
+    active.consulting = false;
+    return true;
+  }
+
+  private async abortActiveConsultAsync(active: ActiveCombat, reason: string, waitMs = 1_500): Promise<boolean> {
+    const hadConsult = active.consulting === true || this.silentCapture?.isSilentCapturing(active.main.sessionId) === true;
+    if (!hadConsult) return false;
+    try {
+      active.main.agent.cancel({ kind: 'user', reason });
+    } catch {
+      // best effort
+    }
+    await waitForAgentIdle(active.main.agent, waitMs);
+    this.silentCapture?.clearSilentCapture(active.main.sessionId);
+    active.consulting = false;
+    return true;
+  }
+
+  /**
+   * 战斗子代理私下向主 DM 只读请示：临时将主 DM 切至 `'consult'` 只读视图并通过
+   * `SilentCaptureChannel` 静默捕获回复，绝不外发到 QQ 群；无论成功、失败或超时均清理捕获并恢复视图。
+   */
+  public async consultMainDm(
+    childRecord: SessionRecord,
+    input: { question: string; context?: string },
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<string> {
+    const question = input.question.trim();
+    if (!question) throw new Error('dnd_consult_dm 需要提供非空 question');
+    const active = this.active.get(childRecord.sessionKey);
+    if (active === undefined || active.child.agent !== childRecord.agent) {
+      throw new Error('dnd_consult_dm 仅限当前活跃的战斗子代理在战斗中使用');
+    }
+    if (active.consultInFlight === true || active.consulting === true) {
+      throw new Error('当前已有正在进行的主 DM 咨询，请勿并发重复调用');
+    }
+    if ((active.consultCountThisTurn ?? 0) >= 1) {
+      throw new Error('dnd_consult_dm 每回合最多请示主 DM 1 次；请结合现有团档、账本与战前交接自行裁定，或在下一回合需要时再请示');
+    }
+    if (opts?.signal?.aborted) {
+      return '【主 DM 咨询已中止】当前战斗回合已被取消，请按最新局面处理。';
+    }
+    if (this.disposed) {
+      return '【主 DM 咨询已中止】当前战斗代理已释放，请按最新团况处理。';
+    }
+    if (this.silentCapture === undefined) {
+      return '【主 DM 暂不可咨询】当前未挂载静默咨询通道。请基于现有团档、dnd_chronicle / dnd_lookup 与战前交接自行做出合理裁定；如有待确认的剧情约定，战后交回主 DM 补齐。';
+    }
+
+    active.consultInFlight = true;
+    try {
+      if (!isAgentIdle(active.main.agent)) {
+        const idle = await waitForAgentIdle(active.main.agent, CONSULT_IDLE_WAIT_MS, opts?.signal);
+        if (opts?.signal?.aborted) {
+          return '【主 DM 咨询已中止】当前战斗回合已被取消，请按最新局面处理。';
+        }
+        if (this.disposed || this.active.get(childRecord.sessionKey) !== active) {
+          return '【主 DM 咨询已中止】当前战斗委派状态已变更，请按最新团况处理。';
+        }
+        if (!idle) {
+          active.consultCountThisTurn = (active.consultCountThisTurn ?? 0) + 1;
+          return '【主 DM 忙碌中】主 DM 当前正在处理其他任务，暂时无法回应咨询。请先基于现有团档与战前交接自行做出保守裁定，勿阻塞本回合战斗。';
+        }
+      }
+
+      const found = this.service.active(childRecord.sessionKey);
+      const round = found?.campaign.initiative?.round;
+      const roomId = found !== undefined ? resolveFightRoom(found.campaign) : undefined;
+      const roomName = found !== undefined && roomId !== undefined
+        ? (findRoom(roomGraph(found.adventure), roomId)?.name ?? roomId)
+        : undefined;
+      const locationLine = [
+        round !== undefined ? `第 ${round} 轮` : undefined,
+        roomName !== undefined ? `${roomName}${roomId !== undefined && roomName !== roomId ? `（${roomId}）` : ''}` : undefined,
+      ].filter(Boolean).join('｜');
+      const contextText = input.context?.trim();
+      const consultPrompt = [
+        CONSULT_PROMPT_PREFIX,
+        ...(locationLine ? [`当前战况：${locationLine}`] : []),
+        `战斗代理问题：${question}`,
+        ...(contextText ? [`补充上下文：${contextText}`] : []),
+        '【回复要求】',
+        '- 请仅基于你的战前对话记忆与当前可用的只读查询工具（dnd_lookup / dnd_srd / dnd_chronicle search|list）给出 3–6 句简明、权威的裁定或事实说明。',
+        '- 严禁修改团档、掷骰或推进剧情；不要寒暄、不要对玩家说话，直接给战斗代理可执行的结论与关键边界。',
+      ].join('\n');
+
+      active.consultCountThisTurn = (active.consultCountThisTurn ?? 0) + 1;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      active.consulting = true;
+      this.syncTools(active.main);
+      try {
+        const capturePromise = this.silentCapture.armSilentCapture(active.main.sessionId);
+        active.main.agent.followup(createUserMessage({ content: [{ type: 'text', text: consultPrompt }], source: { kind: 'user' } }));
+        const timeoutMs = Math.max(50, opts?.timeoutMs ?? this.consultTimeoutMs);
+        type ConsultOutcome =
+          | { kind: 'captured'; result: SilentCaptureResult }
+          | { kind: 'timeout' }
+          | { kind: 'aborted' };
+        const racers: Array<Promise<ConsultOutcome>> = [
+          capturePromise.then((result) => ({ kind: 'captured' as const, result })),
+          new Promise<{ kind: 'timeout' }>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+          }),
+        ];
+        if (opts?.signal !== undefined) {
+          racers.push(new Promise<{ kind: 'aborted' }>((resolve) => {
+            if (opts.signal!.aborted) {
+              resolve({ kind: 'aborted' });
+              return;
+            }
+            onAbort = () => resolve({ kind: 'aborted' });
+            opts.signal!.addEventListener('abort', onAbort, { once: true });
+          }));
+        }
+        const outcome = await Promise.race(racers);
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = undefined;
+        }
+        if (opts?.signal !== undefined && onAbort !== undefined) {
+          opts.signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+        if (outcome.kind === 'timeout' || outcome.kind === 'aborted') {
+          const cancelReason = outcome.kind === 'timeout' ? 'dnd_consult_timeout' : 'dnd_consult_aborted';
+          if (outcome.kind === 'timeout') {
+            this.logger.warn(`im-qqbot: 战斗代理请示主 DM 超时 key=${childRecord.sessionKey} timeoutMs=${timeoutMs}`);
+          } else {
+            this.logger.info(`im-qqbot: 战斗代理回合被取消，联动中止主 DM 咨询 key=${childRecord.sessionKey}`);
+          }
+          // 先 cancel 主 DM，保持 consulting=true 与 silentCapture 挂载直至主 DM 收敛 idle，严防残余 interrupted 正文外泄或错计入 main: lane
+          try { active.main.agent.cancel({ kind: 'user', reason: cancelReason }); } catch { /* best effort */ }
+          await waitForAgentIdle(active.main.agent, Math.min(1_500, Math.max(50, timeoutMs)));
+          return outcome.kind === 'timeout'
+            ? '【主 DM 咨询超时】主 DM 未在规定时间内回复，已自动取消本次咨询。请基于现有团档、dnd_chronicle / dnd_lookup 与战前交接自行做出合理裁定，勿阻塞本回合战斗。'
+            : '【主 DM 咨询已中止】当前战斗回合已被取消，已同步取消主 DM 咨询。请按最新局面处理。';
+        }
+        const { result } = outcome;
+        if (!result.ok) {
+          this.logger.warn(`im-qqbot: 战斗代理请示主 DM 未成功 key=${childRecord.sessionKey} error=${result.error ?? 'unknown'}`);
+          return `【主 DM 咨询未获得有效回复】主 DM 本次未能完成答复（${result.error ?? '未知原因'}）。请基于现有团档、dnd_chronicle / dnd_lookup 与战前交接自行做出保守裁定，切勿向群内输出报错。`;
+        }
+        const replyText = result.text.trim();
+        if (!replyText) {
+          return '【主 DM 咨询无正文回复】主 DM 未返回具体文字说明。请基于现有团档与战前交接自行裁定。';
+        }
+        return `【主 DM 私下裁定（仅供你参考，勿照抄 DM 机密到群里）】\n${replyText}`;
+      } catch (err) {
+        this.logger.warn(`im-qqbot: 战斗代理请示主 DM 异常 key=${childRecord.sessionKey}: ${err instanceof Error ? err.message : String(err)}`);
+        return `【主 DM 咨询异常】本次请示主 DM 失败（${err instanceof Error ? err.message : String(err)}）。请基于现有团档、dnd_chronicle / dnd_lookup 与战前交接自行做出保守裁定，切勿向群内输出报错。`;
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        if (opts?.signal !== undefined && onAbort !== undefined) opts.signal.removeEventListener('abort', onAbort);
+        this.silentCapture.clearSilentCapture(active.main.sessionId);
+        active.consulting = false;
+        if (!this.disposed) this.syncTools(active.main);
+      }
+    } finally {
+      active.consultInFlight = false;
+    }
   }
 
   /** 主 DM 只掷开战先攻，回复结束后自动唤醒子级；怪物先手也不必等玩家再发「继续」。 */
@@ -712,6 +934,7 @@ export class DndCombatAgents {
   public onAgentDisposed(agent: DshAgent): void {
     for (const [key, active] of this.active.entries()) {
       if (active.child.agent !== agent) continue;
+      this.abortActiveConsultSync(active, 'dnd_combat_disposed');
       this.active.delete(key);
       this.checkpoint(active.run);
       this.syncTools(active.main);
@@ -888,6 +1111,7 @@ export class DndCombatAgents {
     const settling = this.settling.get(record.sessionId);
     const run = active?.run ?? settling;
     if (!run) return false;
+    const isMainConsult = active?.consulting === true && record.sessionId === active.main.sessionId;
     if (event.seq !== undefined) {
       if ((run.lastSeq[record.sessionId] ?? -1) >= event.seq) {
         const dupReason = event.type === 'turn/end' ? (event.data.reason as { kind?: string } | undefined) : undefined;
@@ -898,7 +1122,7 @@ export class DndCombatAgents {
     if (event.type === 'assistant/message') {
       const data = event.data as { interrupted?: boolean; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }; message?: { source?: { provider?: string; model?: string }; content?: Array<{ type: string; text?: string }> } };
       const usage = data.usage;
-      const lane = record.sessionId === run.childSessionId ? 'combat' : 'main';
+      const lane = isMainConsult ? 'consult' : (record.sessionId === run.childSessionId ? 'combat' : 'main');
       const source = data.message?.source;
       const key = `${lane}:${source?.provider ?? '?'}/${source?.model ?? '?'}`;
       if (usage) {
@@ -923,10 +1147,11 @@ export class DndCombatAgents {
       }
       this.checkpoint(run);
     }
-    if (event.type === 'turn/end' && settling) { this.settling.delete(record.sessionId); this.checkpoint(settling); }
+    if (event.type === 'turn/end' && settling && !isMainConsult) { this.settling.delete(record.sessionId); this.checkpoint(settling); }
     if (event.type === 'turn/end' && active && record.agent === active.child.agent) {
       const reason = event.data.reason as { kind?: string; message?: string; error?: { message?: string; code?: string }; failure?: { message?: string; code?: string } } | undefined;
       if (isAutoSteerTurnEnd(reason)) return false;
+      active.consultCountThisTurn = 0;
       const isFailure = reason?.kind === 'error' || reason?.kind === 'failed';
       const task = record.agent.whenIdle().then(() => this.serial(record.sessionKey, async () => {
         if (this.disposed || this.active.get(record.sessionKey) !== active) return;
@@ -1019,7 +1244,9 @@ export class DndCombatAgents {
     active.child = newChild;
     active.lastInjectedSnapshot = undefined;
     active.turnsSinceSnapshot = 0;
+    active.consultCountThisTurn = 0;
     active.lastPrompt = replayPrompt;
+    await this.abortActiveConsultAsync(active, 'dnd_combat_switch');
     this.syncTools(newChild);
     this.save(active.run);
     await oldChild.handle.dispose().catch(() => {});
@@ -1073,6 +1300,7 @@ export class DndCombatAgents {
   private async finish(active: ActiveCombat, status: CombatRun['status']): Promise<void> {
     if (active.child.agent.status !== 'idle') return;
     const { run, main } = active;
+    await this.abortActiveConsultAsync(active, 'dnd_combat_finished');
     run.status = status; run.endedAt = Date.now();
     run.handoff = this.buildHandoff(active, status);
     this.checkpoint(run);
@@ -1106,9 +1334,10 @@ export class DndCombatAgents {
         return undefined;
       }
       this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+      active.child.agent.cancel({ kind: 'user', reason: 'dnd_end' });
+      await this.abortActiveConsultAsync(active, 'dnd_end');
       this.active.delete(key);
       this.failed.delete(key);
-      active.child.agent.cancel({ kind: 'user', reason: 'dnd_end' });
       await active.child.handle.dispose().catch(() => {});
       afterChildStopped?.();
       const handoff = this.buildHandoff(active, 'paused');
@@ -1133,7 +1362,7 @@ export class DndCombatAgents {
       ...(run.error ? [`失败原因：${run.error}`] : []),
       `记录：${run.id.slice(0, 8)}｜子会话 ${run.childSessionId.slice(0, 8)}`,
       ...Object.entries(run.usage).map(([label, usage]) => rowUsage(label, usage)),
-      '包含战斗代理与战后主 DM 交接回复；不含开战前主会话，缓存单列，金额按渠道账单计算。',
+      '包含战斗代理、战中私下请示（consult）与战后主 DM 交接回复；不含开战前主会话，缓存单列，金额按渠道账单计算。',
     ].join('\n');
   }
 
@@ -1143,6 +1372,7 @@ export class DndCombatAgents {
     this.active.delete(key);
     this.failed.delete(key);
     if (!active) return;
+    this.abortActiveConsultSync(active, 'dnd_combat_released');
     this.syncTools(active.main);
     active.run.status = 'interrupted'; active.run.endedAt = Date.now(); this.checkpoint(active.run);
     active.child.agent.cancel({ kind: 'user' });
@@ -1153,8 +1383,10 @@ export class DndCombatAgents {
     this.disposed = true;
     this.cleanupCompactionGuard?.();
     this.cleanupCompactionGuard = undefined;
+    await Promise.allSettled([...this.active.values()].map((a) => this.abortActiveConsultAsync(a, 'dnd_combat_disposed')));
     await Promise.allSettled([...this.locks.values()]);
     const active = [...this.active.values()];
+    await Promise.allSettled(active.map((a) => this.abortActiveConsultAsync(a, 'dnd_combat_disposed')));
     this.active.clear();
     for (const a of active) { this.checkpoint(a.run); a.child.agent.cancel({ kind: 'user' }); }
     await Promise.allSettled(active.map((a) => a.child.handle.dispose()));

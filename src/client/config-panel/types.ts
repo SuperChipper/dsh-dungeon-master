@@ -1,4 +1,4 @@
-import type { GroupTriggerMode, ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
+import type { DndRulesetConfig, GroupTriggerMode, ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
 
 /** 访问控制配置（与 src/config.ts 的 AccessControlConfig 对应的局部投影） */
 export interface AccessControlWire {
@@ -220,11 +220,17 @@ export function combatPersonaModeOf(persona: string | undefined): CombatPersonaM
   return 'standalone';
 }
 
+export const DND_RULESET_OPTIONS: Array<{ value: DndRulesetConfig; label: string }> = [
+  { value: '5e', label: 'D&D 5e（2014 经典版 · 默认）' },
+  { value: '5r', label: 'D&D 5R（2024 修订版）' },
+];
+
 export interface DndWire {
   enabled: boolean;
   root: string;
   turnButtons: boolean;
   interjections: boolean;
+  defaultRuleset?: DndRulesetConfig;
   snapshotIntervalTurns?: number;
   combatAgent?: { enabled: boolean; provider: string; model: string; reasoningEffort: string; contextChars: number; persona?: string };
 }

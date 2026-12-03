@@ -453,11 +453,22 @@ describe('bind-routes', () => {
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
     const res = fakeRes();
     await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({
-      dnd: { combatAgent: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } },
+      dnd: { defaultRuleset: '5r', combatAgent: { enabled: true, provider: 'opencode-go', model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } },
     })), res);
     expect(res.statusCode).toBe(200);
     expect(Object.keys(updates[0]!)).toEqual(['dnd']);
-    expect(updates[0]).toMatchObject({ dnd: { combatAgent: { enabled: true, model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } } });
+    expect(updates[0]).toMatchObject({ dnd: { defaultRuleset: '5r', combatAgent: { enabled: true, model: 'deepseek-v4.1-flash', contextChars: 8000, persona: 'white-dragon' } } });
+  });
+
+  it.each(['5.5e', '2024', '', 123, null])('POST config：拒绝非法 dnd.defaultRuleset %j', async (badRuleset) => {
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
+    const res = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({
+      dnd: { defaultRuleset: badRuleset },
+    })), res);
+    expect(res.statusCode).toBe(400);
+    expect(updates).toHaveLength(0);
   });
 
   it.each([

@@ -18,12 +18,24 @@
  * 会带着旧限制进下一次加载，新实例撤不掉它，开团后工具就一直被藏着。所以卸载时必须 disposeAll。
  */
 import type { Logger } from '../types.ts';
-import { type DndToolDefinition, type DndToolView, NARRATIVE_TOOL_OVERRIDES, narrativeTool } from './tool-views.ts';
+import {
+  CONSULT_FALLBACK_READONLY_TOOLS,
+  CONSULT_READONLY_TOOLS,
+  CONSULT_TOOL_OVERRIDES,
+  type DndToolDefinition,
+  type DndToolView,
+  NARRATIVE_TOOL_OVERRIDES,
+  consultTool,
+  narrativeTool,
+} from './tool-views.ts';
 
 export type DndToolLevel = 'none' | 'paused' | 'active';
 
-/** 停团期间仍然用得上的工具：都是 active ?? saved 两种团档都认的 */
+/** 停团期间仍然用得上的工具：都是 active ?? saved 两种团档都认的（不含战斗代理专属 dnd_consult_dm） */
 export const PAUSED_DND_TOOLS: readonly string[] = ['dnd_chronicle', 'dnd_clock', 'dnd_prepare', 'dnd_end', 'dnd_lookup', 'dnd_character', 'dnd_resource', 'dnd_rule', 'dnd_undo'];
+
+/** 仅战斗子代理可见的工具：主 DM 在所有视图下都必须隐藏 */
+const COMBAT_ONLY_DND_TOOLS: readonly string[] = ['dnd_consult_dm'];
 
 /** 这个状态下该藏起来的工具 */
 export function hiddenDndTools(level: DndToolLevel, all: readonly string[]): string[] {
@@ -67,8 +79,9 @@ interface CampaignState {
 
 export class DndToolScope {
   /** agent → 当前生效的状态和撤销函数；agent 销毁时 release，插件卸载时 disposeAll */
-  private readonly applied = new Map<object, { level: DndToolLevel; view?: DndToolView; lift?: () => void }>();
+  private readonly applied = new Map<object, { level: DndToolLevel; view?: DndToolView; consultDegraded?: boolean; lift?: () => void }>();
   private readonly fullFallback = new Set<object>();
+  private readonly consultFallback = new Set<object>();
 
   public constructor(
     private readonly service: CampaignState,
@@ -101,6 +114,7 @@ export class DndToolScope {
   public release(agent: object): void {
     this.applied.delete(agent);
     this.fullFallback.delete(agent);
+    this.consultFallback.delete(agent);
   }
 
   /** 插件卸载：撤掉所有还挂着的限制，不留给下一次加载 */
@@ -114,6 +128,7 @@ export class DndToolScope {
     }
     this.applied.clear();
     this.fullFallback.clear();
+    this.consultFallback.clear();
   }
 
   /** 让这个会话的可见工具跟上团的状态；状态没变时什么都不做（工具列表一变提示缓存就失效） */
@@ -123,20 +138,55 @@ export class DndToolScope {
     let tools: ScopedTools | undefined;
     try { tools = record.agent.ctx.get('tools') as ScopedTools | undefined; }
     catch (err) { this.logger.warn(`im-qqbot: 无法读取跑团工具服务: ${String(err)}`); return; }
-    // 旧宿主不能安全覆盖同名 schema 时保留完整工具，不把主 DM 的探索工具一起删掉。
-    const view = requested === 'narrative' && (!tools?.get || !tools.register || this.fullFallback.has(record.agent)) ? 'full' : requested;
+    // 旧宿主不能安全覆盖同名 schema 时：narrative 保留完整工具，consult 绝不回退到 full，安全降级藏掉 dnd_chronicle。
+    const canOverlay = Boolean(tools?.get && tools.register);
+    const view = requested === 'narrative' && (!canOverlay || this.fullFallback.has(record.agent)) ? 'full' : requested;
+    const useConsultOverlay = view === 'consult' && canOverlay && !this.consultFallback.has(record.agent);
+    const consultDegraded = view === 'consult' && !useConsultOverlay;
     const previous = this.applied.get(record.agent);
-    if (previous?.level === level && (previous.view ?? 'full') === view) return;
+    if (previous?.level === level && (previous.view ?? 'full') === view && Boolean(previous.consultDegraded) === consultDegraded) return;
 
-    const deny = view === 'waiting' ? [...this.toolNames] : [...hiddenDndTools(level, this.toolNames), ...(view === 'narrative' && this.toolNames.includes('dnd_position') ? ['dnd_position'] : [])];
+    let deny: string[];
+    if (level !== 'active') {
+      deny = hiddenDndTools(level, this.toolNames);
+    } else if (view === 'combat') {
+      deny = [];
+    } else if (view === 'waiting') {
+      deny = [...this.toolNames];
+    } else if (view === 'consult') {
+      const allowed: readonly string[] = useConsultOverlay ? CONSULT_READONLY_TOOLS : CONSULT_FALLBACK_READONLY_TOOLS;
+      deny = this.toolNames.filter((name) => !allowed.includes(name));
+    } else {
+      const extras = [
+        ...(view === 'narrative' && this.toolNames.includes('dnd_position') ? ['dnd_position'] : []),
+        ...COMBAT_ONLY_DND_TOOLS.filter((name) => this.toolNames.includes(name)),
+      ];
+      deny = [...new Set([...hiddenDndTools(level, this.toolNames), ...extras])];
+    }
+
     let lift: (() => void) | undefined;
     const overlays: Array<() => void> = [];
+    let consultOverlayFailed = false;
     try {
       if (view === 'narrative') {
         for (const name of NARRATIVE_TOOL_OVERRIDES.filter((n) => this.toolNames.includes(n))) {
           const full = tools!.get!(name);
           if (full === undefined) throw new Error(`找不到完整工具 ${name}`);
           overlays.push(tools!.register!(narrativeTool(full)!));
+        }
+      } else if (view === 'consult' && useConsultOverlay) {
+        for (const name of CONSULT_TOOL_OVERRIDES.filter((n) => this.toolNames.includes(n))) {
+          const full = tools!.get!(name);
+          if (full === undefined) {
+            consultOverlayFailed = true;
+            throw new Error(`找不到完整工具 ${name}`);
+          }
+          try {
+            overlays.push(tools!.register!(consultTool(full)!));
+          } catch (regErr) {
+            consultOverlayFailed = true;
+            throw regErr;
+          }
         }
       }
       // 先装新的再撤旧的：中间不会出现「全部可见」的一瞬
@@ -145,13 +195,14 @@ export class DndToolScope {
         lift = tools.restrict({ deny });
       }
       previous?.lift?.();
-      // 若开团（deny 为空），顺手清掉早先未走 disposeAll 残留在同一 agent scope 上的旧 dnd 限制
-      if (level === 'active' && view !== 'waiting' && tools?.layers?.scoped !== undefined && this.toolNames.length > 0) {
-        const scopeKey = getScopeKey(record.agent.ctx);
+      // 若开团且非 waiting/consult，顺手清掉早先未走 disposeAll 残留在同一 agent scope 上的旧 dnd 限制
+      if (level === 'active' && view !== 'waiting' && view !== 'consult' && tools?.layers?.scoped !== undefined && this.toolNames.length > 0) {
+        const denySet = new Set(deny);
+        const sample = this.toolNames.find((name) => !denySet.has(name));
+        const scopeKey = sample !== undefined ? getScopeKey(record.agent.ctx) : undefined;
         const layer = scopeKey !== undefined ? tools.layers.scoped.get(scopeKey) : undefined;
         const data = layer?.restrictions?.data;
-        if (data !== undefined) {
-          const sample = this.toolNames[0]!;
+        if (data !== undefined && sample !== undefined) {
           let removed = 0;
           for (const [k, filter] of [...data.entries()]) {
             if (filter.deny?.has(sample)) {
@@ -173,14 +224,22 @@ export class DndToolScope {
       lift?.();
       // 藏不起来就全部可见，和没有这个功能时一样
       this.logger.warn(`im-qqbot: 跑团工具可见范围没能更新 key=${record.sessionKey} level=${level}: ${err instanceof Error ? err.message : String(err)}`);
-      if (view === 'narrative') {
+      if (view === 'narrative' && !this.fullFallback.has(record.agent)) {
         this.fullFallback.add(record.agent);
+        this.sync(record);
+      } else if (view === 'consult' && consultOverlayFailed && !this.consultFallback.has(record.agent)) {
+        this.consultFallback.add(record.agent);
         this.sync(record);
       }
       return;
     }
     const removeRestriction = lift;
-    this.applied.set(record.agent, { level, view, lift: () => { for (const remove of overlays) remove(); removeRestriction?.(); } });
-    this.logger.info(`im-qqbot: 跑团工具可见范围 key=${record.sessionKey} ${previous?.level ?? '(新会话)'} → ${level}/${view}（隐藏 ${deny.length} 个）`);
+    this.applied.set(record.agent, {
+      level,
+      view,
+      ...(consultDegraded ? { consultDegraded: true } : {}),
+      lift: () => { for (const remove of overlays) remove(); removeRestriction?.(); },
+    });
+    this.logger.info(`im-qqbot: 跑团工具可见范围 key=${record.sessionKey} ${previous?.level ?? '(新会话)'} → ${level}/${view}${consultDegraded ? '(degraded)' : ''}（隐藏 ${deny.length} 个）`);
   }
 }

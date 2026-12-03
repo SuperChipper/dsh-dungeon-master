@@ -15,7 +15,7 @@ import {
 } from './custom-effects.ts';
 import type { Advantage } from './dice.ts';
 import { buildFormulaContext, evalIntFormula, extractClassLevel } from './formula.ts';
-import type { Ability } from './rules.ts';
+import { type Ability, type DndRuleset, is5r } from './rules.ts';
 import type { Defense } from './save-effect.ts';
 import { gridOf } from './grid.ts';
 import { type CreatureSize, SIZE_NAMES, actorDistanceFeet, effectiveSpanOf } from './size.ts';
@@ -56,6 +56,8 @@ export interface ActiveState {
   overrideFootprint?: number;
   /** 相对体型档位增减（如变巨术 +1、缩小术 -1） */
   sizeDelta?: number;
+  /** 仅 5R 力竭内部标记，供未传 campaign 的移动模块识别 5R 线性力竭规则 */
+  ruleset?: DndRuleset;
   ongoing?: ActiveOngoingEffect;
 }
 
@@ -118,6 +120,10 @@ export interface TurnActionState {
   leveledSpellAction?: string;
   /** 本回合附赠动作施放的法术名 */
   bonusSpellCast?: string;
+  /** 5R：本回合已消耗法术位施放的法术名（每回合最多消耗 1 个法术位施法） */
+  spellSlotCast?: string;
+  /** 5R：本回合已触发「迅击（Nick）」，轻型武器额外攻击并入攻击动作、不占附赠动作 */
+  nickUsed?: boolean;
   /** 本回合已触发过 oncePerTurn 钩子的规则名 */
   oncePerTurnUsed?: string[];
 }
@@ -395,6 +401,13 @@ const CONDITION_ALIASES: Record<string, string> = {
 
   'spider climb': '蛛行术',
   蛛行术: '蛛行术',
+
+  // 5R 武器精通状态
+  vex: '扰敌',
+  扰敌: '扰敌',
+  sap: '削弱',
+  削弱: '削弱',
+  缓速: '缓速',
 };
 
 /** 含失能效果的状态：禁止动作/附赠动作/反应，且施加时自动打断专注 */
@@ -543,8 +556,10 @@ export function actionRestriction(ch: Character): string | undefined {
   return undefined;
 }
 
-/** 力竭 4 级及以上时有效生命上限减半（不覆写角色卡原始 maxHp） */
-export function effectiveMaxHp(ch: Character): number {
+/** 5e（2014）：力竭 4 级及以上时有效生命上限减半；5R（2024）：取消 4 级半血 */
+export function effectiveMaxHp(ch: Character, c?: Campaign | DndRuleset): number {
+  const is5rMode = typeof c === 'string' ? c === '5r' : is5r(c);
+  if (is5rMode) return ch.maxHp;
   return exhaustionLevel(ch) >= 4 ? Math.max(1, Math.floor(ch.maxHp / 2)) : ch.maxHp;
 }
 
@@ -613,14 +628,22 @@ export interface MovementSpeedInfo {
   hasUnboundFear: boolean;
 }
 
-export function movementSpeedInfo(ch: Character, defaultSpeed = 30, baseOverride?: number): MovementSpeedInfo {
+export function movementSpeedInfo(
+  ch: Character,
+  defaultSpeed = 30,
+  baseOverride?: number,
+  rulesetOrCampaign?: DndRuleset | { ruleset?: DndRuleset },
+): MovementSpeedInfo {
   const states = effectiveStates(ch);
+  const is5rMode = rulesetOrCampaign !== undefined
+    ? (typeof rulesetOrCampaign === 'string' ? rulesetOrCampaign === '5r' : is5r(rulesetOrCampaign))
+    : (ch.activeStates?.some((s) => /^力竭:[1-6]$/.test(normalizeCondition(s.name)) && s.ruleset === '5r') ?? false);
   const zeroReasons = states.filter((s) => ZERO_SPEED_CONDITIONS.has(s.name)).map((s) => s.name);
   for (const effect of ongoingEffects(ch)) {
     if (effect.zeroSpeed) zeroReasons.push(effect.name);
   }
   const exh = exhaustionLevel(ch);
-  if (exh >= 5) zeroReasons.push(`力竭:${exh}`);
+  if (!is5rMode && exh >= 5) zeroReasons.push(`力竭:${exh}`);
   const rawSpeed = baseOverride ?? ch.speed ?? defaultSpeed;
   if (rawSpeed <= 0) zeroReasons.push('基础速度为0');
 
@@ -633,7 +656,19 @@ export function movementSpeedInfo(ch: Character, defaultSpeed = 30, baseOverride
     baseSpeed = Math.floor(baseSpeed / 2);
     notes.push(`迟缓术（速度减半为 ${baseSpeed} 尺）`);
   }
-  if (exh >= 2 && exh < 5) {
+  if (states.some((s) => s.name === '缓速')) {
+    baseSpeed = Math.max(0, baseSpeed - 10);
+    notes.push(`缓速（速度 -10 尺，当前 ${baseSpeed} 尺）`);
+    if (baseSpeed === 0) zeroReasons.push('缓速');
+  }
+  if (is5rMode) {
+    if (exh > 0) {
+      const penalty = exh * 5;
+      baseSpeed = Math.max(0, baseSpeed - penalty);
+      notes.push(`力竭:${exh}（5R 速度 -${penalty} 尺，当前 ${baseSpeed} 尺）`);
+      if (baseSpeed === 0) zeroReasons.push(`力竭:${exh}`);
+    }
+  } else if (exh >= 2 && exh < 5) {
     baseSpeed = Math.floor(baseSpeed / 2);
     notes.push(`力竭:${exh}（速度减半为 ${baseSpeed} 尺）`);
   }
@@ -644,7 +679,7 @@ export function movementSpeedInfo(ch: Character, defaultSpeed = 30, baseOverride
 
   return {
     baseSpeed,
-    zeroSpeed: zeroReasons.length > 0 || ch.hp <= 0,
+    zeroSpeed: zeroReasons.length > 0 || baseSpeed <= 0 || ch.hp <= 0,
     zeroReasons,
     notes,
     fearSources,
@@ -673,6 +708,10 @@ export function isDefaultConcentrationState(
   globalEffects?: Record<string, CustomEffectDef>,
 ): boolean {
   const norm = normalizeCondition(rawName);
+  // 5R 下「神恩」改为非专注（除非本团自定义规则显式覆盖）
+  if (is5r(c) && norm === '神恩' && c?.customEffects?.['神恩']?.concentration === undefined) {
+    return false;
+  }
   const def = resolveEffectDef(norm, c?.customEffects, globalEffects);
   if (def?.concentration !== undefined) return def.concentration;
   return DEFAULT_CONCENTRATION_STATES.has(norm);
@@ -847,6 +886,7 @@ export function upsertActiveState(
       ch.activeStates = ch.activeStates.filter((s) => !/^力竭:[1-6]$/.test(normalizeCondition(s.name)));
     }
   }
+  const isExhaustionState = /^力竭:[1-6]$/.test(name);
   const clean: ActiveState = {
     name,
     ...(input.source !== undefined ? { source: input.source } : {}),
@@ -863,12 +903,13 @@ export function upsertActiveState(
     ...(input.overrideSize !== undefined ? { overrideSize: input.overrideSize } : {}),
     ...(input.overrideFootprint !== undefined ? { overrideFootprint: input.overrideFootprint } : {}),
     ...(input.sizeDelta !== undefined && input.sizeDelta !== 0 ? { sizeDelta: input.sizeDelta } : {}),
+    ...(isExhaustionState && is5r(c) ? { ruleset: '5r' as const } : {}),
   };
   const hasMetadata = clean.source !== undefined || clean.target !== undefined || clean.concentration === true
     || clean.expires !== undefined || clean.roundsLeft !== undefined || clean.hitBonus !== undefined
     || clean.acBonus !== undefined || clean.slotLevel !== undefined || clean.saveDc !== undefined || clean.riders !== undefined
     || clean.overrideSize !== undefined || clean.overrideFootprint !== undefined || clean.sizeDelta !== undefined
-    || clean.ongoing !== undefined;
+    || clean.ruleset !== undefined || clean.ongoing !== undefined;
 
   if (hasMetadata || ch.activeStates !== undefined) {
     // 不同施法者对同一目标施加的专注状态（如双术士同时对首领挂脆弱诅咒）按 (name, source) 独立共存，互不覆盖
@@ -879,7 +920,7 @@ export function upsertActiveState(
       if (clean.concentration === true && clean.source !== undefined && s.concentration === true && s.source !== undefined) {
         return s.source !== clean.source;
       }
-      if ((name === '魅惑' || name === '恐慌' || name === '擒抱') && clean.source !== undefined && s.source !== undefined) {
+      if ((name === '魅惑' || name === '恐慌' || name === '擒抱' || name === '扰敌') && clean.source !== undefined && s.source !== undefined) {
         return s.source !== clean.source;
       }
       return false;
@@ -907,8 +948,8 @@ export function upsertActiveState(
     }
   }
 
-  if (name === '力竭:4' || name === '力竭:5') {
-    ch.hp = Math.min(ch.hp, effectiveMaxHp(ch));
+  if (!is5r(c) && (name === '力竭:4' || name === '力竭:5')) {
+    ch.hp = Math.min(ch.hp, effectiveMaxHp(ch, c));
   }
   if (name === '力竭:6') {
     ch.hp = 0;
@@ -1199,15 +1240,31 @@ export function assertTurnActionAllowed(
   }
 }
 
-/** 校验并记录 5e 同回合「附赠动作施法 + 主动作环阶法术」冲突 */
+/**
+ * 校验并记录同回合施法动作经济：
+ * - 5e（2014）：同回合「附赠动作施法 + 主动作环阶法术」冲突警告；
+ * - 5R（2024）：每回合最多消耗 1 个法术位施法（含自身回合内反应法术），不耗法术位的施法不警告。
+ */
 export function recordTurnSpellCast(
   ts: TurnActionState | undefined,
   actorName: string,
   spellOrSlotName: string,
   slotLevel: number,
   cost: 'action' | 'bonus' | 'reaction' | 'free' | undefined,
+  options: { ruleset?: DndRuleset; spentSlot?: boolean } = {},
 ): string | undefined {
-  if (ts === undefined || (cost !== 'action' && cost !== 'bonus')) return undefined;
+  if (ts === undefined) return undefined;
+  if (options.ruleset === '5r') {
+    const spentSlot = options.spentSlot ?? (slotLevel >= 1);
+    if (!spentSlot) return undefined;
+    const prevSlotSpell = ts.spellSlotCast;
+    if (prevSlotSpell !== undefined) {
+      return `【5R 施法限制警告】${actorName} 本回合已消耗法术位施放「${prevSlotSpell}」，5R 规则每回合最多消耗 1 个法术位施法（本次「${spellOrSlotName}」已消耗第 2 个法术位；不消耗法术位的施法不受限）`;
+    }
+    ts.spellSlotCast = spellOrSlotName;
+    return undefined;
+  }
+  if (cost !== 'action' && cost !== 'bonus') return undefined;
   if (cost === 'bonus') {
     const prevLeveledAction = ts.leveledSpellAction;
     ts.bonusSpellCast = spellOrSlotName;
@@ -1345,12 +1402,16 @@ export interface AttackStateMods {
   autoCritReason?: string;
   /** 扩展重击阈值（如 19 表示 19-20 重击） */
   critThreshold?: number;
-  /** 状态提供的固定命中加值（如神圣武器 +3） */
+  /** 状态提供的固定命中加值（如神圣武器 +3、5R 力竭 -2*level） */
   hitBonus: number;
   hitBonusReasons: string[];
   /** 自动补投的加减骰表达式（如 ["+1d4", "-1d4"]） */
   autoDice: string[];
   notes: string[];
+  /** 5R：本次攻击已触发并待消耗目标身上的「扰敌（Vex）」 */
+  vexApplied?: boolean;
+  /** 5R：本次攻击已触发并待消耗攻击者身上的「削弱（Sap）」 */
+  sapApplied?: boolean;
 }
 
 function hasDiceAlready(explicitBonusDice: string | undefined, expr: string, negative: boolean): boolean {
@@ -1442,7 +1503,7 @@ function evaluateSharedPredicates(
   if (hook.targetConditions !== undefined && hook.targetConditions.length > 0 && !hasConditionMatch(ctx.tgtStates, hook.targetConditions)) {
     return { ok: false };
   }
-  const tgtMaxHp = effectiveMaxHp(ctx.target);
+  const tgtMaxHp = effectiveMaxHp(ctx.target, ctx.c);
   if (hook.targetBelowMaxHp && ctx.target.hp >= tgtMaxHp) {
     return { ok: false, failedTargetBelowMaxHp: true };
   }
@@ -1476,6 +1537,11 @@ export function computeAttackStateMods(
   const advReasons: string[] = [];
   const disadvReasons: string[] = [];
   const notes: string[] = [];
+  const rules5r = is5r(c);
+  let hitBonus = 0;
+  const hitBonusReasons: string[] = [];
+  let vexApplied = false;
+  let sapApplied = false;
 
   // 1. 魅惑硬拦截：不能攻击魅惑源
   const charmed = conditionSources(attacker, '魅惑');
@@ -1502,7 +1568,28 @@ export function computeAttackStateMods(
   if (atkStates.some((s) => s.name === '束缚')) disadvReasons.push('自身束缚(劣)');
   if (atkStates.some((s) => s.name === '挤压')) disadvReasons.push('自身挤压(劣)');
   const atkExh = exhaustionLevel(attacker);
-  if (atkExh >= 3) disadvReasons.push(`自身力竭:${atkExh}(劣)`);
+  if (rules5r) {
+    if (atkExh > 0) {
+      const pen = atkExh * 2;
+      hitBonus -= pen;
+      hitBonusReasons.push(`力竭:${atkExh}(-${pen})`);
+    }
+    for (const grappled of conditionSources(attacker, '擒抱')) {
+      if (grappled.source !== undefined && grappled.source.length > 0) {
+        if (grappled.source !== target.name) {
+          disadvReasons.push(`被${grappled.source}擒抱攻击非擒抱源(劣)`);
+        }
+      } else {
+        notes.push(`${attacker.name} 处于擒抱（未记擒抱源：5R 规则下攻击非擒抱源目标具劣势）`);
+      }
+    }
+    if (atkStates.some((s) => s.name === '削弱')) {
+      disadvReasons.push('削弱(劣)');
+      sapApplied = true;
+    }
+  } else if (atkExh >= 3) {
+    disadvReasons.push(`自身力竭:${atkExh}(劣)`);
+  }
 
   for (const fear of conditionSources(attacker, '恐慌')) {
     if (fear.source !== undefined) {
@@ -1526,9 +1613,13 @@ export function computeAttackStateMods(
   if (tgtStates.some((s) => s.name === '震慑')) advReasons.push('目标震慑(优)');
   if (tgtStates.some((s) => s.name === '昏迷')) advReasons.push('目标昏迷(优)');
   if (tgtStates.some((s) => s.name === '挤压')) advReasons.push('目标挤压(优)');
+  if (rules5r && conditionSources(target, '扰敌').some((s) => s.source === attacker.name)) {
+    advReasons.push('扰敌(优)');
+    vexApplied = true;
+  }
 
   if (tgtStates.some((s) => s.name === '闪避')) {
-    const tgtMove = movementSpeedInfo(target);
+    const tgtMove = movementSpeedInfo(target, 30, undefined, c);
     if (!isIncapacitated(target) && !tgtMove.zeroSpeed) {
       disadvReasons.push('目标闪避(劣)');
     }
@@ -1551,9 +1642,7 @@ export function computeAttackStateMods(
   }
 
   // 4c. 扩展规则钩子（attackMod & 目标 defenseMod.attackerAdvantage）
-  const tgtMaxHp = effectiveMaxHp(target);
-  let hitBonus = 0;
-  const hitBonusReasons: string[] = [];
+  const tgtMaxHp = effectiveMaxHp(target, c);
   const autoDice: string[] = [];
   let critThreshold: number | undefined;
   const isMelee = options.isRanged !== true;
@@ -1629,6 +1718,8 @@ export function computeAttackStateMods(
     hitBonusReasons,
     autoDice,
     notes,
+    ...(vexApplied ? { vexApplied: true } : {}),
+    ...(sapApplied ? { sapApplied: true } : {}),
   };
 }
 
@@ -1704,7 +1795,7 @@ export function collectHitRiders(
 
   const atkStates = effectiveStates(attacker);
   const tgtStates = effectiveStates(target);
-  const tgtMaxHp = effectiveMaxHp(target);
+  const tgtMaxHp = effectiveMaxHp(target, c);
   const ts = c.initiative?.turnState;
   const isOwnTurn = c.initiative === undefined || c.initiative.order[c.initiative.turn]?.name === attacker.name;
   let cachedAllyAdj: 'yes' | 'no' | 'unknown' | undefined;
@@ -1903,7 +1994,7 @@ export function computeSaveStateMods(
 
   if (ability === 'dex') {
     if (states.some((s) => s.name === '加速术')) advReasons.push('加速术(优)');
-    if (states.some((s) => s.name === '闪避') && !isIncapacitated(ch) && !movementSpeedInfo(ch).zeroSpeed) {
+    if (states.some((s) => s.name === '闪避') && !isIncapacitated(ch) && !movementSpeedInfo(ch, 30, undefined, options.campaign).zeroSpeed) {
       advReasons.push('闪避(优)');
     }
     if (states.some((s) => s.name === '束缚')) disadvReasons.push('束缚(劣)');
@@ -1913,7 +2004,17 @@ export function computeSaveStateMods(
     advReasons.push('狂暴(优)');
   }
   const exh = exhaustionLevel(ch);
-  if (exh >= 3) disadvReasons.push(`力竭:${exh}(劣)`);
+  let flatBonus = 0;
+  const flatBonusReasons: string[] = [];
+  if (is5r(options.campaign)) {
+    if (exh > 0) {
+      const pen = exh * 2;
+      flatBonus -= pen;
+      flatBonusReasons.push(`力竭:${exh}(-${pen})`);
+    }
+  } else if (exh >= 3) {
+    disadvReasons.push(`力竭:${exh}(劣)`);
+  }
 
   const autoDice: string[] = [];
   if (options.explicitBonusDice !== '') {
@@ -1925,8 +2026,6 @@ export function computeSaveStateMods(
     }
   }
 
-  let flatBonus = 0;
-  const flatBonusReasons: string[] = [];
   if (ability === 'dex' && states.some((s) => s.name === '迟缓术')) {
     flatBonus -= 2;
     flatBonusReasons.push('迟缓术-2');
@@ -2007,6 +2106,8 @@ export interface CheckStateMods {
   advantage: Advantage;
   advReasons: string[];
   disadvReasons: string[];
+  flatBonus: number;
+  flatBonusReasons: string[];
   notes: string[];
 }
 
@@ -2019,6 +2120,8 @@ export function computeCheckStateMods(
   const states = effectiveStates(ch);
   const advReasons: string[] = [];
   const disadvReasons: string[] = [];
+  let flatBonus = 0;
+  const flatBonusReasons: string[] = [];
   const notes: string[] = [];
 
   if (options.explicitAdvantage === 'advantage') advReasons.push('参数指定(优)');
@@ -2032,7 +2135,15 @@ export function computeCheckStateMods(
   }
   if (states.some((s) => s.name === '中毒')) disadvReasons.push('中毒(劣)');
   const exh = exhaustionLevel(ch);
-  if (exh >= 1) disadvReasons.push(`力竭:${exh}(劣)`);
+  if (is5r(c)) {
+    if (exh > 0) {
+      const pen = exh * 2;
+      flatBonus -= pen;
+      flatBonusReasons.push(`力竭:${exh}(-${pen})`);
+    }
+  } else if (exh >= 1) {
+    disadvReasons.push(`力竭:${exh}(劣)`);
+  }
 
   for (const fear of conditionSources(ch, '恐慌')) {
     if (fear.source !== undefined) {
@@ -2051,7 +2162,7 @@ export function computeCheckStateMods(
   const hasAdv = advReasons.length > 0;
   const hasDisadv = disadvReasons.length > 0;
   const advantage: Advantage = hasAdv && hasDisadv ? 'none' : hasAdv ? 'advantage' : hasDisadv ? 'disadvantage' : 'none';
-  return { advantage, advReasons, disadvReasons, notes };
+  return { advantage, advReasons, disadvReasons, flatBonus, flatBonusReasons, notes };
 }
 
 /** 格式化优劣势与状态修正摘要，仅在存在状态介入时输出 */
@@ -2197,7 +2308,7 @@ export function turnLedgerLine(
   const cell = cellOfInCampaign(c, ch);
   const flying = (cell?.z ?? 0) > 0;
   const flyBase = flying ? (ch.flySpeed ?? (hasCondition(ch, '飞行术') ? 60 : ch.speed ?? 30)) : undefined;
-  const moveInfo = movementSpeedInfo(ch, 30, flyBase);
+  const moveInfo = movementSpeedInfo(ch, 30, flyBase, c);
   const isDashed = state.dashed?.includes(ch.name) === true;
   const availSpeed = moveInfo.baseSpeed * (isDashed ? 2 : 1);
   const moved = state.moved?.[ch.name] ?? 0;
@@ -2207,6 +2318,7 @@ export function turnLedgerLine(
     if (ts.actionUsed !== undefined && ts.attacks > 0) actionLabel = `${ts.actionUsed}+已攻击×${ts.attacks}`;
     else if (ts.actionUsed !== undefined) actionLabel = ts.actionUsed;
     else if (ts.attacks > 0) actionLabel = `已攻击×${ts.attacks}`;
+    if (ts.nickUsed === true) actionLabel = `${actionLabel === '可用' ? '' : `${actionLabel}+`}迅击(不占附赠)`;
   }
   let bonusLabel = ts?.bonusUsed ?? '可用';
   if (isIncapacitated(ch)) {
@@ -2216,13 +2328,14 @@ export function turnLedgerLine(
     if (ts?.bonusUsed === undefined && (ts?.actionUsed !== undefined || (ts?.attacks ?? 0) > 0)) bonusLabel = '不可用（迟缓）';
   }
   const reactAvail = helpers.canReact(ch) && helpers.reactionBlocked(c, ch.name) === undefined ? 1 : 0;
-  const effMax = effectiveMaxHp(ch);
+  const effMax = effectiveMaxHp(ch, c);
+  const bloodied = is5r(c) && ch.hp > 0 && !ch.conditions.includes('死亡') && ch.hp <= Math.floor(effMax / 2);
   const altSuffix = flying ? ` ↑${cell!.z}尺` : '';
   // 怪物严格遵循 SECRET_NOTE：绝不在工具返回中暴露具体 HP/AC 数字，免得模型照抄泄露
   if (ch.kind === 'monster') {
-    const wound = ch.hp <= 0 ? '倒下' : ch.hp < effMax ? '受伤' : '完好';
+    const wound = ch.hp <= 0 ? '倒下' : bloodied ? '重伤（Bloodied）' : ch.hp < effMax ? '受伤' : '完好';
     return `【当前回合账本】${ch.name}（${wound}${altSuffix}） | 状态: ${formatCharacterStates(c, ch)} | 移动 ${moved}/${availSpeed}尺${ts?.stoodUp ? '(含起身)' : ''}${isDashed ? '(冲刺)' : ''} | 主动作: ${actionLabel} | 附赠: ${bonusLabel} | 反应: ${reactAvail}/1`;
   }
-  const hpPart = `HP ${ch.hp}${ch.tempHp > 0 ? `+${ch.tempHp}` : ''}/${effMax}`;
+  const hpPart = `HP ${ch.hp}${ch.tempHp > 0 ? `+${ch.tempHp}` : ''}/${effMax}${bloodied ? ' [重伤（Bloodied）]' : ''}`;
   return `【当前回合账本】${ch.name}${altSuffix}：${hpPart} | AC ${helpers.armorClass(c, ch)} | 状态: ${formatCharacterStates(c, ch)} | 移动 ${moved}/${availSpeed}尺${ts?.stoodUp ? '(含起身)' : ''}${isDashed ? '(冲刺)' : ''} | 主动作: ${actionLabel} | 附赠: ${bonusLabel} | 反应: ${reactAvail}/1`;
 }

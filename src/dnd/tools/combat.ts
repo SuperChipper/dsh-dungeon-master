@@ -4,8 +4,8 @@ import {
 type PendingSpell,
 addRoundAlert,assertCanAct,assertDeclaredByOwner,assertNoPending,
 assertCanEndTurn,clearReadiedAction,effectiveControllerId,endInitiative,findCharacter,gotoTurn,fightRooms,
-inInitiative,isOut,joinInitiative,leaveInitiative,isDelegated,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
-resolveFightRoom,resumeInitiative,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
+inInitiative,is5r,isOut,joinInitiative,leaveInitiative,isDelegated,isDmDelegated,nextTurn,pauseInitiative,pushLog,removeRoundAlert,
+resolveFightRoom,resumeInitiative,rulesetOf,setReadiedAction,skipSurprised,spawnEncounter,spawnMonsters,requireCharacter,
 requireInitiative,startInitiative,spendReaction,useResource
 } from '../campaign.ts';
 import { combatSurroundingContext, fireTrigger } from '../story.ts';
@@ -162,9 +162,12 @@ export function registerCombatTools(kit: ToolKit): void {
         effects.push(...settleOngoingSaves(c, state.order[state.turn]?.name, 'target_turn_start', service.roller, service.globalEffects()));
         const effectsNote = effects.length === 0 ? '' : `\n【开战状态结算】\n${effects.join('\n')}`;
         const rehearsalNote = state.rehearsal ? '\n【演练模式】已保存演练前快照；演练期间的地形、伤害与消耗在 dnd_initiative end 时自动恢复，不污染真实地图与账本。' : '';
-        const surpriseNote = surprised.length === 0 ? ''
-          : `\n【突袭】受惊的人第 1 轮整回合由工具跳过，跳过之前也不能反应：${surprised.join('、')}。不用叫他们点结束回合。`
-            + (skipped.length > 0 ? `已跳过：${skipped.join('、')}。` : '');
+        const surpriseNote = surprised.length === 0
+          ? ''
+          : is5r(c)
+            ? `\n【突袭（5R）】受惊者已在先攻检定中自动承受劣势（不再跳过第 1 轮，也不阻塞反应）：${surprised.join('、')}。`
+            : `\n【突袭】受惊的人第 1 轮整回合由工具跳过，跳过之前也不能反应：${surprised.join('、')}。不用叫他们点结束回合。`
+              + (skipped.length > 0 ? `已跳过：${skipped.join('、')}。` : '');
         const battleRoomId = room ?? resolveFightRoom(c);
         const away = positionNote(c, adventure, rolls.map((r) => r.name), new Set([battleRoomId]));
         const field = battlemapHint(c, adventure, battleRoomId);
@@ -672,7 +675,7 @@ export function registerCombatTools(kit: ToolKit): void {
             if (ts !== undefined) {
               ts.actionUsed ??= zoneName;
               if (inferredSlotLevel !== undefined) {
-                spellWarn = recordTurnSpellCast(ts, casterCh.name, zoneName, inferredSlotLevel, 'action');
+                spellWarn = recordTurnSpellCast(ts, casterCh.name, zoneName, inferredSlotLevel, 'action', { ruleset: rulesetOf(c), spentSlot: true });
               }
             }
           }
@@ -725,6 +728,7 @@ export function registerCombatTools(kit: ToolKit): void {
               used: [],
               spellName: zoneName,
               ...(spellLevel !== undefined ? { spellLevel } : {}),
+              ...(spent !== undefined && inferredSlotLevel !== undefined ? { casterSpentSlot: { key: spent.key, amount: 1 } } : {}),
               effect: {
                 kind: 'zone',
                 zoneInput,
@@ -866,4 +870,32 @@ export function registerCombatTools(kit: ToolKit): void {
       return lines.join('\n');
     });
   }
+
+  register(
+    'dnd_consult_dm',
+    'Combat subagent ONLY (max 1 call per turn): privately consult the main DM (read-only; reply is never sent to group chat) when a ruling depends on pre-combat verbal agreements, split-party off-battle rulings, or module adaptation choices not found in the campaign save, `dnd_chronicle`, or `dnd_lookup`. Do NOT use for standard 5e rules or data already available in `dnd_srd`/`dnd_lookup`/`dnd_chronicle`.',
+    {
+      question: { type: 'string', description: 'Concise, specific question for the main DM.' },
+      context: { type: 'string', description: 'Optional brief combat context needed for the ruling.' },
+    },
+    ['question'],
+    async (args, exec) => {
+      const record = recordOf(exec);
+      const question = str(args.question);
+      if (question === undefined) throw new Error('dnd_consult_dm 需要提供非空 question');
+      const context = str(args.context);
+      const combatAgents = kit.manager.combatAgents;
+      if (combatAgents === undefined) {
+        throw new Error('dnd_consult_dm 仅限独立战斗子代理启用时使用');
+      }
+      return await combatAgents.consultMainDm(
+        record,
+        {
+          question,
+          ...(context !== undefined ? { context } : {}),
+        },
+        exec.signal !== undefined ? { signal: exec.signal } : undefined,
+      );
+    },
+  );
 }

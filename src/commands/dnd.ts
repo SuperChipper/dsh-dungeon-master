@@ -15,16 +15,21 @@ import {
   isDmDelegated,
   playerStatus,
   resolveDelegationInput,
+  rulesetLabel,
+  rulesetOf,
   setCharacterDelegation,
+  setRuleset,
 } from '../dnd/campaign.ts';
+import { parseRuleset, type DndRuleset } from '../dnd/rules.ts';
 import { buildTextMap } from '../dnd/text-map.ts';
 import { type RenderedMap, mapCaption, renderPartyMap, resolveBattleRoom } from '../dnd/map-view.ts';
 import { join } from 'node:path';
 
 const USAGE = [
   '用法：',
-  '/dnd start [模组id] — 开团（同一模组的旧团会接着跑），群里会带签到按钮，人齐自动开场',
-  '/dnd new [模组id] [blank] — 存档旧团开新团（默认带上 PC 卡，加 blank 从零建卡）',
+  '/dnd start [模组id] [5e|5r] — 开团（同一模组的旧团会接着跑并沿用原版本），群里会带签到按钮，人齐自动开场',
+  '/dnd new [模组id] [blank] [5e|5r] — 存档旧团开新团（默认带上 PC 卡，加 blank 从零建卡，可选指定 5e/5r）',
+  '/dnd ruleset [5e|5r] — 查看或切换当前团档规则版本（5e 2014 / 5R 2024；活跃战斗中不可切换）',
   '/dnd status — 看团况（战斗中发战斗图，带血量、先攻和你到各人的距离）',
   '/dnd combat — 查看最近一场战斗代理的模型与用量（缓存单列）',
   '/dnd map [battle|explore] [房间] — 发地图：战斗中是站位图（分房间交战可指定房间名/编号），平时是探索过的地方',
@@ -106,14 +111,14 @@ const HELP = [
   '· 回合按钮里的「法术/能力」列出你自己卡上的法术、职业动作与充能能力，带 wiki 链接；卡上还没有就找 DM 补。',
   `· wiki 首页：${RULES_WIKI}`,
   '',
-  '命令：/dnd start｜new｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
+  '命令：/dnd start｜new｜ruleset｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
 ].join('\n');
 
 export function dndCommand({ manager, config, logger }: CommandDeps): CategorizedCommand {
   return {
     name: 'dnd',
     category: 'qqbot',
-    description: '跑团：开团/结团/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
+    description: '跑团：开团/结团/规则版本/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|ruleset|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
     handler: async (cmdCtx) => {
       const service = manager.dndService;
       if (service === undefined) return '跑团功能未启用（配置 dnd.enabled）';
@@ -148,16 +153,36 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         await manager.waitForDndTransition?.(scope, peerId);
         let text: string;
         try {
-          // blank 不带旧角色卡；其余的词当模组 id
+          // blank 不带旧角色卡；5e/5r 指定新团规则版本；其余的词当模组 id
           const words = [arg, ...more].filter((s): s is string => s !== undefined && s.length > 0);
-          const blank = words.includes('blank');
-          const id = words.find((w) => w !== 'blank');
-          const { adventure, resumed, campaign, carried } = service.start(key, id, sub === 'new', { keepParty: !blank });
+          let blank = false;
+          let requestedRuleset: DndRuleset | undefined;
+          let id: string | undefined;
+          for (const w of words) {
+            if (w === 'blank') {
+              blank = true;
+              continue;
+            }
+            const candidateRuleset = service.library.get(w) === undefined ? parseRuleset(w) : undefined;
+            if (candidateRuleset !== undefined && requestedRuleset === undefined) {
+              requestedRuleset = candidateRuleset;
+              continue;
+            }
+            if (id === undefined) id = w;
+          }
+          const { adventure, resumed, campaign, carried } = service.start(key, id, sub === 'new', {
+            keepParty: !blank,
+            ...(requestedRuleset !== undefined ? { ruleset: requestedRuleset } : {}),
+          });
+          const activeRuleset = rulesetOf(campaign);
           const party = campaign.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name);
           const lines = [
-            `🎲 ${resumed ? '继续' : '开团'}：${adventure.name}`,
+            `🎲 ${resumed ? '继续' : '开团'}：${adventure.name} [${rulesetLabel(activeRuleset)}]`,
             resumed ? `队伍：${party.join('、') || '还没有角色'}` : adventure.hook,
           ];
+          if (resumed && requestedRuleset !== undefined && requestedRuleset !== activeRuleset) {
+            lines.push(`ℹ️ 已有团档沿用 ${rulesetLabel(activeRuleset)}，未修改版本；如需切换请发送 /dnd ruleset ${requestedRuleset}。`);
+          }
           if (carried.length > 0) lines.push(`带上了 ${carried.length} 张角色卡：${carried.join('、')}（HP、资源、物品照旧）。想从空卡开始：/dnd new ${adventure.id} blank`);
           lines.push('', scope === 'group' ? '跑团期间 @ 我说你的行动。' : '直接说你的行动；还没有角色就先告诉我名字和职业。');
           text = lines.join('\n');
@@ -167,6 +192,44 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         // 群里：开团消息本身就是签到表（每次开团清空重来）；按钮不可用时退回纯文字
         if (scope === 'group' && await manager.dndButtons?.openCheckIn(key, target, text, true) === true) return { kind: 'noop' as const };
         return scope === 'group' ? `${text}\n还没有角色的先 @ 我说名字和职业来建卡。` : text;
+      }
+
+      if (sub === 'ruleset') {
+        const found = service.active(key) ?? service.saved(key);
+        const rawTarget = rest.trim();
+        if (rawTarget === '') {
+          if (found === undefined) {
+            return `📖 当前尚未开团；新开团默认规则版本为 ${rulesetLabel(service.defaultRuleset)}（可用 /dnd start [5e|5r] 指定）。`;
+          }
+          const current = rulesetOf(found.campaign);
+          return `📖 当前团档规则版本：${rulesetLabel(current)}（${current}）${found.campaign.active ? '' : '，停团中'}。非战斗中可用 /dnd ruleset ${current === '5r' ? '5e' : '5r'} 切换。`;
+        }
+        const next = parseRuleset(rawTarget);
+        if (next === undefined) {
+          return `不支持的规则版本「${rawTarget}」，请使用 5e 或 5r（用法：/dnd ruleset [5e|5r]）。`;
+        }
+        if (found === undefined) {
+          return `这个群还没有团档，请先用 /dnd start ${next} 开团（默认版本：${rulesetLabel(service.defaultRuleset)}）。`;
+        }
+        if (found.campaign.initiative !== undefined) {
+          return `⚠️ 活跃战斗中严禁切换规则版本（当前为 ${rulesetLabel(rulesetOf(found.campaign))}），请先结束战斗后再使用 /dnd ruleset ${next}。`;
+        }
+        try {
+          const outcome = service.store.update(
+            key,
+            (c) => setRuleset(c, next),
+            `命令 切换规则版本 ${next}`,
+            { allowPaused: true },
+          );
+          if (!outcome.changed) {
+            return `📖 当前团档已是 ${rulesetLabel(outcome.after)}，无需切换。`;
+          }
+          service.forceNextSnapshot(key);
+          service.onStateChange?.(key);
+          return `🔄 已将团档规则版本从 ${rulesetLabel(outcome.before)} 切换为 ${rulesetLabel(outcome.after)}。`;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
       }
 
       if (sub === 'end') {

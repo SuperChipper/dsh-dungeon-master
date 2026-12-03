@@ -2,6 +2,7 @@ import { createElement, Fragment, useState, type ReactNode } from 'react';
 import { FieldRow, NumberRow, SelectRow, SwitchRow } from './controls.ts';
 import {
   COMBAT_PERSONA_MODE_OPTIONS,
+  DND_RULESET_OPTIONS,
   combatPersonaModeOf,
   type CombatPersonaMode,
   type ConfigWire,
@@ -16,7 +17,7 @@ import {
 } from './types.ts';
 
 function readDndWire(form: ConfigWire): DndWire {
-  return form.dnd ?? { enabled: true, root: '', turnButtons: true, interjections: true };
+  return form.dnd ?? { enabled: true, root: '', turnButtons: true, interjections: true, defaultRuleset: '5e' };
 }
 
 /** 首屏跑团基础开关。 */
@@ -28,6 +29,13 @@ export function DndCoreSection({ form, patch }: { form: ConfigWire; patch: Patch
       label: '启用跑团', checked: dnd.enabled,
       help: '/dnd 命令与 dnd_* 工具',
       onChange: (v) => { patch('dnd', { ...dnd, enabled: v }); },
+    }),
+    createElement(SelectRow, {
+      label: '默认规则版本',
+      value: dnd.defaultRuleset ?? '5e',
+      options: DND_RULESET_OPTIONS,
+      help: '新开团默认使用的 D&D 规则版本；已有团档保持原版本（非战斗中可用 /dnd ruleset 切换）',
+      onChange: (v) => { patch('dnd', { ...dnd, defaultRuleset: v === '5r' ? '5r' : '5e' }); },
     }),
     createElement(SwitchRow, {
       label: '回合按钮', checked: dnd.turnButtons,

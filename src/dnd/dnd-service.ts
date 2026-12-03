@@ -10,6 +10,7 @@ import type { Roller } from './dice.ts';
 import { cryptoRoller } from './dice.ts';
 import { type Adventure, type AdventureLibrary, findSite, roomGraph, siteOfRoom } from './adventure.ts';
 import { type Campaign, CampaignStore, SUMMARY_MAX_CHARS, addSummary, campaignState, clearAllDelegations, createCampaign, ensureSessionSummary, reconcileKnownSites, resolveFightRoom, restoreAllAbsent, summarize, summarizeCombat } from './campaign.ts';
+import { DEFAULT_RULESET, type DndRuleset, is5r } from './rules.ts';
 import { CustomEffectStore, type CustomEffectDef } from './custom-effects.ts';
 import { PREPARATION_MAX_CHARS, preparationLines, recoveryLines } from './session-recovery.ts';
 import { type CheckIn, rosterOf, rosterPrompt } from './check-in.ts';
@@ -150,6 +151,7 @@ const COMBAT_AGENT_RULES = [
   '- 每次只处理当前宣告；轮到 PC 或有反应待答就停。敌人倒光或战斗以其他方式确定结束，用 dnd_initiative end（若演练/切磋未开 rehearsal=true 但临时画了竞技场地形，结束前先 dnd_position clear_terrain 清理），并在本条回复中完整播报最后一轮的掷骰过程与胜负收场，播报完即停，等待主 DM 接手战后剧情。',
   '- 专注、猎人印记、临时增益、预备动作、未完成动作、本桌裁定不能只留在叙述里：预备动作记进 dnd_initiative ready、轮次增援用 dnd_initiative alert/reinforce、备注用 dnd_character update notes、状态用 dnd_apply add_conditions/remove_conditions，本桌裁定用 dnd_chronicle 记清目标、持续时间和已使用情况。',
   '- 战斗结束后不继续探索、不重开下一场、不替玩家选择行动；主 DM 会收到系统生成的最新团况与队伍消耗。收到暂停要求可用 dnd_end；遇到需要剧情裁定的事先问玩家，不补编模组秘密。',
+  '- 若遇到团档、dnd_chronicle 与 dnd_lookup 都查不到的战前口头约定、跨房非战斗分队状态或模组改编取舍，可调用 dnd_consult_dm 私下请示主 DM（回复仅你可见不会发群，每回合限 1 次，严禁用于普通 5e 规则或已有账本查询）。',
 ].join('\n');
 
 const ROOM_NOTES_DEDUP_MIN_CHARS = 120;
@@ -170,6 +172,26 @@ const PAUSED_RULES = [
   CHARACTER_RULE,
   '- 玩家要求建卡或改卡：直接用 dnd_character create/update 写 PC，再用 dnd_resource set 配置法术位和职业资源，不用先开团。player_id 填消息标签里的 U 编号；不翻文件找 openid、不手改团档。工具成功后才说已入库；停团不能建怪、删卡、移动或结算行动。',
   '- 收到 [系统 · 停团交接与下场备团] 唤醒或玩家明确要求备团时，用 dnd_prepare show/save 梳理下场私有导演笔记（先 dnd_prepare show 核对未结线头、PC 个人钩子、时钟与候选去向，只看速览传 brief=true；仅在需要理顺主线衔接、跨房间联动或改编取舍时用 dnd_lookup kind="room"|"npc"|"source" 查阅，切勿把相邻房间的 DC/怪物数值/战利品清单照抄进计划，留待开团现查；聚焦【角色聚光灯与钩子】【因果与局势情境】【浮动线索池（多入口）】【开场抓手与节奏/改编】，不写过去总结），随休息/黎明推进的派系动向或机关重置顺手用 dnd_clock add 挂进团档，计划与时钟仅 DM 可见，不推进剧情，禁止修改原书文件或发给玩家。收团后补写交接可用 dnd_end summary，补充本桌长期裁定或角色背景可用 dnd_chronicle(action="add", kind="ruling"|"backstory")，误操作需要回退团档可用 dnd_undo（checkpoint/steps），均不用重新 start；不把 DM 计划发到群里。',
+].join('\n');
+
+const RULES_5R_COMBAT_ADDENDUM = [
+  '【D&D 5R（2024）规则守则 · 优先于上文 5e 默认说法】',
+  '- 英雄激励（Heroic Inspiration）：可作为可复用资源消耗（dnd_resource / dnd_check reroll）以重掷任意一次 d20 检定（攻击/豁免/属性技能），长休后不保留（特性另有说明除外）。',
+  '- 徒手打击与擒抱/推撞：徒手打击选擒抱或推撞时改由目标过力量或敏捷豁免（DC = 8 + 攻击者力量调整 + 熟练加值），不再用运动对抗；被擒抱者攻击非擒抱源目标自动具劣势。',
+  '- 先攻、力竭与重伤：受惊改为先攻劣势（不再跳过第 1 轮，也不阻塞反应）；开战时处于隐形自动获先攻优势；力竭每级对全部 d20 检定（含攻击/豁免/属性技能/先攻/死亡豁免）固定 -2、速度 -5 尺（6 级死亡，长休降 1 级，取消 4 级半血与 5 级归 0）；0 < HP <= floor(maxHp/2) 标注「重伤（Bloodied）」。',
+  '- 施法、至圣斩与法术反制：每回合最多消耗 1 个法术位施法（替代 2014 附赠法术冲突；含自身回合内反应法术，超限时工具给软警告）；圣武士至圣斩为附赠动作法术（计入附赠动作与每回合 1 法术位）；法术反制改由目标过体质豁免，失败则法术失效且不消耗目标法术位；神恩默认非专注。',
+  '- 药水、巨武器与武器精通：治疗药水按附赠动作消耗资源；巨武器战斗双手武器主伤害骰掷出 1 或 2 直接算 3；武器配置 mastery 后在最终命中/未命中落账后自动触发 8 词条精通（graze 擦伤 / vex 扰敌 / sap 削弱 / slow 缓速 / topple 击倒体质豁免 / push 推离至多 10 尺提示 / cleave 顺劈 / nick 迅击）。',
+].join('\n');
+
+const RULES_5R_DM_ADDENDUM = [
+  RULES_5R_COMBAT_ADDENDUM,
+  '- 长休与 SRD：长休后生命骰全部回满；dnd_srd 与 SRD 建怪自动优先查 5R SRD 5.2（查无时标 [回退 2014 SRD 5.1] 并回退 5.1）。',
+].join('\n');
+
+const RULES_5R_PAUSED_ADDENDUM = [
+  '【D&D 5R（2024）停团守则】',
+  '- 本团当前采用 D&D 5R（2024）规则：建卡/改卡可为武器配置 mastery（cleave/graze/nick/push/sap/slow/topple/vex 武器精通）、英雄激励资源与 5R 法术；治疗药水为附赠动作、至圣斩为附赠法术、每回合最多消耗 1 个法术位、徒手擒推改豁免（DC=8+力量调整+熟练）、重伤（Bloodied）与长休生命骰全满。',
+  '- 可用 dnd_srd 查 SRD 5.2（查无自动回退 2014）；非战斗期可用 /dnd ruleset 5e|5r 或 dnd_rule(action="ruleset") 切换规则版本。',
 ].join('\n');
 
 /** 跟着队伍位置和章节变的背景：本章要点、当前场景的通用规则 */
@@ -267,8 +289,10 @@ function upcomingCandidateLines(campaign: Campaign, adventure: Adventure): strin
 }
 
 export class DndService {
-  public combatInstructions(): string {
-    return COMBAT_AGENT_RULES;
+  public combatInstructions(key?: string): string {
+    if (key === undefined) return COMBAT_AGENT_RULES;
+    const campaign = this.active(key)?.campaign ?? this.saved(key)?.campaign;
+    return is5r(campaign) ? `${COMBAT_AGENT_RULES}\n\n${RULES_5R_COMBAT_ADDENDUM}` : COMBAT_AGENT_RULES;
   }
 
   public readonly store: CampaignStore;
@@ -277,6 +301,8 @@ export class DndService {
   public readonly customEffects: CustomEffectStore;
   /** 地图 PNG 输出目录 */
   public readonly mapDir: string;
+  /** 新开团默认规则版本 */
+  public readonly defaultRuleset: DndRuleset;
   /** 发图片到群里：启动时由 bootstrap 接上，/dnd map 和 dnd_map 发同一张图；没接上时 /dnd map 退回文字地图 */
   public sendImage?: (target: ReplyTarget, path: string, caption?: string) => Promise<void>;
   /** 这一次开团的签到表（会话 key → 签到）；只在内存里，见 check-in.ts */
@@ -289,12 +315,13 @@ export class DndService {
   private readonly agentSyncedSnapshots = new Map<string, { main: string; combat: string }>();
   private readonly cwd: string;
 
-  public constructor(options: { store: CampaignStore; library: AdventureLibrary; mapDir: string; roller?: Roller; cwd?: string; latchFile?: string }) {
+  public constructor(options: { store: CampaignStore; library: AdventureLibrary; mapDir: string; roller?: Roller; cwd?: string; latchFile?: string; defaultRuleset?: DndRuleset }) {
     this.store = options.store;
     this.library = options.library;
     this.mapDir = options.mapDir;
     this.roller = options.roller ?? cryptoRoller;
     this.cwd = options.cwd ?? process.cwd();
+    this.defaultRuleset = options.defaultRuleset ?? DEFAULT_RULESET;
     this.background = new PromptLatch(options.latchFile);
     this.customEffects = new CustomEffectStore(join(options.store.root, '..', 'custom-effects.json'));
   }
@@ -343,7 +370,7 @@ export class DndService {
     key: string,
     adventureId: string | undefined,
     fresh: boolean,
-    options: { keepParty?: boolean } = {},
+    options: { keepParty?: boolean; ruleset?: DndRuleset } = {},
   ): { campaign: Campaign; adventure: Adventure; resumed: boolean; carried: string[] } {
     const existing = this.store.load(key);
     const id = adventureId ?? existing?.adventureId ?? this.library.list()[0]?.id;
@@ -367,7 +394,7 @@ export class DndService {
       return { campaign: existing, adventure, resumed: true, carried: [] };
     }
     if (existing !== undefined) this.store.archive(key);
-    const campaign = createCampaign(key, adventure);
+    const campaign = createCampaign(key, adventure, undefined, options.ruleset ?? this.defaultRuleset);
     campaign.sessionStartedAt = Date.now();
     if (existing !== undefined && options.keepParty !== false) {
       for (const ch of existing.characters.filter((x) => x.kind === 'pc')) {
@@ -546,7 +573,13 @@ export class DndService {
     const found = this.active(key);
     if (found === undefined) {
       // 文字固定不变，停团期间不影响缓存
-      return this.saved(key) === undefined ? [] : [{ name: 'qqbot:dnd-paused', order: 96, text: PAUSED_RULES }];
+      const paused = this.saved(key);
+      if (paused === undefined) return [];
+      return [{
+        name: 'qqbot:dnd-paused',
+        order: 96,
+        text: is5r(paused.campaign) ? `${PAUSED_RULES}\n\n${RULES_5R_PAUSED_ADDENDUM}` : PAUSED_RULES,
+      }];
     }
     const { campaign, adventure } = found;
     const lines = [...sceneLines(campaign, adventure)];
@@ -563,8 +596,9 @@ export class DndService {
     lines.push(...preparationLines(campaign));
     const current = lines.join('\n');
     const text = epoch === undefined ? current : this.background.hold(key, epoch, current);
+    const baseRules = delegateCombat ? NARRATIVE_DM_RULES : DM_RULES;
     return [
-      { name: 'qqbot:dnd-dm', order: 96, text: delegateCombat ? NARRATIVE_DM_RULES : DM_RULES },
+      { name: 'qqbot:dnd-dm', order: 96, text: is5r(campaign) ? `${baseRules}\n\n${RULES_5R_DM_ADDENDUM}` : baseRules },
       ...(text.length > 0 ? [{ name: 'qqbot:dnd-background', order: 97, text }] : []),
     ];
   }
@@ -629,7 +663,8 @@ export class DndService {
     const found = this.active(key);
     if (found === undefined) return '';
     const { campaign, adventure } = found;
-    if (inOpening(campaign) || campaign.initiative?.rehearsal === true) return '';
+    const rules5r = is5r(campaign) ? RULES_5R_COMBAT_ADDENDUM : '';
+    if (inOpening(campaign) || campaign.initiative?.rehearsal === true) return rules5r;
     const roomId = resolveFightRoom(campaign);
     const room = findRoom(roomGraph(adventure), roomId);
     const notes = room === undefined ? '' : roomView(campaign, adventure, room).dmNotes;
@@ -637,6 +672,7 @@ export class DndService {
     const chapterFlags = flagProgressLine(campaign, adventure, { currentChapterOnly: true });
     const surrounding = combatSurroundingContext(campaign, adventure, roomId);
     return [
+      rules5r,
       notes ? `本房间环境与 DM 笔记（${room?.name ?? roomId}，只给你裁定地形/机关用，不要直接念）：${notes}` : '',
       activeFlags.length > 0 ? `【本房已生效状态】${activeFlags.join('；')}` : '',
       chapterFlags ? `【当前章已达成剧情进展（仅作裁定参考，勿直接念给玩家）】${chapterFlags}` : '',

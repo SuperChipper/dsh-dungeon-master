@@ -29,6 +29,7 @@ import {
   AccessControlSchema,
   AsrSchema,
   CleanupSchema,
+  DND_RULESETS,
   DndSchema,
   FanartSchema,
   FileAccessSchema,
@@ -251,8 +252,12 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
   fanart: (v) => FanartSchema(v as never),
   // combatAgent 与跑团共用顶层键，仍由唯一真源校验模型路由、人设 ID 和交接字数。
   dnd: (v) => {
-    const obj = v && typeof v === 'object' ? v as { combatAgent?: unknown } : undefined;
-    const combat = obj?.combatAgent && typeof obj.combatAgent === 'object'
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('dnd 必须是对象');
+    const obj = v as { defaultRuleset?: unknown; combatAgent?: unknown };
+    if ('defaultRuleset' in obj && !DND_RULESETS.includes(obj.defaultRuleset as never)) {
+      throw new TypeError(`dnd.defaultRuleset 必须是 ${DND_RULESETS.join('/')}`);
+    }
+    const combat = obj.combatAgent && typeof obj.combatAgent === 'object'
       ? obj.combatAgent as { persona?: unknown }
       : undefined;
     if (combat !== undefined && 'persona' in combat) {

@@ -76,8 +76,9 @@ No preset switch or separate session is needed: active campaigns inject compact 
 
 | Command | Description |
 |---------|-------------|
-| `/dnd start [module]` | Start or resume a campaign and post check-in buttons |
-| `/dnd new [module] [blank]` | Archive current campaign and start fresh (keeps sheets unless `blank`) |
+| `/dnd start [module] [5e\|5r]` | Start or resume a campaign (optional `5e`/`5r` for new campaigns; existing saves keep their ruleset) and post check-in buttons |
+| `/dnd new [module] [blank] [5e\|5r]` | Archive current campaign and start fresh (keeps sheets unless `blank`; optional `5e`/`5r`) |
+| `/dnd ruleset [5e\|5r]` | View or switch the active/paused campaign ruleset (`5e` 2014 / `5r` 2024; blocked during active combat) |
 | `/dnd status` | Player-facing HP, resources, initiative order, and combat distances |
 | `/dnd map [battle\|explore]` | Send combat grid map or explored fog-of-war map (`sharp`, else ASCII) |
 | `/dnd checkpoint [name\|list]` | Save or list named rollback checkpoints (works while active or paused) |
@@ -103,8 +104,9 @@ dnd:
 ```
 
 - **Scoped & safe**: The child agent receives combat `dnd_*` tools only—no shell, filesystem, or subagent access required.
+- **Private main-DM consult (`dnd_consult_dm`)**: When combat depends on pre-combat verbal agreements, split-party off-battle rulings, or module adaptations absent from the save/ledger, the child may privately consult the main DM (max 1 call per turn) in a read-only `'consult'` view through a silent capture gate—never mutating state or leaking to group chat.
 - **Automatic fallback**: Falls back cleanly through `modelFailover` backups or the main DM route on provider errors without replaying committed actions.
-- **Cost visibility**: `/dnd combat` reports token breakdown; private handoffs stay in `combat-runs/`.
+- **Cost visibility**: `/dnd combat` reports combat, private consult (`consult:`), and post-combat handoff token breakdowns; private handoffs stay in `combat-runs/`.
 
 ### DM Tools Overview
 
@@ -113,9 +115,9 @@ dnd:
 | Dice | `dnd_roll`, `dnd_check`, `dnd_apply` | Dice expressions, checks/attacks/group saves (`attacks`, `on_hit`, `bonus_dice`), batch damage/healing & reactions |
 | Characters | `dnd_character`, `dnd_resource`, `dnd_rest` | Sheet CRUD (compact update diffs, `append_notes`/`remove_notes`, creature `size`/`reach`), player binding, `delegate`, NPC `companion_status` (`following`/`stationed`/`retired`), SRD monsters (auto-importing size & reach), slots/uses, zero-cost `transfer`, short/long rests (with automatic world-clock settlement) |
 | Rules | `dnd_rule` | Hot-register/manage `campaign` or `global` custom combat hooks (including `defense_mod.while_alive` node shields & `phase_shift` Boss phases) with no-`eval` formulas |
-| Combat | `dnd_initiative`, `dnd_position` | Initiative control, `leave` combat & `rehearsal` sandbox, cross-room/trigger `reinforce`, round `alert` reminders, mid-combat parley `pause`/`resume`, `ready` actions, grid layout, `teleport`, `swap`, multi-tile Dijkstra & `squeeze` movement, 3D `z`, `area`, persistent `zone` |
+| Combat | `dnd_initiative`, `dnd_position`, `dnd_consult_dm` | Initiative control, `leave` combat & `rehearsal` sandbox, cross-room/trigger `reinforce`, round `alert` reminders, mid-combat parley `pause`/`resume`, `ready` actions, grid layout, `teleport`, `swap`, multi-tile Dijkstra & `squeeze` movement, 3D `z`, `area`, persistent `zone`; combat-subagent-only silent read-only main DM consult (`dnd_consult_dm`, max 1/turn) |
 | Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle`, `dnd_clock` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync & secret doors), map pushing, mutex triggers & caster `spellbook`/`escort` spawns, bounded `source` reader (3k-char cap), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds), DM-only world/faction clocks |
-| Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief` overview), atomic end/pause, 5e SRD queries |
+| Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief` overview), atomic end/pause, 5e/5R SRD queries (5R prefers SRD 5.2 with automatic 2014 fallback) |
 
 ### Modules, Config & Docs
 
@@ -126,6 +128,7 @@ dnd:
 | Config Key | Default | Description |
 |------------|---------|-------------|
 | `dnd.enabled` | `true` | Enable `/dnd` commands and `dnd_*` tools |
+| `dnd.defaultRuleset` | `'5e'` | Default ruleset for new campaigns (`'5e'` 2014 / `'5r'` 2024; existing saves keep their ruleset) |
 | `dnd.root` | `cwd/dnd` | Directory for saves (`campaigns/`) and modules |
 | `dnd.turnButtons` | `true` | Attach turn action buttons on PC turns (falls back to text if denied) |
 | `dnd.interjections` | `true` | Allow non-resolving banter replies during campaigns; off = `@`-only |

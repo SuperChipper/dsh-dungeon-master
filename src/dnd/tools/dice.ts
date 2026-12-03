@@ -7,12 +7,12 @@ type PendingCheck,
 type PendingSpell,activateShield,applyDamage,applyEffectConditions,
 armorClass,assertCanAct,assertDeclaredByOwner,assertNoPending,attackModifier,
 changeCondition,checkAllAirborneCrashes,checkModifier,deathSave,findCharacter,
-findWeapon,grantTempHp,hasActiveShield,heal,hexbladeCurseOn,inInitiative,isDelegated,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
-requireInitiative,requireResource,setPendingRoll,usesElvenAccuracy,useResource,weaponAttackModifier,spendReaction,wakeFromEffect
+findWeapon,grantTempHp,hasActiveShield,heal,hexbladeCurseOn,inInitiative,is5r,isDelegated,isDmDelegated,isRangedWeapon,pushCombatLedger,pushLog,reactionWindow,requireCharacter,
+requireInitiative,requireResource,rulesetOf,setPendingRoll,usesElvenAccuracy,useResource,weaponAttackModifier,spendReaction,wakeFromEffect
 } from '../campaign.ts';
 import {
 activeEffectDefsFor,assertTurnActionAllowed,breakConcentration,collectHitRiders,computeAttackStateMods,computeCheckStateMods,computeDefenseStateMod,
-computeSaveStateMods,concentratingSpellNames,defaultStateRounds,effectiveMaxHp,ensureTurnState,formatStateModSummary,hasCondition,isDefaultConcentrationState,isTransferableState,movementSpeedInfo,normalizeCondition,prepareOngoingEffect,recordTurnSpellCast,removeActiveState,transferConcentration,unhandledCombatPassives,type CollectedRider
+computeSaveStateMods,concentratingSpellNames,defaultStateRounds,effectiveMaxHp,ensureTurnState,formatStateModSummary,hasCondition,hasUsedOncePerTurn,isDefaultConcentrationState,isTransferableState,markOncePerTurnUsed,movementSpeedInfo,normalizeCondition,prepareOngoingEffect,recordTurnSpellCast,removeActiveState,transferConcentration,unhandledCombatPassives,type CollectedRider
 } from '../conditions.ts';
 import { resolveEffectDef } from '../custom-effects.ts';
 import { buildFormulaContext,evalIntFormula } from '../formula.ts';
@@ -37,14 +37,14 @@ SECRET_NOTE,
 HIDDEN_ROLL_NOTE,attackExpression,
 rollAttackDamage,
 rollCollectedRiders,
-onHitArg,settleAttackDamage,str,
+onHitArg,settleAttackDamage,settleWeaponMastery,str,
 int,
 strList,advantageOf,hpLine,combatLedgerSuffix,critExpression,type Exec,type ToolKit
 } from './shared.ts';
 
 const MAX_BATCH_ATTACKS = 6;
 const MAX_BATCH_RIDERS = 3;
-const BATCH_ATTACK_KEYS = ['character', 'type', 'target', 'weapon', 'ability', 'damage_type', 'advantage', 'crit_on', 'bonus', 'declared_by', 'attacks'];
+const BATCH_ATTACK_KEYS = ['character', 'type', 'target', 'weapon', 'ability', 'damage_type', 'advantage', 'crit_on', 'bonus', 'declared_by', 'skip_mastery', 'attacks'];
 
 const BARDIC_INSPIRATION_KEY_RE = /^(诗人激励|诗人激励骰|激励骰|Bardic Inspiration)$/i;
 
@@ -245,6 +245,8 @@ export function registerDiceTools(kit: ToolKit): void {
       concentration: { type: 'boolean', description: 'save: conc check (breaks on fail) or bind `on_fail_conditions` to caster concentration.' },
       rounds: { type: 'integer', description: 'save: duration rounds for `on_fail_conditions`.' },
       ignore_state_mods: { type: 'boolean', description: 'Bypass automatic 5e condition mods.' },
+      skip_mastery: { type: 'boolean', description: '5R attack: skip optional weapon mastery trigger (e.g. Graze/Topple).' },
+      cleave: { type: 'boolean', description: '5R attack: Cleave mastery extra strike (strips positive ability mod from damage & marks once-per-turn used).' },
       authorization: { type: 'string', description: 'PC OA one-use server token (auto-matched if already granted).' },
       dm_override: {
         type: 'boolean',
@@ -522,14 +524,46 @@ export function registerDiceTools(kit: ToolKit): void {
           : computeDefenseStateMod(target, damageType, explicitDefense, c, globalEffects);
         const defense = defenseMod.defense;
 
+        const isCleaveStrike = args.cleave === true;
+        if (isCleaveStrike) {
+          if (!is5r(c)) throw new Error('cleave 顺劈追击仅在 5R（2024）规则下生效');
+          if (weapon?.mastery !== 'cleave') {
+            throw new Error(`顺劈追击（cleave=true）需要装备带「顺劈（cleave）」精通词条的武器`);
+          }
+          if (args.ignore_state_mods !== true && hasUsedOncePerTurn(ensureTurnState(c), ch.name, '武器精通:顺劈')) {
+            throw new Error(`${ch.name} 本回合已使用过「顺劈（Cleave）」额外攻击（每回合 1 次）`);
+          }
+        }
+
+        const spellName = str(args.spell_name);
         const spent = spendKey === undefined ? undefined : spendCheckResource(c, ch, spendKey);
         const slotMatch = spent?.key === undefined ? null : /([1-9])\s*环/.exec(spent.key);
-        const spellWarn = slotMatch !== null && args.reaction !== true && c.initiative?.order[c.initiative.turn]?.name === ch.name
-          ? recordTurnSpellCast(ensureTurnState(c), ch.name, label ?? spent!.key!, Number(slotMatch[1]), 'action')
+        const isOwnTurnForSpell = c.initiative?.order[c.initiative.turn]?.name === ch.name;
+        const spellWarn = slotMatch !== null && (is5r(c) || args.reaction !== true) && isOwnTurnForSpell
+          ? recordTurnSpellCast(
+            ensureTurnState(c),
+            ch.name,
+            spellName ?? label ?? spent!.key!,
+            Number(slotMatch[1]),
+            args.reaction === true ? 'reaction' : 'action',
+            { ruleset: rulesetOf(c), spentSlot: true },
+          )
           : undefined;
+        let smiteBonusWarn: string | undefined;
+        if (is5r(c) && isOwnTurnForSpell && spellName !== undefined && /至圣斩|神圣斩击|smite/i.test(spellName)) {
+          const ts = ensureTurnState(c);
+          if (ts !== undefined && ts.actor === ch.name) {
+            if (ts.bonusUsed !== undefined) {
+              smiteBonusWarn = `【动作经济提醒】${ch.name} 本回合此前已使用过附赠动作（${ts.bonusUsed}），5R「${spellName}」需消耗附赠动作`;
+            } else {
+              ts.bonusUsed = spellName;
+            }
+          }
+        }
         const spentNote = [
           spent === undefined ? '' : spent.note,
           spellWarn ?? '',
+          smiteBonusWarn ?? '',
         ].filter(Boolean).map((s) => `\n${s}`).join('');
         const extraRoll = bonusDice === undefined ? undefined : rollExpression(bonusDice, service.roller);
         let autoDiceTotal = 0;
@@ -548,6 +582,9 @@ export function registerDiceTools(kit: ToolKit): void {
           const ts = ensureTurnState(c);
           if (ts !== undefined && ts.actor === ch.name) ts.attacks += 1;
         }
+        if (isCleaveStrike) {
+          markOncePerTurnUsed(c, ch.name, '武器精通:顺劈');
+        }
 
         const effectiveAdv = stateMods !== undefined ? stateMods.advantage : (spiritAdv ? (adv === 'disadvantage' ? 'none' : 'advantage') : adv);
         const spiritNote = spiritAdv && adv !== 'advantage' && stateMods === undefined ? '（战斗英姿）' : '';
@@ -555,6 +592,8 @@ export function registerDiceTools(kit: ToolKit): void {
         const modifier = weapon !== undefined ? weaponAttackModifier(ch, weapon, ability) : attackModifier(ch, ability);
         const id = rollId(c, exec);
         const roll = rollD20(modifier + bonus, effectiveAdv, service.roller, { elvenAccuracy });
+        if (stateMods?.vexApplied === true) removeActiveState(target, '扰敌', ch.name);
+        if (stateMods?.sapApplied === true) removeActiveState(ch, '削弱');
         const cursed = hexbladeCurseOn(c, ch.name, target.name) !== undefined
           || (target.conditions.some((cond) => cond.includes('咒剑诅咒')) && ch.resources?.['咒剑诅咒'] !== undefined);
         const rawCritOn = int(args.crit_on);
@@ -611,7 +650,6 @@ export function registerDiceTools(kit: ToolKit): void {
             curseNote = `（含咒剑诅咒 +${curseBonus}）`;
           }
         }
-        const spellName = str(args.spell_name);
         const explicitSpellLevel = int(args.spell_level);
         const spellLevel = explicitSpellLevel ?? (slotMatch !== null ? Number(slotMatch[1]) : undefined);
         const isSpellAttack = args.is_spell !== false && (
@@ -621,7 +659,9 @@ export function registerDiceTools(kit: ToolKit): void {
           || slotMatch !== null
           || (weapon === undefined && override !== undefined && (attackAbility === 'int' || attackAbility === 'wis' || attackAbility === 'cha'))
         );
-        const expression = attackExpression(ch, weapon, extra);
+        const expression = attackExpression(ch, weapon, extra, { omitPositiveAbilityMod: isCleaveStrike });
+        const activeMastery = is5r(c) && weapon?.mastery !== undefined ? weapon.mastery : undefined;
+        const skipMastery = args.skip_mastery === true;
         const autoAtk = c.initiative === undefined
           ? []
           : eligibleReactors(c, ch, target, { hit, crit: effectiveCrit, natural: roll.natural, ...(damageType !== undefined ? { damageType } : {}) });
@@ -644,7 +684,7 @@ export function registerDiceTools(kit: ToolKit): void {
         let settledDamage = 0;
         let needsConcentrationSave = false;
         if (hold) {
-          const dmg = hit && expression !== undefined ? rollAttackDamage(ch, weapon, expression, effectiveCrit, service.roller) : undefined;
+          const dmg = hit && expression !== undefined ? rollAttackDamage(ch, weapon, expression, effectiveCrit, service.roller, rulesetOf(c)) : undefined;
           const pendingRiders: PendingRider[] = riders.map((r) => {
             const rDef = args.ignore_state_mods === true ? undefined : computeDefenseStateMod(target, r.damageType, undefined, c, globalEffects).defense;
             const shouldRoll = hit && (!r.critOnly || effectiveCrit);
@@ -687,6 +727,9 @@ export function registerDiceTools(kit: ToolKit): void {
             ...(pendingRiders.length > 0 ? { riders: pendingRiders } : {}),
             ...(spellName !== undefined ? { spellName } : {}),
             ...(spellLevel !== undefined ? { spellLevel } : {}),
+            ...(spent?.key !== undefined && slotMatch !== null ? { casterSpentSlot: { key: spent.key, amount: 1 } } : {}),
+            ...(activeMastery !== undefined ? { mastery: activeMastery, ...(attackAbility !== undefined ? { masteryAbility: attackAbility } : {}), ...(skipMastery ? { skipMastery: true } : {}) } : {}),
+            ...(isCleaveStrike ? { cleaveStrike: true } : {}),
           };
           requireInitiative(c).pending = p;
           lines.push(holdNotice(p));
@@ -697,7 +740,7 @@ export function registerDiceTools(kit: ToolKit): void {
             lines.push('没有伤害表达式：传 weapon（角色卡上的武器），或用 dnd_roll 掷伤害（重击时骰子翻倍）再 dnd_apply 扣血。');
             pushHitPassiveNotes();
           } else {
-            const dmg = rollAttackDamage(ch, weapon, expression, effectiveCrit, service.roller);
+            const dmg = rollAttackDamage(ch, weapon, expression, effectiveCrit, service.roller, rulesetOf(c));
             const rolledRiders = rollCollectedRiders(c, target, riders, effectiveCrit, service.roller, args.ignore_state_mods === true, globalEffects);
             const amount = saveDamage(dmg.total, false, 'half', defense);
             const riderLedger = rolledRiders.length > 0
@@ -711,8 +754,40 @@ export function registerDiceTools(kit: ToolKit): void {
             lines.push(...settlement.lines);
             pushHitPassiveNotes();
           }
+          if (activeMastery !== undefined) {
+            lines.push(...settleWeaponMastery(c, {
+              attacker: ch,
+              target,
+              mastery: activeMastery,
+              ability: attackAbility,
+              hit: true,
+              ...(damageType !== undefined ? { damageType } : {}),
+              ...(explicitDefense !== undefined ? { explicitDefense } : {}),
+              skipMastery,
+              cleaveStrike: isCleaveStrike,
+              ignoreStateMods: args.ignore_state_mods === true,
+              roller: service.roller,
+              globalEffects,
+            }));
+          }
         } else {
           pushCombatLedger(c, `${ch.name}${label !== undefined ? `（${label}）` : ''}→${target.name}：${roll.detail}${spiritNote}${extraNote}${stateSuffix} → ${verdictText}`, id);
+          if (activeMastery !== undefined) {
+            lines.push(...settleWeaponMastery(c, {
+              attacker: ch,
+              target,
+              mastery: activeMastery,
+              ability: attackAbility,
+              hit: false,
+              ...(damageType !== undefined ? { damageType } : {}),
+              ...(explicitDefense !== undefined ? { explicitDefense } : {}),
+              skipMastery,
+              cleaveStrike: isCleaveStrike,
+              ignoreStateMods: args.ignore_state_mods === true,
+              roller: service.roller,
+              globalEffects,
+            }));
+          }
         }
         if (ch.kind !== 'monster' && !hold) {
           if (isSpellAttack) {
@@ -824,12 +899,12 @@ export function registerDiceTools(kit: ToolKit): void {
         : undefined;
       const effectiveCheckAdv = checkMods !== undefined ? checkMods.advantage : adv;
       const extraRoll = bonusDice === undefined ? undefined : rollExpression(bonusDice, service.roller);
-      const bonus = (int(args.bonus) ?? 0) + (extraRoll?.total ?? 0);
+      const bonus = (int(args.bonus) ?? 0) + (extraRoll?.total ?? 0) + (checkMods?.flatBonus ?? 0);
       const extraNote = extraRoll === undefined ? '' : `（含额外骰 ${extraRoll.detail}）`;
       const id = rollId(c, exec);
       const roll = rollD20(checkModifier(ch, kind, ability, skill) + bonus, effectiveCheckAdv, service.roller);
       const stateSummary = checkMods !== undefined
-        ? formatStateModSummary(checkMods.advReasons, checkMods.disadvReasons, effectiveCheckAdv)
+        ? formatStateModSummary(checkMods.advReasons, checkMods.disadvReasons, effectiveCheckAdv, checkMods.flatBonusReasons)
         : undefined;
       const stateSuffix = stateSummary !== undefined ? ` ${stateSummary}` : '';
       const verdict = dc === undefined
@@ -921,6 +996,7 @@ export function registerDiceTools(kit: ToolKit): void {
           counterspell: { type: 'boolean', description: 'Resolve 法术反制 against pending spell.' },
           spell_ability: { type: 'string', description: 'Counterspell casting ability (int/wis/cha; auto-inferred).' },
           slot_level: { type: 'integer', description: 'Reaction spell slot level 1-9.' },
+          save_dc: { type: 'integer', minimum: 1, description: '5R Counterspell save DC (defaults to 8 + prof + casting mod).' },
         },
         required: ['by', 'name'],
         additionalProperties: false,
@@ -1138,7 +1214,7 @@ export function registerDiceTools(kit: ToolKit): void {
             }
           }
           if (capHalf) {
-            const halfCap = Math.floor(effectiveMaxHp(ch) / 2);
+            const halfCap = Math.floor(effectiveMaxHp(ch, c) / 2);
             const allowed = Math.max(0, halfCap - ch.hp);
             if (healing > allowed) {
               healing = allowed;
@@ -1236,7 +1312,7 @@ export function registerDiceTools(kit: ToolKit): void {
           const hadProne = hasCondition(ch, '倒地');
           if (hadProne && args.ignore_state_mods !== true && c.initiative !== undefined
             && c.initiative.order[c.initiative.turn]?.name === ch.name && ch.hp > 0) {
-            const moveInfo = movementSpeedInfo(ch);
+            const moveInfo = movementSpeedInfo(ch, 30, undefined, c);
             if (moveInfo.zeroSpeed) {
               throw new Error(`${ch.name} 当前速度为 0（${moveInfo.zeroReasons.join('、')}），不能消耗半速起身（若受特殊效果直接扶起请传 ignore_state_mods=true）`);
             }

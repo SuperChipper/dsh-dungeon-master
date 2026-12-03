@@ -76,8 +76,9 @@ npx @deepseek-ai/dsh --profile qqbot
 
 | 命令 | 说明 |
 |------|------|
-| `/dnd start [模组id]` | 开团或续跑同模组旧团，发送签到按钮 |
-| `/dnd new [模组id] [blank]` | 归档旧团并重开（默认继承旧角色卡，加 `blank` 从零建卡） |
+| `/dnd start [模组id] [5e\|5r]` | 开团或续跑同模组旧团（新团可选指定 `5e`/`5r`；已有团档沿用原版本），发送签到按钮 |
+| `/dnd new [模组id] [blank] [5e\|5r]` | 归档旧团并重开（默认继承旧角色卡，加 `blank` 从零建卡，可选指定 `5e`/`5r`） |
+| `/dnd ruleset [5e\|5r]` | 查看或切换当前团档规则版本（`5e` 2014 / `5r` 2024；活跃战斗中不可切换） |
 | `/dnd status` | 玩家视角团况（HP、资源、先攻顺序与战斗测距） |
 | `/dnd map [battle\|explore]` | 发送战斗站位图或已探索迷雾图（需 `sharp`，否则发字符图） |
 | `/dnd checkpoint [名称\|list]` | 保存或查看命名检查点（开团与停团均可用） |
@@ -103,8 +104,9 @@ dnd:
 ```
 
 - **权限隔离**：子代理仅拥有战斗所需 `dnd_*` 工具，无终端、文件或任意子代理权限，无需增加群终端白名单。
+- **私下请示主 DM（`dnd_consult_dm`）**：战中遇到团档/账本查不到的战前口头约定、跨房非战斗分队裁定或模组改编取舍时，子代理可每回合最多 1 次私下请示主 DM；主 DM 临时切入只读 `'consult'` 视图并通过静默捕获通道答复，绝不改档、绝不泄漏到 QQ 群。
 - **多级容错**：启用 `modelFailover` 时优先切备用渠道，不可用时降级复用主 DM 生效路由或平滑退回主 DM，不重放已落账行动。
-- **透明计费**：`/dnd combat` 单独统计各次调用与缓存命中；私密交接记录存在跑团目录 `combat-runs/`。
+- **透明计费**：`/dnd combat` 单独统计战斗、私下请示（`consult:`）与战后交接的各次调用与缓存命中；私密交接记录存在跑团目录 `combat-runs/`。
 
 ### DM 工具概览
 
@@ -113,9 +115,9 @@ dnd:
 | 掷骰 | `dnd_roll` / `dnd_check` / `dnd_apply` | 骰子表达式、检定/攻击/群体豁免（含 `attacks` / `on_hit` / `bonus_dice`）、批量伤害治疗与反应结算 |
 | 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显、`append_notes`/`remove_notes` 增量备注、体型 `size`/`reach`）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪（自动导入体型与触及）、法术位/专长次数管理、`transfer` 转移专注、短休/长休（联动世界时钟自动结算） |
 | 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（含 `defense_mod.while_alive` 节点护盾与 `phase_shift` Boss 神话转阶段，安全无 `eval` 公式求值） |
-| 战斗 | `dnd_initiative` / `dnd_position` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone` |
+| 战斗 | `dnd_initiative` / `dnd_position` / `dnd_consult_dm` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone`；战斗子代理专属静默只读请示主 DM（`dnd_consult_dm`，每回合限 1 次） |
 | 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节与暗门）、地图推送、互斥触发器与施法者 `spellbook`/`escort` 刷怪、受控原书检索（`source` 限流 3000 字）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、世界/派系时钟（绑定休息推进） |
-| 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览）、停团收尾、5e SRD 查询 |
+| 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览）、停团收尾、5e/5R SRD 查询（5R 优先 SRD 5.2 并自动回退 2014） |
 
 ### 模组、配置与延伸阅读
 
@@ -126,6 +128,7 @@ dnd:
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `dnd.enabled` | `true` | 跑团总开关（`/dnd` 命令与 `dnd_*` 工具） |
+| `dnd.defaultRuleset` | `'5e'` | 新开团默认规则版本（`'5e'` 2014 / `'5r'` 2024；已有团档保持原版本） |
 | `dnd.root` | `cwd/dnd` | 团档（`campaigns/`）与模组目录 |
 | `dnd.turnButtons` | `true` | PC 回合时附带互动按钮（需 QQ 开放平台按钮权限，失败自动降级纯文本） |
 | `dnd.interjections` | `true` | 开团期间保留按概率随机吐槽（只吐槽不结算）；关闭则仅响应 `@` |

@@ -89,3 +89,99 @@ export function parseSkill(input: string): Skill | undefined {
 export function skillLabel(skill: Skill): string {
   return SKILLS[skill].name;
 }
+
+// ── 规则版本（5e 2014 / 5R 2024）与武器精通 ──
+
+export const RULESETS = ['5e', '5r'] as const;
+export type DndRuleset = typeof RULESETS[number];
+export const DEFAULT_RULESET: DndRuleset = '5e';
+
+export function rulesetOf(c?: { ruleset?: DndRuleset }): DndRuleset {
+  return c?.ruleset === '5r' ? '5r' : DEFAULT_RULESET;
+}
+
+export function is5r(c?: { ruleset?: DndRuleset }): boolean {
+  return rulesetOf(c) === '5r';
+}
+
+const RULESET_ALIASES: Record<string, DndRuleset> = {
+  '5e': '5e',
+  '2014': '5e',
+  '5e2014': '5e',
+  '5.14': '5e',
+  '5e_2014': '5e',
+  '2014版': '5e',
+  '5r': '5r',
+  '2024': '5r',
+  '5e2024': '5r',
+  '5.24': '5r',
+  '5.5': '5r',
+  '5.5e': '5r',
+  '5e_2024': '5r',
+  '5r_2024': '5r',
+  onednd: '5r',
+  one_dnd: '5r',
+  '2024版': '5r',
+};
+
+export function parseRuleset(raw: unknown): DndRuleset | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const key = normalizeKey(trimmed).replace(/[()（）]/g, '');
+  return RULESET_ALIASES[key];
+}
+
+export function rulesetLabel(r: DndRuleset): string {
+  return r === '5r' ? '5R（2024）' : '5e（2014）';
+}
+
+export const WEAPON_MASTERIES = [
+  'cleave',
+  'graze',
+  'nick',
+  'push',
+  'sap',
+  'slow',
+  'topple',
+  'vex',
+] as const;
+export type WeaponMastery = typeof WEAPON_MASTERIES[number];
+
+export const WEAPON_MASTERY_LABELS: Record<WeaponMastery, string> = {
+  cleave: '顺劈',
+  graze: '擦伤',
+  nick: '迅击',
+  push: '推击',
+  sap: '削弱',
+  slow: '缓速',
+  topple: '击倒',
+  vex: '扰敌',
+};
+
+const WEAPON_MASTERY_ALIASES: Record<string, WeaponMastery> = {
+  cleave: 'cleave',
+  顺劈: 'cleave',
+  顺劈斩: 'cleave',
+  graze: 'graze',
+  擦伤: 'graze',
+  nick: 'nick',
+  迅击: 'nick',
+  push: 'push',
+  推击: 'push',
+  sap: 'sap',
+  削弱: 'sap',
+  slow: 'slow',
+  缓速: 'slow',
+  topple: 'topple',
+  击倒: 'topple',
+  vex: 'vex',
+  扰敌: 'vex',
+};
+
+export function parseWeaponMastery(raw: unknown): WeaponMastery | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  return WEAPON_MASTERY_ALIASES[normalizeKey(trimmed)] ?? WEAPON_MASTERY_ALIASES[trimmed];
+}

@@ -14,6 +14,44 @@ import { registerDndTools } from '../dnd/dnd-tools.ts';
 import { DndCombatAgents, resolveCombatPersonaPrompt } from '../dnd/combat-agent.ts';
 import { DndToolScope } from '../dnd/tool-scope.ts';
 import type { DndTurnButtons } from '../dnd/turn-buttons.ts';
+import type { SilentCaptureChannel } from '../transport/outbound.ts';
+import type { SessionRecord } from '../session/types.ts';
+
+export interface ConsultToolGuardExec {
+  readonly name: string;
+  readonly arguments?: unknown;
+  readonly agent?: unknown;
+}
+
+/**
+ * 战斗私下咨询期的运行态工具守卫：当主 DM 处于 `consulting` 或静默捕获期间，
+ * 严禁调用任何外发/写档/终端/非只读工具（如 qqbot_speak、qqbot_send_file、ask_user_question、
+ * qqbot_notes、pwsh/write/edit 及所有写类 dnd_*），仅放行 dnd_lookup、dnd_srd 与只读 dnd_chronicle。
+ */
+export function createConsultToolGuard(deps: {
+  findByAgent(agent: DshAgent): SessionRecord | undefined;
+  isConsulting(sessionKey: string, agent: DshAgent): boolean;
+  isSilentCapturing?(sessionId: string): boolean;
+}): (exec: ConsultToolGuardExec) => string | undefined {
+  return (exec) => {
+    if (exec.agent === undefined) return undefined;
+    const agent = exec.agent as DshAgent;
+    const record = deps.findByAgent(agent);
+    if (record === undefined) return undefined;
+    const inConsult = deps.isConsulting(record.sessionKey, agent)
+      || deps.isSilentCapturing?.(record.sessionId) === true;
+    if (!inConsult) return undefined;
+    if (exec.name === 'dnd_lookup' || exec.name === 'dnd_srd') return undefined;
+    if (exec.name === 'dnd_chronicle') {
+      const action = typeof exec.arguments === 'object' && exec.arguments !== null
+        ? (exec.arguments as { action?: unknown }).action
+        : undefined;
+      if (action === 'search' || action === 'list') return undefined;
+      return '战斗私下咨询期间仅允许只读查询 dnd_chronicle（search / list），严禁写入或关闭账本条目';
+    }
+    return `战斗私下咨询期间主 DM 处于严格只读静默模式，仅允许调用 dnd_lookup / dnd_srd / dnd_chronicle(search|list)，已拦截「${exec.name}」`;
+  };
+}
 
 export interface WireDndToolsDeps {
   ctx: Context;
@@ -23,12 +61,13 @@ export interface WireDndToolsDeps {
   dndService: DndService;
   dndButtons?: DndTurnButtons;
   mediaSender: MediaSenderLike;
+  silentCapture?: SilentCaptureChannel;
   logger: Logger;
 }
 
 /** 注册 dnd_* 工具并挂接战斗子代理与按团可见性过滤 */
 export function wireDndTools(deps: WireDndToolsDeps): void {
-  const { ctx, agents, config, manager, dndService, dndButtons, mediaSender, logger } = deps;
+  const { ctx, agents, config, manager, dndService, dndButtons, mediaSender, silentCapture, logger } = deps;
 
   // /dnd map 发的是被动回复：target 就是那条 /dnd 消息，不用换新的 msgId
   dndService.sendImage = async (target, path, caption) => {
@@ -88,8 +127,21 @@ export function wireDndTools(deps: WireDndToolsDeps): void {
     },
     () => config.dnd?.snapshotIntervalTurns ?? 4,
     (main, personaId) => resolveCombatPersonaPrompt(personaId, manager.personaStore, main, logger),
+    silentCapture,
   );
   manager.combatAgents.installCompactionGuard(ctx);
+  try {
+    const guardTools = ctx.get('tools') as { guard?: (guard: unknown) => unknown } | undefined;
+    if (guardTools?.guard !== undefined) {
+      guardTools.guard(createConsultToolGuard({
+        findByAgent: (agent) => manager.findByAgent(agent),
+        isConsulting: (sessionKey, agent) => manager.combatAgents?.isConsulting(sessionKey, agent) === true,
+        ...(silentCapture !== undefined ? { isSilentCapturing: (sessionId) => silentCapture.isSilentCapturing(sessionId) } : {}),
+      }));
+    }
+  } catch (err) {
+    logger.warn(`im-qqbot: 战斗咨询只读工具守卫注册失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
   dndService.onStateChange = (key) => manager.syncDndTools(key);
 
   // 不是 QQ 会话的 agent 也不带跑团工具：每个 agent 出现时先全藏，QQ 会话建好记录后再按团的状态放开。

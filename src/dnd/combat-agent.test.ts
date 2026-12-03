@@ -7,10 +7,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { DND_COMBAT_AGENT_DEFAULTS } from '../config.ts';
 import { SessionManager, dndStateText } from '../session/session-manager.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
+import type { SilentCaptureChannel, SilentCaptureResult } from '../transport/outbound.ts';
+import { AUTO_STEER_CANCEL_REASON } from '../transport/turn-steer.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, addSummary, applyDamage, endInitiative, startInitiative, upsertCharacter } from './campaign.ts';
 import { addEntry } from './chronicle.ts';
 import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, resolveCombatPersonaPrompt, type CombatFallbackState } from './combat-agent.ts';
+import { createConsultToolGuard } from '../gateway/dnd-wiring.ts';
 import { DndService } from './dnd-service.ts';
 import { registerDndTools } from './dnd-tools.ts';
 import { DndToolScope } from './tool-scope.ts';
@@ -90,7 +93,7 @@ describe('战斗代理路由和同一份团档', () => {
     expect(h.agents.create).toHaveBeenCalledOnce();
     expect(JSON.stringify(vi.mocked(child!.agent.followup).mock.calls)).toContain('拱门在北侧');
     expect(h.router.toolView(h.main)).toBe('waiting');
-    expect(h.router.toolView(child!)).toBe('full');
+    expect(h.router.toolView(child!)).toBe('combat');
     expect(h.sync).toHaveBeenCalledWith(h.main);
     await h.router.dispose();
   });
@@ -1048,4 +1051,392 @@ it('sendDndFollowup 在子代理忙碌时等待空闲后再校验有效性并拼
   expect(sent.content[0]!.text).toContain('战士 13/30');
   expect(sent.content[0]!.text).toContain('#R1261');
   await h.router.dispose();
+});
+
+describe('Slice 4: dnd_consult_dm（战斗子代理私下只读请示主 DM）', () => {
+  function makeSilentChannel() {
+    const pending = new Map<string, { resolve: (res: SilentCaptureResult) => void }>();
+    const channel: SilentCaptureChannel & {
+      resolve(sessionId: string, result: SilentCaptureResult): void;
+      armSpy: ReturnType<typeof vi.fn>;
+      clearSpy: ReturnType<typeof vi.fn>;
+    } = {
+      armSpy: vi.fn(),
+      clearSpy: vi.fn(),
+      armSilentCapture(sessionId: string): Promise<SilentCaptureResult> {
+        channel.armSpy(sessionId);
+        if (pending.has(sessionId)) throw new Error('Silent capture already armed for session');
+        return new Promise<SilentCaptureResult>((resolve) => {
+          pending.set(sessionId, { resolve });
+        });
+      },
+      clearSilentCapture(sessionId: string): void {
+        channel.clearSpy(sessionId);
+        const entry = pending.get(sessionId);
+        if (entry !== undefined) {
+          pending.delete(sessionId);
+          entry.resolve({ ok: false, text: '', error: 'CAPTURE_CLEARED' });
+        }
+      },
+      isSilentCapturing(sessionId: string): boolean {
+        return pending.has(sessionId);
+      },
+      resolve(sessionId: string, result: SilentCaptureResult): void {
+        const entry = pending.get(sessionId);
+        if (entry === undefined) throw new Error(`no pending capture for ${sessionId}`);
+        pending.delete(sessionId);
+        entry.resolve(result);
+      },
+    };
+    return channel;
+  }
+
+  function setupConsult(options: { withCapture?: boolean; timeoutMs?: number } = {}) {
+    const h = harness();
+    const capture = options.withCapture === false ? undefined : makeSilentChannel();
+    const viewSnapshots: string[] = [];
+    const sync = vi.fn((rec: SessionRecord) => {
+      if (rec === h.main) viewSnapshots.push(router.toolView(rec));
+    });
+    const router = new DndCombatAgents(
+      h.agents as never,
+      h.service,
+      () => h.settings,
+      sync,
+      h.logger,
+      join(h.directory, 'runs-consult'),
+      undefined,
+      () => 4,
+      undefined,
+      capture,
+      options.timeoutMs ?? 5_000,
+    );
+    type Tool = { name: string; parameters: { additionalProperties?: boolean }; execute: (args: unknown, exec: { agent: DshAgent }) => Promise<{ text: string }> };
+    const tools = new Map<string, Tool>();
+    const manager = {
+      combatAgents: router,
+      findByAgent: (a: DshAgent) => router.findAgent(a) ?? (a === h.main.agent ? h.main : undefined),
+    };
+    registerDndTools({ get: () => ({ register: (tool: Tool) => tools.set(tool.name, tool) }) } as never,
+      { service: h.service, manager: manager as never, logger: h.logger, sendImage: vi.fn() });
+    return { ...h, capture, router, sync, viewSnapshots, tools, manager };
+  }
+
+  it('完整闭环：子代理调 dnd_consult_dm 切主 DM 至 consult、只读工具可用写工具仍拒、usage 记入 consult lane 且恢复 waiting', async () => {
+    const h = setupConsult();
+    expect(COMBAT_TOOLS).toContain('dnd_consult_dm');
+    expect(h.tools.get('dnd_consult_dm')!.parameters.additionalProperties).toBe(false);
+
+    const child = await h.router.select(h.main);
+    expect(h.router.toolView(child)).toBe('combat');
+    expect(h.router.toolView(h.main)).toBe('waiting');
+
+    // 先记录一次战斗播报，验证 consult 绝不污染 lastNarration
+    h.router.observe(child, {
+      type: 'assistant/message',
+      seq: 1,
+      data: {
+        usage: { inputTokens: 50, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 20 },
+        message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' }, content: [{ type: 'text', text: '战士挥剑斩向地精。' }] },
+      },
+    });
+
+    let consultResultWhileRunning: { lookup: string; chronicle: string } | undefined;
+    let writeRejectedError: Error | undefined;
+    vi.mocked(h.main.agent.followup).mockImplementationOnce((msg) => {
+      // 触发时主 DM 必须处于 consult 视图且静默捕获已开启
+      expect(h.router.toolView(h.main)).toBe('consult');
+      expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(true);
+      const sentText = (msg as { content: Array<{ text: string }> }).content[0]!.text;
+      expect(sentText).toContain('[系统 · 战斗代理私下咨询，回复仅传给战斗代理不会发群]');
+      expect(sentText).toContain('第 1 轮');
+      expect(sentText).toContain('石像鬼之前收过过路费吗？');
+      expect(sentText).toContain('恩佐正从走廊赶来');
+
+      // 异步模拟主 DM 在 consult 期做只读查询、尝试写工具被拒、上报 usage 并完成答复
+      void (async () => {
+        const lookupRes = await h.tools.get('dnd_lookup')!.execute({ kind: 'room' }, { agent: h.main.agent });
+        const chronRes = await h.tools.get('dnd_chronicle')!.execute({ action: 'list' }, { agent: h.main.agent });
+        consultResultWhileRunning = { lookup: lookupRes.text, chronicle: chronRes.text };
+        try {
+          await h.tools.get('dnd_apply')!.execute({ target: '战士', damage: 5 }, { agent: h.main.agent });
+        } catch (err) {
+          writeRejectedError = err as Error;
+        }
+        h.router.observe(h.main, {
+          type: 'assistant/message',
+          seq: 10,
+          data: {
+            usage: { inputTokens: 200, cacheReadTokens: 800, cacheWriteTokens: 10, outputTokens: 40 },
+            message: { source: { provider: 'main-prov', model: 'argon' }, content: [{ type: 'text', text: '全队战前已各付 13 gp 买通石像鬼，直接放行即可。' }] },
+          },
+        });
+        h.capture!.resolve(h.main.sessionId, { ok: true, text: '全队战前已各付 13 gp 买通石像鬼，直接放行即可。' });
+      })();
+    });
+
+    const reply = await h.tools.get('dnd_consult_dm')!.execute(
+      { question: '石像鬼之前收过过路费吗？', context: '恩佐正从走廊赶来' },
+      { agent: child.agent },
+    );
+    expect(reply.text).toContain('【主 DM 私下裁定');
+    expect(reply.text).toContain('全队战前已各付 13 gp 买通石像鬼');
+    expect(consultResultWhileRunning?.lookup).toBeTruthy();
+    expect(consultResultWhileRunning?.chronicle).toContain('未了结');
+    expect(writeRejectedError?.message).toContain('不能同时');
+    expect(h.service.store.load(h.key)!.characters.find((ch) => ch.name === '战士')!.hp).toBe(30);
+
+    // 结束后必恢复 waiting 视图并清理 capture
+    expect(h.router.toolView(h.main)).toBe('waiting');
+    expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(false);
+    expect(h.capture!.clearSpy).toHaveBeenCalledWith(h.main.sessionId);
+    expect(h.viewSnapshots).toEqual(['waiting', 'consult', 'waiting']);
+
+    // usage 单独记入 consult: lane，且 lastNarration 未被主 DM 回复覆盖
+    const report = h.router.report(h.key);
+    expect(report).toContain('consult:main-prov/argon：1 次请求｜新输入 200｜缓存读取 800｜缓存写入 10｜输出 40');
+    expect(report).toContain('combat:opencode-go/deepseek-v4.1-flash：1 次请求');
+
+    // 同回合第 2 次调用被限频拒绝；auto-steer turn/end 不复位；正常 turn/end 后可再次请示
+    await expect(h.tools.get('dnd_consult_dm')!.execute({ question: '再问一次' }, { agent: child.agent }))
+      .rejects.toThrow(/每回合最多请示主 DM 1 次/);
+    h.router.observe(child, { type: 'turn/end', seq: 2, data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } } });
+    await expect(h.tools.get('dnd_consult_dm')!.execute({ question: '自动纠偏后仍超限' }, { agent: child.agent }))
+      .rejects.toThrow(/每回合最多请示主 DM 1 次/);
+
+    h.router.observe(child, { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } });
+    vi.mocked(h.main.agent.followup).mockImplementationOnce(() => {
+      h.capture!.resolve(h.main.sessionId, { ok: true, text: '第二回合裁定：门后无埋伏。' });
+    });
+    const nextTurnReply = await h.tools.get('dnd_consult_dm')!.execute({ question: '门后有没有暗哨？' }, { agent: child.agent });
+    expect(nextTurnReply.text).toContain('第二回合裁定：门后无埋伏');
+
+    // decorateInboundText / decorateFollowupMessage 也清零每回合计数
+    h.router.decorateInboundText(child, '[玩家 #U1] 继续行动');
+    vi.mocked(h.main.agent.followup).mockImplementationOnce(() => {
+      h.capture!.resolve(h.main.sessionId, { ok: true, text: '第三回合裁定：可通行。' });
+    });
+    const thirdReply = await h.tools.get('dnd_consult_dm')!.execute({ question: '门锁着吗？' }, { agent: child.agent });
+    expect(thirdReply.text).toContain('第三回合裁定：可通行');
+
+    await h.router.dispose();
+  });
+
+  it('主 DM、非活跃战斗或并发重入调用 dnd_consult_dm 被拒', async () => {
+    const h = setupConsult();
+    // 尚未创建子代理时，主 DM 调用被拒
+    await expect(h.tools.get('dnd_consult_dm')!.execute({ question: '问自己' }, { agent: h.main.agent }))
+      .rejects.toThrow(/仅限当前活跃的战斗子代理/);
+
+    const child = await h.router.select(h.main);
+    // 战斗活跃时主 DM 调用被拒
+    await expect(h.tools.get('dnd_consult_dm')!.execute({ question: '主 DM 偷调' }, { agent: h.main.agent }))
+      .rejects.toThrow(/不能同时/);
+
+    // 并发重入被拒
+    const first = h.tools.get('dnd_consult_dm')!.execute({ question: '并发问题 1' }, { agent: child.agent });
+    await expect(h.tools.get('dnd_consult_dm')!.execute({ question: '并发问题 2' }, { agent: child.agent }))
+      .rejects.toThrow(/请勿并发重复调用/);
+    h.capture!.resolve(h.main.sessionId, { ok: true, text: '第一个答复' });
+    expect((await first).text).toContain('第一个答复');
+    await h.router.dispose();
+  });
+
+  it('超时、主 DM 报错、主 DM 忙或未挂载 silentCapture 时均清理 capture、恢复 waiting 并返回降级提示而非抛错', async () => {
+    // 1. 未挂载 silentCapture
+    const hNoCap = setupConsult({ withCapture: false });
+    const childNoCap = await hNoCap.router.select(hNoCap.main);
+    const noCapRes = await hNoCap.router.consultMainDm(childNoCap, { question: '能问吗？' });
+    expect(noCapRes).toContain('未挂载静默咨询通道');
+    expect(hNoCap.router.toolView(hNoCap.main)).toBe('waiting');
+    await hNoCap.router.dispose();
+
+    // 2. 超时：cancel + clearSilentCapture + 恢复 waiting + 返回降级提示
+    const hTimeout = setupConsult({ timeoutMs: 60 });
+    const childTimeout = await hTimeout.router.select(hTimeout.main);
+    const timedOut = await hTimeout.router.consultMainDm(childTimeout, { question: '会超时的提问' }, { timeoutMs: 60 });
+    expect(timedOut).toContain('咨询超时');
+    expect(hTimeout.main.agent.cancel).toHaveBeenCalledWith({ kind: 'user', reason: 'dnd_consult_timeout' });
+    expect(hTimeout.capture!.isSilentCapturing(hTimeout.main.sessionId)).toBe(false);
+    expect(hTimeout.router.toolView(hTimeout.main)).toBe('waiting');
+
+    // 3. 主 DM 返回错误结果（ok: false）：清理并恢复 waiting，不抛错
+    hTimeout.router.decorateInboundText(childTimeout, '[玩家 #U1] 新一轮');
+    vi.mocked(hTimeout.main.agent.followup).mockImplementationOnce(() => {
+      hTimeout.capture!.resolve(hTimeout.main.sessionId, { ok: false, text: '', error: 'UPSTREAM_502' });
+    });
+    const failedRes = await hTimeout.router.consultMainDm(childTimeout, { question: '报错测试' });
+    expect(failedRes).toContain('未获得有效回复');
+    expect(failedRes).toContain('UPSTREAM_502');
+    expect(hTimeout.capture!.isSilentCapturing(hTimeout.main.sessionId)).toBe(false);
+    expect(hTimeout.router.toolView(hTimeout.main)).toBe('waiting');
+
+    // 4. armSilentCapture 冲突抛错：恢复 waiting 并返回降级提示而非抛错
+    hTimeout.router.decorateInboundText(childTimeout, '[玩家 #U1] 再一轮');
+    vi.spyOn(hTimeout.capture!, 'armSilentCapture').mockImplementationOnce(() => {
+      throw new Error('Silent capture cannot be armed during an active outbound turn');
+    });
+    const armErrRes = await hTimeout.router.consultMainDm(childTimeout, { question: '冲突测试' });
+    expect(armErrRes).toContain('咨询异常');
+    expect(hTimeout.router.toolView(hTimeout.main)).toBe('waiting');
+
+    // 5. 主 DM 忙且等待后仍忙：不 arm capture、保持 waiting、返回降级提示，并消耗本回合配额防连续阻塞
+    hTimeout.router.decorateFollowupMessage(childTimeout, createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 下一回合' }], source: { kind: 'user' } }));
+    (hTimeout.main.agent as { status: string }).status = 'running';
+    vi.mocked(hTimeout.main.agent.whenIdle).mockResolvedValueOnce(undefined);
+    const armCountBefore = hTimeout.capture!.armSpy.mock.calls.length;
+    const busyRes = await hTimeout.router.consultMainDm(childTimeout, { question: '主 DM 忙吗' });
+    expect(busyRes).toContain('主 DM 忙碌中');
+    expect(hTimeout.capture!.armSpy.mock.calls.length).toBe(armCountBefore);
+    expect(hTimeout.router.toolView(hTimeout.main)).toBe('waiting');
+    (hTimeout.main.agent as { status: string }).status = 'idle';
+    await expect(hTimeout.router.consultMainDm(childTimeout, { question: '同回合重试应被限频' }))
+      .rejects.toThrow(/每回合最多请示主 DM 1 次/);
+    await hTimeout.router.dispose();
+  });
+
+  it('超时、外部 AbortSignal 与停团收尾期间先 cancel 等主 DM idle 再清理 capture，残余 interrupted 用量归 consult: lane', async () => {
+    // 1. 运行态超时：cancel 先于 clearSilentCapture，且主 DM 收尾吐出 interrupted 消息时仍处于静默捕获与 consult 视图
+    const h = setupConsult({ timeoutMs: 50 });
+    const child = await h.router.select(h.main);
+    let resolveMainIdle!: () => void;
+    const idlePromise = new Promise<void>((resolve) => { resolveMainIdle = resolve; });
+    const callOrder: string[] = [];
+    vi.mocked(h.main.agent.followup).mockImplementationOnce(() => {
+      (h.main.agent as { status: string }).status = 'running';
+    });
+    vi.mocked(h.main.agent.cancel).mockImplementationOnce(() => {
+      callOrder.push('cancel');
+      expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(true);
+      expect(h.router.toolView(h.main)).toBe('consult');
+      queueMicrotask(() => {
+        // 模拟主 DM 取消收敛期间吐出的半截 interrupted 消息与用量
+        expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(true);
+        expect(h.router.toolView(h.main)).toBe('consult');
+        h.router.observe(h.main, {
+          type: 'assistant/message',
+          seq: 20,
+          data: {
+            interrupted: true,
+            usage: { inputTokens: 88, cacheReadTokens: 300, cacheWriteTokens: 0, outputTokens: 12 },
+            message: { source: { provider: 'main-prov', model: 'argon' }, content: [{ type: 'text', text: '半截私密草稿...' }] },
+          },
+        });
+        (h.main.agent as { status: string }).status = 'idle';
+        resolveMainIdle();
+      });
+    });
+    vi.mocked(h.main.agent.whenIdle).mockImplementationOnce(() => idlePromise);
+    const origClear = h.capture!.clearSilentCapture.bind(h.capture!);
+    h.capture!.clearSilentCapture = (sid: string) => {
+      callOrder.push('clear');
+      origClear(sid);
+    };
+
+    const timeoutRes = await h.router.consultMainDm(child, { question: '运行态超时测试' }, { timeoutMs: 50 });
+    expect(timeoutRes).toContain('咨询超时');
+    expect(callOrder[0]).toBe('cancel');
+    expect(callOrder).toContain('clear');
+    expect(callOrder.indexOf('cancel')).toBeLessThan(callOrder.indexOf('clear'));
+    expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(false);
+    expect(h.router.toolView(h.main)).toBe('waiting');
+    const report = h.router.report(h.key);
+    expect(report).toContain('consult:main-prov/argon：1 次请求｜新输入 88');
+    expect(report).not.toContain('main:main-prov/argon');
+
+    // 2. exec.signal 外部中止：立刻联动取消主 DM，不空等长超时
+    h.router.decorateInboundText(child, '[玩家 #U1] 新一轮');
+    const ac = new AbortController();
+    const abortedPromise = h.tools.get('dnd_consult_dm')!.execute(
+      { question: '会被外部取消的咨询' },
+      { agent: child.agent, signal: ac.signal } as never,
+    );
+    expect(h.router.toolView(h.main)).toBe('consult');
+    ac.abort();
+    const abortedRes = await abortedPromise;
+    expect(abortedRes.text).toContain('咨询已中止');
+    expect(h.main.agent.cancel).toHaveBeenCalledWith({ kind: 'user', reason: 'dnd_consult_aborted' });
+    expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(false);
+    expect(h.router.toolView(h.main)).toBe('waiting');
+    await h.router.dispose();
+  });
+
+  it('咨询期运行态工具守卫拦截一切外发/写档/终端工具，仅放行只读三件套；recentCombatDialogue 跳过内部咨询提示', async () => {
+    const h = setupConsult({ timeoutMs: 5_000 });
+    const child = await h.router.select(h.main);
+    const guard = createConsultToolGuard({
+      findByAgent: (a) => h.manager.findByAgent(a),
+      isConsulting: (key, a) => h.router.isConsulting(key, a),
+      isSilentCapturing: (sid) => h.capture!.isSilentCapturing(sid),
+    });
+
+    // 非咨询期：主 DM 与子代理均不受本守卫拦截
+    expect(guard({ name: 'qqbot_speak', agent: h.main.agent })).toBeUndefined();
+    expect(guard({ name: 'dnd_apply', agent: child.agent })).toBeUndefined();
+
+    // 进入咨询期：主 DM 仅允许 dnd_lookup / dnd_srd / dnd_chronicle(search|list)
+    const inFlight = h.router.consultMainDm(child, { question: '守卫测试' });
+    expect(guard({ name: 'dnd_lookup', arguments: { kind: 'room' }, agent: h.main.agent })).toBeUndefined();
+    expect(guard({ name: 'dnd_srd', arguments: { kind: 'spell', index: 'shield' }, agent: h.main.agent })).toBeUndefined();
+    expect(guard({ name: 'dnd_chronicle', arguments: { action: 'search', query: '石像鬼' }, agent: h.main.agent })).toBeUndefined();
+    expect(guard({ name: 'dnd_chronicle', arguments: { action: 'list' }, agent: h.main.agent })).toBeUndefined();
+    expect(guard({ name: 'dnd_chronicle', arguments: { action: 'add', text: '偷写' }, agent: h.main.agent })).toMatch(/严禁写入/);
+    expect(guard({ name: 'dnd_chronicle', arguments: { action: 'close', id: 1 }, agent: h.main.agent })).toMatch(/严禁写入/);
+    for (const blocked of ['qqbot_speak', 'qqbot_send_file', 'qqbot_image_gen', 'ask_user_question', 'qqbot_notes', 'pwsh', 'bash', 'write', 'edit', 'dnd_apply', 'dnd_consult_dm']) {
+      expect(guard({ name: blocked, agent: h.main.agent })).toMatch(/严格只读静默模式/);
+    }
+    // 子代理自身在咨询期间不受影响
+    expect(guard({ name: 'dnd_apply', agent: child.agent })).toBeUndefined();
+
+    h.capture!.resolve(h.main.sessionId, { ok: true, text: '守卫测试完成' });
+    await inFlight;
+
+    // 咨询结束后恢复正常
+    expect(guard({ name: 'qqbot_speak', agent: h.main.agent })).toBeUndefined();
+
+    // recentCombatDialogue 自动过滤内部私下咨询 user/message
+    (h.main.agent.session.events as unknown[]).push({
+      type: 'user/message',
+      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '[系统 · 战斗代理私下咨询，回复仅传给战斗代理不会发群]\n战斗代理问题：测试' }] },
+    });
+    const dialogue = recentCombatDialogue(h.main.agent, 4000);
+    expect(dialogue).not.toContain('战斗代理私下咨询');
+    await h.router.dispose();
+  });
+
+  it('咨询进行中遇到 release / pauseForSessionEnd / dispose 时先 cancel 等主 DM idle 再清理 capture，无悬空 Promise', async () => {
+    const h = setupConsult({ timeoutMs: 10_000 });
+    const child = await h.router.select(h.main);
+    let resolveStopIdle!: () => void;
+    const stopIdle = new Promise<void>((resolve) => { resolveStopIdle = resolve; });
+    const inFlight = h.router.consultMainDm(child, { question: '进行中被停团' });
+    (h.main.agent as { status: string }).status = 'running';
+    vi.mocked(h.main.agent.whenIdle).mockImplementationOnce(() => stopIdle);
+    vi.mocked(h.main.agent.cancel).mockImplementationOnce(() => {
+      // cancel 触发时 capture 仍在且 consulting 仍为 true
+      expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(true);
+      expect(h.router.toolView(h.main)).toBe('consult');
+      queueMicrotask(() => {
+        h.router.observe(h.main, {
+          type: 'assistant/message',
+          seq: 30,
+          data: {
+            interrupted: true,
+            usage: { inputTokens: 42, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+            message: { source: { provider: 'main-prov', model: 'argon' }, content: [{ type: 'text', text: '停团前被打断的草稿' }] },
+          },
+        });
+        (h.main.agent as { status: string }).status = 'idle';
+        resolveStopIdle();
+      });
+    });
+
+    await h.router.pauseForSessionEnd(h.key, () => { h.service.stop(h.key); });
+    const res = await inFlight;
+    expect(res).toContain('CAPTURE_CLEARED');
+    expect(h.capture!.isSilentCapturing(h.main.sessionId)).toBe(false);
+    expect(h.main.agent.cancel).toHaveBeenCalledWith({ kind: 'user', reason: 'dnd_end' });
+    expect(h.router.report(h.key)).toContain('consult:main-prov/argon：1 次请求｜新输入 42');
+    await h.router.dispose();
+  });
 });

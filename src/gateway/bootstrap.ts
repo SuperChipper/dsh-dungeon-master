@@ -150,11 +150,13 @@ export async function bootstrapGateway(
     Parameters<typeof outbound.routeSessionEvent>[0],
     Parameters<typeof outbound.routeSessionEvent>[1]
   >(ctx, (session, event) => {
+    const silentCapturing = outbound.isSilentCapturing(session.header.id);
     outbound.routeSessionEvent(session, event);
-    if (event.type === 'turn/end' && !isAutoSteerTurnEnd((event as unknown as { data?: { reason?: unknown }; reason?: unknown }).data?.reason
+    if (!silentCapturing && event.type === 'turn/end' && !isAutoSteerTurnEnd((event as unknown as { data?: { reason?: unknown }; reason?: unknown }).data?.reason
       ?? (event as unknown as { reason?: unknown }).reason)) mediaReview.ended(session.header.id);
   });
   onHostAgentTurnStopping<DshAgent>(ctx, async ({ agent, signal }) => {
+    if (outbound.isSilentCapturing(agent.session.id)) return;
     if (manager.findByAgent(agent)) await mediaReview.stopping(agent, signal);
   });
 
@@ -274,7 +276,7 @@ export async function bootstrapGateway(
     },
   });
   if (dndService !== undefined) {
-    wireDndTools({ ctx, agents, config, manager, dndService, dndButtons, mediaSender, logger });
+    wireDndTools({ ctx, agents, config, manager, dndService, dndButtons, mediaSender, silentCapture: outbound, logger });
   }
 
   // L0 按会话/宿主作用域隐藏确定不可用的非跑团工具（须在全部工具与 combatAgents 就绪后挂接）

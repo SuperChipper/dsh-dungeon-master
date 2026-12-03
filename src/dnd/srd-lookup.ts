@@ -4,8 +4,45 @@
  * 以前 slug 差一个字母就 404，模型只能换着拼法重试好几轮。这里先查本地中文名表，再和 SRD 全量索引
  * （/api/2014/monsters 一次取回、进程内缓存）比编辑距离；唯一明显最优就直接用，几个差不多的就列候选让模型挑。
  */
+import type { CharacterInput } from './campaign.ts';
+import { ABILITIES, type Ability } from './rules.ts';
+import { parseCreatureSize } from './size.ts';
 
 export type SrdKind = 'monsters' | 'spells';
+export type SrdRuleset = '5e' | '5r';
+export type SrdSource = '2024-open5e' | '2024-dnd5eapi' | '2014';
+
+export interface SrdFetchResponse {
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}
+
+export type SrdFetcher = (url: string, init?: RequestInit) => Promise<SrdFetchResponse>;
+
+export interface SrdLookupOptions {
+  list?: SrdEntry[];
+  fetcher?: SrdFetcher;
+  timeoutMs?: number;
+}
+
+export type SrdLookupForRulesetResult =
+  | {
+    kind: SrdKind;
+    ruleset: SrdRuleset;
+    source: SrdSource;
+    fallbackFrom5r: boolean;
+    data: Record<string, unknown>;
+    note?: string;
+  }
+  | {
+    kind: SrdKind;
+    ruleset: SrdRuleset;
+    source: SrdSource;
+    fallbackFrom5r: boolean;
+    query: string;
+    candidates: SrdEntry[];
+  };
 
 export interface SrdEntry {
   index: string;
@@ -174,4 +211,406 @@ export function zhTable(kind: SrdKind): Readonly<Record<string, string>> {
 
 export function candidatesText(query: string, candidates: readonly SrdEntry[]): string {
   return `「${query}」有几个可能：${candidates.map((c) => (c.name === c.index ? c.index : `${c.index}（${c.name}）`)).join('、')}。用其中一个 index 再查。`;
+}
+
+const DEFAULT_SRD_TIMEOUT_MS = 10_000;
+const DND5EAPI_BASE = 'https://www.dnd5eapi.co/api';
+const OPEN5E_V2_BASE = 'https://api.open5e.com/v2';
+
+const rulesetListsCache = new Map<string, SrdEntry[]>();
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function asNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function asString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() !== '' ? v : undefined;
+}
+
+function joinText(v: unknown): string {
+  if (Array.isArray(v)) return v.map((item) => String(item ?? '')).filter(Boolean).join(' ');
+  return v === undefined || v === null ? '' : String(v);
+}
+
+function defaultFetcher(url: string, init?: RequestInit): Promise<SrdFetchResponse> {
+  return fetch(url, init);
+}
+
+function timeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+}
+
+function slugFromEntry(item: Record<string, unknown>): string {
+  const raw = asString(item.index) ?? asString(item.slug) ?? asString(item.key) ?? asString(item.name) ?? '';
+  const stripped = raw.replace(/^(?:srd[-_]2024[-_]|srd[-_])/i, '');
+  return stripped.trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+}
+
+async function fetchDnd5eApiList(
+  apiVersion: '2014' | '2024',
+  kind: SrdKind,
+  options: SrdLookupOptions,
+): Promise<SrdEntry[]> {
+  if (options.list !== undefined) return options.list;
+  const cacheKey = `${apiVersion}:${kind}`;
+  const useCache = options.fetcher === undefined;
+  if (useCache) {
+    const cached = rulesetListsCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const fetcher = options.fetcher ?? defaultFetcher;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SRD_TIMEOUT_MS;
+  try {
+    const res = await fetcher(`${DND5EAPI_BASE}/${apiVersion}/${kind}`, { signal: timeoutSignal(timeoutMs) });
+    if (!res.ok) return [];
+    const body = await res.json();
+    if (!isRecord(body) || !Array.isArray(body.results)) return [];
+    const list: SrdEntry[] = [];
+    for (const row of body.results) {
+      if (!isRecord(row) || typeof row.index !== 'string') continue;
+      list.push({ index: row.index, name: typeof row.name === 'string' ? row.name : row.index });
+    }
+    if (useCache && list.length > 0) rulesetListsCache.set(cacheKey, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDnd5eApiDetail(
+  apiVersion: '2014' | '2024',
+  kind: SrdKind,
+  rawIndex: string,
+  options: SrdLookupOptions,
+): Promise<Record<string, unknown>> {
+  const index = rawIndex.trim().toLowerCase().replace(/\s+/g, '-');
+  if (!/^[a-z0-9-]+$/.test(index)) {
+    throw new Error('SRD index 只能是小写字母、数字和短横线，如 goblin、zombie');
+  }
+  const fetcher = options.fetcher ?? defaultFetcher;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SRD_TIMEOUT_MS;
+  const res = await fetcher(`${DND5EAPI_BASE}/${apiVersion}/${kind}/${index}`, { signal: timeoutSignal(timeoutMs) });
+  if (res.status === 404) throw new Error(`SRD 里没有 ${index}`);
+  if (!res.ok) throw new Error(`SRD 请求失败 HTTP ${res.status}`);
+  const body = await res.json();
+  if (!isRecord(body)) throw new Error(`SRD 返回格式异常：${index}`);
+  return body;
+}
+
+async function lookupDnd5eApi(
+  apiVersion: '2014' | '2024',
+  kind: SrdKind,
+  query: string,
+  ruleset: SrdRuleset,
+  fallbackFrom5r: boolean,
+  options: SrdLookupOptions,
+): Promise<SrdLookupForRulesetResult> {
+  const source: SrdSource = apiVersion === '2024' ? '2024-dnd5eapi' : '2014';
+  const available = await fetchDnd5eApiList(apiVersion, kind, options);
+  const zh = zhTable(kind);
+  let resolved = resolveSrdQuery(query, available, zh);
+  if (apiVersion === '2024' && available.length > 0 && (resolved.kind === 'exact' || resolved.kind === 'fuzzy')) {
+    const targetIndex = resolved.index;
+    const hasDirect = available.some((e) => e.index === targetIndex);
+    if (!hasDirect) {
+      resolved = resolveSrdQuery(targetIndex, available, {});
+    }
+  }
+  if (resolved.kind === 'ambiguous') {
+    return { kind, ruleset, source, fallbackFrom5r, query, candidates: resolved.candidates };
+  }
+  if (resolved.kind === 'none') {
+    if (/\p{Script=Han}/u.test(query)) {
+      throw new Error(`SRD 里找不到「${query}」：中文名表没收录，换英文名或 index 再查`);
+    }
+    if (available.length === 0) {
+      const data = await fetchDnd5eApiDetail(apiVersion, kind, query, options);
+      return { kind, ruleset, source, fallbackFrom5r, data };
+    }
+    throw new Error(`SRD 里找不到「${query}」，也没有相近的名字。换个英文名再查`);
+  }
+  const data = await fetchDnd5eApiDetail(apiVersion, kind, resolved.index, options);
+  return resolved.kind === 'fuzzy'
+    ? { kind, ruleset, source, fallbackFrom5r, data, note: `（「${query}」按 ${resolved.index} 查到）` }
+    : { kind, ruleset, source, fallbackFrom5r, data };
+}
+
+async function lookupOpen5e2024(
+  kind: SrdKind,
+  query: string,
+  options: SrdLookupOptions,
+): Promise<SrdLookupForRulesetResult | undefined> {
+  const zh = zhTable(kind);
+  const preResolved = resolveSrdQuery(query, [], zh);
+  if (preResolved.kind === 'ambiguous') {
+    return { kind, ruleset: '5r', source: '2024-open5e', fallbackFrom5r: false, query, candidates: preResolved.candidates };
+  }
+  const searchSlug = preResolved.kind === 'exact' || preResolved.kind === 'fuzzy' ? preResolved.index : query.trim();
+  const searchTerm = searchSlug.replace(/-/g, ' ');
+  const resource = kind === 'spells' ? 'spells' : 'creatures';
+  const url = `${OPEN5E_V2_BASE}/${resource}/?document__key__in=srd-2024&search=${encodeURIComponent(searchTerm)}`;
+  const fetcher = options.fetcher ?? defaultFetcher;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_SRD_TIMEOUT_MS;
+  try {
+    const res = await fetcher(url, { signal: timeoutSignal(timeoutMs) });
+    if (!res.ok) return undefined;
+    const body = await res.json();
+    if (!isRecord(body) || !Array.isArray(body.results)) return undefined;
+    const rows = body.results.filter(isRecord);
+    if (rows.length === 0) return undefined;
+
+    const entries: SrdEntry[] = [];
+    const byIndex = new Map<string, Record<string, unknown>>();
+    for (const row of rows) {
+      const slug = slugFromEntry(row);
+      const name = asString(row.name) ?? slug;
+      if (!slug) continue;
+      entries.push({ index: slug, name });
+      if (!byIndex.has(slug)) byIndex.set(slug, row);
+    }
+    if (entries.length === 0) return undefined;
+
+    const matchTarget = preResolved.kind === 'exact' || preResolved.kind === 'fuzzy' ? preResolved.index : query;
+    const resolved = resolveSrdQuery(matchTarget, entries, {});
+    if (resolved.kind === 'ambiguous') {
+      return { kind, ruleset: '5r', source: '2024-open5e', fallbackFrom5r: false, query, candidates: resolved.candidates };
+    }
+    if (resolved.kind === 'none') return undefined;
+    const matched = byIndex.get(resolved.index);
+    if (matched === undefined) return undefined;
+    const note = preResolved.kind === 'fuzzy' || resolved.kind === 'fuzzy'
+      ? `（「${query}」按 ${resolved.index} 查到）`
+      : undefined;
+    return {
+      kind,
+      ruleset: '5r',
+      source: '2024-open5e',
+      fallbackFrom5r: false,
+      data: matched,
+      ...(note !== undefined ? { note } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 按规则版本查询 SRD：
+ * - `5e`：直连 2014 SRD 5.1 (`dnd5eapi.co/api/2014`)
+ * - `5r`：优先请求 Open5e SRD 5.2 (`api.open5e.com/v2/{spells,creatures}/?document__key__in=srd-2024`)，
+ *         失败或查无再尝试 `dnd5eapi.co/api/2024`，仍失败/404/超时则自动回退 `dnd5eapi.co/api/2014` 并标注 `fallbackFrom5r: true`。
+ */
+export async function lookupSrdForRuleset(
+  kind: SrdKind,
+  query: string,
+  ruleset: SrdRuleset,
+  options: SrdLookupOptions = {},
+): Promise<SrdLookupForRulesetResult> {
+  if (ruleset === '5e') {
+    return lookupDnd5eApi('2014', kind, query, '5e', false, options);
+  }
+
+  const open5eHit = await lookupOpen5e2024(kind, query, options);
+  if (open5eHit !== undefined) return open5eHit;
+
+  try {
+    return await lookupDnd5eApi('2024', kind, query, '5r', false, options);
+  } catch {
+    return lookupDnd5eApi('2014', kind, query, '5r', true, options);
+  }
+}
+
+function namedFieldText(v: unknown): string {
+  if (isRecord(v)) return asString(v.name) ?? asString(v.key) ?? '';
+  return joinText(v);
+}
+
+function formatNamedList(v: unknown, max: number): string {
+  if (!Array.isArray(v)) return '';
+  return v
+    .filter(isRecord)
+    .map((entry) => `${String(entry.name ?? '')}: ${String(entry.desc ?? '')}`)
+    .join('\n')
+    .slice(0, max);
+}
+
+/** 把 5e / 5R（Open5e v2 或 dnd5eapi）SRD 查询结果格式化为精简可读文本 */
+export function formatSrdForRuleset(kind: SrdKind, result: SrdLookupForRulesetResult): string {
+  const header = result.fallbackFrom5r
+    ? '[回退 2014 SRD 5.1]'
+    : (result.ruleset === '5r' ? '[5R SRD 5.2]' : '');
+
+  if ('candidates' in result) {
+    const body = candidatesText(result.query, result.candidates);
+    return header ? `${header}\n${body}` : body;
+  }
+
+  const data = result.data;
+  const bodyLines: string[] = [];
+  if (kind === 'spells') {
+    const school = namedFieldText(data.school);
+    const range = asString(data.range_text) ?? joinText(data.range);
+    const desc = joinText(data.desc).slice(0, 900);
+    const higher = joinText(data.higher_level).slice(0, 300);
+    bodyLines.push(
+      `${joinText(data.name)}｜${joinText(data.level)} 环 ${school}`.trim(),
+      `施法时间 ${joinText(data.casting_time)}，距离 ${range}，持续 ${joinText(data.duration)}${data.concentration === true ? '（专注）' : ''}`,
+      desc,
+    );
+    if (higher) bodyLines.push(`升环：${higher}`);
+  } else {
+    const ac = Array.isArray(data.armor_class)
+      ? (isRecord(data.armor_class[0]) ? data.armor_class[0].value : data.armor_class[0])
+      : (isRecord(data.armor_class) ? data.armor_class.value : data.armor_class);
+    const abilityScores = isRecord(data.ability_scores) ? data.ability_scores : undefined;
+    const abilityKeys = [
+      ['STR', 'strength', 'str'],
+      ['DEX', 'dexterity', 'dex'],
+      ['CON', 'constitution', 'con'],
+      ['INT', 'intelligence', 'int'],
+      ['WIS', 'wisdom', 'wis'],
+      ['CHA', 'charisma', 'cha'],
+    ] as const;
+    const abilitiesLine = abilityKeys
+      .map(([label, longKey, shortKey]) => `${label} ${String(data[longKey] ?? abilityScores?.[shortKey] ?? '?')}`)
+      .join(' ');
+    const hitDice = asString(data.hit_points_dice) ?? asString(data.hit_dice) ?? '';
+    const traits = formatNamedList(data.special_abilities ?? data.traits, 600);
+    const actions = formatNamedList(data.actions, 900);
+    bodyLines.push(
+      `${joinText(data.name)}｜${namedFieldText(data.size)} ${namedFieldText(data.type)}，CR ${joinText(data.challenge_rating)}`,
+      `AC ${String(ac ?? '?')}，HP ${joinText(data.hit_points)}${hitDice ? `（${hitDice}）` : ''}`,
+      abilitiesLine,
+    );
+    if (traits) bodyLines.push(traits);
+    if (actions) bodyLines.push(actions);
+  }
+
+  const parts = [header, result.note ?? '', bodyLines.filter(Boolean).join('\n')].filter(Boolean);
+  return parts.join('\n');
+}
+
+const SRD_TRAIT_MAP: Record<string, string> = {
+  'Undead Fortitude': '不死坚韧',
+  'Pack Tactics': '集群战术',
+  'Blood Frenzy': '血腥狂乱',
+};
+
+function parseActionAttack(action: Record<string, unknown>): { attackBonus?: number; damage?: string } {
+  const desc = asString(action.desc) ?? '';
+  let attackBonus = asNumber(action.attack_bonus);
+  if (attackBonus === undefined) {
+    const hitMatch = /([+-]\d+)\s*to\s*hit/i.exec(desc);
+    if (hitMatch !== null) attackBonus = Number(hitMatch[1]);
+  }
+  type SrdDamage = { damage_dice?: unknown; from?: { options?: Array<{ damage_dice?: unknown }> } };
+  let damage: string | undefined;
+  if (Array.isArray(action.damage) && action.damage.length > 0 && isRecord(action.damage[0])) {
+    const first = action.damage[0] as SrdDamage;
+    const rawDice = first.damage_dice ?? first.from?.options?.[0]?.damage_dice;
+    if (typeof rawDice === 'string') damage = rawDice.replace(/\s+/g, '');
+  } else if (typeof action.damage_dice === 'string') {
+    damage = action.damage_dice.replace(/\s+/g, '');
+  } else {
+    const diceMatch = /\((\d+d\d+(?:\s*[+-]\s*\d+)?)\)/.exec(desc);
+    if (diceMatch !== null) damage = diceMatch[1]!.replace(/\s+/g, '');
+  }
+  return { attackBonus, damage };
+}
+
+/** 将 5e / 5R SRD 怪物查询结果转为 `CharacterInput`（缺省字段与 2014 解析完全兼容） */
+export function srdMonsterInputFromResult(result: SrdLookupForRulesetResult): Omit<CharacterInput, 'name'> {
+  if ('candidates' in result) {
+    throw new Error(candidatesText(result.query, result.candidates));
+  }
+  const data = result.data;
+  const ac = Array.isArray(data.armor_class)
+    ? asNumber(isRecord(data.armor_class[0]) ? data.armor_class[0].value : data.armor_class[0])
+    : (isRecord(data.armor_class) ? asNumber(data.armor_class.value) : asNumber(data.armor_class));
+
+  const longKeys: Record<Ability, string> = {
+    str: 'strength', dex: 'dexterity', con: 'constitution', int: 'intelligence', wis: 'wisdom', cha: 'charisma',
+  };
+  const abilityScores = isRecord(data.ability_scores) ? data.ability_scores : undefined;
+  const abilities: Partial<Record<Ability, number>> = {};
+  for (const a of ABILITIES) {
+    const v = asNumber(data[longKeys[a]]) ?? asNumber(abilityScores?.[a]);
+    if (v !== undefined) abilities[a] = v;
+  }
+
+  const actions = Array.isArray(data.actions) ? data.actions.filter(isRecord) : [];
+  let chosenAttack: { name?: unknown; attackBonus: number; damage?: string } | undefined;
+  for (const act of actions) {
+    const parsed = parseActionAttack(act);
+    if (parsed.attackBonus !== undefined) {
+      chosenAttack = { name: act.name, attackBonus: parsed.attackBonus, damage: parsed.damage };
+      break;
+    }
+  }
+
+  const rawSpecials = Array.isArray(data.special_abilities)
+    ? data.special_abilities
+    : (Array.isArray(data.traits) ? data.traits : []);
+  const specials = rawSpecials.filter(isRecord);
+  const traits = specials.map((s) => SRD_TRAIT_MAP[String(s.name)]).filter((t): t is string => t !== undefined);
+
+  const srdSlug = slugFromEntry(data) || String(data.index ?? '');
+  const input: Omit<CharacterInput, 'name'> = { kind: 'monster', abilities, srd: srdSlug };
+  if (ac !== undefined) input.ac = ac;
+  const hp = asNumber(data.hit_points);
+  if (hp !== undefined) input.maxHp = hp;
+  if (chosenAttack !== undefined) {
+    input.attackBonus = chosenAttack.attackBonus;
+    if (chosenAttack.damage !== undefined) input.damage = chosenAttack.damage;
+  }
+  if (traits.length > 0) input.traits = traits;
+
+  if (Array.isArray(data.condition_immunities)) {
+    input.conditionImmunities = data.condition_immunities.flatMap((item) => {
+      if (typeof item === 'string') return item.trim() ? [item.trim()] : [];
+      if (isRecord(item)) {
+        const name = asString(item.index) ?? asString(item.name);
+        return name !== undefined ? [name] : [];
+      }
+      return [];
+    });
+  } else if (typeof data.condition_immunities === 'string' && data.condition_immunities.trim() !== '') {
+    input.conditionImmunities = data.condition_immunities.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  const speedObj = isRecord(data.speed) ? data.speed : undefined;
+  const walk = /(\d+)/.exec(String(speedObj?.walk ?? ''));
+  if (walk !== null) input.speed = Number(walk[1]);
+  const fly = /(\d+)/.exec(String(speedObj?.fly ?? ''));
+  if (fly !== null && Number(fly[1]) > 0) input.flySpeed = Number(fly[1]);
+  if (speedObj?.hover === true) input.hover = true;
+
+  const rawSize = isRecord(data.size) ? (data.size.name ?? data.size.key) : data.size;
+  const parsedSize = parseCreatureSize(rawSize);
+  if (parsedSize !== undefined && parsedSize !== 'medium') input.size = parsedSize;
+
+  let maxReach = 5;
+  for (const act of actions) {
+    const desc = typeof act.desc === 'string' ? act.desc : '';
+    const rm = /reach\s+(\d+)\s*ft/i.exec(desc);
+    if (rm !== null) {
+      const r = Number(rm[1]);
+      if (Number.isInteger(r) && r > maxReach && r <= 60) maxReach = r;
+    }
+  }
+  if (maxReach > 5) input.reach = maxReach;
+
+  const notes = [
+    chosenAttack !== undefined ? `攻击：${String(chosenAttack.name ?? '')}` : '',
+    specials.map((s) => String(s.name ?? '')).filter(Boolean).join('、'),
+  ].filter(Boolean).join('；');
+  if (notes) input.notes = notes;
+
+  return input;
 }

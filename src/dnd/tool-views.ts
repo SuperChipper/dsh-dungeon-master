@@ -50,4 +50,42 @@ export function narrativeTool(full: DndToolDefinition): DndToolDefinition | unde
 }
 
 export const NARRATIVE_TOOL_OVERRIDES = Object.keys(NARRATIVE_VIEWS);
-export type DndToolView = 'full' | 'narrative' | 'waiting';
+
+export const CONSULT_READONLY_TOOLS = ['dnd_lookup', 'dnd_srd', 'dnd_chronicle'] as const;
+export const CONSULT_FALLBACK_READONLY_TOOLS = ['dnd_lookup', 'dnd_srd'] as const;
+
+const CONSULT_VIEWS: Record<string, { keys: string[]; actions: readonly string[]; description: string }> = {
+  dnd_chronicle: {
+    keys: ['action', 'query'],
+    actions: ['search', 'list'],
+    description: 'Read-only DM plot ledger during combat consult (`search` / `list` only; `add` / `close` writes are disabled while combat agent owns the campaign).',
+  },
+};
+
+export function consultTool(full: DndToolDefinition): DndToolDefinition | undefined {
+  const view = CONSULT_VIEWS[full.name];
+  if (view === undefined) return undefined;
+  const properties = Object.fromEntries(view.keys.filter((key) => key in full.parameters.properties).map((key) => [key, full.parameters.properties[key]]));
+  properties.action = { type: 'string', enum: [...view.actions] };
+  return {
+    ...full,
+    description: view.description,
+    parameters: { ...full.parameters, properties },
+    async execute(args, exec) {
+      const input = (args ?? {}) as Record<string, unknown>;
+      const fullProps = full.parameters.properties;
+      const unknownKeys = Object.keys(input).filter((key) => !(key in fullProps));
+      if (unknownKeys.length > 0) {
+        throw new Error(`${full.name}: 不认识的参数 ${unknownKeys.join('、')}（可用参数：${view.keys.join('、')}）`);
+      }
+      const restrictedKeys = Object.keys(input).filter((key) => !view.keys.includes(key));
+      if (restrictedKeys.length > 0 || !view.actions.includes(String(input.action))) {
+        throw new Error('战斗咨询期主 DM 仅可只读查询编年史（search / list），不能在战斗代理接管期间执行 add / close 写入团档');
+      }
+      return full.execute(args, exec);
+    },
+  };
+}
+
+export const CONSULT_TOOL_OVERRIDES = Object.keys(CONSULT_VIEWS);
+export type DndToolView = 'full' | 'narrative' | 'waiting' | 'consult' | 'combat';

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DndToolScope, hiddenDndTools, PAUSED_DND_TOOLS, type DndToolLevel } from './tool-scope.ts';
+import { CONSULT_FALLBACK_READONLY_TOOLS, CONSULT_READONLY_TOOLS, type DndToolDefinition, type DndToolView } from './tool-views.ts';
 
 const ALL = ['dnd_roll', 'dnd_check', 'dnd_chronicle', 'dnd_prepare', 'dnd_end', 'dnd_lookup', 'dnd_character', 'dnd_resource', 'dnd_move'];
 
@@ -120,5 +121,212 @@ describe('DndToolScope', () => {
     failing.scope.sync(failing.record);
     expect(failing.restrict).toHaveBeenCalledTimes(2);
     expect(failing.live).toEqual([]);
+  });
+
+  it('主 DM 在 full/narrative/paused/waiting 下均不可见 dnd_consult_dm，combat 视图放行空 deny', () => {
+    const toolsList = [...ALL, 'dnd_srd', 'dnd_apply', 'dnd_position', 'dnd_consult_dm'];
+    let level: DndToolLevel = 'active';
+    let view: DndToolView = 'full';
+    const service = {
+      active: () => (level === 'active' ? {} : undefined),
+      saved: () => (level === 'paused' ? {} : undefined),
+    };
+    const live: string[][] = [];
+    const overlays = new Map<string, DndToolDefinition>();
+    const makeDef = (name: string, props: string[]): DndToolDefinition => ({
+      name,
+      description: name,
+      parameters: { type: 'object', properties: Object.fromEntries(props.map((p) => [p, { type: 'string' }])), additionalProperties: false },
+      output: {},
+      execute: vi.fn(async () => ({ text: 'ok' })),
+    });
+    const fullDefs = new Map<string, DndToolDefinition>([
+      ['dnd_check', makeDef('dnd_check', ['character', 'type', 'skill', 'ability', 'dc'])],
+      ['dnd_apply', makeDef('dnd_apply', ['target', 'damage'])],
+      ['dnd_initiative', makeDef('dnd_initiative', ['action', 'participants'])],
+      ['dnd_chronicle', makeDef('dnd_chronicle', ['action', 'text', 'kind', 'query', 'id', 'outcome'])],
+    ]);
+    const toolsSvc = {
+      get: (name: string) => fullDefs.get(name),
+      register: vi.fn((def: DndToolDefinition) => {
+        overlays.set(def.name, def);
+        return () => { if (overlays.get(def.name) === def) overlays.delete(def.name); };
+      }),
+      restrict: vi.fn((filter: { deny: readonly string[] }) => {
+        const entry = [...filter.deny];
+        live.push(entry);
+        return () => { live.splice(live.indexOf(entry), 1); };
+      }),
+    };
+    const agent = { ctx: { get: () => toolsSvc } };
+    const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
+    const scope = new DndToolScope(service, toolsList, logger as never, () => view);
+    const record = { sessionKey: 'k', agent };
+
+    // full 视图：隐藏 dnd_consult_dm
+    scope.sync(record);
+    expect(live).toEqual([['dnd_consult_dm']]);
+
+    // narrative 视图：隐藏 dnd_position 与 dnd_consult_dm
+    view = 'narrative';
+    scope.sync(record);
+    expect(live).toHaveLength(1);
+    expect(live[0]).toContain('dnd_position');
+    expect(live[0]).toContain('dnd_consult_dm');
+
+    // paused 视图：PAUSED_DND_TOOLS 不含 dnd_consult_dm，因此仍隐藏
+    expect(PAUSED_DND_TOOLS).not.toContain('dnd_consult_dm');
+    level = 'paused';
+    scope.sync(record);
+    expect(live[0]).toContain('dnd_consult_dm');
+
+    // combat 视图（战斗子代理自身）：deny 为空
+    level = 'active';
+    view = 'combat';
+    scope.sync(record);
+    expect(live).toEqual([]);
+  });
+
+  it('consult 视图只放行只读工具并覆写 dnd_chronicle（仅允许 search/list，拒绝 add/close），且不清理残留限制', async () => {
+    const toolsList = [...ALL, 'dnd_srd', 'dnd_apply', 'dnd_position', 'dnd_consult_dm'];
+    const service = { active: () => ({}), saved: () => undefined };
+    const live: string[][] = [];
+    const overlays = new Map<string, DndToolDefinition>();
+    const fullChronicleExec = vi.fn(async (args: unknown) => ({ text: `ok:${JSON.stringify(args)}` }));
+    const fullChronicle: DndToolDefinition = {
+      name: 'dnd_chronicle',
+      description: 'full chronicle',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['add', 'search', 'list', 'close'] },
+          text: { type: 'string' },
+          kind: { type: 'string' },
+          query: { type: 'string' },
+          id: { type: 'integer' },
+          outcome: { type: 'string' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      output: {},
+      execute: fullChronicleExec,
+    };
+
+    const scopeSym = Symbol('dsh.scope');
+    const scopeKey = {};
+    const residualData = new Map<symbol, { deny?: Set<string> }>([[Symbol('old'), { deny: new Set(toolsList) }]]);
+    const onChange = vi.fn();
+    const toolsSvc = {
+      get: (name: string) => (name === 'dnd_chronicle' ? fullChronicle : undefined),
+      register: vi.fn((def: DndToolDefinition) => {
+        overlays.set(def.name, def);
+        return () => { if (overlays.get(def.name) === def) overlays.delete(def.name); };
+      }),
+      restrict: vi.fn((filter: { deny: readonly string[] }) => {
+        const entry = [...filter.deny];
+        live.push(entry);
+        return () => { live.splice(live.indexOf(entry), 1); };
+      }),
+      layers: {
+        scoped: new Map([[scopeKey, { restrictions: { data: residualData }, isEmpty: () => false }]]),
+        onChange,
+      },
+    };
+    const agent = { ctx: { [scopeSym]: scopeKey, get: () => toolsSvc } };
+    const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
+    let view: DndToolView = 'consult';
+    const scope = new DndToolScope(service, toolsList, logger as never, () => view);
+    const record = { sessionKey: 'k', agent };
+
+    scope.sync(record);
+    expect(live).toHaveLength(1);
+    const denied = new Set(live[0]!);
+    for (const allowed of CONSULT_READONLY_TOOLS) expect(denied.has(allowed)).toBe(false);
+    for (const name of toolsList) {
+      if (!CONSULT_READONLY_TOOLS.includes(name as typeof CONSULT_READONLY_TOOLS[number])) {
+        expect(denied.has(name)).toBe(true);
+      }
+    }
+    // consult 视图不触发残留限制清理
+    expect(residualData.size).toBe(1);
+    expect(onChange).not.toHaveBeenCalled();
+
+    // 覆盖后的 dnd_chronicle 仅允许 search / list，拒绝 add / close / 写参数
+    const overlaid = overlays.get('dnd_chronicle');
+    expect(overlaid).toBeDefined();
+    expect(Object.keys(overlaid!.parameters.properties)).toEqual(['action', 'query']);
+    expect(overlaid!.parameters.properties.action).toEqual({ type: 'string', enum: ['search', 'list'] });
+    await expect(overlaid!.execute({ action: 'search', query: '石像鬼' }, {} as never)).resolves.toEqual({ text: 'ok:{"action":"search","query":"石像鬼"}' });
+    await expect(overlaid!.execute({ action: 'list' }, {} as never)).resolves.toEqual({ text: 'ok:{"action":"list"}' });
+    await expect(overlaid!.execute({ action: 'add', text: '偷改' }, {} as never)).rejects.toThrow(/只读查询/);
+    await expect(overlaid!.execute({ action: 'close', id: 1 }, {} as never)).rejects.toThrow(/只读查询/);
+    await expect(overlaid!.execute({ action: 'list', bogus: true }, {} as never)).rejects.toThrow(/不认识的参数/);
+    expect(fullChronicleExec).toHaveBeenCalledTimes(2);
+
+    // 恢复 waiting 后，覆盖层被撤销且全部工具隐藏
+    view = 'waiting';
+    scope.sync(record);
+    expect(overlays.has('dnd_chronicle')).toBe(false);
+    expect(live).toEqual([toolsList]);
+  });
+
+  it('旧宿主不支持 register 覆盖或覆写抛错时，consult 绝不回退 full，而是降级隐藏 dnd_chronicle', () => {
+    const toolsList = [...ALL, 'dnd_srd', 'dnd_apply', 'dnd_consult_dm'];
+    const service = { active: () => ({}), saved: () => undefined };
+    const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() };
+
+    // 情况 1：宿主无 tools.get / tools.register
+    const live1: string[][] = [];
+    const agent1 = {
+      ctx: {
+        get: () => ({
+          restrict: (filter: { deny: readonly string[] }) => {
+            const entry = [...filter.deny];
+            live1.push(entry);
+            return () => { live1.splice(live1.indexOf(entry), 1); };
+          },
+        }),
+      },
+    };
+    const scope1 = new DndToolScope(service, toolsList, logger as never, () => 'consult');
+    scope1.sync({ sessionKey: 'k1', agent: agent1 });
+    expect(live1).toHaveLength(1);
+    const denied1 = new Set(live1[0]!);
+    for (const allowed of CONSULT_FALLBACK_READONLY_TOOLS) expect(denied1.has(allowed)).toBe(false);
+    expect(denied1.has('dnd_chronicle')).toBe(true);
+    expect(denied1.has('dnd_apply')).toBe(true);
+    expect(denied1.has('dnd_consult_dm')).toBe(true);
+
+    // 情况 2：宿主有 tools.get/register 但 register 抛错 -> 降级隐藏 dnd_chronicle，绝不放开全量工具
+    const live2: string[][] = [];
+    const agent2 = {
+      ctx: {
+        get: () => ({
+          get: () => ({
+            name: 'dnd_chronicle',
+            description: 'chronicle',
+            parameters: { type: 'object', properties: { action: { type: 'string' }, query: { type: 'string' } } },
+            output: {},
+            execute: vi.fn(),
+          }),
+          register: () => { throw new Error('register unsupported'); },
+          restrict: (filter: { deny: readonly string[] }) => {
+            const entry = [...filter.deny];
+            live2.push(entry);
+            return () => { live2.splice(live2.indexOf(entry), 1); };
+          },
+        }),
+      },
+    };
+    const scope2 = new DndToolScope(service, toolsList, logger as never, () => 'consult');
+    scope2.sync({ sessionKey: 'k2', agent: agent2 });
+    expect(live2).toHaveLength(1);
+    const denied2 = new Set(live2[0]!);
+    expect(denied2.has('dnd_lookup')).toBe(false);
+    expect(denied2.has('dnd_srd')).toBe(false);
+    expect(denied2.has('dnd_chronicle')).toBe(true);
+    expect(denied2.has('dnd_apply')).toBe(true);
+    expect(denied2.has('dnd_consult_dm')).toBe(true);
   });
 });

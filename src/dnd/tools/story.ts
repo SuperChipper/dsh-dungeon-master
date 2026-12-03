@@ -87,7 +87,7 @@ export function registerStoryTools(kit: ToolKit): void {
     },
     ['kind'],
     (args, exec) => {
-      const key = recordOf(exec).sessionKey;
+      const key = recordOf(exec, { allowConsultRead: true }).sessionKey;
       const found = service.active(key) ?? service.saved(key);
       if (found === undefined) throw new Error('这个群没有团档（或模组文件丢失）');
       const { campaign, adventure } = found;
@@ -130,7 +130,7 @@ export function registerStoryTools(kit: ToolKit): void {
       const action = String(args.action);
       if (action === 'search' || action === 'list') {
         // 停团时也能查：收团后有人问「黑蜘蛛死了没」，查不了账本，DM 凭印象连着改了五次口
-        const key = recordOf(exec).sessionKey;
+        const key = recordOf(exec, { allowConsultRead: true }).sessionKey;
         const found = service.active(key) ?? service.saved(key);
         if (found === undefined) throw new Error('这个群没有团档');
         return readChronicle(found.campaign, action, str(args.query));

@@ -329,6 +329,9 @@ export interface DndCombatAgentConfig {
   persona: string;
 }
 
+export const DND_RULESETS = ['5e', '5r'] as const;
+export type DndRulesetConfig = typeof DND_RULESETS[number];
+
 export interface DndConfig {
   /** 是否启用跑团（/dnd 命令 + dnd_* 工具） */
   enabled: boolean;
@@ -338,6 +341,8 @@ export interface DndConfig {
   turnButtons: boolean;
   /** 开团后允许旁观插嘴（probability 按概率，desire 走极克制的旁观 DM 灰区打分；只吐槽、不结算）；false = 开团后只回 @ */
   interjections: boolean;
+  /** 新开团默认规则版本（'5e' = 2014 SRD 5.1，'5r' = 2024 SRD 5.2）；已有团档保持原版本 */
+  defaultRuleset?: DndRulesetConfig;
   /** 团况快照按对话轮数节流间隔（默认 4 = 每 4 轮对话同步一次完整团况，单轮内工具循环始终零重发；设为 1 则每轮对话最多同步 1 次） */
   snapshotIntervalTurns?: number;
   combatAgent: DndCombatAgentConfig;
@@ -689,6 +694,10 @@ export const DndSchema: Schema<DndConfig> = Schema.object({
   root: Schema.string().default('').description('跑团数据目录（空=工作目录/dnd）'),
   turnButtons: Schema.boolean().default(true).description('轮到玩家时发「结束回合 / 查看状态」按钮'),
   interjections: Schema.boolean().default(true).description('开团后允许旁观插嘴（probability 按概率，desire 走极克制的旁观 DM 灰区打分；只吐槽、不结算）；关掉则开团后只回 @'),
+  defaultRuleset: Schema.union([
+    Schema.const('5e').description('D&D 5e（2014 SRD 5.1）'),
+    Schema.const('5r').description('D&D 5R（2024 SRD 5.2）'),
+  ]).default('5e').description('新开团默认规则版本（5e = 2014，5r = 2024）；已有团档保持原版本'),
   snapshotIntervalTurns: Schema.number().min(1).max(20).step(1).default(DND_DEFAULT_SNAPSHOT_INTERVAL_TURNS)
     .description('团况快照按对话轮数注入间隔（默认4=每4轮对话同步1次完整团况，单轮多次攻击/移动始终锁定零重发；1=每轮对话最多注入1次）'),
   combatAgent: DndCombatAgentSchema.default(DND_COMBAT_AGENT_DEFAULTS),
@@ -1045,6 +1054,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     root: '',
     turnButtons: true,
     interjections: true,
+    defaultRuleset: '5e',
     snapshotIntervalTurns: DND_DEFAULT_SNAPSHOT_INTERVAL_TURNS,
     combatAgent: DND_COMBAT_AGENT_DEFAULTS,
   }).description('跑团配置'),

@@ -90,5 +90,6 @@ export function createDndService(config: ImQQBotConfig, logger: Logger): DndServ
     mapDir: join(resolveTmpDir(config), 'dnd-maps'),
     cwd,
     latchFile: join(root, 'prompt-latch.json'),
+    defaultRuleset: dnd.defaultRuleset ?? '5e',
   });
 }

@@ -1,10 +1,11 @@
 /** 角色卡与资源：dnd_character、dnd_resource、dnd_rest。 */
 import type { Adventure } from '../adventure.ts';
 import {
-type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type PendingSpell,activateShield,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hasActiveShield,hexbladeKillHeal,inInitiative,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,resolveDelegationInput,rest,
+type Campaign,type Character,type CharacterInput,type CharacterKind,type CompanionStatus,type PendingSpell,activateShield,applyEffectConditions,assertNoPending,changeInventory,checkAllAirborneCrashes,companionStatusTag,delegationTag,fightingSpiritTempHp,findCharacter,grantTempHp,hasActiveShield,hexbladeKillHeal,inInitiative,is5r,isAbsent,isDmDelegated,isOut,fightRooms,leaveInitiative,pushLog,reactionBlocked,removeCharacter,requireCharacter,requireInitiative,requireResource,resolveDelegationInput,rest,
 restoreReaction,
 restoreResource,
 roomOf,
+rulesetOf,
 setCharacterAbsent,
 setCharacterDelegation,
 setHexbladeCurse,
@@ -39,7 +40,7 @@ characterUpdateSummary,
 parseSkills,
 parseSpellInputs,
 parseWeapons,
-parseAbilities,srdList,requireSrd,srdMonsterInput,
+parseAbilities,srdList,requireSrdMonsterInput,
 numberedNames,combatLedgerSuffix,type ToolKit
 } from './shared.ts';
 
@@ -376,6 +377,7 @@ export function registerCharacterTools(kit: ToolKit): void {
             proficient: { type: 'boolean', description: 'false = no proficiency bonus.' },
             ranged: { type: 'boolean', description: 'Default: name has 弓/弩.' },
             two_handed: { type: 'boolean', description: 'Default: notes have 双手.' },
+            mastery: { type: 'string', description: '5R weapon mastery: cleave/graze/nick/push/sap/slow/topple/vex (or 顺劈/擦伤/迅击/推击/削弱/缓速/击倒/扰敌).' },
             riders: {
               type: 'array',
               description: 'Extra on-hit damage (separate defense, doubled on crit).',
@@ -430,11 +432,15 @@ export function registerCharacterTools(kit: ToolKit): void {
       }
       // SRD 数据先取回来（网络请求不能放进同步的 mutate 里）
       const srdIndex = action === 'create' ? str(args.srd) : undefined;
-      const srdBase = srdIndex === undefined ? undefined : srdMonsterInput(await requireSrd('monsters', srdIndex));
+      const srdResult = srdIndex === undefined ? undefined : await requireSrdMonsterInput(srdIndex, rulesetOf(campaign));
+      const srdBase = srdResult?.input;
       // 法术链接要联网验，放在改存档之前：验不过整张卡都不动
       const spellArgs = args.spells === undefined ? undefined : parseSpellInputs(args.spells, 'spells');
       const addSpellArgs = args.add_spells === undefined ? undefined : parseSpellInputs(args.add_spells, 'add_spells');
       const spellNotes: string[] = [];
+      if (srdResult?.fallbackFrom5r === true && srdIndex !== undefined) {
+        spellNotes.push(`[回退 2014 SRD 5.1] 5R SRD 5.2 未收录或查询异常，已按 2014 SRD 5.1 建卡「${srdIndex}」`);
+      }
       let newSpells: CardSpell[] | undefined;
       let addSpells: CardSpell[] = [];
       if (spellArgs !== undefined || addSpellArgs !== undefined) {
@@ -870,6 +876,9 @@ export function registerCharacterTools(kit: ToolKit): void {
         const isActionSurge = /^(动作如潮|Action Surge)$/i.test(keyTrim);
         const isFightingSpirit = /^(战斗英姿|Fighting Spirit)$/i.test(keyTrim);
         const isRageResource = /^(狂暴|Rage)$/i.test(keyTrim);
+        const isHealingPotion = is5r(c) && /治疗药水|医疗药水|生命药水|红药水|potion\s+of\s+healing|healing\s+potion/i.test(keyTrim);
+        const is5rSmite = is5r(c) && (/至圣斩|神圣斩击|divine\s*smite|^smite$/i.test(keyTrim)
+          || (normApplyState !== undefined && /至圣斩|神圣斩击|divine\s*smite|^smite$/i.test(normApplyState)));
         const isBonusSpellState = normApplyState === '护盾信仰' || normApplyState === '猎人印记' || normApplyState === '脆弱诅咒' || normApplyState === '神恩';
 
         // 当前行动者回合内自动追踪主动作/附赠动作槽位并提示重复消耗
@@ -882,7 +891,7 @@ export function registerCharacterTools(kit: ToolKit): void {
         const explicitCost = str(args.action_cost) as 'action' | 'bonus' | 'reaction' | 'free' | undefined;
         const inferredCost: 'action' | 'bonus' | 'reaction' | 'free' | undefined = explicitCost
           ?? (isActionSurge ? 'free' : undefined)
-          ?? (isFightingSpirit || curseTarget !== undefined || isRageResource || normApplyState === '狂暴' || isBonusSpellState || (isBardicInspiration && (bardTargetNames.length > 0 || normApplyState === '诗人激励')) || /^(回气|Second Wind)$/i.test(keyTrim) ? 'bonus' : undefined)
+          ?? (isFightingSpirit || curseTarget !== undefined || isRageResource || normApplyState === '狂暴' || isBonusSpellState || isHealingPotion || is5rSmite || (isBardicInspiration && (bardTargetNames.length > 0 || normApplyState === '诗人激励')) || /^(回气|Second Wind)$/i.test(keyTrim) ? 'bonus' : undefined)
           ?? (isSacredWeapon ? 'action' : undefined);
         const actionCost = inferredCost ?? (slotLevel !== undefined && hasCondition(ch, '迟缓术') ? 'action' : undefined);
         if (args.ignore_state_mods !== true) assertTurnActionAllowed(ts, ch, actionCost);
@@ -908,7 +917,14 @@ export function registerCharacterTools(kit: ToolKit): void {
         }
         if (ts !== undefined && (slotLevel !== undefined || isBonusSpellState)) {
           const spellCost = inferredCost ?? (slotLevel !== undefined ? 'action' : undefined);
-          const spellWarn = recordTurnSpellCast(ts, ch.name, normApplyState ?? keyTrim, slotLevel ?? 1, spellCost);
+          const spellWarn = recordTurnSpellCast(
+            ts,
+            ch.name,
+            normApplyState ?? keyTrim,
+            slotLevel ?? 1,
+            spellCost,
+            { ruleset: rulesetOf(c), spentSlot: slotMatch !== null },
+          );
           if (spellWarn !== undefined) warnings.push(spellWarn);
         }
         const warnSuffix = warnings.length > 0 ? `\n${warnings.join('\n')}` : '';
@@ -989,6 +1005,7 @@ export function registerCharacterTools(kit: ToolKit): void {
                 used: [],
                 spellName: effectiveApplyState,
                 spellLevel: slotLevel,
+                ...(slotMatch !== null ? { casterSpentSlot: { key: result.key, amount: int(args.amount) ?? 1 } } : {}),
                 effect: {
                   kind: 'state',
                   stateName: effectiveApplyState,
@@ -1053,6 +1070,9 @@ export function registerCharacterTools(kit: ToolKit): void {
             spendReaction(c, ch.name);
             return `${baseLine}；已同步记下本轮反应已消耗（0/1）${warnSuffix}${casterHintSuffix}${combatLedgerSuffix(c)}`;
           }
+        }
+        if (isHealingPotion) {
+          return `${baseLine}（5R 治疗药水消耗附赠动作）${warnSuffix}${casterHintSuffix}${combatLedgerSuffix(c)}`;
         }
         return `${baseLine}${warnSuffix}${casterHintSuffix}${combatLedgerSuffix(c)}`;
       }

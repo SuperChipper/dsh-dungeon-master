@@ -31,6 +31,7 @@ import {
   type ToolCallEvent,
   type ToolResultEvent,
   type TurnEndEvent,
+  type TurnEndReason,
   type RawSessionEvent,
   type StreamDelta,
 } from './events.ts';
@@ -42,8 +43,20 @@ export { parseStreamFrame } from './events.ts';
 /** 出站处理器签名（注册到 ctx.on('session/event')） */
 export type OutboundHandler = (session: SessionLike, event: RawSessionEvent) => void;
 
+export interface SilentCaptureResult {
+  ok: boolean;
+  text: string;
+  error?: string;
+}
+
+export interface SilentCaptureChannel {
+  armSilentCapture(sessionId: string): Promise<SilentCaptureResult>;
+  clearSilentCapture(sessionId: string): void;
+  isSilentCapturing(sessionId: string): boolean;
+}
+
 /** 出站事件入口集合：durable 事件 + 实时流式帧 */
-export interface OutboundHandlers {
+export interface OutboundHandlers extends SilentCaptureChannel {
   /** Arm before the turn's first stream frame; already published QQ output cannot be retracted. */
   armMediaReview(sessionId: string, options: ArmMediaReplyReview): void;
   updateMediaReviewEvidence(sessionId: string, evidence: unknown): void;
@@ -71,6 +84,12 @@ interface ToolCallRecord {
   args: string;
 }
 
+/** 静默捕获会话状态（仅收集文本与结果，绝不向 QQ 群/私聊产生外发或副作用） */
+interface SilentCaptureEntry {
+  texts: string[];
+  resolve: (result: SilentCaptureResult) => void;
+}
+
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
 
@@ -83,9 +102,47 @@ const EMPTY_RESPONSE_CODE = 'EMPTY_RESPONSE';
 class OutboundRouter {
   private readonly mediaReviews = new Map<string, MediaReplyReviewBuffer>();
   private readonly endedMediaReviews = new Set<string>();
+  private readonly silentCaptures = new Map<string, SilentCaptureEntry>();
+  /** clearSilentCapture 时若宿主仍在 running，继续拦截该残余轮次直至收到非 auto-steer turn/end 或新 turn/start */
+  private readonly drainingSilentCaptures = new Set<string>();
   private readonly publishedTurns = new Set<string>();
 
+  public armSilentCapture(sessionId: string): Promise<SilentCaptureResult> {
+    if (this.silentCaptures.has(sessionId) || this.drainingSilentCaptures.has(sessionId)) {
+      throw new Error('Silent capture already armed for session');
+    }
+    if (this.mediaReviews.has(sessionId) || this.buffers.has(sessionId) || this.publishedTurns.has(sessionId)) {
+      throw new Error('Silent capture cannot be armed during an active outbound turn');
+    }
+    return new Promise<SilentCaptureResult>((resolve) => {
+      this.silentCaptures.set(sessionId, { texts: [], resolve });
+    });
+  }
+
+  public clearSilentCapture(sessionId: string): void {
+    const capture = this.silentCaptures.get(sessionId);
+    if (capture === undefined) return;
+    this.silentCaptures.delete(sessionId);
+    this.streamAttempts.delete(sessionId);
+    const pending = this.buffers.get(sessionId);
+    pending?.cancel();
+    this.buffers.delete(sessionId);
+    if (this.manager.findBySessionId(sessionId)?.agent?.status === 'running') {
+      this.drainingSilentCaptures.add(sessionId);
+    }
+    capture.resolve({
+      ok: false,
+      text: capture.texts.join('\n').trim(),
+      error: 'CAPTURE_CLEARED',
+    });
+  }
+
+  public isSilentCapturing(sessionId: string): boolean {
+    return this.silentCaptures.has(sessionId) || this.drainingSilentCaptures.has(sessionId);
+  }
+
   public armMediaReview(sessionId: string, options: ArmMediaReplyReview): void {
+    if (this.isSilentCapturing(sessionId)) throw new Error('Silent capture is active for session');
     if (this.mediaReviews.has(sessionId)) throw new Error('Media review already armed; persist and clear previous state first');
     if (this.buffers.has(sessionId) || this.publishedTurns.has(sessionId)) throw new Error('Media review must be armed before assistant output');
     this.mediaReviews.set(sessionId, new MediaReplyReviewBuffer(sessionId, options));
@@ -148,9 +205,15 @@ class OutboundRouter {
   public route(session: SessionLike, raw: RawSessionEvent): void {
     const record = this.manager.findBySessionId(session.header.id);
     if (record === undefined) return;
+    if (raw.type === 'turn/start') {
+      this.drainingSilentCaptures.delete(session.header.id);
+    }
+    const silentCapturing = this.isSilentCapturing(session.header.id);
     const steerAborted = raw.type === 'assistant/message'
       && this.manager.turnSteer?.isSteerAborted(session.header.id) === true;
-    this.manager.turnSteer?.onSessionEvent(session.header.id, raw);
+    if (!silentCapturing) {
+      this.manager.turnSteer?.onSessionEvent(session.header.id, raw);
+    }
     const recoveringCombat = this.manager.combatAgents?.observe(record, raw) === true;
 
     const event = parseEvent(raw);
@@ -177,6 +240,7 @@ class OutboundRouter {
 
   /** durable assistant/chunk 事件的流式增量（历史格式兼容保留，当前宿主不再生产该事件） */
   private onChunk(sessionId: string, record: SessionRecord, event: ChunkEvent): void {
+    if (this.isSilentCapturing(sessionId)) return;
     this.appendChunk(sessionId, record, event.text);
   }
 
@@ -191,6 +255,7 @@ class OutboundRouter {
    * attempt 的尾巴混进新内容。
    */
   public routeStreamFrame(agentId: string, delta: StreamDelta): void {
+    if (this.isSilentCapturing(agentId)) return;
     if (delta.kind === 'attempt-start') {
       this.manager.turnSteer?.onStreamStart(agentId);
       this.streamAttempts.set(agentId, delta.attemptId);
@@ -248,6 +313,21 @@ class OutboundRouter {
     // 记下当前上下文大小，供 turn 结束后判断是否自动压缩（旧 sessionId 的迟到事件不算）
     if (event.usage !== undefined && record.sessionId === sessionId) {
       record.contextTokens = contextTokensOf(event.usage);
+    }
+
+    const capture = this.silentCaptures.get(sessionId);
+    if (capture !== undefined || this.drainingSilentCaptures.has(sessionId)) {
+      if (event.interrupted) return;
+      if (capture === undefined) return;
+      const hasToolCall = event.content.some((b) => b.type === 'tool-call');
+      const text = event.content
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text ?? '')
+        .join('\n');
+      if (hasToolCall && text.trimStart().startsWith('💭')) return;
+      const cleaned = sanitizePseudoToolText(text).trim();
+      if (cleaned) capture.texts.push(cleaned);
+      return;
     }
 
     // 短时自动 steer 打断当前思考产生的半截消息不对外发送，留待合入补充消息后的下一轮统一回复
@@ -336,6 +416,7 @@ class OutboundRouter {
 
   /** 工具调用：仅记录，不发送（避免刷屏，等待结果） */
   private onToolCall(sessionId: string, event: ToolCallEvent): void {
+    if (this.isSilentCapturing(sessionId)) return;
     this.toolCalls.set(event.callId, { name: event.name, args: event.arguments });
     if (event.name) {
       let tools = this.turnTools.get(sessionId);
@@ -349,6 +430,7 @@ class OutboundRouter {
 
   /** 工具结果：错误始终发送，成功结果按开关 */
   private onToolResult(sessionId: string, record: SessionRecord, event: ToolResultEvent): void {
+    if (this.isSilentCapturing(sessionId)) return;
     const call = this.toolCalls.get(event.callId);
     this.toolCalls.delete(event.callId);
     if (call === undefined) return;
@@ -389,12 +471,44 @@ class OutboundRouter {
   /** 轮次结束：清理 buffer 与 attempt 跟踪状态，异常结束时告知用户 */
   private onTurnEnd(sessionId: string, record: SessionRecord, event: TurnEndEvent, recoveringCombat = false): void {
     if (isAutoSteerTurnEnd(event.reason)) {
+      if (this.isSilentCapturing(sessionId)) {
+        this.streamAttempts.delete(sessionId);
+        this.logger.debug(`im-qqbot: turn/end (auto-steer, silent-capture) sessionId=${sessionId}`);
+        return;
+      }
       const buf = this.buffers.get(sessionId);
       if (buf !== undefined && !buf.abortOrResetForSteer()) {
         this.buffers.delete(sessionId);
       }
       this.streamAttempts.delete(sessionId);
       this.logger.debug(`im-qqbot: turn/end (auto-steer) sessionId=${sessionId}`);
+      return;
+    }
+
+    if (this.drainingSilentCaptures.delete(sessionId)) {
+      this.streamAttempts.delete(sessionId);
+      const pending = this.buffers.get(sessionId);
+      pending?.cancel();
+      this.buffers.delete(sessionId);
+      this.logger.debug(`im-qqbot: turn/end (draining silent-capture) sessionId=${sessionId}`);
+      return;
+    }
+
+    const capture = this.silentCaptures.get(sessionId);
+    if (capture !== undefined) {
+      this.silentCaptures.delete(sessionId);
+      this.streamAttempts.delete(sessionId);
+      const pending = this.buffers.get(sessionId);
+      pending?.cancel();
+      this.buffers.delete(sessionId);
+      const text = capture.texts.join('\n').trim();
+      const error = extractSilentCaptureError(event.reason);
+      if (error !== undefined) {
+        capture.resolve({ ok: false, text, error });
+      } else {
+        capture.resolve({ ok: true, text });
+      }
+      this.logger.debug(`im-qqbot: turn/end (silent-capture) sessionId=${sessionId}`);
       return;
     }
 
@@ -536,6 +650,25 @@ class OutboundRouter {
   }
 }
 
+/** 提取静默捕获轮次结束时的失败描述（兼容 error 与非 auto-steer 的 aborted/cancelled/failed） */
+function extractSilentCaptureError(reason: TurnEndReason): string | undefined {
+  const failure = extractTurnError(reason);
+  if (failure !== undefined) {
+    return `${failure.code}: ${failure.message}`;
+  }
+  if (reason.kind === 'aborted' || reason.kind === 'cancelled' || reason.kind === 'failed') {
+    const nested = reason.reason;
+    const detail = reason.error?.message
+      ?? reason.failure?.message
+      ?? reason.message
+      ?? (typeof nested?.reason === 'string' && nested.reason ? nested.reason : undefined)
+      ?? (typeof nested?.kind === 'string' && nested.kind ? nested.kind : undefined);
+    const code = reason.error?.code ?? reason.failure?.code ?? reason.code ?? reason.kind.toUpperCase();
+    return detail ? `${code}: ${detail}` : code;
+  }
+  return undefined;
+}
+
 /** 判断 qqbot_image_gen 是否显式传了 send: true */
 function isTruthySendArg(args: string): boolean {
   try {
@@ -562,6 +695,9 @@ export function createOutboundHandler(
 ): OutboundHandlers {
   const router = new OutboundRouter(manager, bot, config, logger, toolsRegistry, stickerStore);
   return {
+    armSilentCapture: (sessionId) => router.armSilentCapture(sessionId),
+    clearSilentCapture: (sessionId) => router.clearSilentCapture(sessionId),
+    isSilentCapturing: (sessionId) => router.isSilentCapturing(sessionId),
     armMediaReview: (sessionId, options) => router.armMediaReview(sessionId, options),
     updateMediaReviewEvidence: (sessionId, evidence) => router.updateMediaReviewEvidence(sessionId, evidence),
     getMediaReviewState: (sessionId) => router.getMediaReviewState(sessionId),

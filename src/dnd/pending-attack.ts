@@ -18,6 +18,7 @@ import {
   type ReactionDef,
   type ReactionWindow,
   type ReactorOption,
+  WEAPON_MASTERY_LABELS,
   armorClass,
   describePending,
   findCharacter,
@@ -399,7 +400,10 @@ export function pendingState(p: ReactionWindow): string {
     : p.rawDamage === undefined
       ? '命中，落账时掷伤害'
       : `命中，伤害 ${Math.max(0, p.rawDamage + p.damageMod)}${p.damageMod !== 0 ? `（原 ${p.rawDamage}）` : ''}，还没扣血`;
-  return `${p.attacker}→${p.target}：${attack}，${damage}${p.onHit !== undefined ? `；预先授权${p.onHit.criticalOnly ? '重击才' : '最终命中才'}用「${p.onHit.name}」（${p.onHit.spend}），未消耗` : ''}`;
+  const masteryNote = p.mastery !== undefined && p.skipMastery !== true
+    ? `；武器精通「${WEAPON_MASTERY_LABELS[p.mastery]}」待落账后按最终结果触发`
+    : '';
+  return `${p.attacker}→${p.target}：${attack}，${damage}${p.onHit !== undefined ? `；预先授权${p.onHit.criticalOnly ? '重击才' : '最终命中才'}用「${p.onHit.name}」（${p.onHit.spend}），未消耗` : ''}${masteryNote}`;
 }
 
 /** 团况里的一行：压缩之后这笔账靠它才不会丢 */

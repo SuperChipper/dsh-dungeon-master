@@ -188,9 +188,10 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ## 五、常见升级排障速查
 
-**0.11.0+ 增量说明（`ctx.qqbot` 伴生接口与可插拔 TTS、战斗人设与反应/托管加固、战术瞬移与先攻脱战）：** 向后兼容 `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
+**0.11.0+ 增量说明（`ctx.qqbot` 伴生接口与可插拔 TTS、战斗人设与反应/托管加固、战术瞬移与先攻脱战、战斗代理私下请示主 DM）：** 向后兼容 `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
 - **插件扩展与 TTS 收口**：新增对外 Cordis 服务 `ctx.qqbot`（`QQBotService`），`qqbot_speak` 统一为外部 Provider / `openai` / `webhook`（`tts/v1`）/ `edge-tts` 三层链路，`qqbot_send_file` 支持 `as_voice`；移除私有厂商 TTS 字段与 `qqbot_sing`（旧键安全兼容并自动清理）。
-- **D&D 战斗可靠性与体验升级**：新增 `dnd.combatAgent.persona`、`/effort`、`/dnd delegate`、反应窗口口语授权与全链路 `dm_override`、多反应共存保护、空地/多房间战棋出图、`dnd_position move(teleport=true)` 瞬移、`dnd_initiative leave` 脱战；修复重访触发器 `requires` 校验与本房已生效状态回显、分队交战房锁定、战斗交接前情与账本联合查进度、超长单节原书关键词切窗、按钮滞后旧快照竞态与非参战离场探索拦截。
+- **D&D 战斗可靠性与体验升级**：新增 `dnd.combatAgent.persona`、`/effort`、`/dnd delegate`、反应窗口口语授权与全链路 `dm_override`、多反应共存保护、空地/多房间战棋出图、`dnd_position move(teleport=true)` 瞬移、`dnd_initiative leave` 脱战，以及战斗子代理专属静默只读请示主 DM 工具 `dnd_consult_dm`（主 DM 临时只读 `'consult'` 视图 + 出站静默捕获防泄漏闸门，每回合限 1 次，`/dnd combat` 单列 `consult:` 用量）；修复重访触发器 `requires` 校验与本房已生效状态回显、分队交战房锁定、战斗交接前情与账本联合查进度、超长单节原书关键词切窗、按钮滞后旧快照竞态与非参战离场探索拦截。
+- **D&D 5R（2024）规则版本共存**：新增 `dnd.defaultRuleset`（`'5e'` | `'5r'`，默认 `'5e'`，向后兼容旧存档缺省 `'5e'`）、`/dnd start|new [5e|5r]`、`/dnd ruleset [5e|5r]` 与 `dnd_rule(action="ruleset")`（战斗中禁止切换）；5R 团下支持 2024 核心规则、8 词条武器精通、`dnd_srd` SRD 5.2 优先查询与 2014 自动回退及 `DndService` 5R 守则自动注入。
 
 **0.10.0+ 增量说明（视频理解接口统一、D&D 体型/六边形/世界时钟与 DM 上下文瘦身）：** 向后兼容 `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
 - **D&D 战斗与地下城增强**：新增生物体型/多格占格/边缘测距与动态变形（`size`/`footprint`/`reach`、`override_size`/`size_delta`、`squeeze` 窄道挤压）、按房间可选的 DMG 六边形宫格战棋（`grid="hex"`）与 `npm run validate:adventures` 模组校验命令；新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；随包新增 `skills/dnd-combat-stats/`（骰运与 DPS/DPR 统计 skill）。所有新字段均为可选，完全向后兼容旧团档。

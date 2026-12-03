@@ -15,21 +15,26 @@ import {
 type Campaign,
 type Character,
 type CharacterInput,
+type DndRuleset,
 type ReactionDef,type HpChange,
 type PendingAttack,
 type PendingRider,
 type OnHitEffect,
 type PendingCheck,
 type PendingD20,
-type ReactorOption,UNDEAD_FORTITUDE,
-activateShield,applyDamage,applyEffectConditions,armorClass,assertDeclaredByOwner,attackModifier,changeInventory,checkAllAirborneCrashes,clearPendingRoll,companionStatusTag,delegationTag,describePending,findCharacter,hasActiveShield,initBonusOf,
-findWeapon,isAbsent,isDmDelegated,isOut,inInitiative,isSurprised,
+type ReactorOption,
+type WeaponMastery,
+DEFAULT_RULESET,
+UNDEAD_FORTITUDE,
+WEAPON_MASTERY_LABELS,
+activateShield,applyDamage,applyEffectConditions,armorClass,assertDeclaredByOwner,attackModifier,changeCondition,changeInventory,checkAllAirborneCrashes,checkModifier,clearPendingRoll,companionStatusTag,delegationTag,describePending,findCharacter,hasActiveShield,initBonusOf,
+findWeapon,is5r,isAbsent,isBloodied,isDmDelegated,isOut,inInitiative,isSurprised,
 isRangedWeapon,
-isTwoHandedWeapon,outsideRooms,nextRollId,pushCombatLedger,pushLog,
+isTwoHandedWeapon,outsideRooms,nextRollId,parseWeaponMastery,pushCombatLedger,pushLog,
 recordDeathFailures,resourceTag,reactionBlocked,
 requireCharacter,
 requireResource,
-requireInitiative,resolveFightRoom,restoreReaction,restoreResource,roomOf,setPendingRoll,spawnEncounter,
+requireInitiative,resolveFightRoom,restoreReaction,restoreResource,roomOf,rulesetOf,setPendingRoll,spawnEncounter,
 spendReaction,
 spawnMonsters,upsertCharacter,
 useResource,
@@ -73,18 +78,31 @@ setQuestStatus,siteCard,
 updateNpc
 } from '../story.ts';
 import { ABILITIES,ABILITY_NAMES,type Ability,type Skill,SKILLS,abilityModifier,parseAbility,parseSkill,proficiencyBonus,skillLabel } from '../rules.ts';
-import { effectiveSizeOf, effectiveSpanOf, parseCreatureSize, sizeLabel } from '../size.ts';
-import { type SrdEntry,type SrdKind,candidatesText,resolveSrdQuery,zhTable } from '../srd-lookup.ts';
+import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf, parseCreatureSize, sizeLabel } from '../size.ts';
+import {
+  type SrdEntry,
+  type SrdKind,
+  type SrdLookupOptions,
+  candidatesText,
+  lookupSrdForRuleset,
+  resolveSrdQuery,
+  srdMonsterInputFromResult,
+  zhTable,
+} from '../srd-lookup.ts';
 import { type AbilityActionKind,type CardEntryKind,type SpellInput,type UrlCheck,spellLine } from '../spell-links.ts';
 import {
   type CollectedRider,
   breakConcentration,
   computeDefenseStateMod,
+  computeSaveStateMods,
   effectiveMaxHp,
   ensureTurnState,
   externalConcentrationTags,
   formatCharacterStates,
+  formatStateModSummary,
   hasCondition,
+  hasUsedOncePerTurn,
+  immuneToCondition,
   isDefaultConcentrationState,
   markOncePerTurnUsed,
   normalizeCondition,
@@ -167,7 +185,7 @@ export interface MemberIds {
 }
 
 /** rolls：这次调用掷的 d20 编号，写进快照标签，dnd_undo roll= 靠它找 */
-export type Exec = { agent?: unknown; label?: string; rolls?: number[]; concludeTurn?(): void };
+export type Exec = { agent?: unknown; label?: string; rolls?: number[]; signal?: AbortSignal; concludeTurn?(): void };
 
 /** declared_by 要和这段时间内真正发过消息的人对得上（覆盖一轮里插进来的消息） */
 export const SENDER_WINDOW_MS = 10 * 60 * 1000;
@@ -221,17 +239,36 @@ export function signedRoll(expression: string, roller: Roller): { total: number;
 }
 
 /** 这次攻击的伤害表达式；既没武器也没给 damage 时是 undefined */
-export function attackExpression(ch: Character, weapon: Weapon | undefined, extra: string | undefined): string | undefined {
+export function attackExpression(
+  ch: Character,
+  weapon: Weapon | undefined,
+  extra: string | undefined,
+  options: { omitPositiveAbilityMod?: boolean } = {},
+): string | undefined {
   const clean = extra?.trim().replace(/^\+/, '');
   if (weapon !== undefined) {
     const suffix = clean !== undefined && clean !== '' ? `${clean.startsWith('-') ? '' : '+'}${clean}` : '';
-    return `${weaponDamage(ch, weapon)}${suffix}`;
+    return `${weaponDamage(ch, weapon, options)}${suffix}`;
   }
   return (clean !== undefined && clean !== '' ? clean : undefined) ?? ch.damage;
 }
 
-export function rollAttackDamage(ch: Character, weapon: Weapon | undefined, expression: string, crit: boolean, roller: Roller): { total: number; detail: string } {
-  const gwf = usesGreatWeaponFighting(ch, weapon)
+export function rollAttackDamage(
+  ch: Character,
+  weapon: Weapon | undefined,
+  expression: string,
+  crit: boolean,
+  roller: Roller,
+  ruleset: DndRuleset = DEFAULT_RULESET,
+): { total: number; detail: string } {
+  const useGwf = usesGreatWeaponFighting(ch, weapon);
+  if (useGwf && ruleset === '5r') {
+    const gwf5r = greatWeaponFloorRoller(roller, diceCount(crit ? critExpression(weapon!.damage) : weapon!.damage));
+    const dmg = rollExpression(crit ? critExpression(expression) : expression, gwf5r.roller);
+    const note = gwf5r.replaced.length > 0 ? `（5R 巨武器战斗 1/2 算 3：${gwf5r.replaced.join('、')}）` : '';
+    return { total: dmg.total, detail: `${dmg.detail}${note}` };
+  }
+  const gwf = useGwf
     ? greatWeaponRoller(roller, diceCount(crit ? critExpression(weapon!.damage) : weapon!.damage))
     : undefined;
   const dmg = rollExpression(crit ? critExpression(expression) : expression, gwf?.roller ?? roller);
@@ -348,11 +385,184 @@ export function settleAttackDamage(
       amount += added;
       if (added > 0 && /光耀|radiant/i.test(onHit.damageType)) type = '光耀';
       lines.push(`${onHit.name} ${extra.detail} ${onHit.damageType}${onHit.defense !== undefined ? `，${DEFENSE_NAMES[onHit.defense]} → ${added}` : ''}；用掉「${spent.key}」，剩 ${spent.resource.current}/${spent.resource.max}`);
+      // 5R 至圣斩：计入附赠动作与每回合 1 法术位软警告（兼容省略 name 默认「命中追加」且消耗法术位+光耀伤的调用）
+      if (is5r(c)) {
+        const smiteSlot = parseSlotLevel(spent.key);
+        const is5rSmite = /至圣斩|神圣斩击|smite/i.test(onHit.name)
+          || (onHit.name === '命中追加' && smiteSlot !== undefined && /光耀|radiant/i.test(onHit.damageType));
+        if (is5rSmite) {
+          const labelName = onHit.name === '命中追加' ? '至圣斩' : onHit.name;
+          const ts = ensureTurnState(c);
+          if (ts !== undefined && ts.actor === attacker) {
+            if (ts.bonusUsed !== undefined) {
+              lines.push(`【动作经济提醒】${attacker} 本回合此前已使用过附赠动作（${ts.bonusUsed}），5R「${labelName}」需消耗附赠动作`);
+            } else {
+              ts.bonusUsed = labelName;
+            }
+            if (smiteSlot !== undefined) {
+              const smiteWarn = recordTurnSpellCast(ts, attacker, labelName, smiteSlot, 'bonus', { ruleset: '5r', spentSlot: true });
+              if (smiteWarn !== undefined) lines.push(smiteWarn);
+            }
+          }
+        }
+      }
     }
   }
   const change = applyAttackDamage(c, target, amount, crit, type, roller, globalEffects);
   lines.push(hpLine(change));
   return { lines, damage: amount, needsConcentrationSave: change.concentrationDc !== undefined };
+}
+
+export interface SettleWeaponMasteryOptions {
+  attacker: Character;
+  target: Character;
+  mastery: WeaponMastery | undefined;
+  ability: Ability | undefined;
+  hit: boolean;
+  damageType?: string;
+  explicitDefense?: PendingAttack['defense'];
+  skipMastery?: boolean;
+  cleaveStrike?: boolean;
+  ignoreStateMods?: boolean;
+  roller: Roller;
+  globalEffects?: Record<string, CustomEffectDef>;
+}
+
+/**
+ * 5R 武器精通 8 词条最终落账结算（含待结算反应窗口时一律在最终 settle 后按最终命中/未命中调用，5e 团自动忽略）。
+ */
+export function settleWeaponMastery(c: Campaign, opts: SettleWeaponMasteryOptions): string[] {
+  if (!is5r(c) || opts.mastery === undefined || opts.skipMastery === true) return [];
+  const { attacker, target, mastery, ability, hit, roller, globalEffects } = opts;
+  const isOwnTurn = c.initiative === undefined || c.initiative.order[c.initiative.turn]?.name === attacker.name;
+  const ab: Ability = ability ?? 'str';
+  const abMod = abilityModifier(attacker.abilities[ab]);
+  const targetAlive = target.hp > 0 && !target.conditions.includes('死亡');
+
+  if (mastery === 'graze') {
+    if (hit || !targetAlive) return [];
+    const rawGraze = Math.max(0, abMod);
+    if (rawGraze <= 0) {
+      return ['【武器精通·擦伤(Graze)】攻击属性调整值 ≤ 0，未造成额外伤害。'];
+    }
+    const defMod = opts.ignoreStateMods === true
+      ? { defense: opts.explicitDefense }
+      : computeDefenseStateMod(target, opts.damageType, opts.explicitDefense, c, globalEffects);
+    const finalDmg = saveDamage(rawGraze, false, 'half', defMod.defense);
+    if (finalDmg <= 0) {
+      return [`【武器精通·擦伤(Graze)】未命中触发擦伤 ${rawGraze}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]} → 0）` : ''}，未造成伤害。`];
+    }
+    const change = applyDamage(c, target.name, finalDmg, { damageType: opts.damageType, roller, globalEffects });
+    pushCombatLedger(c, `${attacker.name}→${target.name} 擦伤(Graze) 受 ${finalDmg}`);
+    return [
+      `【武器精通·擦伤(Graze)】未命中仍造成 ${rawGraze}${opts.damageType ? ` ${opts.damageType}` : ''}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]} → ${finalDmg}）` : ''} 伤害；${hpLine(change)}`,
+    ];
+  }
+
+  if (mastery === 'nick') {
+    if (!isOwnTurn || hasUsedOncePerTurn(c.initiative?.turnState, attacker.name, '武器精通:迅击')) return [];
+    markOncePerTurnUsed(c, attacker.name, '武器精通:迅击');
+    const ts = ensureTurnState(c);
+    if (ts !== undefined && ts.actor === attacker.name) ts.nickUsed = true;
+    return ['【武器精通·迅击(Nick)】轻型武器额外攻击并入攻击动作、不占附赠动作（每回合 1 次，已记入回合账本）。'];
+  }
+
+  if (!hit) return [];
+
+  if (mastery === 'cleave') {
+    if (opts.cleaveStrike === true || hasUsedOncePerTurn(c.initiative?.turnState, attacker.name, '武器精通:顺劈')) return [];
+    return [`【武器精通·顺劈(Cleave)】本回合可对 ${target.name} 5 尺内且在触及内的另一名敌人发动 1 次顺劈额外攻击（传 cleave=true 自动去除正属性伤害加值；每回合 1 次）。`];
+  }
+
+  if (!targetAlive) return [];
+
+  if (mastery === 'vex') {
+    upsertActiveState(
+      c,
+      target,
+      { name: '扰敌', source: attacker.name, expires: 'end_of_source_turn', roundsLeft: isOwnTurn ? 2 : 1 },
+      { replaceConcentration: false, globalEffects },
+    );
+    return [`【武器精通·扰敌(Vex)】${target.name} 陷入「扰敌」，${attacker.name} 下一次对其攻击自动获优势（持续至 ${attacker.name} 下回合末）。`];
+  }
+
+  if (mastery === 'sap') {
+    upsertActiveState(
+      c,
+      target,
+      { name: '削弱', source: attacker.name, expires: 'start_of_source_turn', roundsLeft: 1 },
+      { replaceConcentration: false, globalEffects },
+    );
+    return [`【武器精通·削弱(Sap)】${target.name} 陷入「削弱」，其下一次攻击自动具劣势（持续至 ${attacker.name} 下回合开始）。`];
+  }
+
+  if (mastery === 'slow') {
+    upsertActiveState(
+      c,
+      target,
+      { name: '缓速', source: attacker.name, expires: 'start_of_source_turn', roundsLeft: 1 },
+      { replaceConcentration: false, globalEffects },
+    );
+    return [`【武器精通·缓速(Slow)】${target.name} 陷入「缓速」，速度 -10 尺（不叠加，持续至 ${attacker.name} 下回合开始）。`];
+  }
+
+  if (mastery === 'push') {
+    const size = effectiveSizeOf(target);
+    if (size === 'huge' || size === 'gargantuan') {
+      return [`【武器精通·推击(Push)】${target.name} 体型为${SIZE_NAMES[size]}（超过大型），无法被推击。`];
+    }
+    return [
+      `【武器精通·推击(Push)】可将 ${target.name}（${SIZE_NAMES[size]}）沿远离 ${attacker.name} 的直线推离至多 10 尺（请核对推离方向、墙壁/障碍与地形后确认，不自动强移；执行位移可调用 dnd_position move name="${target.name}" away_from="${attacker.name}" feet=10 reaction=true）。`,
+    ];
+  }
+
+  if (mastery === 'topple') {
+    if (immuneToCondition(target, '倒地')) {
+      return [`【武器精通·击倒(Topple)】${target.name} 免疫倒地，自动跳过。`];
+    }
+    if (hasCondition(target, '倒地')) {
+      return [`【武器精通·击倒(Topple)】${target.name} 已处于倒地，自动跳过。`];
+    }
+    const dc = 8 + abMod + proficiencyBonus(attacker.level);
+    const dcLabel = attacker.kind === 'monster' ? '' : `（DC ${dc}）`;
+    const saveMods = computeSaveStateMods(target, 'con', {
+      campaign: c,
+      globalEffects,
+      vsTags: ['倒地', 'topple'],
+    });
+    let saved = false;
+    let saveDesc = '';
+    if (saveMods.autoFail) {
+      saved = false;
+      saveDesc = `自动失败（${saveMods.autoFailReason ?? '状态限制'}）`;
+    } else {
+      let autoDiceTotal = 0;
+      const autoDiceDetails: string[] = [];
+      for (const expr of saveMods.autoDice) {
+        const m = /^([+-])(.+)$/.exec(expr)!;
+        const r = rollExpression(m[2]!, roller);
+        autoDiceTotal += m[1] === '-' ? -r.total : r.total;
+        autoDiceDetails.push(`${m[1]}${r.detail}`);
+      }
+      const mod = checkModifier(target, 'save', 'con') + saveMods.flatBonus + autoDiceTotal;
+      const roll = rollD20(mod, saveMods.advantage, roller);
+      saved = roll.total >= dc;
+      const summary = formatStateModSummary(
+        saveMods.advReasons,
+        saveMods.disadvReasons,
+        saveMods.advantage,
+        [...saveMods.flatBonusReasons, ...autoDiceDetails],
+      );
+      saveDesc = `${roll.detail}${summary !== undefined ? ` ${summary}` : ''}`;
+    }
+    if (!saved) {
+      changeCondition(c, target.name, '倒地', true, { roller, globalEffects });
+      return [`【武器精通·击倒(Topple)】${target.name} 体质豁免${dcLabel} ${saveDesc} → 失败，陷入「倒地」。`];
+    }
+    return [`【武器精通·击倒(Topple)】${target.name} 体质豁免${dcLabel} ${saveDesc} → 成功，未被击倒。`];
+  }
+
+  return [];
 }
 
 function parseSideFormationSpec(raw: unknown, label: string): SideFormationSpec {
@@ -514,7 +724,10 @@ export function hpLine(change: HpChange): string {
   const events = change.events.length > 0 ? `，${change.events.join('、')}` : '';
   // 怪物只给伤势词，见 SECRET_NOTE
   if (change.wound !== undefined) return `${change.name} ${change.wound}${events}`;
-  return `${change.name} HP ${change.before}→${change.after}/${change.maxHp}${temp}${absorbed}${events}`;
+  const bloodiedTag = change.bloodied === true && !change.events.some((e) => e.includes('重伤'))
+    ? ' [重伤（Bloodied）]'
+    : '';
+  return `${change.name} HP ${change.before}→${change.after}/${change.maxHp}${bloodiedTag}${temp}${absorbed}${events}`;
 }
 
 /** 重击：骰子数量翻倍，常数不变 */
@@ -548,12 +761,30 @@ export function greatWeaponRoller(roller: Roller, weaponDice: number): { roller:
   };
 }
 
+/**
+ * 5R 巨武器战斗：只对前 weaponDice 颗骰（武器主伤害骰）掷出 1 或 2 时直接视为 3（不重投）。
+ */
+export function greatWeaponFloorRoller(roller: Roller, weaponDice: number): { roller: Roller; replaced: string[] } {
+  const replaced: string[] = [];
+  let i = 0;
+  return {
+    replaced,
+    roller: (sides) => {
+      const first = roller(sides);
+      if (i++ >= weaponDice || first > 2) return first;
+      replaced.push(`${first}→3`);
+      return 3;
+    },
+  };
+}
+
 export function weaponTags(w: Weapon): string {
   const tags = [
     w.magic ? `+${w.magic} 魔法` : '',
     w.proficient === false ? '不熟练' : '',
     isRangedWeapon(w) ? '远程' : '',
     isTwoHandedWeapon(w) ? '双手持' : '',
+    w.mastery !== undefined ? `精通:${WEAPON_MASTERY_LABELS[w.mastery]}` : '',
   ].filter(Boolean);
   return tags.length > 0 ? `［${tags.join('，')}］` : '';
 }
@@ -567,7 +798,8 @@ export function combatLedgerSuffix(c: Campaign): string {
 /** who：把角色卡上绑定的 openid 换成给模型看的成员编号 */
 export function sheet(ch: Character, who: (openid: string) => string = (id) => id, campaign?: Campaign): string {
   const abilities = ABILITIES.map((a) => `${ABILITY_NAMES[a]}${ch.abilities[a]}`).join(' ');
-  const effMax = effectiveMaxHp(ch);
+  const effMax = effectiveMaxHp(ch, campaign);
+  const bloodiedTag = isBloodied(ch, campaign) ? ' [重伤（Bloodied）]' : '';
   const delTag = delegationTag(ch);
   const compTag = companionStatusTag(ch);
   const effSize = effectiveSizeOf(ch);
@@ -576,7 +808,7 @@ export function sheet(ch: Character, who: (openid: string) => string = (id) => i
   const reachPart = ch.reach !== undefined && ch.reach > 5 ? `  触及 ${ch.reach}尺` : '';
   const lines = [
     `${ch.name}${ch.player ? `〈${ch.player}${ch.playerId ? ` ${who(ch.playerId)}` : ''}〉` : ''}｜${ch.kind === 'pc' ? 'PC' : (ch.kind === 'npc' ? 'NPC' : '怪物')}${ch.className ? ` ${ch.className}` : ''} ${ch.level} 级${delTag ? `［${delTag}］` : ''}${compTag ? `［${compTag}］` : ''}${isAbsent(ch) ? '［暂离队伍］' : ''}`,
-    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${hasActiveShield(campaign, ch) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}${sizePart}${reachPart}`,
+    `HP ${ch.hp}/${ch.maxHp}${effMax < ch.maxHp ? `（力竭有效上限 ${effMax}）` : ''}${bloodiedTag}${ch.tempHp > 0 ? ` +${ch.tempHp}` : ''}  AC ${armorClass(campaign, ch)}${hasActiveShield(campaign, ch) ? `（基础 ${ch.ac}；护盾术 +5，到自己下回合开始）` : ''}${ch.speed !== undefined ? `  速度 ${ch.speed}` : ''}${ch.flySpeed !== undefined ? `  飞行 ${ch.flySpeed}${ch.hover ? '(悬浮)' : ''}` : ''}${sizePart}${reachPart}`,
     abilities,
     `固定先攻 ${initBonusOf(ch) >= 0 ? '+' : ''}${initBonusOf(ch)}${ch.initBonus === undefined ? '（敏捷；备注中的额外被动不会自动计入）' : '（角色卡总加值，开战时不要重复添加）'}`,
   ];
@@ -619,7 +851,8 @@ export function sheet(ch: Character, who: (openid: string) => string = (id) => i
 /** dnd_character show brief=true：一行状态，够回答「我还剩多少血/法术位/专注」 */
 export function characterBrief(c: Campaign, ch: Character): string {
   const room = roomOf(c, ch);
-  const tags = [...ch.conditions, ...externalConcentrationTags(c, ch)];
+  const bloodied = isBloodied(ch, c) ? ['重伤(Bloodied)'] : [];
+  const tags = [...bloodied, ...ch.conditions, ...externalConcentrationTags(c, ch)];
   const delTag = delegationTag(ch);
   const compTag = companionStatusTag(ch);
   return `${ch.name} HP ${ch.hp}/${ch.maxHp}${ch.tempHp > 0 ? `+${ch.tempHp}` : ''} AC ${armorClass(c, ch)}`
@@ -788,6 +1021,13 @@ export function parseWeapons(value: unknown): Weapon[] | undefined {
     if (w.proficient === false) weapon.proficient = false;
     if (typeof w.ranged === 'boolean') weapon.ranged = w.ranged;
     if (typeof w.two_handed === 'boolean') weapon.twoHanded = w.two_handed;
+    if (w.mastery !== undefined) {
+      const mastery = parseWeaponMastery(w.mastery);
+      if (mastery === undefined) {
+        throw new Error(`武器「${name}」的 mastery 不认识：${String(w.mastery)}。可用：cleave/顺劈、graze/擦伤、nick/迅击、push/推击、sap/削弱、slow/缓速、topple/击倒、vex/扰敌`);
+      }
+      weapon.mastery = mastery;
+    }
     if (Array.isArray(w.riders)) {
       const riders = w.riders.map((rr, idx) => {
         const ro = (rr ?? {}) as Record<string, unknown>;
@@ -1126,11 +1366,36 @@ export async function lookupSrd(kind: SrdKind, query: string, list?: SrdEntry[])
   return resolved.kind === 'fuzzy' ? { data, note: `（「${query}」按 ${resolved.index} 查到）` } : { data };
 }
 
-/** 建卡用：拿不准是哪只就报错并列候选（建错怪比多问一次贵） */
-export async function requireSrd(kind: SrdKind, query: string): Promise<Record<string, unknown>> {
+/** 建卡用：拿不准是哪只就报错并列候选（建错怪比多问一次贵）；5R 团优先查 2024 SRD 5.2 并优雅回退 2014 */
+export async function requireSrd(
+  kind: SrdKind,
+  query: string,
+  ruleset: DndRuleset = DEFAULT_RULESET,
+  options?: SrdLookupOptions,
+): Promise<Record<string, unknown>> {
+  if (ruleset === '5r') {
+    const found = await lookupSrdForRuleset(kind, query, '5r', options);
+    if ('candidates' in found) throw new Error(candidatesText(query, found.candidates));
+    return found.data;
+  }
   const found = await lookupSrd(kind, query);
   if ('candidates' in found) throw new Error(candidatesText(query, found.candidates));
   return found.data;
+}
+
+/** 按规则版本获取 SRD 怪物建卡字段（5R 优先 2024 SRD 5.2，查无/异常自动回退 2014 并标明 fallbackFrom5r） */
+export async function requireSrdMonsterInput(
+  query: string,
+  ruleset: DndRuleset = DEFAULT_RULESET,
+  options?: SrdLookupOptions,
+): Promise<{ input: Omit<CharacterInput, 'name'>; fallbackFrom5r: boolean }> {
+  if (ruleset === '5r') {
+    const res = await lookupSrdForRuleset('monsters', query, '5r', options);
+    if ('candidates' in res) throw new Error(candidatesText(query, res.candidates));
+    return { input: srdMonsterInputFromResult(res), fallbackFrom5r: res.fallbackFrom5r };
+  }
+  const data = await requireSrd('monsters', query, '5e', options);
+  return { input: srdMonsterInput(data), fallbackFrom5r: false };
 }
 
 export async function fetchSrd(kind: 'monsters' | 'spells', rawIndex: string): Promise<Record<string, unknown>> {
@@ -1251,11 +1516,16 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
   }
   const { service, manager } = deps;
 
-  const recordOf = (exec: Exec): SessionRecord => {
+  const recordOf = (exec: Exec, options?: { allowConsultRead?: boolean }): SessionRecord => {
     const record = exec.agent !== undefined ? manager.findByAgent(exec.agent as DshAgent) : undefined;
     if (record === undefined) throw new Error('跑团工具只能在 QQ 会话里用');
     const combat = manager.combatAgents?.current(record.sessionKey);
-    if (combat !== undefined && combat.agent !== record.agent) throw new Error('当前战斗由战斗代理主持，请等待它交回；主 DM 不能同时操作团档');
+    if (combat !== undefined && combat.agent !== record.agent) {
+      if (options?.allowConsultRead === true && manager.combatAgents?.isConsulting?.(record.sessionKey, record.agent) === true) {
+        return record;
+      }
+      throw new Error('当前战斗由战斗代理主持，请等待它交回；主 DM 不能同时操作团档');
+    }
     return record;
   };
 
@@ -1302,7 +1572,7 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     return openid;
   };
   const whoOf = (exec: Exec) => (openid: string): string => {
-    const alias = deps.members?.display(recordOf(exec), openid);
+    const alias = deps.members?.display(recordOf(exec, { allowConsultRead: true }), openid);
     return alias === undefined ? openid : `#${alias}`;
   };
 
@@ -1507,35 +1777,97 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       }
       const spent = spendKey === undefined ? undefined : useResource(c, reactor.name, spendKey, spendAmount);
       const effects: string[] = [];
+      let reactionSpellWarn: string | undefined;
+      if (is5r(c) && spent !== undefined && c.initiative?.order[c.initiative.turn]?.name === reactor.name) {
+        const spentSlotLv = parseSlotLevel(spent.key);
+        if (spentSlotLv !== undefined) {
+          reactionSpellWarn = recordTurnSpellCast(ensureTurnState(c), reactor.name, name, spentSlotLv, 'reaction', { ruleset: '5r', spentSlot: true });
+        }
+      }
 
       const wantsCounterspell = reaction.counterspell === true || isCounterspellReaction(name);
       if (wantsCounterspell) {
         if (p.countered === true) {
           throw new Error(`${describePending(p)}已经被 ${p.counteredBy} 反制了`);
         }
-        const castSlot = int(reaction.slot_level) ?? (spent !== undefined ? parseSlotLevel(spent.key) : undefined) ?? 3;
-        const targetSpellLevel = p.spellLevel;
-        if (targetSpellLevel === undefined || targetSpellLevel <= castSlot) {
-          p.countered = true;
-          p.counteredBy = reactor.name;
-          effects.push(`${castSlot} 环法术反制自动成功，${describePending(p)}失效`);
-        } else {
-          const dc = 10 + targetSpellLevel;
+        if (is5r(c)) {
+          const targetCaster = requireCharacter(c, p.attacker);
           const explicitAb = str(reaction.spell_ability);
           const ab = explicitAb !== undefined ? parseAbility(explicitAb) : inferCastingAbility(reactor);
           if (ab === undefined) throw new Error(`未知施法属性「${explicitAb}」`);
-          const jackOfAllTrades = /诗人|吟游诗人|bard/i.test(reactor.className ?? '') && reactor.level >= 2
-            ? Math.floor(proficiencyBonus(reactor.level) / 2)
-            : 0;
-          const mod = abilityModifier(reactor.abilities[ab]) + jackOfAllTrades;
+          const dc = int(reaction.save_dc) ?? (8 + proficiencyBonus(reactor.level) + abilityModifier(reactor.abilities[ab]));
+          const saveMods = computeSaveStateMods(targetCaster, 'con', {
+            campaign: c,
+            globalEffects: service.globalEffects(),
+            vsTags: ['法术反制', 'counterspell'],
+          });
           const checkId = rollId(c, exec);
-          const roll = rollD20(mod, 'none', service.roller);
-          const ok = roll.total >= dc;
-          if (ok) {
+          let saved = false;
+          let saveDesc = '';
+          if (saveMods.autoFail) {
+            saved = false;
+            saveDesc = `自动失败（${saveMods.autoFailReason ?? '状态限制'}）`;
+          } else {
+            let autoDiceTotal = 0;
+            const autoDiceDetails: string[] = [];
+            for (const expr of saveMods.autoDice) {
+              const m = /^([+-])(.+)$/.exec(expr)!;
+              const r = rollExpression(m[2]!, service.roller);
+              autoDiceTotal += m[1] === '-' ? -r.total : r.total;
+              autoDiceDetails.push(`${m[1]}${r.detail}`);
+            }
+            const mod = checkModifier(targetCaster, 'save', 'con') + saveMods.flatBonus + autoDiceTotal;
+            const roll = rollD20(mod, saveMods.advantage, service.roller);
+            saved = roll.total >= dc;
+            const modSummary = formatStateModSummary(
+              saveMods.advReasons,
+              saveMods.disadvReasons,
+              saveMods.advantage,
+              [...saveMods.flatBonusReasons, ...autoDiceDetails],
+            );
+            saveDesc = `${roll.detail}${modSummary !== undefined ? ` ${modSummary}` : ''}`;
+          }
+          const dcLabel = reactor.kind === 'monster' ? '' : `（DC ${dc}）`;
+          if (!saved) {
             p.countered = true;
             p.counteredBy = reactor.name;
+            let slotNote: string;
+            if (p.casterSpentSlot !== undefined) {
+              const refunded = restoreResource(c, targetCaster.name, p.casterSpentSlot.key, p.casterSpentSlot.amount);
+              p.casterSlotRefunded = true;
+              slotNote = `已自动退还 ${targetCaster.name} 的「${refunded.key}」（${refunded.before}→${refunded.resource.current}/${refunded.resource.max}）`;
+            } else {
+              slotNote = `按 5R 规则不消耗 ${targetCaster.name} 的法术位（本次未预扣，请勿扣除）`;
+            }
+            effects.push(`5R 法术反制${dcLabel}：${targetCaster.name} 体质豁免 ${saveDesc} → 失败，原法术失效；${slotNote} #R${checkId}`);
+          } else {
+            effects.push(`5R 法术反制${dcLabel}：${targetCaster.name} 体质豁免 ${saveDesc} → 成功，未被反制，法术继续生效 #R${checkId}`);
           }
-          effects.push(`${ABILITY_NAMES[ab]}检定 ${roll.detail}（${ok ? '反制成功，目标法术失效' : '未达反制要求，法术继续生效'} #R${checkId}）`);
+        } else {
+          const castSlot = int(reaction.slot_level) ?? (spent !== undefined ? parseSlotLevel(spent.key) : undefined) ?? 3;
+          const targetSpellLevel = p.spellLevel;
+          if (targetSpellLevel === undefined || targetSpellLevel <= castSlot) {
+            p.countered = true;
+            p.counteredBy = reactor.name;
+            effects.push(`${castSlot} 环法术反制自动成功，${describePending(p)}失效`);
+          } else {
+            const dc = 10 + targetSpellLevel;
+            const explicitAb = str(reaction.spell_ability);
+            const ab = explicitAb !== undefined ? parseAbility(explicitAb) : inferCastingAbility(reactor);
+            if (ab === undefined) throw new Error(`未知施法属性「${explicitAb}」`);
+            const jackOfAllTrades = /诗人|吟游诗人|bard/i.test(reactor.className ?? '') && reactor.level >= 2
+              ? Math.floor(proficiencyBonus(reactor.level) / 2)
+              : 0;
+            const mod = abilityModifier(reactor.abilities[ab]) + jackOfAllTrades;
+            const checkId = rollId(c, exec);
+            const roll = rollD20(mod, 'none', service.roller);
+            const ok = roll.total >= dc;
+            if (ok) {
+              p.countered = true;
+              p.counteredBy = reactor.name;
+            }
+            effects.push(`${ABILITY_NAMES[ab]}检定 ${roll.detail}（${ok ? '反制成功，目标法术失效' : '未达反制要求，法术继续生效'} #R${checkId}）`);
+          }
         }
       }
 
@@ -1602,6 +1934,7 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       const spentSuffix = spent !== undefined ? `，用掉「${spent.key}」${spent.before}→${spent.resource.current}/${spent.resource.max}` : '';
       const overrideSuffix = usedDmOverride ? '（DM 覆盖授权，请在回复中简要说明原因）' : '';
       lines.push(`${reactor.name} 用「${name}」：${effect}${spentSuffix}${overrideSuffix}`);
+      if (reactionSpellWarn !== undefined) lines.push(reactionSpellWarn);
       if (wantsCounterspell && reactor.kind !== 'monster') {
         lines.push(...hostileSpellcasterHints(c, reactor, { kind: 'spell', spellName: name }));
       }
@@ -1623,12 +1956,12 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     if (p.kind === 'attack' && p.countered !== true && pendingHit(p) && p.rawDamage === undefined) {
       const attacker = requireCharacter(c, p.attacker);
       const weapon = p.weapon === undefined ? undefined : findWeapon(attacker, p.weapon);
-      const expression = attackExpression(attacker, weapon, p.extraDamage);
+      const expression = attackExpression(attacker, weapon, p.extraDamage, { omitPositiveAbilityMod: p.cleaveStrike === true });
       const effectiveCrit = p.crit || p.autoCritOnHit === true;
       if (expression === undefined) {
         lines.push('命中，但没有伤害表达式：落账后用 dnd_roll 掷伤害（重击骰子翻倍）再 dnd_apply 扣血。');
       } else {
-        const dmg = rollAttackDamage(attacker, weapon, expression, effectiveCrit, service.roller);
+        const dmg = rollAttackDamage(attacker, weapon, expression, effectiveCrit, service.roller, rulesetOf(c));
         p.rawDamage = dmg.total;
         p.damageDetail = dmg.detail;
         for (const rider of p.riders ?? []) {
@@ -1719,7 +2052,10 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     }
     if (p.countered === true) {
       pushCombatLedger(c, `${describePending(p)}被 ${p.counteredBy} 反制失效${usedNote}`, p.seq);
-      lines.push(`${describePending(p)}已被 ${p.counteredBy} 反制失效，没有产生任何效果（施法者已消耗的法术位不退还）。`);
+      const slotMsg = is5r(c)
+        ? (p.casterSlotRefunded === true ? '5R 规则：已自动退还目标法术位' : '5R 规则：不消耗施法者法术位，请勿扣除')
+        : '施法者已消耗的法术位不退还';
+      lines.push(`${describePending(p)}已被 ${p.counteredBy} 反制失效，没有产生任何效果（${slotMsg}）。`);
     } else if (p.kind === 'spell') {
       if (p.effect.kind === 'zone') {
         const { zone, broken, affected } = upsertBattleZone(c, p.effect.zoneInput);
@@ -1792,6 +2128,25 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     } else if (!pendingHit(p)) {
       pushCombatLedger(c, `${p.attacker}→${p.target} 落账：未命中${usedNote}`, p.seq);
       lines.push(`${p.attacker}→${p.target} 落账：未命中，没有扣血。`);
+      if (p.mastery !== undefined) {
+        const attackerCh = findCharacter(c, p.attacker);
+        const targetCh = findCharacter(c, p.target);
+        if (attackerCh !== undefined && targetCh !== undefined) {
+          lines.push(...settleWeaponMastery(c, {
+            attacker: attackerCh,
+            target: targetCh,
+            mastery: p.mastery,
+            ability: p.masteryAbility,
+            hit: false,
+            ...(p.damageType !== undefined ? { damageType: p.damageType } : {}),
+            ...(p.defense !== undefined ? { explicitDefense: p.defense } : {}),
+            ...(p.skipMastery === true ? { skipMastery: true } : {}),
+            ...(p.cleaveStrike === true ? { cleaveStrike: true } : {}),
+            roller: service.roller,
+            globalEffects: service.globalEffects(),
+          }));
+        }
+      }
     } else if (p.rawDamage !== undefined) {
       const effectiveCrit = p.crit || p.autoCritOnHit === true;
       const raw = Math.max(0, p.rawDamage + p.damageMod);
@@ -1800,9 +2155,47 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       pushCombatLedger(c, `${p.attacker}→${p.target} 落账：受 ${amount}${settledRiders.length > 0 ? ` + 附伤(${settledRiders.map((r) => `${r.label}`).join('+')})` : ''}${usedNote}`, p.seq);
       lines.push(`${p.attacker}→${p.target} 落账：${p.defense !== undefined ? `${DEFENSE_NAMES[p.defense]} ` : ''}受 ${amount}`);
       lines.push(...settleAttackDamage(c, p.attacker, p.target, raw, effectiveCrit, p.damageType, p.defense, p.onHit, service.roller, p.riders ?? [], service.globalEffects()).lines);
+      if (p.mastery !== undefined) {
+        const attackerCh = findCharacter(c, p.attacker);
+        const targetCh = findCharacter(c, p.target);
+        if (attackerCh !== undefined && targetCh !== undefined) {
+          lines.push(...settleWeaponMastery(c, {
+            attacker: attackerCh,
+            target: targetCh,
+            mastery: p.mastery,
+            ability: p.masteryAbility,
+            hit: true,
+            ...(p.damageType !== undefined ? { damageType: p.damageType } : {}),
+            ...(p.defense !== undefined ? { explicitDefense: p.defense } : {}),
+            ...(p.skipMastery === true ? { skipMastery: true } : {}),
+            ...(p.cleaveStrike === true ? { cleaveStrike: true } : {}),
+            roller: service.roller,
+            globalEffects: service.globalEffects(),
+          }));
+        }
+      }
     } else {
       const effectiveCrit = p.crit || p.autoCritOnHit === true;
       lines.push(`${p.attacker}→${p.target} 落账：命中${effectiveCrit ? '（重击）' : ''}，用 dnd_roll 掷伤害再 dnd_apply 扣血。`);
+      if (p.mastery !== undefined) {
+        const attackerCh = findCharacter(c, p.attacker);
+        const targetCh = findCharacter(c, p.target);
+        if (attackerCh !== undefined && targetCh !== undefined) {
+          lines.push(...settleWeaponMastery(c, {
+            attacker: attackerCh,
+            target: targetCh,
+            mastery: p.mastery,
+            ability: p.masteryAbility,
+            hit: true,
+            ...(p.damageType !== undefined ? { damageType: p.damageType } : {}),
+            ...(p.defense !== undefined ? { explicitDefense: p.defense } : {}),
+            ...(p.skipMastery === true ? { skipMastery: true } : {}),
+            ...(p.cleaveStrike === true ? { cleaveStrike: true } : {}),
+            roller: service.roller,
+            globalEffects: service.globalEffects(),
+          }));
+        }
+      }
     }
     lines.push(c.initiative !== undefined ? '继续结算这个回合；这一只行动完了再 next。' : '待结算已落账，继续探索叙述。');
     lines.push(SECRET_NOTE);
@@ -1852,8 +2245,15 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
     const slotMatch = spent === undefined ? null : /([1-9])\s*环/.exec(spent.key);
     const inferredSlotLevel = slotMatch !== null ? Number(slotMatch[1]) : undefined;
     const spellLevel = explicitSpellLevel ?? inferredSlotLevel;
-    const spellWarn = slotMatch !== null && args.reaction !== true && c.initiative?.order[c.initiative.turn]?.name === spender
-      ? recordTurnSpellCast(ensureTurnState(c), spender, spellName ?? spent!.key, Number(slotMatch[1]), 'action')
+    const spellWarn = slotMatch !== null && (is5r(c) || args.reaction !== true) && c.initiative?.order[c.initiative.turn]?.name === spender
+      ? recordTurnSpellCast(
+        ensureTurnState(c),
+        spender,
+        spellName ?? spent!.key,
+        Number(slotMatch[1]),
+        args.reaction === true ? 'reaction' : 'action',
+        { ruleset: rulesetOf(c), spentSlot: true },
+      )
       : undefined;
     const concBroken = concSource !== undefined
       ? [...breakConcentration(c, concSource, '施放新的专注效果'), ...checkAllAirborneCrashes(c, service.roller, service.globalEffects())]
@@ -1921,6 +2321,9 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
         ...(failRounds !== undefined ? { failRounds } : {}),
         ...(spellName !== undefined ? { spellName } : {}),
         ...(spellLevel !== undefined ? { spellLevel } : {}),
+        ...(spent !== undefined && slotMatch !== null && spender === (source ?? first.name)
+          ? { casterSpentSlot: { key: spent.key, amount: 1 } }
+          : {}),
         damageMod: 0, reactors: effectiveHold, declined: [], claimed: [], used: [],
       };
       setPendingRoll(c, p);

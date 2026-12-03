@@ -1,4 +1,4 @@
-import { armorClass, delegationTag, fightRooms, initBonusOf, isAbsent, reactionBlocked, roomOf, weaponAttackModifier, weaponDamage, type Campaign, type Character } from './campaign.ts';
+import { armorClass, delegationTag, fightRooms, initBonusOf, is5r, isAbsent, reactionBlocked, roomOf, weaponAttackModifier, weaponDamage, type Campaign, type Character } from './campaign.ts';
 import { canReact } from './battlefield.ts';
 import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf } from './size.ts';
 
@@ -74,8 +74,12 @@ export function combatPartyContext(campaign: Campaign): string {
     return combatParticipantCard(campaign, ch);
   });
   const customNames = Object.keys(campaign.customEffects ?? {});
+  const rules5rNote = is5r(campaign)
+    ? ['【本团规则版本：D&D 5R（2024）】武器精通 8 词条（Weapon.mastery）、5R 线性力竭（-2×级全 d20 / -5×级速度 / 无 4 级半血与 5 级归 0）、受惊先攻劣势/隐形先攻优势、5R 巨武器 1/2 算 3、5R 擒抱攻击非擒抱源劣势、5R 神恩非专注、5R 治疗药水附赠动作、5R 至圣斩附赠动作与每回合 1 法术位软警告、5R 法术反制体质豁免并退还法术位、重伤（Bloodied）标示均已由工具自动结算。']
+    : [];
   return [
     '【角色能力与被动 · 开战时快照】',
+    ...rules5rNote,
     '下列基础命中、伤害和固定先攻只按结构化字段计算；备注里的职业被动、专长与临时效果不会被程序自动识别（已由工具自动结算的包括：14种PHB状态与力竭、巨武器战斗、箭术、精灵精准、战地施法者、不死坚韧、守护灵光、灵体卫士、脆弱诅咒、猎人印记、神恩、变巨术、狂暴、巨兽杀手/偷袭/精通至圣斩/祝福打击/神圣狂怒/凶蛮攻击/精通重击/集群战术/血腥狂乱、防护毒素、生命门徒/神佑医者/保全生命、武器 riders 及 dnd_rule 扩展规则；上述自动项切勿手掷或重复填进 damage）。',
     ...(customNames.length > 0 ? [`本团已登记扩展规则（可用 dnd_rule show 查看详情）：${customNames.join('、')}`] : []),
     'participating=false 的角色未参战，不进入反应与借机名单；若中途入战须先 dnd_initiative join（返回结果会自动附上新参战我方的完整能力卡）。',

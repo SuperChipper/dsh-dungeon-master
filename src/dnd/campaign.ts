@@ -29,7 +29,26 @@ import {
   findRoom,
   normalizeMonsterResources,
 } from './dungeon.ts';
-import { ABILITIES, type Ability, type Skill, abilityModifier, parseAbility, parseSkill, proficiencyBonus, SKILLS } from './rules.ts';
+import {
+  ABILITIES,
+  type Ability,
+  DEFAULT_RULESET,
+  type DndRuleset,
+  type Skill,
+  SKILLS,
+  WEAPON_MASTERIES,
+  WEAPON_MASTERY_LABELS,
+  type WeaponMastery,
+  abilityModifier,
+  is5r,
+  parseAbility,
+  parseRuleset,
+  parseSkill,
+  parseWeaponMastery,
+  proficiencyBonus,
+  rulesetLabel,
+  rulesetOf,
+} from './rules.ts';
 import { gridOf } from './grid.ts';
 import { type CreatureSize, actorDistanceFeet } from './size.ts';
 import { type MoveRequest, battleGridLines, battleLines, canReact, cellOf, distancesFrom, hiddenFromPlayers } from './battlefield.ts';
@@ -54,6 +73,8 @@ import {
   hasCondition,
   immuneToCondition,
   isIncapacitated,
+  isInvisibleState,
+  movementSpeedInfo,
   normalizeCondition,
   notifyConcentrationTargetDown,
   ongoingEffects,
@@ -71,7 +92,8 @@ import type { BattleMap } from './terrain.ts';
 import { type NpcState, afterChange, describeCondition, evalCondition, locationKnown, roomView, storySummaryLines } from './story.ts';
 import { type BattleZone, type BattleZoneInput, settleTurnBoundaryHazards } from './zones.ts';
 
-export type { ActiveState, ConcentrationRecord, TurnActionState };
+export type { ActiveState, ConcentrationRecord, TurnActionState, DndRuleset, WeaponMastery };
+export { DEFAULT_RULESET, WEAPON_MASTERIES, WEAPON_MASTERY_LABELS, is5r, parseRuleset, parseWeaponMastery, rulesetLabel, rulesetOf };
 
 export type CharacterKind = 'pc' | 'npc' | 'monster';
 
@@ -185,6 +207,8 @@ export interface Weapon {
   ranged?: boolean;
   /** 双手持用（双手或多用途双手握）：巨武器战斗只作用在这上面；缺省看备注里有没有「双手」 */
   twoHanded?: boolean;
+  /** 5R 武器精通词条（cleave/graze/nick/push/sap/slow/topple/vex）；5e 团忽略 */
+  mastery?: WeaponMastery;
   /** 多段伤害附伤（如烈焰舌 +2d6 火焰、淬毒匕首 +2d6 毒素），各自按自身伤害类型独立结算抗性/免疫且重击自动翻倍骰数 */
   riders?: Array<{ damage: string; damageType: string }>;
 }
@@ -303,6 +327,10 @@ interface PendingBase {
   /** 入站重复投递不能在玩家改选后复活旧授权。 */
   reactionReplyIds?: string[];
   used: Array<{ by: string; name: string; effect: string; spendKey?: string; spendAmount?: number; consumedReaction?: boolean }>;
+  /** 施法者在打开本窗口前已扣减的法术位（5R 法术反制成功时自动退还） */
+  casterSpentSlot?: { key: string; amount: number };
+  /** 5R 法术反制成功时是否已自动退还目标法术位 */
+  casterSlotRefunded?: boolean;
 }
 
 export interface PendingRider {
@@ -351,6 +379,11 @@ export interface PendingAttack extends PendingBase {
   spellLevel?: number;
   countered?: boolean;
   counteredBy?: string;
+  /** 5R 武器精通待落账上下文（反应窗口全部结束后按最终命中/未命中触发） */
+  mastery?: WeaponMastery;
+  masteryAbility?: Ability;
+  skipMastery?: boolean;
+  cleaveStrike?: boolean;
 }
 
 /** 玩家预先授权的命中追加；防守方反应全部结束后才掷骰和扣资源。 */
@@ -651,6 +684,8 @@ export interface EndPreparationState {
 export interface Campaign {
   version: 2;
   key: string;
+  /** 规则版本：'5e'（2014，旧存档缺省）或 '5r'（2024） */
+  ruleset?: DndRuleset;
   /** v1 叫 dungeonId；旧的单地城会被包成同 id 的模组 */
   adventureId: string;
   active: boolean;
@@ -722,11 +757,12 @@ const MAX_SUMMARIES = 10;
 export const SUMMARY_MAX_CHARS = 1500;
 const SUMMARY_LOG_LINES = 5;
 
-export function createCampaign(key: string, adv: Adventure, now = Date.now()): Campaign {
+export function createCampaign(key: string, adv: Adventure, now = Date.now(), ruleset?: DndRuleset): Campaign {
   const startSite = siteOfRoom(adv, adv.start);
   return {
     version: 2,
     key,
+    ...(ruleset !== undefined ? { ruleset } : {}),
     adventureId: adv.id,
     active: true,
     createdAt: now,
@@ -750,6 +786,49 @@ export function createCampaign(key: string, adv: Adventure, now = Date.now()): C
     begun: false,
     chronicle: [],
   };
+}
+
+/**
+ * 同步角色身上的力竭状态 ruleset 内部标记（兼容无 activeStates 的旧存档裸 conditions）：
+ * 5R 模式下补齐 `{ name: '力竭:<n>', ruleset: '5r' }`，使未传 campaign 的移动路径也能按 5R 线性力竭扣速；
+ * 切回 5e 时清除 `ruleset` 标记，恢复 2014 力竭语义。
+ */
+function syncExhaustionRuleset(c: Campaign, chars: readonly Character[] = c.characters): void {
+  const rules5r = is5r(c);
+  for (const ch of chars) {
+    const exh = exhaustionLevel(ch);
+    if (rules5r) {
+      if (exh <= 0) continue;
+      const existing = ch.activeStates?.find((s) => /^力竭:[1-6]$/.test(normalizeCondition(s.name)));
+      if (existing !== undefined) {
+        existing.ruleset = '5r';
+      } else {
+        (ch.activeStates ??= []).push({ name: `力竭:${exh}`, ruleset: '5r' });
+      }
+    } else if (ch.activeStates !== undefined) {
+      for (const s of ch.activeStates) {
+        if (/^力竭:[1-6]$/.test(normalizeCondition(s.name))) {
+          delete s.ruleset;
+        }
+      }
+    }
+  }
+}
+
+/** 切换团档规则版本（5e ↔ 5r）；活跃战斗中严禁切换，非战斗/停团期可随时切换并记录日志 */
+export function setRuleset(c: Campaign, ruleset: DndRuleset): { before: DndRuleset; after: DndRuleset; changed: boolean } {
+  if (c.initiative !== undefined) {
+    throw new Error('当前处于活跃战斗中，严禁切换规则版本；请先结束战斗（dnd_initiative end）后再切换');
+  }
+  const before = rulesetOf(c);
+  const after = ruleset;
+  const changed = before !== after;
+  c.ruleset = after;
+  syncExhaustionRuleset(c);
+  if (changed) {
+    pushLog(c, `规则版本切换：${rulesetLabel(before)} → ${rulesetLabel(after)}`);
+  }
+  return { before, after, changed };
 }
 
 /**
@@ -1007,12 +1086,29 @@ export interface HpChange {
   concentrationDc?: number;
   /** 怪物/NPC：给玩家听的伤势描述（不报数字） */
   wound?: string;
+  /** 5R 重伤（Bloodied）：0 < hp <= floor(effMax / 2) */
+  bloodied?: boolean;
+}
+
+/** 5R 重伤判定：0 < hp <= floor(effMax / 2)；5e 恒返回 false */
+export function isBloodied(ch: Character, c?: Campaign): boolean {
+  if (!is5r(c)) return false;
+  if (ch.hp <= 0 || ch.conditions.includes('死亡')) return false;
+  const effMax = effectiveMaxHp(ch, c);
+  return ch.hp <= Math.floor(effMax / 2);
 }
 
 /** 怪物伤势的口头描述：DM 只说这个，不报 HP 数字 */
-export function woundLabel(ch: Character): string {
+export function woundLabel(ch: Character, c?: Campaign): string {
   if (ch.conditions.includes('死亡')) return '死了';
   if (ch.hp === 0) return '倒下';
+  if (is5r(c)) {
+    const effMax = effectiveMaxHp(ch, c);
+    if (ch.hp >= effMax) return '毫发无伤';
+    if (ch.hp > Math.floor(effMax / 2)) return '受了点伤';
+    if (ch.hp / effMax > 0.25) return '重伤（Bloodied）';
+    return '摇摇欲坠（重伤/Bloodied）';
+  }
   const ratio = ch.hp / ch.maxHp;
   if (ratio >= 1) return '毫发无伤';
   if (ratio > 0.5) return '受了点伤';
@@ -1020,8 +1116,8 @@ export function woundLabel(ch: Character): string {
   return '摇摇欲坠';
 }
 
-function woundOf(ch: Character): { wound?: string } {
-  return ch.kind === 'pc' ? {} : { wound: woundLabel(ch) };
+function woundOf(ch: Character, c?: Campaign): { wound?: string } {
+  return ch.kind === 'pc' ? {} : { wound: woundLabel(ch, c) };
 }
 
 export interface DamageOptions {
@@ -1078,7 +1174,7 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
   }
   // Boss 神话特性 / 半血转阶段钩子（zero_hp 在死亡与不死坚韧前拦截，half_hp 在首次跨过半血时触发，不吞伤害）
   if (rest > 0 && before > 0) {
-    const effHalf = Math.floor(effectiveMaxHp(ch) / 2);
+    const effHalf = Math.floor(effectiveMaxHp(ch, c) / 2);
     for (const { def } of activeEffectDefsFor(ch, c.customEffects, options.globalEffects)) {
       const ps = def.phaseShift;
       if (ps === undefined) continue;
@@ -1143,7 +1239,7 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
     }
   }
   if (ch.hp === 0 && rest > 0) {
-    const effMax = effectiveMaxHp(ch);
+    const effMax = effectiveMaxHp(ch, c);
     if (ch.kind !== 'pc' || overflow >= effMax) {
       if (setCondition(ch, '死亡', true)) events.push('死亡');
     } else if (before > 0) {
@@ -1154,6 +1250,10 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
       // 已经昏迷的 PC 再受伤：记一次死亡豁免失败（重击由调用方再记一次）
       events.push(...addDeathFailures(ch, 1));
     }
+  }
+  const bloodied = isBloodied(ch, c);
+  if (bloodied && before > Math.floor(effectiveMaxHp(ch, c) / 2)) {
+    events.push('进入重伤（Bloodied）');
   }
   let concentrationDc: number | undefined;
   if (dmg > 0) {
@@ -1170,7 +1270,7 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
   if (ch.hp === 0 && before > 0) {
     events.push(...notifyConcentrationTargetDown(c, ch));
   }
-  pushLog(c, `${ch.name} 受到 ${dmg} 点伤害（${hpTrail(ch, before)}）${events.length > 0 ? `，${events.join('、')}` : ''}`);
+  pushLog(c, `${ch.name} 受到 ${dmg} 点伤害（${hpTrail(ch, before, c)}）${events.length > 0 ? `，${events.join('、')}` : ''}`);
   if (ch.hp === 0 || isIncapacitated(ch)) {
     const crashLines = checkAllAirborneCrashes(c, options.roller ?? cryptoRoller);
     events.push(...crashLines);
@@ -1189,20 +1289,20 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
     }
   }
   return { name: ch.name, before, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed, events,
-    ...(concentrationDc === undefined ? {} : { concentrationDc }), ...woundOf(ch) };
+    ...(concentrationDc === undefined ? {} : { concentrationDc }), ...(bloodied ? { bloodied: true } : {}), ...woundOf(ch, c) };
 }
 
 /** 日志里的血量变化：日志会进团况的「最近」，怪物只写伤势词，免得数字被说出去 */
-function hpTrail(ch: Character, before: number): string {
-  return ch.kind === 'monster' ? woundLabel(ch) : `${before}→${ch.hp}/${ch.maxHp}`;
+function hpTrail(ch: Character, before: number, c?: Campaign): string {
+  return ch.kind === 'monster' ? woundLabel(ch, c) : `${before}→${ch.hp}/${ch.maxHp}`;
 }
 
-/** 治疗：不超过有效最大 HP（力竭 4 级减半）；从 0 恢复时清掉昏迷/稳定 */
+/** 治疗：不超过有效最大 HP（5e 力竭 4 级减半）；从 0 恢复时清掉昏迷/稳定 */
 export function heal(c: Campaign, name: string, amount: number): HpChange {
   const ch = requireCharacter(c, name);
   if (ch.conditions.includes('死亡')) throw new Error(`${ch.name} 已经死亡，普通治疗无效`);
   const before = ch.hp;
-  const effMax = effectiveMaxHp(ch);
+  const effMax = effectiveMaxHp(ch, c);
   ch.hp = Math.min(effMax, ch.hp + Math.max(0, Math.trunc(amount)));
   const events: string[] = [];
   if (before === 0 && ch.hp > 0) {
@@ -1211,8 +1311,9 @@ export function heal(c: Campaign, name: string, amount: number): HpChange {
     delete ch.deathSaves;
     events.push('苏醒');
   }
-  pushLog(c, `${ch.name} 恢复 ${ch.hp - before} 点 HP（${hpTrail(ch, before)}）`);
-  return { name: ch.name, before, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed: 0, events, ...woundOf(ch) };
+  const bloodied = isBloodied(ch, c);
+  pushLog(c, `${ch.name} 恢复 ${ch.hp - before} 点 HP（${hpTrail(ch, before, c)}）`);
+  return { name: ch.name, before, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed: 0, events, ...(bloodied ? { bloodied: true } : {}), ...woundOf(ch, c) };
 }
 
 /** 临时 HP 不叠加，取较大值 */
@@ -1254,7 +1355,8 @@ export function checkAirborneCrash(
   const incapacitatedOrPinned = hasCondition(ch, '倒地')
     || effectiveStates(ch).some((s) => ZERO_SPEED_CONDITIONS.has(s.name) || INCAPACITATING_CONDITIONS.has(s.name))
     || ongoingEffects(ch).some((effect) => effect.zeroSpeed)
-    || exhaustionLevel(ch) >= 5;
+    || (!is5r(c) && exhaustionLevel(ch) >= 5)
+    || (is5r(c) && movementSpeedInfo(ch, 30, ch.flySpeed, c).zeroSpeed);
   if (!lostFlight && !incapacitatedOrPinned) return [];
 
   // 先落地归 0，防止后续 applyDamage 再次触发递归坠机
@@ -1276,7 +1378,7 @@ export function checkAirborneCrash(
   let dmgTail = `${rolled.detail}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]}→${finalDmg}）` : ''} 钝击`;
   if (finalDmg > 0) {
     const change = applyDamage(c, ch.name, finalDmg, { damageType: '钝击', roller, globalEffects });
-    const trail = ch.kind === 'monster' ? (change.wound ?? woundLabel(ch)) : `HP ${change.before}→${change.after}/${change.maxHp}`;
+    const trail = ch.kind === 'monster' ? (change.wound ?? woundLabel(ch, c)) : `HP ${change.before}→${change.after}/${change.maxHp}`;
     dmgTail += `（${trail}）`;
     if (!ch.conditions.includes('死亡') && !hasCondition(ch, '倒地')) {
       upsertActiveState(c, ch, { name: '倒地' });
@@ -1441,13 +1543,15 @@ export interface DeathSaveResult {
   outcome: 'success' | 'failure' | 'stable' | 'dead' | 'revived';
 }
 
-/** 0 HP 的 PC 掷死亡豁免：≥10 成功，天然 1 记两次失败，天然 20 回到 1 HP */
+/** 0 HP 的 PC 掷死亡豁免：≥10 成功，天然 1 记两次失败，天然 20 回到 1 HP；5R 计入力竭 -2*level 罚值 */
 export function deathSave(c: Campaign, name: string, roller: Roller = cryptoRoller): DeathSaveResult {
   const ch = requireCharacter(c, name);
   if (ch.kind !== 'pc' || ch.hp > 0) throw new Error(`${ch.name} 不需要死亡豁免（只有 0 HP 的 PC 才掷）`);
   if (ch.conditions.includes('死亡')) throw new Error(`${ch.name} 已经死亡`);
   if (ch.conditions.includes('稳定')) throw new Error(`${ch.name} 已经稳定，不再掷死亡豁免`);
-  const roll = rollD20(0, 'none', roller);
+  const exh = is5r(c) ? exhaustionLevel(ch) : 0;
+  const mod = exh > 0 ? -2 * exh : 0;
+  const roll = rollD20(mod, 'none', roller);
   const saves = ch.deathSaves ?? { successes: 0, failures: 0 };
   ch.deathSaves = saves;
   let outcome: DeathSaveResult['outcome'];
@@ -1474,10 +1578,11 @@ export function deathSave(c: Campaign, name: string, roller: Roller = cryptoRoll
     outcome = ch.conditions.includes('死亡') ? 'dead' : 'failure';
   }
   const label = { success: '成功', failure: '失败', stable: '三次成功，稳定', dead: '死亡', revived: '天然 20，恢复 1 HP 醒来' }[outcome];
-  pushLog(c, `${ch.name} 死亡豁免 ${roll.natural}：${label}`);
+  const detail = exh > 0 ? `${roll.detail}（5R 力竭:${exh} -${exh * 2}）` : roll.detail;
+  pushLog(c, `${ch.name} 死亡豁免 ${exh > 0 ? detail : roll.natural}：${label}`);
   return {
     name: ch.name,
-    detail: roll.detail,
+    detail,
     successes: ch.deathSaves?.successes ?? (outcome === 'stable' ? 3 : 0),
     failures: ch.deathSaves?.failures ?? (outcome === 'dead' ? 3 : 0),
     outcome,
@@ -1859,15 +1964,28 @@ export function startInitiative(
     ch.maxHp = hp;
     ch.hp = hp;
   }
+  const rules5r = is5r(c);
+  if (rules5r) syncExhaustionRuleset(c, members);
   const rolls = members.map((ch) => {
-    const r = rollD20(initBonusOf(ch), 'none', roller);
+    const isSurp = rules5r && surprised.includes(ch.name);
+    const isInv = rules5r && isInvisibleState(ch);
+    const initAdv = isInv && isSurp ? 'none' : isInv ? 'advantage' : isSurp ? 'disadvantage' : 'none';
+    const exh = rules5r ? exhaustionLevel(ch) : 0;
+    const baseMod = initBonusOf(ch) - exh * 2;
+    const r = rollD20(baseMod, initAdv, roller);
     const expr = bonus[ch.name];
     const extra = expr === undefined ? undefined : rollExpression(expr, roller);
-    const flat = initBonusOf(ch) + (extra?.total ?? 0);
+    const flat = baseMod + (extra?.total ?? 0);
+    const tags: string[] = [];
+    if (isInv && isSurp) tags.push('隐形优势+受惊劣势抵消');
+    else if (isInv) tags.push('隐形优势');
+    else if (isSurp) tags.push('受惊劣势');
+    if (exh > 0) tags.push(`力竭:${exh} -${exh * 2}`);
+    const tagSuffix = tags.length > 0 ? `（${tags.join('，')}）` : '';
     return {
       name: ch.name,
       init: r.total + (extra?.total ?? 0),
-      detail: extra === undefined ? r.detail : `${r.detail} + ${expr} ${extra.detail}`,
+      detail: `${extra === undefined ? r.detail : `${r.detail} + ${expr} ${extra.detail}`}${tagSuffix}`,
       tiebreak: flat,
     };
   });
@@ -1912,13 +2030,17 @@ export function startInitiative(
     ...(rehearsal ? { rehearsal: true, rehearsalSnapshot } : {}),
     ...(parsedAlerts.length > 0 ? { roundAlerts: parsedAlerts } : {}),
   };
-  if (surprised.length > 0) c.initiative.surprised = surprised;
+  if (!rules5r && surprised.length > 0) c.initiative.surprised = surprised;
   if (!rehearsal) c.begun = true;
-  pushLog(c, `进入${rehearsal ? '演练' : ''}战斗：${rolls.map((r) => `${r.name}(${r.init})`).join(' > ')}${surprised.length > 0 ? `；受惊：${surprised.join('、')}` : ''}`);
+  const surpLog = surprised.length > 0
+    ? (rules5r ? `；受惊（5R先攻劣势）：${surprised.join('、')}` : `；受惊：${surprised.join('、')}`)
+    : '';
+  pushLog(c, `进入${rehearsal ? '演练' : ''}战斗：${rolls.map((r) => `${r.name}(${r.init})`).join(' > ')}${surpLog}`);
   return rolls.map(({ name, init, detail }) => ({ name, init, detail }));
 }
 
 export function isSurprised(c: Campaign, name: string): boolean {
+  if (is5r(c)) return false;
   return c.initiative?.surprised?.includes(name) ?? false;
 }
 
@@ -2007,6 +2129,12 @@ function stepTurn(state: InitiativeState): boolean {
  */
 export function skipSurprised(c: Campaign): { skipped: string[]; newRound: boolean } {
   const state = requireInitiative(c);
+  if (is5r(c)) {
+    delete state.surprised;
+    const active = state.order[state.turn]?.name;
+    if (active !== undefined) state.turnState = { actor: active, attacks: 0 };
+    return { skipped: [], newRound: false };
+  }
   const skipped: string[] = [];
   let newRound = false;
   while (state.surprised !== undefined) {
@@ -2069,15 +2197,24 @@ export function joinInitiative(
       ...new Set([...(state.rehearsalSnapshot.temporaryMonsters ?? []), ...tempMonsters]),
     ];
   }
+  const rules5r = is5r(c);
+  if (rules5r) syncExhaustionRuleset(c, members);
   const rolls = members.map((ch) => {
-    const r = rollD20(initBonusOf(ch), 'none', roller);
+    const isInv = rules5r && isInvisibleState(ch);
+    const exh = rules5r ? exhaustionLevel(ch) : 0;
+    const baseMod = initBonusOf(ch) - exh * 2;
+    const r = rollD20(baseMod, isInv ? 'advantage' : 'none', roller);
     const expr = bonus[ch.name];
     const extra = expr === undefined ? undefined : rollExpression(expr, roller);
-    const flat = initBonusOf(ch) + (extra?.total ?? 0);
+    const flat = baseMod + (extra?.total ?? 0);
+    const tags: string[] = [];
+    if (isInv) tags.push('隐形优势');
+    if (exh > 0) tags.push(`力竭:${exh} -${exh * 2}`);
+    const tagSuffix = tags.length > 0 ? `（${tags.join('，')}）` : '';
     return {
       name: ch.name,
       init: r.total + (extra?.total ?? 0),
-      detail: extra === undefined ? r.detail : `${r.detail} + ${expr} ${extra.detail}`,
+      detail: `${extra === undefined ? r.detail : `${r.detail} + ${expr} ${extra.detail}`}${tagSuffix}`,
       tiebreak: flat,
     };
   });
@@ -2411,7 +2548,7 @@ export function endInitiative(c: Campaign, options: { keepChanges?: boolean } = 
   const defeated = dead.map((ch) => ch.name);
   const survivingMonsters = c.characters
     .filter((ch) => ch.kind === 'monster' && !isOut(ch) && (participants.includes(ch.name) || (ch.room !== undefined && rooms.has(ch.room))))
-    .map((ch) => ({ name: ch.name, hp: ch.hp, maxHp: ch.maxHp, conditions: [...ch.conditions], wound: woundLabel(ch) }));
+    .map((ch) => ({ name: ch.name, hp: ch.hp, maxHp: ch.maxHp, conditions: [...ch.conditions], wound: woundLabel(ch, c) }));
   const fallenParty = c.characters
     .filter((ch) => ch.kind !== 'monster' && !isAbsent(ch) && (ch.hp === 0 || isOut(ch) || ch.conditions.includes('昏迷')) && (participants.includes(ch.name) || rooms.has(roomOf(c, ch) ?? '')))
     .map((ch) => ({ name: ch.name, hp: ch.hp, maxHp: ch.maxHp, conditions: [...ch.conditions] }));
@@ -2661,11 +2798,12 @@ export function spawnEncounter(c: Campaign, room: DungeonRoom): Character[] {
 }
 
 /** 出口检定：skill 或 ability 都可以写中文或英文 */
-function rollExitCheck(ch: Character, check: ExitCheck, roller: Roller): ExitCheckRoll {
+function rollExitCheck(c: Campaign, ch: Character, check: ExitCheck, roller: Roller): ExitCheckRoll {
   const skill = check.skill === undefined ? undefined : parseSkill(check.skill);
   const ability = skill !== undefined ? SKILLS[skill].ability as Ability : parseAbility(check.ability ?? '');
   if (ability === undefined) throw new Error(`出口检定写的技能/属性认不出来: ${check.skill ?? check.ability}`);
-  const r = rollD20(checkModifier(ch, skill !== undefined ? 'skill' : 'ability', ability, skill), 'none', roller);
+  const exhPenalty = is5r(c) ? -2 * exhaustionLevel(ch) : 0;
+  const r = rollD20(checkModifier(ch, skill !== undefined ? 'skill' : 'ability', ability, skill) + exhPenalty, 'none', roller);
   const passed = r.total >= check.dc;
   return { name: ch.name, passed, detail: `${r.detail}，${passed ? '成功' : '失败'}` };
 }
@@ -2830,7 +2968,7 @@ export function moveParty(
   const unknownRoll = checkDone.find((id) => !Number.isInteger(id) || id < 1 || id > (c.rollSeq ?? 0));
   if (unknownRoll !== undefined) throw new Error(`没有 #R${unknownRoll} 这一骰（目前最新是 #R${c.rollSeq ?? 0}）。check_done 填 dnd_check 结果里的骰子编号`);
   const settledByHand = check !== undefined && checkDone.length > 0;
-  const checks = check === undefined || settledByHand ? [] : candidates.map((ch) => rollExitCheck(ch, check, roller));
+  const checks = check === undefined || settledByHand ? [] : candidates.map((ch) => rollExitCheck(c, ch, check, roller));
   const movers = candidates.filter((ch) => checks.find((r) => r.name === ch.name)?.passed !== false);
   const failText = check !== undefined && checks.some((r) => !r.passed) ? check.fail : undefined;
   if (checks.length > 0) pushLog(c, `${exit.label}检定：${checks.map((r) => `${r.name}${r.passed ? '成功' : '失败'}`).join('、')}`);
@@ -3045,9 +3183,11 @@ export function findWeapon(ch: Character, name: string): Weapon {
   return weapon;
 }
 
-/** 武器伤害表达式：武器骰 + 属性调整值 */
-export function weaponDamage(ch: Character, weapon: Weapon): string {
-  const mod = abilityModifier(ch.abilities[weapon.ability ?? 'str']) + (weapon.magic ?? 0);
+/** 武器伤害表达式：武器骰 + 属性调整值（5R 顺劈追击可去除正属性加值） */
+export function weaponDamage(ch: Character, weapon: Weapon, options: { omitPositiveAbilityMod?: boolean } = {}): string {
+  const abMod = abilityModifier(ch.abilities[weapon.ability ?? 'str']);
+  const effectiveAbMod = options.omitPositiveAbilityMod === true && abMod > 0 ? 0 : abMod;
+  const mod = effectiveAbMod + (weapon.magic ?? 0);
   return mod === 0 ? weapon.damage : `${weapon.damage}${mod > 0 ? '+' : '-'}${Math.abs(mod)}`;
 }
 
@@ -3147,9 +3287,9 @@ export function isTwoHandedWeapon(weapon: Weapon): boolean {
   return weapon.twoHanded ?? (!isRangedWeapon(weapon) && /双手/.test(weapon.notes ?? ''));
 }
 
-/** 巨武器战斗：双手近战武器的伤害骰掷出 1 或 2 可以重投一次（2014 版规则） */
+/** 巨武器战斗：仅限双手近战武器（2014 掷出 1/2 重投一次；5R 掷出 1/2 视为 3） */
 export function usesGreatWeaponFighting(ch: Character, weapon: Weapon | undefined): boolean {
-  return weapon !== undefined && ch.traits?.includes(GREAT_WEAPON_FIGHTING) === true && isTwoHandedWeapon(weapon);
+  return weapon !== undefined && ch.traits?.includes(GREAT_WEAPON_FIGHTING) === true && !isRangedWeapon(weapon) && isTwoHandedWeapon(weapon);
 }
 
 /** 用某把武器攻击的命中加值：属性 + 熟练（不熟练则无）+ 魔法加值 + 箭术 */
@@ -3311,7 +3451,7 @@ export function rest(
           if (rk.startsWith('生命骰') && rr.max === ch.level) rr.current = Math.max(0, ch.level - ch.hitDiceUsed);
         }
         const before = ch.hp;
-        const effMax = effectiveMaxHp(ch);
+        const effMax = effectiveMaxHp(ch, c);
         if (!ch.conditions.includes('死亡')) ch.hp = Math.min(effMax, ch.hp + healed);
         lines.push(`生命骰 ${rolls.join(' ')} = ${healed}，HP ${before}→${ch.hp}/${effMax}（剩 ${ch.level - ch.hitDiceUsed} 颗）`);
       }
@@ -3333,7 +3473,7 @@ export function rest(
         }
       }
       const before = ch.hp;
-      const effMax = effectiveMaxHp(ch);
+      const effMax = effectiveMaxHp(ch, c);
       ch.hp = effMax;
       ch.tempHp = 0;
       delete ch.deathSaves;
@@ -3341,9 +3481,13 @@ export function rest(
       removeActiveState(ch, '稳定');
       if (before < effMax) lines.push(`HP ${before}→${effMax}`);
       if ((ch.hitDiceUsed ?? 0) > 0) {
-        const regained = Math.min(ch.hitDiceUsed ?? 0, Math.max(1, Math.floor(ch.level / 2)));
-        ch.hitDiceUsed = (ch.hitDiceUsed ?? 0) - regained;
-        lines.push(`生命骰回 ${regained} 颗`);
+        const usedBefore = ch.hitDiceUsed ?? 0;
+        const regained = is5r(c) ? usedBefore : Math.min(usedBefore, Math.max(1, Math.floor(ch.level / 2)));
+        ch.hitDiceUsed = usedBefore - regained;
+        for (const [rk, rr] of Object.entries(ch.resources ?? {})) {
+          if (rk.startsWith('生命骰') && rr.max === ch.level) rr.current = Math.max(0, ch.level - ch.hitDiceUsed);
+        }
+        lines.push(is5r(c) ? `生命骰全部回满（+${regained} 颗）` : `生命骰回 ${regained} 颗`);
       }
     }
     return { name: ch.name, lines };
@@ -3469,7 +3613,8 @@ export function ensureSessionSummary(c: Campaign, now = Date.now()): boolean {
 function hpTag(ch: Character, c?: Campaign, globalEffects?: Record<string, CustomEffectDef>): string {
   const temp = ch.tempHp > 0 ? `+${ch.tempHp}` : '';
   const extConc = c !== undefined ? externalConcentrationTags(c, ch) : [];
-  const tags = [...ch.conditions, ...extConc];
+  const bloodiedTag = isBloodied(ch, c) ? ['重伤(Bloodied)'] : [];
+  const tags = [...bloodiedTag, ...ch.conditions, ...extConc];
   const cond = tags.length > 0 ? ` [${tags.join(',')}]` : '';
   return `${ch.name} ${ch.hp}${temp}/${ch.maxHp} AC${armorClass(c, ch, globalEffects)}${cond}`;
 }
@@ -3504,7 +3649,7 @@ export function summarize(c: Campaign, adv: Adventure): string {
   const where = adv.sites.length > 1
     ? `${adv.name}｜${isHub(site) ? '城镇' : '场景'}：${site?.name ?? '?'}`
     : `${isHub(site) ? '城镇' : '地城'}：${site?.name ?? adv.name}`;
-  lines.push(`${where}｜当前房间：${room?.name ?? c.currentRoom}（${c.currentRoom}）｜已探索 ${seen}/${total}`);
+  lines.push(`${is5r(c) ? '[5R] ' : ''}${where}｜当前房间：${room?.name ?? c.currentRoom}（${c.currentRoom}）｜已探索 ${seen}/${total}`);
   const last = c.summaries.at(-1);
   const scene = last?.room === c.currentRoom ? parseProgress(last.text).find((s) => s.name === '位置') : undefined;
   if (scene !== undefined) lines.push(`具体叙事位置（最近存档）：${scene.lines.join('；')}；房间 ID 可能只表示大区域，别把它当成重新出发。`);
@@ -3532,7 +3677,7 @@ export function summarize(c: Campaign, adv: Adventure): string {
     const foes = c.characters.filter((ch) => ch.kind === 'monster' && ch.room === room && !isOut(ch));
     if (foes.length > 0) {
       const at = room === c.currentRoom ? '本房间' : `「${findRoom(graph, room)?.name ?? room}」`;
-      lines.push(`${at}敌人：${foes.map((ch) => `${ch.name}${ch.conditions.length > 0 ? ` [${ch.conditions.join(',')}]` : ''} ${woundLabel(ch)}`).join('；')}`);
+      lines.push(`${at}敌人：${foes.map((ch) => `${ch.name}${ch.conditions.length > 0 ? ` [${ch.conditions.join(',')}]` : ''} ${woundLabel(ch, c)}`).join('；')}`);
     }
   }
 
@@ -3585,7 +3730,7 @@ export function summarizeCombat(
   const mainRoomId = resolveFightRoom(c);
   const room = findRoom(graph, mainRoomId);
   const lines: string[] = [];
-  lines.push(`当前战场：${room?.name ?? mainRoomId}（${mainRoomId}）`);
+  lines.push(`${is5r(c) ? '[5R] ' : ''}当前战场：${room?.name ?? mainRoomId}（${mainRoomId}）`);
 
   const s = c.initiative;
   const activeRooms = fightRooms(c);
@@ -3618,7 +3763,7 @@ export function summarizeCombat(
     && (inInitiative(c, ch.name) || (s?.rehearsal !== true && activeRooms.has(ch.room ?? ''))),
   );
   if (foes.length > 0) {
-    lines.push(`敌方：${foes.map((ch) => `${ch.name}${!inInitiative(c, ch.name) ? '(未入先攻)' : ''}${ch.conditions.length > 0 ? ` [${ch.conditions.join(',')}]` : ''} ${woundLabel(ch)}`).join('；')}`);
+    lines.push(`敌方：${foes.map((ch) => `${ch.name}${!inInitiative(c, ch.name) ? '(未入先攻)' : ''}${ch.conditions.length > 0 ? ` [${ch.conditions.join(',')}]` : ''} ${woundLabel(ch, c)}`).join('；')}`);
   }
 
   if (s !== undefined) {
@@ -3675,7 +3820,7 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
         && (inInitiative(c, ch.name) || (!hiddenFromPlayers(ch) && activeRooms.has(ch.room ?? ''))),
     );
     if (foes.length > 0) {
-      lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
+      lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch, c)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
     }
     lines.push(`⚔ 第 ${s.round} 轮：${s.order.map((e, i) => (i === s.turn ? `▶${e.name}` : e.name)).join(' → ')}`);
     if (s.paused !== undefined) lines.push(`⏸ 交涉暂歇：${s.paused.reason}（保留站位与顺位）`);
@@ -3697,7 +3842,7 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
       }).join('；')}`);
     }
     const foes = c.characters.filter((ch) => ch.kind === 'monster' && !isOut(ch) && positions.has(ch.room ?? ''));
-    if (foes.length > 0) lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
+    if (foes.length > 0) lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch, c)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
     const absentParty = c.characters.filter(isAbsent);
     if (absentParty.length > 0) {
       lines.push(`💤 暂离（未签到）：${absentParty.map((ch) => ch.name).join('、')}（点「签到」归队）`);
@@ -3719,7 +3864,7 @@ export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, forma
     (ch) => ch.kind === 'monster' && !isOut(ch)
       && (inInitiative(c, ch.name) || (!hiddenFromPlayers(ch) && activeRooms.has(ch.room ?? ''))),
   );
-  if (foes.length > 0) lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
+  if (foes.length > 0) lines.push(`敌人：${foes.map((ch) => `${ch.name}（${woundLabel(ch, c)}${ch.conditions.length > 0 ? `，${ch.conditions.join(',')}` : ''}）`).join('、')}`);
   lines.push(`⚔ 第 ${s.round} 轮：${s.order.map((e, i) => (i === s.turn ? `▶${e.name}` : e.name)).join(' → ')}`);
   if (s.paused !== undefined) lines.push(`⏸ 交涉暂歇：${s.paused.reason}（保留站位与顺位）`);
   // 藏起来的怪只是位置保密：名字已经在先攻表里了

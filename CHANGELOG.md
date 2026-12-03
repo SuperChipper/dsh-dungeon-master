@@ -6,6 +6,19 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [Unreleased]
+
+### 新功能与增强
+
+- **D&D 5R（2024）规则版本共存与完整结算支持（`dnd.defaultRuleset` / `/dnd ruleset`）**：
+  - 新增配置 `dnd.defaultRuleset`（`'5e'` | `'5r'`，默认 `'5e'`）与设置页下拉选项，团档新增可选 `Campaign.ruleset`（旧存档缺省视作 `'5e'` 零迁移破坏）；支持 `/dnd start|new [模组id] [blank] [5e|5r]`（续跑已有团不篡改版本）、`/dnd ruleset [5e|5r]` 与 `dnd_rule(action="ruleset")`（活跃战斗中拦截切换，非战斗/停团可随时切换并记日志）；
+  - 5R 团下完整接入 2024 核心规则：受惊先攻劣势（不再跳过首轮）、开战隐形先攻优势、5R 线性力竭（`-2*level` 全 d20、`-5*level` 尺速度、6 级死）、长休生命骰全满、每回合最多 1 法术位软警告（含至圣斩附赠法术）、法术反制体质豁免（失败不扣目标法术位并自动退还）、被擒抱对非擒抱源攻击劣势、巨武器战斗 `1`/`2` 算 `3`、神恩非专注、治疗药水附赠动作、半血「重伤（Bloodied）」标注，以及武器精通 8 词条（`cleave`/`graze`/`nick`/`push`/`sap`/`slow`/`topple`/`vex`，待结算反应窗口一律在最终落账后触发）；
+  - `dnd_srd` 与 SRD 怪物建卡在 5R 团下优先请求 SRD 5.2（Open5e v2 `srd-2024` 与 `dnd5eapi.co/api/2024`），保留中文名映射与模糊匹配，404/查无/超时自动回退 2014 SRD 5.1 并标注 `[回退 2014 SRD 5.1]`；`DndService` 在 5R 团自动向主 DM、战斗代理与停团守则注入 5R 增补守则。
+- **独立战斗代理私下只读请示主 DM（`dnd_consult_dm`）**：
+  - 新增仅战斗子代理可见的 `dnd_consult_dm({ question, context? })` 工具（每回合限 1 次，主 DM 在所有视图下均不可见），用于在战中遇团档/账本查不到的战前口头约定、跨房非战斗分队裁定或模组改编取舍时同步私下请示主 DM；
+  - 新增主 DM 临时只读 `'consult'` 工具视图（仅放行 `dnd_lookup`、`dnd_srd` 与只读覆盖版 `dnd_chronicle(search|list)`；宿主不支持覆盖时安全降级隐藏 `dnd_chronicle`，绝不回退 `'full'`，且写路径仍由工具层并发锁严格拒绝）；
+  - 出站路由器新增静默捕获闸门（`SilentCaptureChannel`），咨询期间零流式帧、零消息、零工具回显、零互动/笔记结算与 `mediaReview` 副作用外发到 QQ 群；超时、主 DM 忙或报错时必清理捕获并恢复 `'waiting'` 视图，返回降级裁定提示而不阻塞战斗，并在 `/dnd combat` 中以 `consult:` 独立分轨统计用量。
+
 ## [0.11.0] - 2026-12-04
 
 > 本版本向后兼容 `0.10.x` 团档、角色卡与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。私人厂商 TTS（`speak.elevenlabs`/`deepseek`/`gsvUrl`）与点歌工具 `qqbot_sing` 已从公共包迁出，统一由 `ctx.qqbot` 伴生插件与通用 `speak.mode="openai"|"webhook"` 承接（旧配置残留字段可安全加载，保存一次设置自动清理）。

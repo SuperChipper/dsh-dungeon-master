@@ -6,6 +6,19 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added & Enhanced
+
+- **Coexisting D&D 5R (2024) Ruleset Support (`dnd.defaultRuleset` / `/dnd ruleset`)**:
+  - Added `dnd.defaultRuleset` (`'5e' | '5r'`, default `'5e'`) with Settings selector and optional `Campaign.ruleset` (legacy saves default to `'5e'` with zero migration); added `/dnd start|new [module] [blank] [5e|5r]` (resuming keeps existing ruleset), `/dnd ruleset [5e|5r]`, and `dnd_rule(action="ruleset")` (strictly blocked during active combat, allowed anytime outside combat with log entry);
+  - Implemented 5R (2024) rules when `ruleset === '5r'` without altering `5e` behavior: Surprised initiative disadvantage (no skipped turn), Invisible initiative advantage, linear Exhaustion (`-2*level` all d20 rolls, `-5*level` ft speed, death at 6), Long Rest full Hit Dice recovery, soft warning on >1 spell slot expended per turn (including bonus-action Divine Smite), Constitution-save Counterspell (auto-refunding target's spent slot on failure), Grappled disadvantage against non-grappler targets, Great Weapon Fighting treating 1s and 2s as 3, non-concentration Divine Favor, bonus-action Potion of Healing, Bloodied marker at `<= 50%` HP, and all 8 Weapon Masteries (`cleave`, `graze`, `nick`, `push`, `sap`, `slow`, `topple`, `vex`) resolved strictly after final pending-reaction settlement;
+  - Upgraded `dnd_srd` and SRD monster creation to query 2024 SRD 5.2 (Open5e v2 `srd-2024` and `dnd5eapi.co/api/2024`) with Chinese/fuzzy matching in 5R campaigns, gracefully falling back to 2014 SRD 5.1 with a `[回退 2014 SRD 5.1]` header on 404/timeout/missing entries, and injected concise 5R rule addendums into `DM_RULES`, `COMBAT_AGENT_RULES`, and `PAUSED_RULES`.
+- **Private Read-Only Main DM Consultation for Combat Subagent (`dnd_consult_dm`)**:
+  - Added combat-subagent-only `dnd_consult_dm({ question, context? })` (max 1 call per turn; permanently hidden from the main DM across all tool views) so the combat subagent can privately consult the main DM on pre-combat verbal agreements, split-party off-battle rulings, or module adaptations absent from the save/chronicle;
+  - Added a temporary read-only `'consult'` tool view for the main DM (allowing only `dnd_lookup`, `dnd_srd`, and a read-only `dnd_chronicle(search|list)` overlay; safely hides `dnd_chronicle` instead of falling back to `'full'` if the host lacks register overrides, while mutating tools remain strictly blocked by the campaign write guard);
+  - Added a `SilentCaptureChannel` gate in `OutboundRouter` and gateway hooks so zero stream frames, messages, tool outputs, engagement touches, note settlements, or `mediaReview` runs leak to group chat during consultation; timeouts, busy states, and errors always clear capture, restore the `'waiting'` view, return a graceful fallback ruling hint, and track usage separately under the `consult:` lane in `/dnd combat`.
+
 ## [0.11.0] - 2026-12-04
 
 > Backwards-compatible with `0.10.x` campaign saves, character sheets, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. Vendor-specific TTS fields (`speak.elevenlabs`, `speak.deepseek`, `speak.gsvUrl`/`gsvSpeed`) and `qqbot_sing` have been moved out of the public package in favor of `ctx.qqbot` companion plugins and generic `speak.mode="openai"|"webhook"` (leftover keys load safely and auto-clean on Settings save).
