@@ -196,6 +196,7 @@ describe('DM 私有备团', () => {
     expect(builtinShown).not.toContain('dnd/adventures/sunken-bell');
     expect(builtinShown).toContain('当前模组没有独立原书目录');
     expect(builtinShown).toContain('dnd_lookup');
+    expect(builtinShown).toContain('浮动线索池');
 
     // 目录模组：构建真实文件布局
     const root = mkdtempSync(join(tmpdir(), 'dnd-dirprep-'));

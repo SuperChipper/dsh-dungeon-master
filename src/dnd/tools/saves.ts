@@ -56,12 +56,13 @@ export function registerSaveTools(kit: ToolKit): void {
 
   register(
     'dnd_prepare',
-    'Private DM forward-looking prep for upcoming scenes (active or paused; never send to players or recap past events). '
-    + '`show` (`brief=true` omits full logs); inspect tables via `dnd_lookup(kind="source")`; `save` stores private plan (max 2000 chars); `clear` deletes it.',
+    'Private DM narrative prep / director notes for upcoming scenes (active or paused; never send to players or recap past events). '
+    + 'Focus on PC spotlight & personal hooks, evolving situations/consequences from prior play, location-independent floating clues/main-plot bridges, and strong start/pacing/module adjustments (leave room DCs/statblocks/loot tables to on-demand `dnd_lookup`). '
+    + '`show` (`brief=true` omits full logs); `save` stores private plan (max 2000 chars); `clear` deletes it.',
     {
       action: { type: 'string', enum: ['show', 'save', 'clear'] },
       brief: { type: 'boolean', description: 'show: compact view without full logs.' },
-      plan: { type: 'string', description: 'save: private forward-looking plan (max 2000 chars).' },
+      plan: { type: 'string', description: 'save: private forward-looking director notes (hooks, situations, floating clues, opening/pacing; max 2000 chars).' },
     },
     ['action'],
     (args, exec) => {
@@ -96,7 +97,7 @@ export function registerSaveTools(kit: ToolKit): void {
       if (!wasActive) {
         return '已补充停团交接，团仍处于暂停状态（战斗状态保留）。请确认已用 dnd_prepare(action="show") -> dnd_prepare(action="save") 保存下场私有备团计划，别把 DM 私有资料发到群里。';
       }
-      return '已暂停并保存进度与停团交接（战斗状态保留）。现在不要直接复读停团套话：请立刻依次调用 dnd_prepare(action="show") 查阅候选下一站/原书只读目录、用 dnd_lookup（必要时 read/glob/grep）核对下场要点，并用 dnd_prepare(action="save", plan=...) 保存私有备团计划；保存后再向群里回复一句简短、不剧透的停团确认（下次 /dnd start 继续；严禁把 DM 私有资料或未来计划发到群里）。';
+      return '已暂停并保存进度与停团交接（战斗状态保留）。现在不要直接复读停团套话：请立刻调用 dnd_prepare(action="show") 梳理未结线头、PC 个人钩子、时钟与候选去向（仅在需要理顺主线衔接或跨房间联动时用 dnd_lookup 查证，不必预抄房间数值），并用 dnd_prepare(action="save", plan=...) 保存私有导演笔记（角色聚光灯/因果情境/浮动线索池/开场与节奏）；保存后再向群里回复一句简短、不剧透的停团确认（下次 /dnd start 继续；严禁把 DM 私有资料或未来计划发到群里）。';
     },
   );
 
