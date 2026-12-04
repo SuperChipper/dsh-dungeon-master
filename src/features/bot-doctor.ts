@@ -10,7 +10,23 @@ import { defaultEnvFiles } from '../shared/paths.ts';
 import { resolveGroupTriggerMode, type GroupTriggerMode } from './group-trigger.ts';
 import type { Persona, PersonaSwitchState } from './persona-store.ts';
 import type { HandoffState } from './persona-handoff.ts';
-import { readScheduleMigrations, scheduleStorageHome } from '../session/schedule-migration.ts';
+import {
+  listAllActiveScheduleTasks,
+  retargetScheduleTask,
+  scheduleStorageHome,
+  type NormalizedScheduleTask,
+  type PeerScheduleBinding,
+  type ScheduleServiceLike,
+} from '../session/schedule-migration.ts';
+import {
+  auditSchedules,
+  collectScheduleAuditWarnings,
+  fixSchedules,
+  formatScheduleAuditSummaryLine,
+  type FixSchedulesReport,
+  type ScheduleAuditReport,
+  type ScheduleRetargetExecutor,
+} from './schedule-audit.ts';
 
 export type TtsProbeStatus = 'disabled' | 'reachable' | 'offline';
 
@@ -33,6 +49,9 @@ export interface BotDoctorManagerLike {
   getSessionRecord(scope: ChatScope, peerId: string): SessionRecord | undefined;
   getPersonaSwitchState?(scope: ChatScope, peerId: string): PersonaSwitchState;
   getContextLockStatus?(record: SessionRecord): { locked: boolean; reasons: string[] };
+  listPeerScheduleBindings?(): PeerScheduleBinding[];
+  getScheduleServiceForAudit?(): ScheduleServiceLike | undefined;
+  probeSessionHealth?(sessionId: string): Promise<'ok' | 'missing' | 'corrupt'>;
 }
 
 export interface BotDoctorReport {
@@ -57,6 +76,7 @@ export interface BotDoctorReport {
   contextLock: { locked: boolean; reasons: string[] };
   notesEnabled: boolean;
   scheduleCount: number;
+  scheduleAudit?: ScheduleAuditReport;
   tts: {
     enabled: boolean;
     mode: SpeakMode;
@@ -133,6 +153,8 @@ export async function runBotDoctor(deps: {
   peerId: string;
   probeUrl?: UrlProbe;
   readScheduleCount?: (sessionId: string) => number;
+  listActiveSchedules?: () => Promise<NormalizedScheduleTask[]>;
+  dshHome?: string;
   env?: Record<string, string | undefined>;
   envFiles?: readonly string[];
 }): Promise<BotDoctorReport> {
@@ -188,7 +210,7 @@ export async function runBotDoctor(deps: {
   }
 
   const envFiles = deps.envFiles ?? (
-    deps.env !== undefined || process.env.VITEST
+    deps.env !== undefined
       ? []
       : defaultEnvFiles()
   );
@@ -237,12 +259,50 @@ export async function runBotDoctor(deps: {
     : { locked: false, reasons: [] };
 
   let scheduleCount = 0;
-  try {
-    scheduleCount = deps.readScheduleCount !== undefined
-      ? deps.readScheduleCount(sessionId)
-      : readScheduleMigrations(scheduleStorageHome(), sessionId).length;
-  } catch {
-    warnings.push('定时任务目录读取失败');
+  let scheduleAudit: ScheduleAuditReport | undefined;
+  const shouldAuditSchedules = deps.listActiveSchedules !== undefined
+    || deps.dshHome !== undefined
+    || manager.listPeerScheduleBindings !== undefined
+    || manager.getScheduleServiceForAudit !== undefined
+    || deps.readScheduleCount === undefined;
+
+  if (shouldAuditSchedules) {
+    try {
+      const service = manager.getScheduleServiceForAudit?.();
+      const tasks = deps.listActiveSchedules !== undefined
+        ? await deps.listActiveSchedules()
+        : await listAllActiveScheduleTasks(service, deps.dshHome ?? scheduleStorageHome());
+      const bindings: PeerScheduleBinding[] = manager.listPeerScheduleBindings?.() ?? [
+        {
+          scope,
+          peerId,
+          activeSessionId: sessionId,
+          activePersonaId: ps?.currentId(peerId, scope) ?? 'default',
+          otherPersonaSessions: [],
+        },
+      ];
+      scheduleCount = deps.readScheduleCount !== undefined
+        ? deps.readScheduleCount(sessionId)
+        : tasks.filter((t) => t.status === 'active' && t.targetKind === 'session' && t.sessionId === sessionId).length;
+      const probe = manager.probeSessionHealth;
+      const probeSessionHealth = probe !== undefined
+        ? (sid: string) => probe.call(manager, sid)
+        : undefined;
+      scheduleAudit = await auditSchedules({
+        tasks,
+        bindings,
+        ...(probeSessionHealth !== undefined ? { probeSessionHealth } : {}),
+      });
+      warnings.push(...collectScheduleAuditWarnings(scheduleAudit));
+    } catch {
+      warnings.push('定时任务目录读取失败');
+    }
+  } else if (deps.readScheduleCount !== undefined) {
+    try {
+      scheduleCount = deps.readScheduleCount(sessionId);
+    } catch {
+      warnings.push('定时任务目录读取失败');
+    }
   }
 
   const ttsEnabled = config.speak?.enabled !== false;
@@ -305,6 +365,7 @@ export async function runBotDoctor(deps: {
     contextLock,
     notesEnabled: manager.notesStore !== undefined,
     scheduleCount,
+    ...(scheduleAudit !== undefined ? { scheduleAudit } : {}),
     tts: {
       enabled: ttsEnabled,
       mode: ttsMode,
@@ -351,6 +412,9 @@ export function renderBotDoctorReport(report: BotDoctorReport): string {
     `模型与会话: 路由=${report.modelRoute ?? '宿主默认'} · 活跃会话=${report.activeSessions} · 当前=${report.sessionId.slice(0, 8)} · 压缩锁=${lockText}`,
     `存储与服务: 共享笔记=${report.notesEnabled ? '已启用' : '未启用'} · 本会话定时任务=${report.scheduleCount} · TTS=${ttsText}`,
   ];
+  if (report.scheduleAudit !== undefined) {
+    lines.push(formatScheduleAuditSummaryLine(report.scheduleAudit));
+  }
   if (report.warnings.length === 0) {
     lines.push('✅ 未发现异常或配置漂移');
   } else {
@@ -358,4 +422,56 @@ export function renderBotDoctorReport(report: BotDoctorReport): string {
     for (const warning of report.warnings) lines.push(`- ${warning}`);
   }
   return lines.join('\n');
+}
+
+/**
+ * 执行 /bot-doctor fix-schedules：
+ * 仅安全改绑可明确归属的 stale_persona 定时任务；
+ * 若目标会话尚未落盘则安全跳过；绝不自动删除孤儿、损坏或重复任务。
+ */
+export async function runBotDoctorFixSchedules(deps: {
+  manager: BotDoctorManagerLike;
+  scope?: ChatScope;
+  peerId?: string;
+  dryRun?: boolean;
+  dshHome?: string;
+  listActiveSchedules?: () => Promise<NormalizedScheduleTask[]>;
+  retargetTask?: ScheduleRetargetExecutor;
+}): Promise<FixSchedulesReport> {
+  const { manager, scope, peerId, dryRun } = deps;
+  const service = manager.getScheduleServiceForAudit?.();
+  const tasks = deps.listActiveSchedules !== undefined
+    ? await deps.listActiveSchedules()
+    : await listAllActiveScheduleTasks(service, deps.dshHome ?? scheduleStorageHome());
+
+  const bindings: PeerScheduleBinding[] = manager.listPeerScheduleBindings?.() ?? (
+    scope !== undefined && peerId !== undefined
+      ? [{
+          scope,
+          peerId,
+          activeSessionId: manager.sessionIdFor(scope, peerId),
+          activePersonaId: manager.personaStore?.currentId(peerId, scope) ?? 'default',
+          otherPersonaSessions: [],
+        }]
+      : []
+  );
+
+  const probe = manager.probeSessionHealth;
+  const probeSessionHealth = probe !== undefined
+    ? (sid: string) => probe.call(manager, sid)
+    : undefined;
+
+  const retargetTask = deps.retargetTask ?? (
+    service !== undefined
+      ? (taskId: string, targetSessionId: string) => retargetScheduleTask(service, taskId, targetSessionId)
+      : undefined
+  );
+
+  return fixSchedules({
+    tasks,
+    bindings,
+    ...(probeSessionHealth !== undefined ? { probeSessionHealth } : {}),
+    ...(retargetTask !== undefined ? { retargetTask } : {}),
+    ...(dryRun !== undefined ? { dryRun } : {}),
+  });
 }

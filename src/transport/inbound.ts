@@ -217,8 +217,15 @@ export async function handleInbound(
 
   // ── 获取或创建会话 ──
   let record;
+  let migrationHint: string | undefined;
   try {
     record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);
+    // 待迁移定时任务须在 getOrCreate 创建/恢复主会话之后再原地改绑，避免宿主 validateTarget 拒绝尚不存在的新 UUID
+    try {
+      migrationHint = await manager.takeScheduleMigration(scope, peerId);
+    } catch (migrationErr) {
+      logger.warn(`schedule migration failed after getOrCreate: scope=${scope} peerId=${peerId} err=${migrationErr instanceof Error ? migrationErr.message : String(migrationErr)}`);
+    }
     // 排队合并进来的其他人也算这段时间说过话（跑团的 declared_by 校验要用）
     for (const id of mwState.mergedSenders ?? []) {
       if (id !== msg.senderId) manager.noteSender(record, id);
@@ -243,7 +250,8 @@ export async function handleInbound(
   ].filter((value): value is string => typeof value === 'string')));
 
   // ── 构建 UserMessage → followup ──
-  let text = steered ? agentBody : (manager.combatAgents?.decorateInboundText(record, agentBody) ?? agentBody);
+  const bodyWithMigration = migrationHint ? `${migrationHint}\n${agentBody}` : agentBody;
+  let text = steered ? bodyWithMigration : (manager.combatAgents?.decorateInboundText(record, bodyWithMigration) ?? bodyWithMigration);
   const header = (record.agent as unknown as {
     session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } };
   }).session?.requestHeader?.()?.config;
@@ -504,7 +512,6 @@ async function assembleAgentBody(
     ? ''
     : `[上次的工具调用没有执行]\n你上一条回复里把 ${skipped.join('、')} 写成了正文文字（[::…::] 格式），它们没有执行，群里也没看到这段文字。`
       + '你在那条里说「已经写好 / 已经记下 / 已经移动」的事都没有发生。需要的话现在用真正的工具调用重做，并在回复里如实更正；工具调用不要写进正文。';
-  const migrationHint = await manager.takeScheduleMigration(scope, peerId);
   const handoffHint = await manager.takeHandoff(scope, peerId);
 
   const forwardHint = buildForwardHint(forwardImages);
@@ -513,7 +520,7 @@ async function assembleAgentBody(
     ? '[补充消息] 在上一条消息尚未回复完成时紧接着收到以下补充/跟进，请连同上面尚未回复的内容一并处理：'
     : '';
 
-  const base = [dynamicCtx, stickerHints, forwardHint, unsentHint, skippedHint, handoffHint, migrationHint, replyStyleHint, steerHint, userMessage].filter(Boolean).join('\n');
+  const base = [dynamicCtx, stickerHints, forwardHint, unsentHint, skippedHint, handoffHint, replyStyleHint, steerHint, userMessage].filter(Boolean).join('\n');
   const agentBody = buildAgentBody(base, history, isGroup, wasMentioned || implicit, label, historyImages);
 
   return agentBody;

@@ -20,11 +20,13 @@ import {
 import {
   getHostCommandsService,
   getHostLlmCapabilities,
+  getHostScheduleService,
   getHostService,
   installHostCompactionGuard,
   onHostAgentLifecycle,
   onHostAgentPreStep,
   onHostApprovalRequest,
+  onHostScheduleResolveAgent,
   onHostSystemPromptAssemble,
   onHostToolsExecute,
   onHostToolsPostExecute,
@@ -162,13 +164,21 @@ describe('host-adapter', () => {
     expect(onHostAgentPreStep(ctx, preStep)).toBe(true);
     expect(on).toHaveBeenCalledWith('agent/pre-step', preStep, { global: true });
     expect(onHostAgentPreStep({} as unknown as Context, preStep)).toBe(false);
+
+    const resolveSchedule = vi.fn(async (_sid: string, next: () => Promise<unknown>) => next());
+    expect(onHostScheduleResolveAgent(ctx, resolveSchedule)).toBe(true);
+    expect(on).toHaveBeenCalledWith('schedule/resolve-agent', resolveSchedule, { global: true });
+    expect(onHostScheduleResolveAgent({} as unknown as Context, resolveSchedule)).toBe(false);
   });
 
-  it('getHostCommandsService / getHostLlmCapabilities / readAgentModelService 按契约校验能力', () => {
+  it('getHostCommandsService / getHostLlmCapabilities / getHostScheduleService / readAgentModelService 按契约校验能力', () => {
     const commands = { list: vi.fn(() => []), execute: vi.fn() };
     const llm = { resolveModelInfo: vi.fn(), resolveCallConfig: vi.fn() };
+    const schedule = { edit: vi.fn(), catalog: vi.fn() };
     const ctx = {
-      get: (name: string) => (name === 'commands' ? commands : name === 'llm' ? llm : undefined),
+      get: (name: string) => (
+        name === 'commands' ? commands : name === 'llm' ? llm : name === 'schedule' ? schedule : undefined
+      ),
     } as unknown as Context;
 
     expect(getHostCommandsService(ctx)).toBe(commands);
@@ -177,6 +187,11 @@ describe('host-adapter', () => {
 
     expect(getHostLlmCapabilities(ctx)).toBe(llm);
     expect(getHostLlmCapabilities({ get: () => ({}) } as unknown as Context)).toBeUndefined();
+
+    expect(getHostScheduleService(ctx)).toBe(schedule);
+    expect(getHostScheduleService(undefined)).toBeUndefined();
+    expect(getHostScheduleService({ get: () => ({ catalog: vi.fn() }) } as unknown as Context)).toBeUndefined();
+    expect(getHostScheduleService({ get: () => { throw new Error('missing'); } } as unknown as Context)).toBeUndefined();
 
     const model = { current: vi.fn(), select: vi.fn() };
     expect(readAgentModelService({ model })).toBe(model);

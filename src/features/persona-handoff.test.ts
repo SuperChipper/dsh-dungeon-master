@@ -158,17 +158,23 @@ describe('共同交接落盘与接收账本', () => {
     expect(store.read('chat').latest?.tasks?.map((task) => task.id)).toEqual(['job-123']);
   });
 
-  it('交接失败时仍保存定时任务完整配置，切新会话后可以核对并补建', () => {
+  it('交接文件仅保留定时任务只读元数据供审计，delivery() 不再重复注入定时任务重建指令', () => {
     const { store } = storage();
-    const a = store.begin('chat', 'cat', { ...input(), schedules: [{ sourceId: 'schedule-old', title: '检查', prompt: '检查后报告', cron: { expression: '0 8 * * *', time_zone: 'Asia/Shanghai' } }] });
+    const a = store.begin('chat', 'cat', {
+      ...input(),
+      schedules: [{ sourceId: 'schedule-old', title: '检查', prompt: '检查后报告', cron: { expression: '0 8 * * *', time_zone: 'Asia/Shanghai' } }],
+    });
     store.fail('chat', a.id, 'timeout');
+    expect(store.read('chat').pending?.schedules?.[0]?.sourceId).toBe('schedule-old');
     const failed = store.delivery('chat', 'dragon', 's2')!.text;
-    expect(failed).toContain('schedule_list');
-    expect(failed).toContain('检查后报告');
+    expect(failed).not.toContain('[SCHEDULE MIGRATION AFTER SESSION SWITCH]');
+    expect(failed).not.toContain('schedule_create');
     const b = store.begin('chat', 'dragon', input('新一轮', 's2'));
     store.complete('chat', b.id, '最新交接');
     expect(store.read('chat').latest?.schedules?.[0]?.sourceId).toBe('schedule-old');
-    expect(store.delivery('chat', 'cat', 's1')!.text).toContain('0 8 * * *');
+    const delivered = store.delivery('chat', 'cat', 's1')!.text;
+    expect(delivered).not.toContain('[SCHEDULE MIGRATION AFTER SESSION SWITCH]');
+    expect(delivered).not.toContain('schedule_create');
   });
 });
 

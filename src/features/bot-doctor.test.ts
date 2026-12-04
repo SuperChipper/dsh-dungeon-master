@@ -1,9 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
-import { collectLegacyConfigWarnings, renderBotDoctorReport, runBotDoctor, type BotDoctorManagerLike } from './bot-doctor.ts';
+import {
+  collectLegacyConfigWarnings,
+  renderBotDoctorReport,
+  runBotDoctor,
+  runBotDoctorFixSchedules,
+  type BotDoctorManagerLike,
+} from './bot-doctor.ts';
 import { doctorCommand } from '../commands/doctor.ts';
 
 function makeManager(overrides: Partial<BotDoctorManagerLike> = {}): BotDoctorManagerLike {
@@ -241,5 +247,199 @@ describe('bot-doctor', () => {
     expect(cmd.authorized?.({ message: { senderId: 'stranger' } } as never)).toMatch(/只有/);
     expect(cmd.authorized?.({ message: { senderId: 'admin' } } as never)).toBe(true);
     expect(cmd.authorized?.({ message: { senderId: 'owner' } } as never)).toBe(true);
+  });
+
+  it('兼容 v2 target.sessionId 与 rrule 修复 scheduleCount=0，并集成全局定时任务审计摘要与告警', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bot-doctor-sched-'));
+    try {
+      mkdirSync(join(dir, 'storages'), { recursive: true });
+      writeFileSync(join(dir, 'storages', 'schedule.json'), JSON.stringify({
+        tables: {
+          tasks: {
+            t1: {
+              target: { kind: 'session', sessionId: '12345678-aaaa-bbbb-cccc-1234567890ab' },
+              record: {
+                id: 't1',
+                kind: 'rrule',
+                title: '当前群早报',
+                prompt: '发早报',
+                rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T080000\nRRULE:FREQ=DAILY',
+              },
+            },
+            t2: {
+              target: { kind: 'session', sessionId: 'sess-old-dragon' },
+              record: {
+                id: 't2',
+                kind: 'rrule',
+                title: '旧人设提醒',
+                prompt: '提醒',
+                rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T090000\nRRULE:FREQ=DAILY',
+              },
+            },
+            t3: {
+              target: { kind: 'session', sessionId: 'sess-corrupt' },
+              record: {
+                id: 't3',
+                kind: 'rrule',
+                title: '损坏任务',
+                prompt: '视频学习',
+                rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T100000\nRRULE:FREQ=DAILY',
+              },
+            },
+          },
+        },
+      }), 'utf8');
+
+      const manager = makeManager({
+        listPeerScheduleBindings: () => [
+          {
+            scope: 'group',
+            peerId: 'g1',
+            activeSessionId: '12345678-aaaa-bbbb-cccc-1234567890ab',
+            activePersonaId: 'default',
+            otherPersonaSessions: [{ personaId: 'dragon', sessionId: 'sess-old-dragon' }],
+          },
+        ],
+        probeSessionHealth: async (sid) => (sid === 'sess-corrupt' ? 'corrupt' : 'ok'),
+      });
+
+      const report = await runBotDoctor({
+        manager,
+        config: { groupTriggerMode: 'desire' },
+        scope: 'group',
+        peerId: 'g1',
+        dshHome: dir,
+        env: {},
+        envFiles: [],
+      });
+
+      expect(report.scheduleCount).toBe(1);
+      expect(report.scheduleAudit?.counts).toEqual({
+        mounted: 1,
+        stale_persona: 1,
+        orphan_unbound: 0,
+        corrupt_session: 1,
+        duplicate: 0,
+        non_session: 0,
+      });
+
+      const text = renderBotDoctorReport(report);
+      expect(text).toContain('本会话定时任务=1');
+      expect(text).toContain('定时自检: 全局活跃=3 · 正常挂载=1 · 旧人设待改绑=1 · 损坏/缺失=1');
+      expect(text).toContain('/bot-doctor fix-schedules');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runBotDoctorFixSchedules 与 /bot-doctor fix-schedules 安全改绑旧人设并保留孤儿/损坏任务', async () => {
+    const edit = vi.fn(async (req: { id: string; patch: { target: { sessionId: string } } }) => ({
+      id: req.id,
+      target: req.patch.target,
+    }));
+    const manager = makeManager({
+      getScheduleServiceForAudit: () => ({
+        edit: edit as never,
+        catalog: async () => [
+          {
+            id: 't-stale-ok',
+            kind: 'rrule',
+            title: '旧人设早报',
+            prompt: 'p',
+            rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T080000\nRRULE:FREQ=DAILY',
+            target: { kind: 'session', sessionId: 'sess-old-g1' },
+          },
+          {
+            id: 't-stale-skip',
+            kind: 'rrule',
+            title: '新会话未落盘',
+            prompt: 'p2',
+            rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T090000\nRRULE:FREQ=DAILY',
+            target: { kind: 'session', sessionId: 'sess-old-c2c' },
+          },
+          {
+            id: 't-orphan',
+            kind: 'rrule',
+            title: '未绑定孤儿',
+            prompt: 'p3',
+            rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T100000\nRRULE:FREQ=DAILY',
+            target: { kind: 'session', sessionId: 'sess-unbound' },
+          },
+          {
+            id: 't-corrupt',
+            kind: 'rrule',
+            title: '损坏会话任务',
+            prompt: 'p4',
+            rrule: 'DTSTART;TZID=Asia/Shanghai:20261204T110000\nRRULE:FREQ=DAILY',
+            target: { kind: 'session', sessionId: 'sess-broken' },
+          },
+        ],
+      }),
+      listPeerScheduleBindings: () => [
+        {
+          scope: 'group',
+          peerId: 'g1',
+          activeSessionId: 'sess-active-g1',
+          activePersonaId: 'default',
+          otherPersonaSessions: [{ personaId: 'dragon', sessionId: 'sess-old-g1' }],
+        },
+        {
+          scope: 'c2c',
+          peerId: 'u1',
+          activeSessionId: 'sess-missing-c2c',
+          activePersonaId: 'hakimi',
+          otherPersonaSessions: [{ personaId: 'default', sessionId: 'sess-old-c2c' }],
+        },
+      ],
+      probeSessionHealth: async (sid) => {
+        if (sid === 'sess-missing-c2c') return 'missing';
+        if (sid === 'sess-broken') return 'corrupt';
+        return 'ok';
+      },
+    });
+
+    const dryRes = await runBotDoctorFixSchedules({ manager, dryRun: true });
+    expect(edit).not.toHaveBeenCalled();
+    expect(dryRes.wouldRetarget).toHaveLength(1);
+    expect(dryRes.skipped).toHaveLength(1);
+
+    const fixRes = await runBotDoctorFixSchedules({ manager });
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit).toHaveBeenCalledWith({
+      id: 't-stale-ok',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'sess-active-g1' } },
+    });
+    expect(fixRes.retargeted).toHaveLength(1);
+    expect(fixRes.skipped).toHaveLength(1);
+
+    // 验证命令路由：/bot-doctor fix-schedules 与 dry 与非法参数
+    const cmd = doctorCommand({
+      manager: manager as never,
+      config: { ownerOpenid: 'owner' } as unknown as ImQQBotConfig,
+    });
+    const outDry = await cmd.handler({
+      message: { senderId: 'owner', groupId: 'g1', chatType: 'group' },
+      command: { raw: 'fix-schedules dry' },
+    } as never);
+    expect(typeof outDry === 'string' ? outDry : '').toContain('试跑预计改绑 1 条');
+
+    const outRun = await cmd.handler({
+      message: { senderId: 'owner', groupId: 'g1', chatType: 'group' },
+      command: { raw: 'fix-schedules' },
+    } as never);
+    const outText = typeof outRun === 'string' ? outRun : '';
+    expect(outText).toContain('已安全改绑 1 条旧人设任务');
+    expect(outText).toContain('taskId=t-orphan');
+    expect(outText).toContain('sessionId=sess-unbound');
+    expect(outText).toContain('taskId=t-corrupt');
+    expect(outText).toContain('sessionId=sess-broken');
+    expect(outText).toContain('未自动删除');
+
+    const outBad = await cmd.handler({
+      message: { senderId: 'owner', groupId: 'g1', chatType: 'group' },
+      command: { raw: 'unknown-sub' },
+    } as never);
+    expect(outBad).toBe('用法：/bot-doctor [fix-schedules [dry]]');
   });
 });

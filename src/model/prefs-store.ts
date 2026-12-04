@@ -23,6 +23,43 @@ interface PrefsFile {
   presets: Record<string, string>;
 }
 
+/** 磁盘偏好文件的只读会话绑定快照（供定时任务审计与宿主唤醒反查） */
+export interface StoredPrefsSnapshot {
+  readonly sessionIds: Record<string, string>;
+  readonly knownKeys: string[];
+}
+
+/** 只读加载磁盘上的 `model-prefs.json` 会话绑定快照；缺失或损坏时返回空快照 */
+export function readStoredPrefsSnapshot(prefsPath: string = qqbotModelPrefsPath()): StoredPrefsSnapshot {
+  const sessionIds: Record<string, string> = {};
+  const keys = new Set<string>();
+  try {
+    if (!existsSync(prefsPath)) return { sessionIds, knownKeys: [] };
+    const data = JSON.parse(readFileSync(prefsPath, 'utf8')) as Partial<PrefsFile>;
+    if (data.sessionIds && typeof data.sessionIds === 'object') {
+      for (const [key, sessionId] of Object.entries(data.sessionIds)) {
+        if (typeof sessionId === 'string' && sessionId) {
+          sessionIds[key] = sessionId;
+          keys.add(key);
+        }
+      }
+    }
+    if (data.overrides && typeof data.overrides === 'object') {
+      for (const key of Object.keys(data.overrides)) {
+        if (key) keys.add(key);
+      }
+    }
+    if (data.presets && typeof data.presets === 'object') {
+      for (const key of Object.keys(data.presets)) {
+        if (key) keys.add(key);
+      }
+    }
+  } catch {
+    // 读取失败时安全退回空快照
+  }
+  return { sessionIds, knownKeys: [...keys] };
+}
+
 export class PrefsStore {
   /** per-peer 模型偏好（内存态） */
   private overrides = new Map<string, ModelRoute>();

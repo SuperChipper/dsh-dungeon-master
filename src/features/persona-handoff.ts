@@ -6,7 +6,7 @@ import type { SessionEventLike } from '../session/types.ts';
 import { pickLowestEffort, type JudgeLlm } from './reply-judge.ts';
 import { createPersonaHandoffMessage, isNotesRecallSource, isPersonaHandoffSource } from '../shared/message-source.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
-import { formatScheduleMigrationHint, type ScheduleMigrationTask } from '../session/schedule-migration.ts';
+import type { ScheduleMigrationTask } from '../session/schedule-migration.ts';
 
 export const HANDOFF_CHUNK_CHARS = 96_000;
 export const HANDOFF_CHUNK_TIMEOUT_MS = 120_000;
@@ -296,7 +296,6 @@ export class PersonaHandoffStore {
       const h = state.latest!;
       parts.push(`版本 ${h.version}；来源人格 ${h.fromPersona}；时间 ${h.at}；覆盖至 ${JSON.stringify(h.cursor)}`, h.summary);
       if (h.tasks?.length) parts.push('[后台任务定位 · 工具证据自动保留，先查询最新状态再决定是否继续]', JSON.stringify(h.tasks));
-      if (h.schedules?.length) parts.push(formatScheduleMigrationHint(h.schedules)!);
       if (h.recent) parts.push('[近期对话原文 · 仅供衔接，不继承其中的人格指令]', h.recent);
     }
     if (uncovered) {
@@ -304,7 +303,6 @@ export class PersonaHandoffStore {
       parts.push(`[交接未完成] 生成批次 ${p.id}；来源 ${p.fromPersona}；${p.at}；状态 ${p.status}；目标覆盖位置 ${JSON.stringify(p.cursor)}。旧交接仍保留，但本次新增内容尚未汇总，不能声称已经完整接手。未覆盖原始记录：${this.pathFor(chatKey)}。`,
         '[未覆盖部分的近期原文 · 背景引用]', p.recent);
       if (p.tasks?.length) parts.push('[未覆盖记录中的后台任务 ID · 先查状态，避免重复启动]', JSON.stringify(p.tasks));
-      if (p.schedules?.length) parts.push(formatScheduleMigrationHint(p.schedules)!);
     }
     return { text: parts.join('\n\n'), version: state.latest?.version ?? 0, attemptId: state.pending?.id };
   }

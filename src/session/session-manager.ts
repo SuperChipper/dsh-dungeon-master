@@ -21,6 +21,8 @@ import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import {
   getHostCommandsService,
+  getHostScheduleService,
+  getHostService,
   injectHostService,
   onHostAgentPreStep,
   onHostSystemPromptAssemble,
@@ -43,6 +45,7 @@ import {
   type NativeMediaLlmLike,
 } from '../media/native-media.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
+import { readStoredPrefsSnapshot } from '../model/prefs-store.ts';
 import { normalizeModelRoute, type ModelRoute, type ModelEntry } from '../model/types.ts';
 import { IdleEvictor } from './idle-evictor.ts';
 import type { StickerStore, StickerMatchResult } from '../media/sticker-store.ts';
@@ -78,19 +81,26 @@ import type { DndTurnButtons } from '../dnd/turn-buttons.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { isVoiceFile, VOICE_REPLY_REMINDER } from '../media/voice-reply.ts';
 import { dirname, join } from 'node:path';
-import { statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
+import { qqbotMemoryDir, sanitizeStorageKey } from '../shared/paths.ts';
 import {
   formatScheduleMigrationHint,
+  listScheduleMigrations,
+  loadPendingScheduleMigrations,
   readScheduleMigrations,
   retargetMigratedSchedules,
+  savePendingScheduleMigrations,
   scheduleStorageHome,
+  type PeerScheduleBinding,
+  type PendingScheduleMigrationBatch,
   type ScheduleMigrationTask,
   type ScheduleServiceLike,
 } from './schedule-migration.ts';
+export type { PeerScheduleBinding } from './schedule-migration.ts';
 import type { QuestionChannel } from '../features/question-channel.ts';
 import type { ApprovalChannel } from '../features/approval-channel.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
-import type { PersonaStore, PersonaSwitchState } from '../features/persona-store.ts';
+import { DEFAULT_PERSONA_ID, type PersonaStore, type PersonaSwitchState } from '../features/persona-store.ts';
 import type { PersonaSwitch, SwitchPersonaOutcome } from '../features/persona-switch.ts';
 import type { EffortSwitch } from '../features/effort-switch.ts';
 import {
@@ -519,7 +529,19 @@ export class SessionManager {
   /** /new 或 fork 后的旧 sessionId → 当前会话 key，用于旧定时任务/旧审批卡片继续路由 */
   private retiredSessionIds = new Map<string, string>();
   /** /new 或人设切换后待目标会话重建的定时任务（会话 key → 各旧 session 的任务批次） */
-  private pendingScheduleMigrations = new Map<string, Array<{ oldSessionId: string; tasks: ScheduleMigrationTask[] }>>();
+  private pendingScheduleMigrations = new Map<string, PendingScheduleMigrationBatch[]>();
+  /** 待迁移定时任务轻量持久化文件路径（由 bootstrap 显式传入，未传时仅驻留内存） */
+  private readonly pendingScheduleMigrationsFile?: string;
+  /** 可选自定义 model-prefs.json 路径（主要用于单测隔离；缺省时由 ModelResolver 路径读取） */
+  private readonly prefsPath?: string;
+  /** 可选自定义群记忆目录路径（缺省时读取 qqbotMemoryDir()） */
+  private readonly memoryDir?: string;
+  /** per-sessionKey 串行锁：防止 remove() 立即改绑与 takeScheduleMigration() 并发竞态 */
+  private scheduleMigrationLocks = new Map<string, Promise<unknown>>();
+  /** per-sessionKey 去重锁：防止 schedule/resolve-agent 并发唤醒同一会话撞车 */
+  private scheduleResolving = new Map<string, Promise<DshAgent>>();
+  /** per-sessionKey 入站打开锁：防止 openSession 与 schedule/resolve-agent 同时对同一 sessionId 调 agents.resume */
+  private openingSessions = new Map<string, Promise<SessionRecord>>();
   /** 活动 agent → 宿主那套就地换模型的 selection（一个 agent 只装一次监听） */
   private readonly modelSelections = new Map<DshAgent, ModelSelectionRef>();
   /** provider/model → 上下文窗口（自动压缩阈值用；undefined = 查过但宿主没给） */
@@ -592,13 +614,19 @@ export class SessionManager {
     agents: DshAgentRegistry,
     config: ImQQBotConfig,
     logger: Logger,
-    options?: { promptLatchFile?: string },
+    options?: { promptLatchFile?: string; pendingScheduleMigrationsFile?: string; prefsPath?: string; memoryDir?: string },
   ) {
     this.ctx = ctx;
     this.agents = agents;
     this.config = config;
     this.logger = logger;
     this.promptLatch = new PromptLatch(options?.promptLatchFile);
+    this.pendingScheduleMigrationsFile = options?.pendingScheduleMigrationsFile;
+    this.prefsPath = options?.prefsPath;
+    this.memoryDir = options?.memoryDir;
+    if (this.pendingScheduleMigrationsFile !== undefined) {
+      this.pendingScheduleMigrations = loadPendingScheduleMigrations(this.pendingScheduleMigrationsFile);
+    }
     this.modelResolver = new ModelResolver(ctx, config, logger);
 
     this.evictor = new IdleEvictor(
@@ -1849,56 +1877,463 @@ export class SessionManager {
     return list.join('\n\n---\n\n').slice(0, 8000);
   }
 
-  /** /new 或人设切换时捕获旧会话的 active 定时任务，等目标会话第一条消息注入重建指令 */
-  private captureScheduleMigrations(sessionKey: string, oldSessionId: string): void {
+  private persistPendingScheduleMigrations(): void {
+    const filePath = this.pendingScheduleMigrationsFile;
+    if (filePath === undefined) return;
     try {
-      const tasks = readScheduleMigrations(scheduleStorageHome(), oldSessionId);
+      savePendingScheduleMigrations(filePath, this.pendingScheduleMigrations);
+    } catch (err) {
+      this.logger?.warn?.(`persist pending schedule migrations failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private serializeScheduleMigration<T>(sessionKey: string, work: () => Promise<T>): Promise<T> {
+    const locks = (this.scheduleMigrationLocks ??= new Map());
+    const prev = locks.get(sessionKey) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(work);
+    const tracked = run.finally(() => {
+      if (locks.get(sessionKey) === tracked) locks.delete(sessionKey);
+    });
+    locks.set(sessionKey, tracked);
+    return run;
+  }
+
+  /** /new 或人设切换时捕获旧会话的 active 定时任务，并同步落盘到待迁移队列 */
+  private captureScheduleMigrations(
+    sessionKey: string,
+    oldSessionId: string,
+    preloadedTasks?: ScheduleMigrationTask[],
+  ): void {
+    try {
+      const tasks = preloadedTasks ?? readScheduleMigrations(scheduleStorageHome(), oldSessionId);
       // 连续切换时保留其他来源；同一会话再次离开时刷新快照，避免重复重建或复活已删任务。
       const pending = (this.pendingScheduleMigrations.get(sessionKey) ?? [])
         .filter((batch) => batch.oldSessionId !== oldSessionId);
       if (tasks.length > 0) pending.push({ oldSessionId, tasks });
       if (pending.length > 0) this.pendingScheduleMigrations.set(sessionKey, pending);
       else this.pendingScheduleMigrations.delete(sessionKey);
+      this.persistPendingScheduleMigrations?.();
     } catch {
       // 调度存储不可读时不阻塞换会话；用户仍可手动重建
     }
   }
 
   /**
-   * 处理待迁移任务（只给新会话的第一条消息一次）。
+   * 切回磁盘上已存在（或内存中存活）的人设会话时，在 remove() 阶段即可直接原地改绑；
+   * 若目标会话尚未落盘（例如 /new 或全新人设），保留待迁移队列等待 getOrCreate 后改绑。
+   */
+  private async tryImmediateScheduleRetarget(
+    sessionKey: string,
+    oldSessionId: string,
+    nextSessionId: string,
+  ): Promise<void> {
+    const run = async (): Promise<void> => {
+      if (this.currentSessionId(sessionKey) !== nextSessionId) return;
+      const schedule = this.getScheduleService();
+      if (schedule === undefined) return;
+
+      // 若宿主暴露 catalog()，以 catalog 为准刷新旧会话待迁移快照
+      if (oldSessionId !== nextSessionId && typeof schedule.catalog === 'function') {
+        const fromCatalog = await listScheduleMigrations(schedule, scheduleStorageHome(), oldSessionId);
+        if (this.currentSessionId(sessionKey) !== nextSessionId) return;
+        this.captureScheduleMigrations(sessionKey, oldSessionId, fromCatalog);
+      }
+
+      const batches = this.pendingScheduleMigrations.get(sessionKey);
+      if (batches === undefined || batches.length === 0) return;
+
+      const health = await this.probeSessionHealth(nextSessionId);
+      if (health !== 'ok') return;
+      if (this.currentSessionId(sessionKey) !== nextSessionId) return;
+
+      const tasks = batches.flatMap((batch) => batch.tasks);
+      if (tasks.length === 0) return;
+      const { retargeted, remaining, failures } = await retargetMigratedSchedules(schedule, tasks, nextSessionId);
+      if (retargeted > 0) {
+        this.logger.info(`immediately retargeted ${retargeted} schedule task(s) to existing session ${nextSessionId}: key=${sessionKey}`);
+      }
+      if (failures.length > 0) {
+        const detail = failures.map((f) => `${f.taskId ?? '(no-id)'}[${f.title}]: ${f.reason}`).join('; ');
+        this.logger.warn(`immediate schedule retarget partial failure: key=${sessionKey} target=${nextSessionId} detail=${detail}`);
+      }
+      if (remaining.length === 0) {
+        this.pendingScheduleMigrations.delete(sessionKey);
+      } else {
+        const remainingSet = new Set(remaining);
+        const keptBatches = batches
+          .map((batch) => ({ oldSessionId: batch.oldSessionId, tasks: batch.tasks.filter((t) => remainingSet.has(t)) }))
+          .filter((batch) => batch.tasks.length > 0);
+        if (keptBatches.length > 0) this.pendingScheduleMigrations.set(sessionKey, keptBatches);
+        else this.pendingScheduleMigrations.delete(sessionKey);
+      }
+      this.persistPendingScheduleMigrations?.();
+    };
+    if (typeof this.serializeScheduleMigration === 'function') {
+      await this.serializeScheduleMigration(sessionKey, run);
+    } else {
+      await run();
+    }
+  }
+
+  /**
+   * 处理待迁移任务（须在 `getOrCreate()` 创建/恢复目标会话之后调用，仅对新会话第一条消息生效一次）。
    *
    * 首选原地改绑：调宿主 `schedule.edit` 把任务的投递目标换成当前会话，
    * 任务本身、时间规则和下一次触发时间都不动，既不会丢也不会新旧两份同时跑。
-   * 只有拿不到 schedule 服务、或个别任务改绑失败时，才把剩下的交给模型按 hint 重建。
+   * 只有拿不到 schedule 服务、或个别任务改绑失败（含宿主返回非抛错错误码）时，才把剩下的交给模型按 hint 重建。
    * @returns 兜底重建指令；全部改绑成功时返回 undefined（模型不需要参与）
    */
   async takeScheduleMigration(scope: ChatScope, peerId: string): Promise<string | undefined> {
     const key = this.sessionKey(scope, peerId);
-    const pending = this.pendingScheduleMigrations.get(key);
-    if (pending === undefined) return undefined;
-    this.pendingScheduleMigrations.delete(key);
-    const tasks = pending.flatMap((batch) => batch.tasks);
-    if (tasks.length === 0) return undefined;
-    const schedule = this.getScheduleService();
-    const targetSessionId = this.sessionIdFor(scope, peerId);
-    if (schedule === undefined || targetSessionId === '') {
-      this.logger.warn(`schedule service unavailable; handing ${tasks.length} task(s) to rebuild: key=${key}`);
-      return formatScheduleMigrationHint(tasks);
-    }
-    const { retargeted, remaining } = await retargetMigratedSchedules(schedule, tasks, targetSessionId);
-    if (retargeted > 0) {
-      this.logger.info(`retargeted ${retargeted} schedule task(s) to ${targetSessionId}: key=${key}`);
-    }
-    if (remaining.length === 0) return undefined;
-    this.logger.warn(`${remaining.length} schedule task(s) need rebuild: key=${key} target=${targetSessionId}`);
-    return formatScheduleMigrationHint(remaining);
+    const run = async (): Promise<string | undefined> => {
+      const pending = this.pendingScheduleMigrations.get(key);
+      if (pending === undefined) return undefined;
+      this.pendingScheduleMigrations.delete(key);
+      this.persistPendingScheduleMigrations?.();
+      const tasks = pending.flatMap((batch) => batch.tasks);
+      if (tasks.length === 0) return undefined;
+      const schedule = this.getScheduleService();
+      const targetSessionId = this.sessionIdFor(scope, peerId);
+      if (schedule === undefined || targetSessionId === '') {
+        this.logger.warn(`schedule service unavailable; handing ${tasks.length} task(s) to rebuild: key=${key}`);
+        return formatScheduleMigrationHint(tasks);
+      }
+      const { retargeted, remaining, failures } = await retargetMigratedSchedules(schedule, tasks, targetSessionId);
+      if (retargeted > 0) {
+        this.logger.info(`retargeted ${retargeted} schedule task(s) to ${targetSessionId}: key=${key}`);
+      }
+      if (failures.length > 0) {
+        const detail = failures.map((f) => `${f.taskId ?? '(no-id)'}[${f.title}]: ${f.reason}`).join('; ');
+        this.logger.warn(`schedule retarget failures: key=${key} target=${targetSessionId} detail=${detail}`);
+      }
+      if (remaining.length === 0) return undefined;
+      this.logger.warn(`${remaining.length} schedule task(s) need rebuild: key=${key} target=${targetSessionId}`);
+      return formatScheduleMigrationHint(remaining);
+    };
+    return typeof this.serializeScheduleMigration === 'function'
+      ? this.serializeScheduleMigration(key, run)
+      : run();
   }
 
   private getScheduleService(): ScheduleServiceLike | undefined {
-    try {
-      return this.ctx.get('schedule') as ScheduleServiceLike | undefined;
-    } catch {
+    return getHostScheduleService(this.ctx);
+  }
+
+  /** 供 /bot-doctor 审计与安全修复复用宿主 schedule 服务 */
+  public getScheduleServiceForAudit(): ScheduleServiceLike | undefined {
+    return this.getScheduleService();
+  }
+
+  /** 探测某个 sessionId 在进程内或宿主持久化层中的健康状态（只读，不创建新会话、不抢占写锁） */
+  public async probeSessionHealth(sessionId: string): Promise<'ok' | 'missing' | 'corrupt'> {
+    if (!sessionId || sessionId.trim() === '') return 'missing';
+    if (this.agents?.get?.(sessionId) !== undefined) return 'ok';
+    interface SessionPersistenceProbeLike {
+      stat?(id: string): Promise<unknown>;
+      open?(id: string, access: 'read' | 'write'): Promise<{ read?(offset?: number, length?: number): Promise<unknown>; close?(): Promise<void> }>;
+      load?(id: string): Promise<unknown>;
+    }
+    const persistence = getHostService<SessionPersistenceProbeLike>(this.ctx, 'sessionPersistence');
+    if (typeof persistence?.stat === 'function') {
+      try {
+        const snap = await persistence.stat(sessionId);
+        if (snap === undefined || snap === null) return 'missing';
+        if (typeof persistence.open === 'function') {
+          const handle = await persistence.open(sessionId, 'read');
+          try {
+            await handle.read?.(0, 1);
+          } finally {
+            await handle.close?.().catch(() => {});
+          }
+        }
+        return 'ok';
+      } catch (err) {
+        return isSessionNotFoundError(err) ? 'missing' : 'corrupt';
+      }
+    }
+    if (typeof persistence?.load === 'function') {
+      try {
+        await persistence.load(sessionId);
+        return 'ok';
+      } catch (err) {
+        return isSessionNotFoundError(err) ? 'missing' : 'corrupt';
+      }
+    }
+    return 'missing';
+  }
+
+  /**
+   * 汇总本 bot（当前 appId）全部已知 QQ peer 的活跃与历史人设会话绑定关系。
+   * 覆盖内存活跃会话、persona-state.json、model-prefs.json 以及已配置白名单群/私聊派生默认会话。
+   */
+  public listPeerScheduleBindings(): PeerScheduleBinding[] {
+    const appId = this.config?.appId ?? '';
+    const prefix = `qqbot:${appId}:`;
+    const peerMap = new Map<string, { scope: ChatScope; peerId: string; personaSessions: Record<string, string> }>();
+    const addPeer = (scope: ChatScope, peerId: string): { scope: ChatScope; peerId: string; personaSessions: Record<string, string> } | undefined => {
+      const trimmed = peerId.trim();
+      if (!trimmed) return undefined;
+      const mapKey = `${scope}:${trimmed}`;
+      let entry = peerMap.get(mapKey);
+      if (entry === undefined) {
+        entry = { scope, peerId: trimmed, personaSessions: {} };
+        peerMap.set(mapKey, entry);
+      }
+      return entry;
+    };
+    const parseKey = (sessionKey: string): { scope: ChatScope; peerId: string } | undefined => {
+      if (!sessionKey.startsWith(prefix)) return undefined;
+      const rest = sessionKey.slice(prefix.length);
+      if (rest.startsWith('group:')) {
+        const peerId = rest.slice('group:'.length);
+        return peerId ? { scope: 'group', peerId } : undefined;
+      }
+      if (rest.startsWith('c2c:')) {
+        const peerId = rest.slice('c2c:'.length);
+        return peerId ? { scope: 'c2c', peerId } : undefined;
+      }
       return undefined;
+    };
+
+    // 1. 内存中活跃会话
+    for (const record of this.sessions?.values?.() ?? []) {
+      addPeer(record.scope, record.peerId);
+    }
+
+    // 2. persona-state.json 中记录的所有 peer 及历史人设会话
+    const personaList = this.personaStore?.listPeerSessions?.() ?? [];
+    for (const snap of personaList) {
+      const entry = addPeer(snap.scope, snap.peerId);
+      if (entry !== undefined) {
+        for (const [personaId, sid] of Object.entries(snap.sessions)) {
+          if (personaId && sid) entry.personaSessions[personaId] = sid;
+        }
+      }
+    }
+
+    // 3. model-prefs.json 中属于本 bot 的 sessionKey（单一读路径：readStoredPrefsSnapshot）
+    if (this.prefsPath !== undefined || this.modelResolver instanceof ModelResolver) {
+      const snapshot = readStoredPrefsSnapshot(this.prefsPath);
+      for (const sessionKey of snapshot.knownKeys) {
+        const parsed = parseKey(sessionKey);
+        if (parsed !== undefined) addPeer(parsed.scope, parsed.peerId);
+      }
+    }
+
+    // 4. 群历史记忆目录中已落盘的群（覆盖开放模式下升级前从未写过 prefs/persona-state 的派生默认群会话）
+    if (appId !== '') {
+      const memDir = this.memoryDir ?? qqbotMemoryDir();
+      const filePrefix = `${sanitizeStorageKey(appId)}-`;
+      try {
+        for (const name of readdirSync(memDir)) {
+          if (!name.startsWith(filePrefix)) continue;
+          const rest = name.slice(filePrefix.length);
+          let groupId: string | undefined;
+          if (rest.endsWith('.cursor.json')) groupId = rest.slice(0, -'.cursor.json'.length);
+          else if (rest.endsWith('.aliases.json')) groupId = rest.slice(0, -'.aliases.json'.length);
+          else if (rest.endsWith('.jsonl')) groupId = rest.slice(0, -'.jsonl'.length);
+          if (groupId) addPeer('group', groupId);
+        }
+      } catch {
+        // 群记忆目录不存在或不可读时跳过
+      }
+    }
+
+    // 5. 配置/白名单中已知的群与用户（支持尚未写入 prefs/persona-state 的派生默认会话）
+    for (const g of this.config?.access?.groupAllow ?? []) addPeer('group', g);
+    for (const g of this.config?.toolAccess?.fullAccessGroups ?? []) addPeer('group', g);
+    for (const g of this.toolAccess?.store?.groups ?? []) addPeer('group', g);
+    if (this.config?.ownerOpenid) addPeer('c2c', this.config.ownerOpenid);
+    for (const u of this.config?.adminOpenids ?? []) addPeer('c2c', u);
+    for (const u of this.config?.access?.c2cAllow ?? []) addPeer('c2c', u);
+
+    const out: PeerScheduleBinding[] = [];
+    for (const entry of peerMap.values()) {
+      const key = this.sessionKey(entry.scope, entry.peerId);
+      const activeSessionId = this.sessionIdFor(entry.scope, entry.peerId);
+      const activePersonaId = this.personaStore?.currentId?.(entry.peerId, entry.scope) ?? DEFAULT_PERSONA_ID;
+      const seenOtherIds = new Set<string>([activeSessionId]);
+      const otherPersonaSessions: Array<{ personaId: string; sessionId: string }> = [];
+      for (const [personaId, sid] of Object.entries(entry.personaSessions)) {
+        if (!sid || seenOtherIds.has(sid)) continue;
+        seenOtherIds.add(sid);
+        otherPersonaSessions.push({ personaId, sessionId: sid });
+      }
+      const derivedId = this.deriveSessionId(key);
+      if (!seenOtherIds.has(derivedId)) {
+        seenOtherIds.add(derivedId);
+        otherPersonaSessions.push({ personaId: DEFAULT_PERSONA_ID, sessionId: derivedId });
+      }
+      out.push({
+        scope: entry.scope,
+        peerId: entry.peerId,
+        activeSessionId,
+        activePersonaId,
+        otherPersonaSessions,
+      });
+    }
+    return out.sort((a, b) => a.scope.localeCompare(b.scope) || a.peerId.localeCompare(b.peerId));
+  }
+
+  /**
+   * 响应宿主 `schedule/resolve-agent` 瀑布钩子：
+   * 仅接管属于本 bot 某个 QQ peer「当前活跃绑定 sessionId」的会话，将其恢复并注册进 `sessions`
+   * （`replyTarget = { scope, targetId: peerId }`），确保定时触发的回复能路由回 QQ；
+   * 非本 bot 活跃绑定（如 Web 会话、旧人设会话或未绑定孤儿会话）一律 `return next()` 放行，绝不劫持。
+   */
+  public async resolveScheduleAgent(
+    sessionId: string,
+    next: () => Promise<DshAgent>,
+  ): Promise<DshAgent> {
+    if (this.disposing || !sessionId) return next();
+
+    // 1. 已在本 bot 活跃会话表中直接复用（保留已有 replyTarget / msgId）
+    for (const record of this.sessions.values()) {
+      if (record.sessionId === sessionId) {
+        record.lastActivity = Date.now();
+        return record.agent;
+      }
+    }
+
+    // 2. 反查本 bot 当前活跃 QQ peer 绑定（仅匹配 activeSessionId，不匹配 retired / 旧人设）
+    const binding = this.listPeerScheduleBindings().find((item) => item.activeSessionId === sessionId);
+    if (binding === undefined) return next();
+
+    await this.waitForPersonaSwitch(binding.scope, binding.peerId);
+    await (this.waitForDndTransition ?? SessionManager.prototype.waitForDndTransition).call(this, binding.scope, binding.peerId);
+    if (this.disposing) return next();
+
+    const key = this.sessionKey(binding.scope, binding.peerId);
+    // 若入站 getOrCreate 正在打开同一 peer 会话，先等它落地，避免两路同时对同一 sessionId 调 agents.resume
+    await this.openingSessions?.get(key)?.catch(() => undefined);
+    if (this.disposing) return next();
+
+    // 等待期间若已发生 /new 或人设切换导致该 sessionId 不再是当前活跃会话，放行而不劫持
+    if (this.sessionIdFor(binding.scope, binding.peerId) !== sessionId) return next();
+
+    const existing = this.sessions.get(key);
+    if (existing !== undefined) {
+      if (existing.sessionId === sessionId) {
+        existing.lastActivity = Date.now();
+        return existing.agent;
+      }
+      return next();
+    }
+
+    const inflight = (this.scheduleResolving ??= new Map());
+    const running = inflight.get(key);
+    if (running !== undefined) {
+      const agent = await running;
+      if (agent.session.id === sessionId) return agent;
+      return next();
+    }
+
+    const work = this.resumePeerForSchedule(binding.scope, binding.peerId, sessionId);
+    inflight.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (inflight.get(key) === work) inflight.delete(key);
+    }
+  }
+
+  /** 为宿主定时唤醒恢复指定活跃 QQ 会话并注册到 `sessions`（不创建新 UUID，不覆盖并发已就绪的 replyTarget 或 /new 切走的会话） */
+  private async resumePeerForSchedule(
+    scope: ChatScope,
+    peerId: string,
+    expectedSessionId: string,
+  ): Promise<DshAgent> {
+    const key = this.sessionKey(scope, peerId);
+    const existing = this.sessions.get(key);
+    if (existing !== undefined && existing.sessionId === expectedSessionId) {
+      existing.lastActivity = Date.now();
+      return existing.agent;
+    }
+
+    const sessionId = SessionId(expectedSessionId);
+    let agent: DshAgent;
+    let handle: DshAgentHandle | undefined;
+    let agentPreset: string | undefined;
+
+    const live = this.agents.get(sessionId);
+    if (live !== undefined) {
+      agent = live;
+      this.logger.info(`schedule/resolve-agent reusing live agent: key=${key} sessionId=${expectedSessionId}`);
+    } else {
+      const presetId = (await this.resolvePersistedPreset(sessionId)) ?? this.getEffectivePresetByKey(key);
+      const composed = await this.composePreset(presetId);
+      agentPreset = composed.agentPreset;
+      const resumeRoute = this.modelResolver.getResumeRoute(key);
+      const resumed = await this.agents.resume({
+        resumeSessionId: sessionId,
+        ...(resumeRoute ? { agentOptions: resumeRoute } : {}),
+        ...(composed.setup ? { setup: composed.setup } : {}),
+      });
+      agent = resumed.agent;
+      handle = resumed;
+      this.logger.info(`schedule/resolve-agent resumed QQ session: key=${key} sessionId=${expectedSessionId} preset=${agentPreset ?? 'none'}`);
+    }
+
+    // await 期间若已发生 /new / 人设切换（currentSessionId 漂移）、disposing，或已有会话写入 this.sessions：
+    // 绝不把过期会话写进 this.sessions，避免悄悄回滚 /new 或覆盖入站记录导致 agent 泄漏。
+    const raced = this.sessions.get(key);
+    if (raced !== undefined) {
+      if (raced.sessionId === expectedSessionId) {
+        raced.lastActivity = Date.now();
+        if (handle !== undefined && handle.agent !== raced.agent) {
+          await handle.dispose().catch(() => {});
+        }
+        return raced.agent;
+      }
+      this.logger.warn(`schedule/resolve-agent skipped registering stale session (raced with ${raced.sessionId}): key=${key} expected=${expectedSessionId}`);
+      return agent;
+    }
+    if (this.disposing || this.currentSessionId(key) !== expectedSessionId) {
+      this.logger.warn(`schedule/resolve-agent skipped registering stale session (active now ${this.currentSessionId(key)}): key=${key} expected=${expectedSessionId}`);
+      return agent;
+    }
+
+    const record: SessionRecord = {
+      sessionKey: key,
+      sessionId: agent.session.id,
+      agent,
+      handle: handle ?? { agent, dispose: async () => {} },
+      replyTarget: { scope, targetId: peerId },
+      scope,
+      peerId,
+      senderId: '',
+      lastActivity: Date.now(),
+      contextTokens: latestContextTokens(tryReadSessionEvents(agent.session)),
+      agentPreset,
+    };
+
+    this.sessions.set(key, record);
+    this.sessionToolScope?.sync(record);
+    this.dndToolScope?.sync(record);
+    if (!live) this.syncExplicitRoute(record);
+
+    const carriedRoute = this.personaRoutes?.get(key);
+    if (carriedRoute) {
+      const current = this.personaModelRoute(record);
+      if (current?.provider !== carriedRoute.provider || current.model !== carriedRoute.model) {
+        this.applyModelSelection(record, carriedRoute);
+      }
+      this.personaRoutes.delete(key);
+    }
+    await this.receivePersonaHandoff(record);
+    return record.agent;
+  }
+
+  /** 将 model-prefs 中的新 sessionId 同步写回 persona-state.json 当前人设槽位，消除双文件漂移 */
+  private syncPersonaSessionBinding(scope: ChatScope, peerId: string, sessionId: string): void {
+    const store = this.personaStore;
+    if (store === undefined || typeof store.rememberSession !== 'function') return;
+    const personaId = store.currentId(peerId, scope);
+    if (store.sessionFor?.(peerId, personaId, scope) === sessionId) return;
+    try {
+      store.rememberSession(peerId, personaId, sessionId, scope);
+    } catch (err) {
+      this.logger.warn(`sync persona session failed: key=${this.sessionKey(scope, peerId)} persona=${personaId} err=${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -2025,7 +2460,7 @@ export class SessionManager {
 
   /** 记一个发过消息的人（合并消息里除触发者以外的发送者） */
   noteSender(record: SessionRecord, senderId: string): void {
-    noteSender(record, senderId);
+    if (senderId) noteSender(record, senderId);
   }
 
   /** 获取或恢复或创建会话（get → resume → create） */
@@ -2037,6 +2472,10 @@ export class SessionManager {
   ): Promise<SessionRecord> {
     await this.waitForPersonaSwitch(scope, peerId);
     await (this.waitForDndTransition ?? SessionManager.prototype.waitForDndTransition).call(this, scope, peerId);
+    const key = this.sessionKey?.(scope, peerId);
+    if (key !== undefined) {
+      await this.scheduleResolving?.get(key)?.catch(() => undefined);
+    }
     const record = await this.openSession(scope, peerId, senderId, replyTarget);
     const route = this.personaRoutes?.get(record.sessionKey);
     if (route) {
@@ -2188,6 +2627,34 @@ export class SessionManager {
       return existing;
     }
 
+    const inflight = (this.openingSessions ??= new Map());
+    const running = inflight.get(key);
+    if (running !== undefined) {
+      const record = await running;
+      record.replyTarget = replyTarget;
+      record.lastActivity = Date.now();
+      if (senderId) noteSender(record, senderId);
+      return record;
+    }
+
+    const work = (this.openSessionInner ?? SessionManager.prototype.openSessionInner).call(
+      this, key, scope, peerId, senderId, replyTarget,
+    );
+    inflight.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (inflight.get(key) === work) inflight.delete(key);
+    }
+  }
+
+  private async openSessionInner(
+    key: string,
+    scope: ChatScope,
+    peerId: string,
+    senderId: string,
+    replyTarget: ReplyTarget,
+  ): Promise<SessionRecord> {
     const route = this.modelResolver.getEffectiveRoute(key);
     const sessionId = SessionId(this.currentSessionId(key));
     this.logger.info(`getOrCreate: key=${key} route=${route ? `${route.provider}/${route.model}` : 'host-default'} sessionId=${sessionId}`);
@@ -2259,6 +2726,7 @@ export class SessionManager {
             agent = created.agent;
             handle = created;
             this.modelResolver.setSessionId(key, fresh);
+            this.syncPersonaSessionBinding?.(scope, peerId, fresh);
             this.logger.warn(
               `session id 冲突且重挂失败，换新会话: key=${key} ${sessionId} -> ${fresh}（${retryErr instanceof Error ? retryErr.message : String(retryErr)}）`,
             );
@@ -2281,9 +2749,13 @@ export class SessionManager {
       contextTokens: latestContextTokens(tryReadSessionEvents(agent.session)),
       agentPreset,
     };
-    noteSender(record, senderId);
+    if (senderId) noteSender(record, senderId);
 
     this.sessions.set(key, record);
+    // 开放模式下首次建会话时把派生默认 ID 持久化到 prefs，确保进程重启后 schedule/resolve-agent 与审计能反查到该 peer
+    if (typeof this.modelResolver?.getSessionId === 'function' && this.modelResolver.getSessionId(key) === undefined) {
+      this.modelResolver.setSessionId(key, record.sessionId);
+    }
     // 在第一条消息交给 agent 之前定好它看得到哪些工具与跑团工具
     this.sessionToolScope?.sync(record);
     this.dndToolScope?.sync(record);
@@ -2398,7 +2870,7 @@ export class SessionManager {
           const events = [...readSessionEvents(record.agent.session)];
           const previous = store.handoffs.read(key);
           const input = collectHandoffInput(record.sessionId, events, record.agent.session.surface?.nodes, previous.covered[record.sessionId]);
-          input.schedules = readScheduleMigrations(scheduleStorageHome(), record.sessionId);
+          input.schedules = await listScheduleMigrations(this.getScheduleService(), scheduleStorageHome(), record.sessionId);
           if (input.transcript || previous.pending) {
             const attempt = store.handoffs.begin(key, currentId!, input);
             try {
@@ -2632,18 +3104,27 @@ export class SessionManager {
     const pending = this.pendingScheduleMigrations.get(key)?.filter((batch) => batch.oldSessionId !== nextSessionId);
     if (pending?.length) this.pendingScheduleMigrations.set(key, pending);
     else this.pendingScheduleMigrations.delete(key);
+    this.persistPendingScheduleMigrations();
     this.retiredSessionIds.delete(nextSessionId);
     this.modelResolver.setSessionId(key, nextSessionId);
+    this.syncPersonaSessionBinding(scope, peerId, nextSessionId);
     this.contextLocks?.clear(key);
 
-    if (!record) { await releaseCombat; return; }
-    this.sessions.delete(key);
-    this.modelSelections.delete(record.agent);
-    if (beforeDispose !== undefined) await beforeDispose(record).catch(() => {});
-    record.agent.cancel({ kind: 'user' });
-    if (releaseCombat !== undefined) await releaseCombat;
-    await record.handle.dispose().catch(() => {});
-    this.logger.info(`session removed: key=${key}`);
+    if (record) {
+      this.sessions.delete(key);
+      this.modelSelections.delete(record.agent);
+      if (beforeDispose !== undefined) await beforeDispose(record).catch(() => {});
+      record.agent.cancel({ kind: 'user' });
+      if (releaseCombat !== undefined) await releaseCombat;
+      await record.handle.dispose().catch(() => {});
+      this.logger.info(`session removed: key=${key}`);
+    } else {
+      await releaseCombat;
+    }
+
+    if (oldSessionId !== nextSessionId) {
+      await this.tryImmediateScheduleRetarget(key, oldSessionId, nextSessionId);
+    }
   }
 
   /**
@@ -3011,6 +3492,20 @@ export class SessionManager {
 
 function sessionEventsOf(record: SessionRecord | undefined): readonly SessionEventLike[] {
   return readSessionEvents(record?.agent?.session);
+}
+
+function isSessionNotFoundError(err: unknown): boolean {
+  if (err === null || err === undefined) return false;
+  if (typeof err === 'object') {
+    const e = err as { name?: unknown; code?: unknown; message?: unknown };
+    if (e.name === 'SessionPersistenceNotFoundError' || e.code === 'ENOENT' || e.code === 'session/not-found') {
+      return true;
+    }
+    if (typeof e.message === 'string' && /\bnot found\b|enoent/i.test(e.message)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractCompactionCause(err: unknown): { message: string; isNotSmaller: boolean } {

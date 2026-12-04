@@ -5,8 +5,14 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   formatScheduleMigrationHint,
+  listAllActiveScheduleTasks,
+  loadPendingScheduleMigrations,
+  migrationTaskToRRule,
+  readAllActiveScheduleTasks,
   readScheduleMigrations,
   retargetMigratedSchedules,
+  retargetScheduleTask,
+  savePendingScheduleMigrations,
   type ScheduleServiceLike,
 } from './schedule-migration.ts';
 import { SessionManager } from './session-manager.ts';
@@ -71,15 +77,150 @@ describe('schedule migration', () => {
     expect(formatScheduleMigrationHint([])).toBeUndefined();
   });
 
-  it('生成包含 schedule_create 指令和 JSON 的 hint', () => {
+  it('生成包含 schedule_create 指令和 rrule JSON 的 hint，且提醒清理旧任务防双跑', () => {
     const hint = formatScheduleMigrationHint([
       { title: '早报', prompt: '读 RSS', daily: { time: '11:00:00', time_zone: 'Asia/Shanghai' } },
     ]);
     expect(hint).toContain('schedule_list');
     expect(hint).toContain('schedule_create');
     expect(hint).toContain('/new 或人设切换');
-    expect(hint).toContain('"daily": {');
+    expect(hint).toContain('"rrule": "DTSTART;TZID=Asia/Shanghai:20260101T110000\\nRRULE:FREQ=DAILY"');
     expect(hint).toContain('"prompt": "读 RSS"');
+    expect(hint).toContain('action="delete"');
+  });
+
+  it('兼容 DSH v2 target.sessionId、缺省 status 与 rrule，且 every 下限放宽至 60s', () => {
+    const rrule = 'DTSTART;TZID=Asia/Shanghai:20260901T080000\nRRULE:FREQ=DAILY';
+    const home = homeWith({
+      v2rrule: {
+        target: { kind: 'session', sessionId: oldSession },
+        // v2 落盘省略 status 默认表示 active
+        record: {
+          id: 'schedule-v2-rrule',
+          kind: 'rrule',
+          title: '每日推送',
+          prompt: '发日报',
+          rrule,
+          scheduledAt: '2026-12-05T00:00:00.000Z',
+        },
+        lastDelivery: {
+          scheduledAt: '2026-12-04T00:00:00.000Z',
+          deliveredAt: '2026-12-04T00:00:02.000Z',
+          messageId: 'm1',
+          targetSessionId: oldSession,
+        },
+      },
+      v2every60: {
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'active',
+        record: { id: 'schedule-60s', kind: 'every', title: '每分钟', prompt: '心跳', everySeconds: 60 },
+      },
+      v2every30: {
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'active',
+        record: { id: 'schedule-30s', kind: 'every', title: '过快', prompt: '非法', everySeconds: 30 },
+      },
+      v2paused: {
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'paused',
+        record: { id: 'schedule-paused', kind: 'rrule', title: '已暂停', prompt: '不迁', rrule },
+      },
+      v2ended: {
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'ended',
+        record: { id: 'schedule-ended', kind: 'rrule', title: '已结束', prompt: '不迁', rrule },
+      },
+    });
+
+    const tasks = readScheduleMigrations(home, oldSession);
+    expect(tasks).toHaveLength(2);
+    expect(tasks[0]).toMatchObject({
+      sourceId: 'schedule-v2-rrule',
+      title: '每日推送',
+      prompt: '发日报',
+      rrule,
+      target: 'this_session',
+    });
+    expect(tasks[1]).toMatchObject({
+      sourceId: 'schedule-60s',
+      every_seconds: 60,
+      target: 'this_session',
+    });
+
+    const hint = formatScheduleMigrationHint(tasks) ?? '';
+    expect(hint).toContain('"rrule": "DTSTART;TZID=Asia/Shanghai:20260901T080000\\nRRULE:FREQ=DAILY"');
+    expect(hint).toContain('"rrule": "DTSTART:20260101T000000Z\\nRRULE:FREQ=MINUTELY"');
+    expect(migrationTaskToRRule({ title: '周报', prompt: 'p', weekly: { time: '20:00:00', time_zone: 'Asia/Shanghai', weekdays: [1, 5] } }))
+      .toBe('DTSTART;TZID=Asia/Shanghai:20260101T200000\nRRULE:FREQ=WEEKLY;BYDAY=MO,FR');
+    // 非整分钟 every_seconds（如 90s）不做有损四舍五入，保留原字段交由 hint 提示模型决策
+    expect(migrationTaskToRRule({ title: '90秒', prompt: 'p', every_seconds: 90 })).toBeUndefined();
+    const lossyHint = formatScheduleMigrationHint([{ title: '90秒', prompt: 'p', every_seconds: 90 }]) ?? '';
+    expect(lossyHint).toContain('"every_seconds": 90');
+    expect(lossyHint).not.toContain('INTERVAL=2');
+
+    // 全量归一化审计视图：含 v2 活跃任务、排除 paused/ended
+    const allActive = readAllActiveScheduleTasks(home);
+    expect(allActive.map((t) => t.id)).toEqual(['schedule-v2-rrule', 'schedule-60s', 'schedule-30s']);
+    expect(allActive[0]).toMatchObject({
+      id: 'schedule-v2-rrule',
+      status: 'active',
+      targetKind: 'session',
+      sessionId: oldSession,
+      timingKind: 'rrule',
+      rrule,
+      lastDeliveryAt: '2026-12-04T00:00:02.000Z',
+      isLegacyV1: false,
+    });
+  });
+
+  it('listAllActiveScheduleTasks 优先读取宿主 catalog() 扁平条目，失败时回退磁盘', async () => {
+    const rrule = 'DTSTART;TZID=Asia/Shanghai:20260901T090000\nRRULE:FREQ=DAILY';
+    const home = homeWith({
+      disk: {
+        sessionId: oldSession,
+        record: { id: 'disk-1', kind: 'daily', title: '磁盘任务', prompt: 'p', time: '09:00:00', timeZone: 'Asia/Shanghai' },
+      },
+    });
+    const catalog = vi.fn(async () => [
+      {
+        id: 'cat-1',
+        kind: 'rrule',
+        title: '宿主内存任务',
+        prompt: 'p',
+        rrule,
+        scheduledAt: '2026-12-05T01:00:00.000Z',
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'active',
+        executionActive: true,
+      },
+      {
+        id: 'cat-ended',
+        kind: 'rrule',
+        title: '已结束',
+        prompt: 'p',
+        rrule,
+        scheduledAt: '2026-12-01T01:00:00.000Z',
+        target: { kind: 'session', sessionId: oldSession },
+        status: 'ended',
+      },
+    ]);
+
+    const fromCatalog = await listAllActiveScheduleTasks({ edit: vi.fn(), catalog }, home);
+    expect(fromCatalog).toHaveLength(1);
+    expect(fromCatalog[0]).toMatchObject({
+      id: 'cat-1',
+      targetKind: 'session',
+      sessionId: oldSession,
+      timingKind: 'rrule',
+      rrule,
+      unacknowledged: true,
+      isLegacyV1: false,
+    });
+
+    const failingCatalog = vi.fn(async () => { throw new Error('catalog failed'); });
+    const fallback = await listAllActiveScheduleTasks({ edit: vi.fn(), catalog: failingCatalog }, home);
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]).toMatchObject({ id: 'disk-1', isLegacyV1: true, targetKind: 'session', sessionId: oldSession });
   });
 
   it('hint 每条任务都显式带上 target，并提醒重建后核对发送会话', () => {
@@ -159,18 +300,47 @@ describe('schedule migration', () => {
     });
   });
 
-  it('改绑失败的任务退回重建，成功的不再让模型插手', async () => {
+  it('改绑失败（含抛出异常及宿主返回非抛错错误码）不计成功并记录失败原因', async () => {
     const edit = vi.fn(async ({ id }: { id: string }) => {
       if (id === 'schedule-bad') throw new Error('target Session is archived');
-      return { id };
+      if (id === 'schedule-missing') return { id, code: 'schedule_not_found' };
+      if (id === 'schedule-conflict') return { id, code: 'schedule_conflict' };
+      return { id, target: { kind: 'session', sessionId: 'new-session' } };
     });
-    const { retargeted, remaining } = await retargetMigratedSchedules({ edit }, [
+    const { retargeted, remaining, failures } = await retargetMigratedSchedules({ edit }, [
       { title: '好任务', prompt: 'x', every_seconds: 600, sourceId: 'schedule-ok' },
       { title: '坏任务', prompt: 'y', every_seconds: 600, sourceId: 'schedule-bad' },
+      { title: '缺失任务', prompt: 'z', every_seconds: 600, sourceId: 'schedule-missing' },
+      { title: '冲突任务', prompt: 'w', every_seconds: 600, sourceId: 'schedule-conflict' },
     ], 'new-session');
     expect(retargeted).toBe(1);
-    expect(remaining.map((task) => task.title)).toEqual(['坏任务']);
+    expect(remaining.map((task) => task.title)).toEqual(['坏任务', '缺失任务', '冲突任务']);
+    expect(failures).toEqual([
+      { taskId: 'schedule-bad', title: '坏任务', reason: 'target Session is archived' },
+      { taskId: 'schedule-missing', title: '缺失任务', reason: 'schedule_not_found' },
+      { taskId: 'schedule-conflict', title: '冲突任务', reason: 'schedule_conflict' },
+    ]);
     expect(formatScheduleMigrationHint(remaining)).toContain('坏任务');
+    expect(formatScheduleMigrationHint(remaining)).toContain('冲突任务');
+
+    expect(await retargetScheduleTask({ edit }, 'schedule-conflict', 'new-session')).toEqual({
+      ok: false,
+      reason: 'schedule_conflict',
+    });
+    expect(await retargetScheduleTask({ edit }, 'schedule-ok', 'new-session')).toEqual({ ok: true });
+  });
+
+  it('待迁移队列轻量持久化落盘与重启加载', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-pending-sched-'));
+    dirs.push(dir);
+    const file = join(dir, 'pending-schedule-migrations.json');
+    const pending = new Map([
+      ['qqbot:app:group:g1', [{ oldSessionId: 'old-1', tasks: [{ sourceId: 's1', title: '早报', prompt: 'p', rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY' }] }]],
+    ]);
+    savePendingScheduleMigrations(file, pending);
+    const loaded = loadPendingScheduleMigrations(file);
+    expect(loaded.get('qqbot:app:group:g1')).toEqual(pending.get('qqbot:app:group:g1'));
+    expect(loadPendingScheduleMigrations(join(dir, 'missing.json')).size).toBe(0);
   });
 });
 
@@ -309,16 +479,49 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
     });
   });
 
-  it('/new 在默认派生会话不在内存时同样捕获 cron', async () => {
+  it('/new 在默认派生会话不在内存时同样捕获 cron，并同步更新 persona-state 当前人设 sessionId', async () => {
     vi.stubEnv('DSH_HOME', homeWith({ 'source-cron': cronTask('source-cron', derivedSession) }));
-    const { manager, editTask } = harness();
+    const { manager, editTask, personaSessions } = harness();
     await manager.remove('group', 'g1', 'new-session');
+    expect(personaSessions.get(DEFAULT_PERSONA_ID)).toBe('new-session');
     expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
     expect(editTask).toHaveBeenCalledExactlyOnceWith({
       id: 'source-cron',
       action: 'update',
       patch: { target: { kind: 'session', sessionId: manager.sessionIdFor('group', 'g1') } },
     });
+  });
+
+  it('切回磁盘上已存在的人设会话时，在 remove() 阶段即可直接原地改绑且不再留待下一条消息', async () => {
+    vi.stubEnv('DSH_HOME', homeWith({
+      'source-v2': {
+        target: { kind: 'session', sessionId: oldSession },
+        record: {
+          id: 'source-v2',
+          kind: 'rrule',
+          title: '每日推送',
+          prompt: '推一条',
+          rrule: 'DTSTART;TZID=Asia/Shanghai:20260901T080000\nRRULE:FREQ=DAILY',
+        },
+      },
+    }));
+    const { manager, editTask } = harness({ live: true, targetSession: 'maid-session' });
+    // 模拟宿主 sessionPersistence.stat 证实目标人设会话 maid-session 已落盘存在
+    const baseGet = (manager as unknown as { ctx: { get(name: string): unknown } }).ctx.get;
+    (manager as unknown as { ctx: { get(name: string): unknown } }).ctx = {
+      get: (name: string) => name === 'sessionPersistence'
+        ? { stat: vi.fn(async (id: string) => (id === 'maid-session' ? { header: { id } } : undefined)) }
+        : baseGet(name),
+    };
+    expect(await manager.switchPersona('g1', 'maid')).toBe('ok');
+    expect(editTask).toHaveBeenCalledExactlyOnceWith({
+      id: 'source-v2',
+      action: 'update',
+      patch: { target: { kind: 'session', sessionId: 'maid-session' } },
+    });
+    // 已完成改绑，后续消息不再重复调 edit
+    expect(await manager.takeScheduleMigration('group', 'g1')).toBeUndefined();
+    expect(editTask).toHaveBeenCalledTimes(1);
   });
 });
 

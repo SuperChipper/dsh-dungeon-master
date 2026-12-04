@@ -119,6 +119,15 @@ export interface HostAgentModelLike {
   select(selection: Readonly<HostAgentModelSelection>): void;
 }
 
+/** 宿主 `ctx.schedule` 定时任务服务最小契约（与 `@deepseek-ai/dsh-schedule` 对齐） */
+export interface HostScheduleServiceLike {
+  edit(
+    request: { id: string; action: 'update'; patch: { target: { kind: 'session'; sessionId: string } } },
+    actorSessionId?: string,
+  ): Promise<unknown>;
+  catalog?(): Promise<readonly unknown[]>;
+}
+
 interface HostEffectContextLike {
   effect?(fn: () => (() => Promise<void> | void) | void, name?: string): unknown;
 }
@@ -190,6 +199,14 @@ export function readAgentModelService(agent: unknown): HostAgentModelLike | unde
   if (model === null || model === undefined || typeof model !== 'object') return undefined;
   if (typeof model.current !== 'function' || typeof model.select !== 'function') return undefined;
   return model as HostAgentModelLike;
+}
+
+/** 安全获取宿主 `ctx.schedule` 定时任务服务（至少提供 `edit` 方法）。 */
+export function getHostScheduleService(ctx: Context | undefined): HostScheduleServiceLike | undefined {
+  if (ctx === undefined) return undefined;
+  const svc = getHostService<Partial<HostScheduleServiceLike>>(ctx, 'schedule');
+  if (svc === undefined || typeof svc.edit !== 'function') return undefined;
+  return svc as HostScheduleServiceLike;
 }
 
 /** 尝试读取 Session 事件序列；未暴露任何事件源时返回 `undefined`。 */
@@ -308,6 +325,14 @@ export function onHostAgentPreStep<TPayload = unknown, TDecision = unknown>(
   handler: (payload: TPayload, next: () => Promise<TDecision>) => Promise<TDecision>,
 ): boolean {
   return registerHostEvent(ctx, 'agent/pre-step', handler as (...args: unknown[]) => unknown, { global: true });
+}
+
+/** 全局监听宿主 `schedule/resolve-agent` 瀑布钩子，由插件按需恢复自有会话的 Agent；非自有会话须调用 `next()` 放行。 */
+export function onHostScheduleResolveAgent<TAgent = unknown>(
+  ctx: Context,
+  handler: (sessionId: string, next: () => Promise<TAgent>) => Promise<TAgent>,
+): boolean {
+  return registerHostEvent(ctx, 'schedule/resolve-agent', handler as (...args: unknown[]) => unknown, { global: true });
 }
 
 /** 若子代理 `systemPrompt` 暴露了 `suppressRuntimeContext()`，则关闭其自动全量 runtime-context 注入。 */

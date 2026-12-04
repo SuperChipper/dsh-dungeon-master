@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import type { GatewayDisconnect, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { SessionManager, type DshAgent, type DshAgentRegistry } from '../session/index.ts';
+import { pendingScheduleMigrationsPath } from '../session/schedule-migration.ts';
 import { handleInbound, createOutboundHandler } from '../transport/index.ts';
 import { SelfSentIndex } from '../transport/self-sent.ts';
 import { parseStreamFrame } from '../transport/events.ts';
@@ -41,6 +42,7 @@ import {
   onHostAgentLifecycle,
   onHostAgentTurnStopping,
   onHostAssistantStream,
+  onHostScheduleResolveAgent,
   onHostSessionEvent,
   registerHostEffect,
 } from '../host-adapter/index.ts';
@@ -63,7 +65,10 @@ export async function bootstrapGateway(
   config: ImQQBotConfig,
   logger: Logger,
 ): Promise<void> {
-  const manager = new SessionManager(ctx, agents, config, logger, { promptLatchFile: qqbotPromptLatchPath() });
+  const manager = new SessionManager(ctx, agents, config, logger, {
+    promptLatchFile: qqbotPromptLatchPath(),
+    pendingScheduleMigrationsFile: pendingScheduleMigrationsPath(),
+  });
 
   // 配置权限：owner/admin 为空时保持旧行为，但明确提示风险
   if (privilegedOpenids(config).length === 0) {
@@ -293,6 +298,11 @@ export async function bootstrapGateway(
     for (const agent of (agents as { list?(): DshAgent[] }).list?.() ?? []) sessionToolScope.hideForNonQq(agent);
   } catch (err) {
     logger.debug(`im-qqbot: 列不出现有 agent，会话工具仅对之后新建的隐藏: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ── 宿主定时任务唤醒接管（仅恢复本 bot 当前活跃绑定的 QQ 会话，其余交由 next() 放行） ──
+  if (onHostScheduleResolveAgent<DshAgent>(ctx, (sessionId, next) => manager.resolveScheduleAgent(sessionId, next))) {
+    logger.info('im-qqbot: 宿主 schedule/resolve-agent 唤醒接管已启用');
   }
 
   // ── 生命周期 ──

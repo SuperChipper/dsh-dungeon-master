@@ -44,6 +44,14 @@ export interface Persona {
   prompt: string;
 }
 
+/** 单个 QQ peer 在人设状态文件里的只读快照（供定时任务审计与唤醒反查） */
+export interface PersonaPeerSessionSnapshot {
+  scope: ChatScope;
+  peerId: string;
+  activePersonaId: string;
+  sessions: Record<string, string>;
+}
+
 interface PersonaState {
   /** 群 → 选中的人设 id；没有就是默认 */
   groups: Record<string, string>;
@@ -237,6 +245,39 @@ export class PersonaStore {
     const sessions = scope === 'group' ? this.state.sessions : this.state.directSessions;
     (sessions[peerId] ??= {})[personaId] = sessionId;
     this.save();
+  }
+
+  /** 枚举所有已记录人设选择或历史人设会话的 QQ peer 快照 */
+  public listPeerSessions(): PersonaPeerSessionSnapshot[] {
+    const out: PersonaPeerSessionSnapshot[] = [];
+    const collect = (
+      scope: ChatScope,
+      selected: Record<string, string>,
+      sessionsMap: Record<string, Record<string, string>>,
+    ): void => {
+      const peers = new Set([...Object.keys(selected), ...Object.keys(sessionsMap)]);
+      for (const peerId of peers) {
+        if (!peerId) continue;
+        const rawSessions = sessionsMap[peerId];
+        const sessions: Record<string, string> = {};
+        if (rawSessions && typeof rawSessions === 'object') {
+          for (const [personaId, sid] of Object.entries(rawSessions)) {
+            if (personaId && typeof sid === 'string' && sid.trim() !== '') {
+              sessions[personaId] = sid;
+            }
+          }
+        }
+        out.push({
+          scope,
+          peerId,
+          activePersonaId: this.currentId(peerId, scope),
+          sessions,
+        });
+      }
+    };
+    collect('group', this.state.groups, this.state.sessions);
+    collect('c2c', this.state.direct, this.state.directSessions);
+    return out;
   }
 
   private transitionKey(peerId: string, scope: ChatScope): string {
