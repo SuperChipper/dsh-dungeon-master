@@ -20,14 +20,14 @@
 请帮我在本地安装或升级 DSH 插件 dsh-dungeon-master（插件 ID：im-qqbot）：
 1. 先阅读本仓库的 docs/AGENT_GUIDE.md；如果当前目录还没有该文件，请在安装后读取 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md，或先查看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md，严格遵守其中的操作红线。
 2. 向我确认要使用的 DSH profile（未指定时默认 web），检查 Node（>= 20.3.0）与 dsh 版本；如发现同一 profile 已装过冲突包 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml 再平滑卸载旧包并保留已有凭据。
-3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.11.0（含 0.10.x、0.9.x 或 <0.9.0）升级到 0.11.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
+3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.12.0（含 0.11.x、0.10.x、0.9.x 或 <0.9.0）升级到 0.12.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
 4. 绝不在聊天或日志中回显 appSecret、apiKey 或私人 voice_id；也不要编造未确认的第三方网关、模型 ID 或 Key 环境变量名。
-5. 完成后提醒我重启一次 dsh 进程以加载新版后端代码，并引导我打开 DSH Web「插件 → QQ 机器人」安全扫码绑定，用 /bot-me、/bot-doctor 和 /dnd start 完成验收。
+5. 完成后提醒我重启一次 dsh 进程以加载新版后端代码，并引导我打开 DSH Web「插件 → QQ 机器人」安全扫码绑定，用 /bot-me、/bot-doctor（旧版有定时任务可顺手跑 /bot-doctor fix-schedules）和 /dnd start 完成验收。
 ```
 
 完整迁移细则见 **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)**（已随 npm 包附带）。
 
-`0.11.0+` 开放 Cordis 伴生扩展接口 `ctx.qqbot` 并将语音合成收口为三层通用协议（剥离私人 TTS 与 `qqbot_sing`，旧配置安全兼容并自动清理），新增战斗代理独立人设、`/effort` 与 `/dnd delegate`、反应窗口口语授权与 `dm_override`、战术瞬移 `teleport` 与先攻脱战 `leave`，并修复触发器 `requires` 校验、分队交战房、战斗交接上下文、原书关键词切窗与按钮竞态；向后兼容 `0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
+`0.12.0+` 新增 D&D 5R（2024）规则共存与 SRD 5.2 回退、独立战斗代理私下只读请示主 DM（`dnd_consult_dm`）、独立模组改编层与跨本实体去重（`adaptation.json` / `entities`）、战略时钟与势力表（`dnd_clock` / `dnd_faction`）及大纲按需精拆联动；全面修复 DSH v2/`rrule` 定时任务迁移与重启唤醒接管（`schedule/resolve-agent`），并在 `/bot-doctor` 新增全局定时任务自检与 `/bot-doctor fix-schedules` 安全一键改绑；向后兼容 `0.11.x`/`0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
 
 #### 方式二：手动命令行安装
 
@@ -87,7 +87,7 @@ npx @deepseek-ai/dsh --profile qqbot
 | `/dnd combat` | 查看最近一场独立战斗代理的模型与 Token 用量 |
 | `/dnd dungeons` / `/dnd search <词条>` / `/dnd spells [职业]` | 列模组 / 查[灰机 D&D wiki](https://dnd.huijiwiki.com/wiki/) / 查职业法术表 |
 | `/bot-me` | 查看你自己的 `openid`（群里同时返回群 `openid`，配主人/白名单时使用） |
-| `/bot-doctor` | 检查插件运行时配置与依赖健康状态 |
+| `/bot-doctor [fix-schedules [dry]]` | 检查插件运行时配置、依赖与全局定时任务健康状态（`fix-schedules` 安全改绑滞留旧人设任务） |
 
 ### 独立战斗代理（可选，默认关闭）
 
@@ -116,14 +116,14 @@ dnd:
 | 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显、`append_notes`/`remove_notes` 增量备注、体型 `size`/`reach`）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪（自动导入体型与触及）、法术位/专长次数管理、`transfer` 转移专注、短休/长休（联动世界时钟自动结算） |
 | 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（含 `defense_mod.while_alive` 节点护盾与 `phase_shift` Boss 神话转阶段，安全无 `eval` 公式求值） |
 | 战斗 | `dnd_initiative` / `dnd_position` / `dnd_consult_dm` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone`；战斗子代理专属静默只读请示主 DM（`dnd_consult_dm`，每回合限 1 次） |
-| 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节与暗门）、地图推送、互斥触发器与施法者 `spellbook`/`escort` 刷怪、受控原书检索（`source` 限流 3000 字）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、世界/派系时钟（绑定休息推进） |
-| 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览）、停团收尾、5e/5R SRD 查询（5R 优先 SRD 5.2 并自动回退 2014） |
+| 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` / `dnd_faction` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节、`outline` 大纲场景软提醒与暗门）、地图推送（支持 `baseId:img/...` 跨本玩家图）、互斥触发器与施法者 `spellbook`/`escort` 刷怪、改编层优先与跨本别名归一的受控原书检索（`source` 限流 3000 字且置顶改编定调）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、战略时钟（支持 `progress` 正向进度、里程碑 `milestones` 与休息自动推进）与 DM 私有势力表（`dnd_faction` 含数值好感与 8 档态势，停团可用、战斗咨询只读） |
+| 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览、时钟/势力快照、`outline` 预警及 `unpack_targets`/`adaptation_notes` 同步写入 `prep-queue.json`）、停团收尾、5e/5R SRD 查询（5R 优先 SRD 5.2 并自动回退 2014） |
 
 ### 模组、配置与延伸阅读
 
-- **内置「沉钟修道院」**：原创 7 房间 1–3 级小地城；自定义模组 JSON 放入 `<dnd.root>/adventures/` 即可热重载生效（商业模组请勿提交至仓库）。
-- **仅开团可见**：未开团的 QQ 会话与私聊不挂载 `dnd_*` 工具（节省约上万 Token），停团期仅保留查账本与备团所需工具。
-- **相关文档**：**[模组编写指南](./skills/dnd-module-authoring/guide.md)** ｜ **[扩展规则 Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[骰运与实战 DPS 统计 Skill](./skills/dnd-combat-stats/SKILL.md)** ｜ **[状态长期化开发笔记](./docs/dnd-long-lived-state.md)**
+- **内置「沉钟修道院」**：原创 7 房间 1–3 级小地城；自定义模组 JSON 放入 `<dnd.root>/adventures/` 即可热重载生效（商业模组请勿提交至仓库）。支持只读多底座挂载与独立改编层（`adaptation.json`、`adaptation/*.md`、`entities` 跨本实体去重、`baseId:img/...` 跨本地图），以及「总纲全拆 + `status: "outline"` 副本占位 + 停团按 `prep-queue.json` 按需精拆」工作流，`npm run validate:adventures -- --strict` 自动拦截跨本冲突与路径越界。
+- **仅开团可见**：未开团的 QQ 会话与私聊不挂载 `dnd_*` 工具（节省约上万 Token），停团期仅保留查账本、时钟/势力与备团所需工具。
+- **相关文档**：**[模组编写技能](./skills/dnd-module-authoring/SKILL.md)** ｜ **[模组编写指南](./skills/dnd-module-authoring/guide.md)** ｜ **[扩展规则 Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[骰运与实战 DPS 统计 Skill](./skills/dnd-combat-stats/SKILL.md)** ｜ **[状态长期化开发笔记](./docs/dnd-long-lived-state.md)**
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|

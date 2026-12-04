@@ -6,7 +6,9 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
-## [Unreleased]
+## [0.12.0] - 2026-12-05
+
+> 本版本向后兼容 `0.11.x` / `0.10.x` 团档、角色卡与共享笔记，无需配置或团档数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。若此前在旧版本中使用过定时任务并切换过人设或执行过 `/new`，建议重启后在 QQ 运行 `/bot-doctor`（并按需执行 `/bot-doctor fix-schedules`）一键排查并无损改绑滞留在旧人设上的定时任务。
 
 ### 新功能与增强
 
@@ -18,6 +20,21 @@
   - 新增仅战斗子代理可见的 `dnd_consult_dm({ question, context? })` 工具（每回合限 1 次，主 DM 在所有视图下均不可见），用于在战中遇团档/账本查不到的战前口头约定、跨房非战斗分队裁定或模组改编取舍时同步私下请示主 DM；
   - 新增主 DM 临时只读 `'consult'` 工具视图（仅放行 `dnd_lookup`、`dnd_srd` 与只读覆盖版 `dnd_chronicle(search|list)`；宿主不支持覆盖时安全降级隐藏 `dnd_chronicle`，绝不回退 `'full'`，且写路径仍由工具层并发锁严格拒绝）；
   - 出站路由器新增静默捕获闸门（`SilentCaptureChannel`），咨询期间零流式帧、零消息、零工具回显、零互动/笔记结算与 `mediaReview` 副作用外发到 QQ 群；超时、主 DM 忙或报错时必清理捕获并恢复 `'waiting'` 视图，返回降级裁定提示而不阻塞战斗，并在 `/dnd combat` 中以 `consult:` 独立分轨统计用量。
+- **D&D 模组改编层、跨本实体去重、战略时钟/势力表与按需精拆联动**：
+  - 新增独立模组改编层（`adaptation.json` + 可选 `adaptation/*.md`）：支持在 `dnd/adventures/<campaignId>/` 只读挂载一本或多本底座（兼容已拆 `adventure.json` 与纯原书资料目录，绝不写回原书），通过 `bases`、`include`/`exclude`（支持可选裁剪 `reason`）、`overrides` 内存合并并联动监听多目录 `mtime` 热重载；`site.maps` 与 `battlemap.art` 支持 `baseId:img/...` 跨本引用玩家版地图并拦截路径越界；`dnd_lookup(kind="source")` 按「改编层 → 挂载底座」优先回落，并在命中含 `canonNote`/`override` 的实体（大小写不敏感匹配 `canonicalId`/`name`/中英文 `aliases`）时置顶 ≤ 600 字「【改编覆写优先】」防串味卡片（命中已 `exclude` 实体时置顶「【本战役已裁剪/移除】」提醒）；
+  - 新增跨本实体去重表 `entities`（`canonicalId` / `primaryBook` / `aliases` / `sources` / `canonNote` / `override`）：多底座归并严格按「`primaryBook`（缺省 `sources[0].book`）作主条目 → 其余底座仅补 `aliases`/`knows`/缺失可选字段 → `override` 最高优先级覆写」合并，防后续短条目覆盖详尽设定；`findNpc`/`findSite`/`dnd_lookup` 统一解析别名，查到已 `exclude` 实体明确返回已移除说明，未声明重名或同 ID 实体由 `validateAdventure` 与 `npm run validate:adventures -- --strict` 硬报错拦截；
+  - 升级战略时钟 `dnd_clock` 并新增独立势力表 `dnd_faction`：支持模组/改编层声明 `Adventure.clocks` 与 `Adventure.factions`（建团入档、旧团懒同步不覆盖已有进度）；`dnd_clock` 新增 `mode: 'progress'` 正向进度、`milestones`（`setFlags`、按区间跨越 `prev < at && at <= next` 判定并持久化 `reachedMilestones` 防回退重触）及正/负 `steps`；`dnd_faction` 支持数值好感与 8 档态势（`hostile|wary|neutral|friendly|allied|subdued|recruited|defeated`）及备注（`list|show|update|adjust|note`，加入停团工具白名单、战斗咨询 `'consult'` 视图仅放行只读 `list|show`）；`Condition` 扩展 `{ clock }` 与 `{ faction }` 条件，且时钟与势力表永不泄露至玩家状态；
+  - 新增 `Site.status: "outline"` 大纲占位（省略 `rooms` 自动合成稳定入口房 `<siteId>-entry`，日后正式精拆更换 `entry` 时由 `reconcileAdventureState` 自动迁移旧团档坐标；`dnd_move` 进入时输出含 `recommendedLevels` 与 `sourceRef` 的软提醒），打通 `dnd_prepare(action="show|save")` 与 `<adventure.dir>/prep-queue.json` 双向联动（`unpack_targets` / `adaptation_notes` 原子镜像并在停团确认末尾提示 1 句脱敏宿主轻提示），并同步升级 `skills/dnd-module-authoring/{SKILL,guide}.md`（Phase 0 改编规划、Phase B1 总纲全拆、Phase B2 按需精拆快车道）。
+- **`/bot-doctor` 全局定时任务健康自检与安全一键改绑（`/bot-doctor fix-schedules [dry]`）**：
+  - `/bot-doctor` 补齐当前会话定时任务计数并新增全局定时任务体检摘要，自动归类 `正常挂载`、`滞留旧人设`、`未绑定孤儿空转`、`目标会话缺失/损坏`、`重复规则` 与 `独立会话（new/new_once）` 六类状态；
+  - 新增管理员子命令 `/bot-doctor fix-schedules`（支持 `dry` 预览）：仅自动将明确归属的滞留旧人设任务原地改绑到对应群/私聊当前活跃会话（内置跨会话同规则查重防新旧双跑，目标会话未落盘时安全跳过）；对未绑定孤儿、损坏会话与重复任务绝不盲删，输出精确 `taskId` / `sessionId` 与手动清理指引。
+
+### 修复与加固
+
+- **彻底修复 DSH v2 / `rrule` 定时任务迁移失效与重启/空闲驱逐后空转丢消息**：
+  - 统一兼容宿主 `ctx.schedule.catalog()` 与本地 `storages/schedule.json` 的 v2（`target.sessionId`、缺省 `status` 默认 `active`、`timing.kind === 'rrule'`）及 v1 字段，放宽固定间隔下限至 60 秒，并将兜底重建提示同步升级为当前 `schedule_create` 的 `rrule` 参数规范；
+  - 修正入站调用时序：改为在 `SessionManager.getOrCreate()` 创建/恢复新会话**之后**再原地改绑，消除新 UUID 触发宿主 `validateTarget` 拒收；切回磁盘已存在人设会话时立即改绑，新建会话待迁移批次轻量持久化至 `~/.dsh-qqbot/pending-schedule-migrations.json`（重启不丢），校验 `schedule.edit()` 非抛错错误码并移除 `persona-handoff` 交接时的重复重建提示注入；
+  - 通过 `host-adapter` 接入宿主 `schedule/resolve-agent` 唤醒钩子：仅接管本 bot 当前活跃绑定 QQ 会话（含开放模式首次开会话落盘派生 ID 及群记忆目录兜底，配合 per-key 并发互等锁与 `await` 后 `currentSessionId` 复检，不劫持 Web 或孤儿会话），修复进程重启或空闲驱逐后定时任务空转不回发 QQ 的问题；`/new` 换新 `sessionId` 时同步更新 `persona-state.json` 消除漂移。
 
 ## [0.11.0] - 2026-12-04
 

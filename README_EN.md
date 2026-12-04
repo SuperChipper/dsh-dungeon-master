@@ -20,14 +20,14 @@ Paste this prompt to your AI coding assistant (DSH / Claude Code / Antigravity /
 Please install or upgrade the DSH plugin dsh-dungeon-master (plugin ID: im-qqbot) on my machine:
 1. Read docs/AGENT_GUIDE.md first (if not present locally yet, read node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md after installation or https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md), and strictly follow its guardrails.
 2. Confirm my target DSH profile (default to web if unspecified), check Node (>= 20.3.0) and dsh versions, and if the conflicting package @tencent-connect/dsh-qqbot is installed in that profile, back up ~/.dsh/profiles/<profile>/cordis.patch.yml first and cleanly remove the old package while preserving credentials.
-3. Install or upgrade (npm: dsh plugin --profile <profile> add dsh-dungeon-master; or build and link local source). If I am upgrading from <0.11.0 (0.10.x, 0.9.x, or <0.9.0) to 0.11.x, verify the migration checklist inside AGENT_GUIDE, back up cordis.patch.yml before editing, and merge only the im-qqbot entry using a YAML parser.
+3. Install or upgrade (npm: dsh plugin --profile <profile> add dsh-dungeon-master; or build and link local source). If I am upgrading from <0.12.0 (0.11.x, 0.10.x, 0.9.x, or <0.9.0) to 0.12.x, verify the migration checklist inside AGENT_GUIDE, back up cordis.patch.yml before editing, and merge only the im-qqbot entry using a YAML parser.
 4. Never print or echo appSecret, apiKey, or personal voice_id values, and never invent unconfirmed third-party gateway URLs, model IDs, or API key env var names.
-5. Remind me to restart the dsh process once finished so the updated server bundle loads, then guide me through QR binding under DSH Web -> Plugins -> QQ Bot and running /bot-me, /bot-doctor, and /dnd start to verify.
+5. Remind me to restart the dsh process once finished so the updated server bundle loads, then guide me through QR binding under DSH Web -> Plugins -> QQ Bot and running /bot-me, /bot-doctor (plus /bot-doctor fix-schedules if migrating older scheduled tasks), and /dnd start to verify.
 ```
 
 See **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)** for full details (also bundled in the npm package).
 
-`0.11.0+` exposes the `ctx.qqbot` Cordis companion service and unifies TTS synthesis into a three-tier chain (extracting private TTS providers and `qqbot_sing`; legacy keys load safely and auto-clean on save), adds configurable combat persona, `/effort`, `/dnd delegate`, relaxed reaction auth & `dm_override`, tactical grid `teleport`, and `dnd_initiative leave`, plus hardened trigger `requires` filtering, split-party fight rooms, combat handoff context, source keyword windows, and stale button guards; backwards-compatible with `0.10.x`/`0.9.x` saves and [`/learn`](./skills/learn/SKILL.md) with no data migration required.
+`0.12.0+` adds coexisting D&D 5R (2024) ruleset support with SRD 5.2 fallback, private read-only combat-to-DM consultation (`dnd_consult_dm`), independent module adaptation layers with cross-book entity deduplication (`adaptation.json` / `entities`), upgraded strategic clocks & factions (`dnd_clock` / `dnd_faction`), and outline on-demand unpacking; fully fixes DSH v2/`rrule` scheduled-task migration and post-restart wake routing (`schedule/resolve-agent`), and adds global schedule health auditing + safe `/bot-doctor fix-schedules` retargeting; backwards-compatible with `0.11.x`/`0.10.x`/`0.9.x` saves and [`/learn`](./skills/learn/SKILL.md) with no data migration required.
 
 #### Option B: Manual CLI Install
 
@@ -87,7 +87,7 @@ No preset switch or separate session is needed: active campaigns inject compact 
 | `/dnd combat` | Show dedicated combat agent route and cached/uncached token usage |
 | `/dnd dungeons` / `/dnd search <term>` / `/dnd spells [class]` | List modules / query [Huiji D&D wiki](https://dnd.huijiwiki.com/wiki/) / list class spells |
 | `/bot-me` | Show your `openid` (plus the group `openid` when sent in a group) for owner/allowlist setup |
-| `/bot-doctor` | Run runtime diagnostics and dependency checks |
+| `/bot-doctor [fix-schedules [dry]]` | Run runtime diagnostics, dependency checks, and global schedule audit (`fix-schedules` safely retargets stale-persona tasks) |
 
 ### Dedicated Combat Agent (Optional, Off by Default)
 
@@ -116,14 +116,14 @@ dnd:
 | Characters | `dnd_character`, `dnd_resource`, `dnd_rest` | Sheet CRUD (compact update diffs, `append_notes`/`remove_notes`, creature `size`/`reach`), player binding, `delegate`, NPC `companion_status` (`following`/`stationed`/`retired`), SRD monsters (auto-importing size & reach), slots/uses, zero-cost `transfer`, short/long rests (with automatic world-clock settlement) |
 | Rules | `dnd_rule` | Hot-register/manage `campaign` or `global` custom combat hooks (including `defense_mod.while_alive` node shields & `phase_shift` Boss phases) with no-`eval` formulas |
 | Combat | `dnd_initiative`, `dnd_position`, `dnd_consult_dm` | Initiative control, `leave` combat & `rehearsal` sandbox, cross-room/trigger `reinforce`, round `alert` reminders, mid-combat parley `pause`/`resume`, `ready` actions, grid layout, `teleport`, `swap`, multi-tile Dijkstra & `squeeze` movement, 3D `z`, `area`, persistent `zone`; combat-subagent-only silent read-only main DM consult (`dnd_consult_dm`, max 1/turn) |
-| Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle`, `dnd_clock` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync & secret doors), map pushing, mutex triggers & caster `spellbook`/`escort` spawns, bounded `source` reader (3k-char cap), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds), DM-only world/faction clocks |
-| Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief` overview), atomic end/pause, 5e/5R SRD queries (5R prefers SRD 5.2 with automatic 2014 fallback) |
+| Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle`, `dnd_clock`, `dnd_faction` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync, `outline` soft alerts & secret doors), map pushing (including `baseId:img/...` cross-book player maps), mutex triggers & caster `spellbook`/`escort` spawns, adaptation-first bounded `source` reader (3k-char cap, canon-override pinning & cross-book entity aliases), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds), DM-only strategic clocks (`countdown`/`progress` with milestones & rest ticks) & faction standings (`dnd_faction`, paused-available, read-only in consult) |
+| Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief`, clock/faction snapshots, `outline` alerts & `unpack_targets`/`adaptation_notes` mirrored to `prep-queue.json`), atomic end/pause, 5e/5R SRD queries (5R prefers SRD 5.2 with automatic 2014 fallback) |
 
 ### Modules, Config & Docs
 
-- **Built-in *"The Sunken Bell Abbey"***: Original 7-room level 1–3 adventure; place custom JSON modules in `<dnd.root>/adventures/` for hot reload (do not commit commercial modules).
-- **Zero overhead outside games**: Non-campaign chats never load `dnd_*` tools (~10k tokens saved); paused chats keep ledger/prep tools only.
-- **Guides**: **[Module Authoring Guide](./skills/dnd-module-authoring/guide.md)** (ZH) ｜ **[`dnd-rule-extension` Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[`dnd-combat-stats` Skill](./skills/dnd-combat-stats/SKILL.md)** (ZH) ｜ **[Long-Lived State Notes](./docs/dnd-long-lived-state.md)** (ZH)
+- **Built-in *"The Sunken Bell Abbey"***: Original 7-room level 1–3 adventure; place custom JSON modules in `<dnd.root>/adventures/` for hot reload (do not commit commercial modules). Supports read-only multi-base mounting with an independent adaptation layer (`adaptation.json`, `adaptation/*.md`, `entities` deduplication, `baseId:img/...` cross-book maps) and an outline-first / on-demand unpacking workflow (`status: "outline"` + `prep-queue.json`), guarded by `npm run validate:adventures -- --strict`.
+- **Zero overhead outside games**: Non-campaign chats never load `dnd_*` tools (~10k tokens saved); paused chats keep ledger, clock/faction, and prep tools only.
+- **Guides**: **[Module Authoring Skill](./skills/dnd-module-authoring/SKILL.md)** (ZH) ｜ **[Module Authoring Guide](./skills/dnd-module-authoring/guide.md)** (ZH) ｜ **[`dnd-rule-extension` Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[`dnd-combat-stats` Skill](./skills/dnd-combat-stats/SKILL.md)** (ZH) ｜ **[Long-Lived State Notes](./docs/dnd-long-lived-state.md)** (ZH)
 
 | Config Key | Default | Description |
 |------------|---------|-------------|
