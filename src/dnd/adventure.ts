@@ -12,8 +12,18 @@
  * 加 `adventures/<id>/sites/*.json`（大模组按场景拆文件）。商业模组的文本只放本地，不要提交。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import type { Logger } from '../types.ts';
+import {
+  type ResolvedAdaptation,
+  buildAdaptationAdventure,
+  collectAdaptationWatchedFiles,
+  ensureOutlineSite,
+  mergeLocalSites,
+  parseBaseImagePrefix,
+  resolveAdventureImagePath,
+  resolveEntityAlias,
+} from './adaptation.ts';
 import {
   type Dungeon,
   type DungeonMonster,
@@ -39,6 +49,103 @@ export const QUEST_STATUSES: readonly QuestStatus[] = ['offered', 'active', 'com
 export const FACT_VIAS = ['ask', 'persuade', 'intimidate', 'insight', 'captured', 'charmed', 'rumor'] as const;
 export type FactVia = typeof FACT_VIAS[number];
 
+// ── 战略时钟与势力表声明类型（供模组/改编层与 clocks.ts / factions.ts 共用） ──
+
+const CLOCK_MODES_VALID = ['countdown', 'progress'] as const;
+const CLOCK_CADENCES_VALID = ['long_rest', 'short_rest', 'any_rest', 'manual'] as const;
+
+export interface ClockMilestone {
+  /** 到达该刻度时触发（1..total） */
+  at: number;
+  /** 里程碑效果/事件提示（仅 DM 可见） */
+  text: string;
+  /** 触发该里程碑时自动设置的模组 flag 列表 */
+  setFlags?: string[];
+}
+
+export interface AdventureClockDef {
+  /** 模组内唯一时钟 id */
+  id: string;
+  /** 时钟名称（仅 DM 可见） */
+  name: string;
+  /** 满格/到期触发效果（仅 DM 可见） */
+  effect: string;
+  /** countdown（缺省，倒计时）或 progress（正向进度条） */
+  mode?: 'countdown' | 'progress';
+  /** 推进节奏（缺省由 clocks.ts 处理） */
+  cadence?: 'long_rest' | 'short_rest' | 'any_rest' | 'manual';
+  /** 总刻度（正整数 >= 1） */
+  total: number;
+  /** 可选初始值（progress 模式下为初始进度，默认 0；countdown 模式下可选） */
+  initial?: number;
+  /** 到期后是否循环重置 */
+  repeat?: boolean;
+  /** 多阶段里程碑 */
+  milestones?: ClockMilestone[];
+  /** 到期/满格时自动设置的模组 flag */
+  setFlags?: string[];
+  /** 可选 DM 备注 */
+  notes?: string;
+}
+
+export const FACTION_STATUSES = [
+  'hostile',
+  'wary',
+  'neutral',
+  'friendly',
+  'allied',
+  'subdued',
+  'recruited',
+  'defeated',
+] as const;
+export type FactionStatus = (typeof FACTION_STATUSES)[number];
+
+export interface AdventureFactionDef {
+  /** 模组内唯一势力 id */
+  id: string;
+  /** 势力名称 */
+  name: string;
+  /** 势力别名（跨本去重/检索用） */
+  aliases?: string[];
+  /** DM 视角简述 */
+  summary?: string;
+  /** 势力目标/动机 */
+  goal?: string;
+  /** 初始数值好感（默认 0） */
+  standing?: number;
+  /** 好感下限（默认 -10） */
+  minStanding?: number;
+  /** 好感上限（默认 10） */
+  maxStanding?: number;
+  /** 好感分档说明，如 { "-5": "敌对追杀", "5": "愿意补给" } */
+  tiers?: Record<string, string>;
+  /** 初始离散态势（默认 neutral） */
+  status?: FactionStatus;
+  /** 初始 DM 备注 */
+  notes?: string;
+}
+
+export type SiteStatus = 'unpacked' | 'outline';
+
+export interface SourceRef {
+  book?: string;
+  chapter?: string;
+  notes?: string;
+}
+
+export interface SourceDirEntry {
+  /** 改编层（'adaptation'）或挂载底座 id */
+  id: string;
+  /** 展示名称 */
+  label?: string;
+  /** 绝对目录路径 */
+  dir: string;
+  /** 检索优先级权重（越小越优先；改编层为 0，底座从 1 递增） */
+  priority: number;
+  /** 是否为改编层目录 */
+  isAdaptation?: boolean;
+}
+
 /** 字符串是 flag id 的简写 */
 export type Condition =
   | string
@@ -51,6 +158,10 @@ export type Condition =
   | { lead: string }
   /** 全队 PC 最低等级 ≥ n */
   | { level: number }
+  /** 战略时钟条件：按时钟 id 检查当前刻度区间或是否已触发 */
+  | { clock: string; min?: number; max?: number; triggered?: boolean }
+  /** 势力条件：按势力 id 检查好感区间或离散态势 */
+  | { faction: string; minStanding?: number; maxStanding?: number; status?: FactionStatus | FactionStatus[] }
   | { all: Condition[] }
   | { any: Condition[] }
   | { not: Condition };
@@ -136,6 +247,12 @@ export interface Site {
   id: string;
   name: string;
   kind?: 'dungeon' | 'hub';
+  /** unpacked（缺省，已精拆）或 outline（大纲占位场景，可省 rooms，加载时自动合成稳定入口房） */
+  status?: SiteStatus;
+  /** 原书/改编推荐队伍等级区间（outline 进入预警与按需精拆调难用） */
+  recommendedLevels?: { min: number; max: number };
+  /** 原书定位参考（outline 软提醒与按需精拆快车道用） */
+  sourceRef?: SourceRef;
   chapter?: string;
   /** DM 视角的一两句概述 */
   summary?: string;
@@ -261,10 +378,20 @@ export interface Adventure {
   quests: Quest[];
   /** flag 要先声明，校验和工具都会拒绝没声明的 */
   flags: FlagDef[];
+  /** 模组/改编层预设战略时钟（建团自动入档、旧团懒同步） */
+  clocks?: AdventureClockDef[];
+  /** 模组/改编层预设势力表（建团自动入档、旧团懒同步） */
+  factions?: AdventureFactionDef[];
   routes?: Route[];
   milestones?: Milestone[];
   /** 目录形式模组的所在目录，地图图片相对它；加载时填，不写在 JSON 里 */
   dir?: string;
+  /** 改编层解析元数据（挂载底座、去重实体、裁剪列表）；加载时填，不写在 JSON 里 */
+  adaptation?: ResolvedAdaptation;
+  /** 多源原书检索目录（改编层 + 各挂载底座）；加载时填，不写在 JSON 里 */
+  sourceDirs?: SourceDirEntry[];
+  /** 挂载只读底座目录映射（baseId -> 绝对路径，供 baseId:img/... 安全解析）；加载时填 */
+  baseDirs?: Record<string, string>;
 }
 
 // ── 索引 ──
@@ -297,12 +424,22 @@ export function siteOfRoom(adv: Adventure, roomId: string): Site | undefined {
 }
 
 export function findSite(adv: Adventure, siteId: string): Site | undefined {
-  return adv.sites.find((s) => s.id === siteId);
+  const q = siteId.trim();
+  const direct = adv.sites.find((s) => s.id === q);
+  if (direct !== undefined) return direct;
+  const entity = resolveEntityAlias(adv, q, 'site');
+  return entity === undefined ? undefined : adv.sites.find((s) => s.id === entity.canonicalId);
 }
 
 export function findNpc(adv: Adventure, query: string): Npc | undefined {
   const q = query.trim();
-  return adv.npcs.find((n) => n.id === q) ?? adv.npcs.find((n) => n.name === q || n.aliases?.includes(q) === true);
+  const qLower = q.toLowerCase();
+  const direct = adv.npcs.find((n) => n.id === q)
+    ?? adv.npcs.find((n) => n.name === q || n.aliases?.includes(q) === true)
+    ?? adv.npcs.find((n) => n.id.toLowerCase() === qLower || n.name.toLowerCase() === qLower || n.aliases?.some((a) => a.toLowerCase() === qLower) === true);
+  if (direct !== undefined) return direct;
+  const entity = resolveEntityAlias(adv, q, 'npc');
+  return entity === undefined ? undefined : adv.npcs.find((n) => n.id === entity.canonicalId);
 }
 
 export function findQuest(adv: Adventure, query: string): Quest | undefined {
@@ -419,6 +556,23 @@ export function validateAdventure(input: unknown): Adventure {
   const roomIds = new Set<string>();
   const siteIds = unique('场景', adv.sites.map((s) => s.id));
   for (const site of adv.sites) {
+    if (site.status !== undefined && site.status !== 'unpacked' && site.status !== 'outline') {
+      throw new Error(`场景 ${site.id} 的 status 只能是 unpacked 或 outline`);
+    }
+    if (site.recommendedLevels !== undefined) {
+      const rl = site.recommendedLevels;
+      if (
+        typeof rl !== 'object' || rl === null
+        || typeof rl.min !== 'number' || !Number.isInteger(rl.min) || rl.min < 1
+        || typeof rl.max !== 'number' || !Number.isInteger(rl.max) || rl.max < rl.min
+      ) {
+        throw new Error(`场景 ${site.id} 的 recommendedLevels 必须是 { min, max } 正整数且 min <= max`);
+      }
+    }
+    if (site.sourceRef !== undefined && (typeof site.sourceRef !== 'object' || site.sourceRef === null)) {
+      throw new Error(`场景 ${site.id} 的 sourceRef 必须是对象`);
+    }
+    if (site.status === 'outline') ensureOutlineSite(site);
     if (typeof site.name !== 'string' || !Array.isArray(site.rooms) || site.rooms.length === 0) throw new Error(`场景 ${site.id} 缺少 name 或 rooms`);
     if (site.kind !== undefined && site.kind !== 'dungeon' && site.kind !== 'hub') throw new Error(`场景 ${site.id} 的 kind 只能是 dungeon 或 hub`);
     if (isHub(site)) layoutHub(site);
@@ -445,6 +599,8 @@ export function validateAdventure(input: unknown): Adventure {
   const leadIds = unique('线索', adv.leads.map((l) => l.id));
   const questIds = unique('任务', adv.quests.map((q) => q.id));
   const flagIds = unique('flag', adv.flags.map((f) => f.id));
+  const clockIds = unique('时钟', (adv.clocks ?? []).map((ck) => ck.id));
+  const factionIds = unique('势力', (adv.factions ?? []).map((f) => f.id));
   const triggerIds = unique('触发器', allTriggers(adv).map((t) => t.trigger.id));
   unique('信息', allFacts(adv).map((f) => f.fact.id));
 
@@ -461,6 +617,23 @@ export function validateAdventure(input: unknown): Adventure {
       if ('npc' in atom) return need(npcIds.has(atom.npc), `${owner} 的条件指向不存在的 NPC ${atom.npc}`);
       if ('lead' in atom) return need(leadIds.has(atom.lead), `${owner} 的条件指向不存在的线索 ${atom.lead}`);
       if ('level' in atom) return need(typeof atom.level === 'number', `${owner} 的 level 条件要是数字`);
+      if ('clock' in atom) {
+        need(typeof atom.clock === 'string' && clockIds.has(atom.clock), `${owner} 的条件指向不存在的时钟 ${String(atom.clock)}`);
+        if (atom.min !== undefined) need(typeof atom.min === 'number' && Number.isFinite(atom.min), `${owner} 的 clock.min 要是数字`);
+        if (atom.max !== undefined) need(typeof atom.max === 'number' && Number.isFinite(atom.max), `${owner} 的 clock.max 要是数字`);
+        if (atom.triggered !== undefined) need(typeof atom.triggered === 'boolean', `${owner} 的 clock.triggered 要是布尔值`);
+        return;
+      }
+      if ('faction' in atom) {
+        need(typeof atom.faction === 'string' && factionIds.has(atom.faction), `${owner} 的条件指向不存在的势力 ${String(atom.faction)}`);
+        if (atom.minStanding !== undefined) need(typeof atom.minStanding === 'number' && Number.isFinite(atom.minStanding), `${owner} 的 faction.minStanding 要是数字`);
+        if (atom.maxStanding !== undefined) need(typeof atom.maxStanding === 'number' && Number.isFinite(atom.maxStanding), `${owner} 的 faction.maxStanding 要是数字`);
+        if (atom.status !== undefined) {
+          const list = Array.isArray(atom.status) ? atom.status : [atom.status];
+          need(list.length > 0 && list.every((st) => FACTION_STATUSES.includes(st)), `${owner} 的 faction.status 无效，只能是 ${FACTION_STATUSES.join('/')}`);
+        }
+        return;
+      }
       need(false, `${owner} 的条件格式不对: ${JSON.stringify(atom)}`);
     });
   };
@@ -551,6 +724,41 @@ export function validateAdventure(input: unknown): Adventure {
     need(siteIds.has(route.from) && siteIds.has(route.to), `路线 ${route.from} → ${route.to} 指向不存在的场景`);
   }
   for (const m of adv.milestones ?? []) checkCondition(m.when, `${m.level} 级里程碑`);
+  for (const ck of adv.clocks ?? []) {
+    need(typeof ck.name === 'string' && ck.name.trim().length > 0, `时钟 ${ck.id} 缺少 name`);
+    need(typeof ck.effect === 'string' && ck.effect.trim().length > 0, `时钟 ${ck.id} 缺少 effect`);
+    need(typeof ck.total === 'number' && Number.isInteger(ck.total) && ck.total >= 1, `时钟 ${ck.id} 的 total 必须是 >= 1 的整数`);
+    if (ck.mode !== undefined) {
+      need(CLOCK_MODES_VALID.includes(ck.mode), `时钟 ${ck.id} 的 mode 只能是 ${CLOCK_MODES_VALID.join('/')}`);
+    }
+    if (ck.cadence !== undefined) {
+      need(CLOCK_CADENCES_VALID.includes(ck.cadence), `时钟 ${ck.id} 的 cadence 只能是 ${CLOCK_CADENCES_VALID.join('/')}`);
+    }
+    if (ck.initial !== undefined) {
+      need(typeof ck.initial === 'number' && Number.isInteger(ck.initial) && ck.initial >= 0 && ck.initial <= ck.total, `时钟 ${ck.id} 的 initial 必须在 0..${ck.total} 之间`);
+    }
+    checkFlags(ck.setFlags, `时钟 ${ck.id}`);
+    if (ck.milestones !== undefined) {
+      need(Array.isArray(ck.milestones), `时钟 ${ck.id} 的 milestones 要是数组`);
+      for (const ms of ck.milestones) {
+        need(typeof ms.at === 'number' && Number.isInteger(ms.at) && ms.at >= 1 && ms.at <= ck.total, `时钟 ${ck.id} 的里程碑 at 必须在 1..${ck.total} 之间`);
+        need(typeof ms.text === 'string' && ms.text.trim().length > 0, `时钟 ${ck.id} 的里程碑缺少 text`);
+        checkFlags(ms.setFlags, `时钟 ${ck.id} 里程碑@${ms.at}`);
+      }
+    }
+  }
+  for (const f of adv.factions ?? []) {
+    need(typeof f.name === 'string' && f.name.trim().length > 0, `势力 ${f.id} 缺少 name`);
+    if (f.status !== undefined) {
+      need(FACTION_STATUSES.includes(f.status), `势力 ${f.id} 的 status 无效，只能是 ${FACTION_STATUSES.join('/')}`);
+    }
+    if (f.standing !== undefined) need(typeof f.standing === 'number' && Number.isFinite(f.standing), `势力 ${f.id} 的 standing 要是数字`);
+    if (f.minStanding !== undefined) need(typeof f.minStanding === 'number' && Number.isFinite(f.minStanding), `势力 ${f.id} 的 minStanding 要是数字`);
+    if (f.maxStanding !== undefined) need(typeof f.maxStanding === 'number' && Number.isFinite(f.maxStanding), `势力 ${f.id} 的 maxStanding 要是数字`);
+    if (f.minStanding !== undefined && f.maxStanding !== undefined) {
+      need(f.minStanding <= f.maxStanding, `势力 ${f.id} 的 minStanding 不能大于 maxStanding`);
+    }
+  }
   return adv;
 }
 
@@ -564,6 +772,10 @@ export function adventureWarnings(adv: Adventure): string[] {
   for (const { trigger } of allTriggers(adv)) for (const f of trigger.set ?? []) produced.add(f);
   for (const { fact } of allFacts(adv)) for (const f of fact.set ?? []) produced.add(f);
   for (const q of adv.quests) for (const f of q.reward.set ?? []) produced.add(f);
+  for (const ck of adv.clocks ?? []) {
+    for (const f of ck.setFlags ?? []) produced.add(f);
+    for (const ms of ck.milestones ?? []) for (const f of ms.setFlags ?? []) produced.add(f);
+  }
   const used = new Set<string>();
   const collect = (cond: Condition | undefined): void => {
     if (cond === undefined) return;
@@ -595,10 +807,10 @@ export function adventureWarnings(adv: Adventure): string[] {
     if (giver !== undefined && giver.offers?.includes(quest.id) !== true) warnings.push(`任务 ${quest.id} 的发布人 ${giver.id} 的 offers 里没有它`);
   }
 
-  // 关键场景至少要有两条线索指过去（三线索原则的宽松版）
+  // 关键场景至少要有两条线索指过去（三线索原则的宽松版）；outline 大纲占位场景暂未精拆免报
   const startSite = siteOfRoom(adv, adv.start)?.id;
   for (const site of adv.sites) {
-    if (site.id === startSite || site.knownWhen === undefined) continue;
+    if (site.id === startSite || site.knownWhen === undefined || site.status === 'outline') continue;
     const incoming = adv.leads.filter((l) => l.points.site === site.id || (l.points.room !== undefined && siteOfRoom(adv, l.points.room)?.id === site.id));
     if (incoming.length < 2) warnings.push(`场景 ${site.id} 只有 ${incoming.length} 条线索指向它，玩家可能找不到`);
   }
@@ -642,6 +854,7 @@ export function adventureWarnings(adv: Adventure): string[] {
   // ── 空间与体型巡检（防不可达房间、门出口错配、10/20尺未翻倍、大体型塞不下与漏写 size） ──
   const graph = roomGraph(adv);
   for (const site of adv.sites) {
+    if (site.status === 'outline') continue;
     if (!isHub(site) && site.rooms.length > 1) {
       const siteGraph: RoomGraph = { rooms: site.rooms };
       const reachable = new Set<string>([site.entry]);
@@ -782,7 +995,7 @@ export function expectedLargePlusSrdSize(srd: string | undefined): CreatureSize 
 
 const DM_MAP_NAME_RE = /(?:^|[-_.\s])dm(?:[-_.\s.]|$)|dm[-_]?map/i;
 
-/** 校验模组引用的地图与战斗底图文件（路径越界、文件缺失、疑似误用含编号/暗门的 DM 版原图） */
+/** 校验模组引用的地图与战斗底图文件（路径越界、未挂载底座、文件缺失、疑似误用含编号/暗门的 DM 版原图） */
 export function adventureImageWarnings(adv: Adventure, isDir: boolean): string[] {
   const warnings: string[] = [];
   const check = (owner: string, relImage: string): void => {
@@ -790,11 +1003,15 @@ export function adventureImageWarnings(adv: Adventure, isDir: boolean): string[]
       warnings.push(`单文件模组用不了地图图片（${relImage}），要放进目录`);
       return;
     }
-    if (adv.dir === undefined) return;
-    const full = resolve(adv.dir, relImage);
-    const rel = relative(adv.dir, full);
-    if (rel.startsWith('..') || isAbsolute(rel)) {
-      warnings.push(`${owner} 的图片路径越出模组目录: ${relImage}`);
+    if (adv.dir === undefined && adv.baseDirs === undefined) return;
+    const full = resolveAdventureImagePath(adv, relImage);
+    if (full === undefined) {
+      const prefixed = parseBaseImagePrefix(relImage);
+      if (prefixed !== undefined && adv.baseDirs?.[prefixed.baseId] === undefined) {
+        warnings.push(`${owner} 引用了未挂载底座「${prefixed.baseId}」的图片: ${relImage}`);
+      } else {
+        warnings.push(`${owner} 的图片路径越出模组目录: ${relImage}`);
+      }
       return;
     }
     if (!existsSync(full)) {
@@ -853,6 +1070,51 @@ export function adventureFromDungeon(d: Dungeon): Adventure {
 
 // ── 加载 ──
 
+export interface LoadAdventureOptions {
+  /** 可选覆盖用于解析相对底座路径的父目录（默认 dirname(path)） */
+  adventuresRoot?: string;
+}
+
+/**
+ * 从模组目录（支持单目录 `adventure.json` + `sites/*.json` 与改编战役 `adaptation.json`）或单 `.json` 文件加载并校验模组。
+ */
+export function loadAdventureFromDir(path: string, options: LoadAdventureOptions = {}): Adventure {
+  const isDir = statSync(path).isDirectory();
+  if (!isDir) {
+    const data = JSON.parse(readFileSync(path, 'utf8')) as Partial<Adventure>;
+    return validateAdventure(data);
+  }
+
+  const manifestFile = join(path, 'adaptation.json');
+  if (existsSync(manifestFile)) {
+    const bundle = buildAdaptationAdventure(path, options);
+    const adventure = validateAdventure(bundle.rawAdventure);
+    adventure.dir = path;
+    adventure.adaptation = bundle.adaptation;
+    adventure.baseDirs = bundle.baseDirs;
+    adventure.sourceDirs = bundle.sourceDirs;
+    return adventure;
+  }
+
+  const main = join(path, 'adventure.json');
+  if (!existsSync(main)) {
+    throw new Error(`模组目录 ${path} 缺少 adventure.json 或 adaptation.json`);
+  }
+  const data = JSON.parse(readFileSync(main, 'utf8')) as Partial<Adventure>;
+  const siteDir = join(path, 'sites');
+  const siteFiles = existsSync(siteDir)
+    ? readdirSync(siteDir).filter((f) => extname(f).toLowerCase() === '.json').sort().map((f) => join(siteDir, f))
+    : [];
+  const sites = mergeLocalSites(
+    Array.isArray(data.sites) ? data.sites : [],
+    siteFiles.map((f) => JSON.parse(readFileSync(f, 'utf8')) as Site),
+    false,
+  );
+  const adventure = validateAdventure({ ...data, sites });
+  adventure.dir = path;
+  return adventure;
+}
+
 const builtinAdventures = new WeakMap<Dungeon, Adventure>();
 
 function wrapBuiltin(d: Dungeon): Adventure {
@@ -869,8 +1131,8 @@ export class AdventureLibrary {
   private readonly dungeons: DungeonLibrary;
   private readonly adventuresDir: string | undefined;
   private readonly logger: Logger | undefined;
-  /** 按文件修改时间缓存，避免每回合都重新解析大模组 */
-  private readonly cache = new Map<string, { mtime: number; adventure: Adventure }>();
+  /** 按文件集合 + 修改时间签名缓存，同时监听战役目录与挂载底座目录，改文件无需重启 Bot */
+  private readonly cache = new Map<string, { sig: string; adventure: Adventure }>();
 
   public constructor(dirs: { dungeons?: string; adventures?: string } = {}, logger?: Logger) {
     this.dungeons = new DungeonLibrary(dirs.dungeons, logger);
@@ -911,23 +1173,23 @@ export class AdventureLibrary {
   private loadOne(path: string, name: string): Adventure | undefined {
     const isDir = statSync(path).isDirectory();
     if (!isDir && extname(name).toLowerCase() !== '.json') return undefined;
-    const main = isDir ? join(path, 'adventure.json') : path;
-    if (!existsSync(main)) return undefined;
-    const siteDir = join(path, 'sites');
-    const siteFiles = isDir && existsSync(siteDir)
-      ? readdirSync(siteDir).filter((f) => extname(f).toLowerCase() === '.json').sort().map((f) => join(siteDir, f))
-      : [];
-    const mtime = Math.max(...[main, ...siteFiles].map((f) => statSync(f).mtimeMs));
-    const cached = this.cache.get(path);
-    if (cached !== undefined && cached.mtime === mtime) return cached.adventure;
+    if (isDir && !existsSync(join(path, 'adventure.json')) && !existsSync(join(path, 'adaptation.json'))) {
+      return undefined;
+    }
 
-    const data = JSON.parse(readFileSync(main, 'utf8')) as Partial<Adventure>;
-    const sites = [...(data.sites ?? []), ...siteFiles.map((f) => JSON.parse(readFileSync(f, 'utf8')) as Site)];
-    const adventure = validateAdventure({ ...data, sites });
-    if (isDir) adventure.dir = path;
+    const watched = isDir
+      ? collectAdaptationWatchedFiles(path, this.adventuresDir)
+      : [path];
+    const sig = watched.map((f) => `${f}:${statSync(f).mtimeMs}`).join('|');
+    const cached = this.cache.get(path);
+    if (cached !== undefined && cached.sig === sig) return cached.adventure;
+
+    const adventure = loadAdventureFromDir(path, {
+      ...(this.adventuresDir !== undefined ? { adventuresRoot: this.adventuresDir } : {}),
+    });
     for (const w of adventureWarnings(adventure)) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: ${w}`);
     for (const w of adventureImageWarnings(adventure, isDir)) this.logger?.warn(`im-qqbot: 模组 ${adventure.id}: ${w}`);
-    this.cache.set(path, { mtime, adventure });
+    this.cache.set(path, { sig, adventure });
     return adventure;
   }
 }

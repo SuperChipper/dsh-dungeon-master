@@ -26,7 +26,9 @@ import {
   siteOfRoom,
 } from './adventure.ts';
 import { type Campaign, type Character, type CharacterInput, woundLabel } from './campaign.ts';
+import { clockCurrent, clockMode, findClock } from './clocks.ts';
 import { type DungeonMonster, type DungeonRoom, exitsOf, findRoom, normalizeMonsterResources } from './dungeon.ts';
+import { FACTION_STATUS_NAMES, findFaction } from './factions.ts';
 import { pcsWithoutHooks } from './hooks.ts';
 
 export interface NpcState {
@@ -99,6 +101,38 @@ export function evalCondition(c: Campaign, adv: Adventure, cond: Condition): boo
   }
   if ('lead' in cond) return c.leads.includes(cond.lead);
   if ('level' in cond) return partyLevel(c) >= cond.level;
+  if ('clock' in cond) {
+    const ck = findClock(c, cond.clock);
+    if (ck !== undefined) {
+      const value = clockMode(ck) === 'progress' ? clockCurrent(ck) : ck.remaining;
+      const isTriggered = (ck.triggeredCount ?? 0) > 0;
+      if (cond.min !== undefined && value < cond.min) return false;
+      if (cond.max !== undefined && value > cond.max) return false;
+      if (cond.triggered !== undefined && isTriggered !== cond.triggered) return false;
+      return true;
+    }
+    if (c.removedClockKeys?.some((k) => k.toLowerCase() === cond.clock.toLowerCase()) === true) {
+      return false;
+    }
+    const def = adv.clocks?.find((x) => x.id === cond.clock);
+    if (def === undefined) return false;
+    const value = def.mode === 'progress' ? (def.initial ?? 0) : (def.initial ?? def.total);
+    if (cond.min !== undefined && value < cond.min) return false;
+    if (cond.max !== undefined && value > cond.max) return false;
+    if (cond.triggered !== undefined && cond.triggered !== false) return false;
+    return true;
+  }
+  if ('faction' in cond) {
+    const faction = findFaction(c, adv, cond.faction);
+    if (faction === undefined) return false;
+    if (cond.minStanding !== undefined && faction.standing < cond.minStanding) return false;
+    if (cond.maxStanding !== undefined && faction.standing > cond.maxStanding) return false;
+    if (cond.status !== undefined) {
+      const wanted = Array.isArray(cond.status) ? cond.status : [cond.status];
+      if (!wanted.includes(faction.status)) return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -121,6 +155,28 @@ export function describeCondition(adv: Adventure, cond: Condition): string {
   }
   if ('lead' in cond) return `知道线索 ${cond.lead}`;
   if ('level' in cond) return `全队 ≥${cond.level} 级`;
+  if ('clock' in cond) {
+    const def = adv.clocks?.find((ck) => ck.id === cond.clock);
+    const label = def?.name ?? cond.clock;
+    const parts = [
+      cond.min !== undefined ? `≥${cond.min}` : '',
+      cond.max !== undefined ? `≤${cond.max}` : '',
+      cond.triggered !== undefined ? (cond.triggered ? '已触发' : '未触发') : '',
+    ].filter(Boolean);
+    return `时钟 ${label}${parts.length > 0 ? `(${parts.join('、')})` : ''}`;
+  }
+  if ('faction' in cond) {
+    const def = adv.factions?.find((f) => f.id === cond.faction);
+    const label = def?.name ?? cond.faction;
+    const parts = [
+      cond.minStanding !== undefined ? `好感≥${cond.minStanding}` : '',
+      cond.maxStanding !== undefined ? `好感≤${cond.maxStanding}` : '',
+      cond.status !== undefined
+        ? `态势为${[cond.status].flat().map((s) => FACTION_STATUS_NAMES[s] ?? s).join('/')}`
+        : '',
+    ].filter(Boolean);
+    return `势力 ${label}${parts.length > 0 ? `(${parts.join('、')})` : ''}`;
+  }
   return JSON.stringify(cond);
 }
 

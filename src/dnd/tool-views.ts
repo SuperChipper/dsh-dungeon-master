@@ -51,7 +51,7 @@ export function narrativeTool(full: DndToolDefinition): DndToolDefinition | unde
 
 export const NARRATIVE_TOOL_OVERRIDES = Object.keys(NARRATIVE_VIEWS);
 
-export const CONSULT_READONLY_TOOLS = ['dnd_lookup', 'dnd_srd', 'dnd_chronicle'] as const;
+export const CONSULT_READONLY_TOOLS = ['dnd_lookup', 'dnd_srd', 'dnd_chronicle', 'dnd_faction'] as const;
 export const CONSULT_FALLBACK_READONLY_TOOLS = ['dnd_lookup', 'dnd_srd'] as const;
 
 const CONSULT_VIEWS: Record<string, { keys: string[]; actions: readonly string[]; description: string }> = {
@@ -59,6 +59,11 @@ const CONSULT_VIEWS: Record<string, { keys: string[]; actions: readonly string[]
     keys: ['action', 'query'],
     actions: ['search', 'list'],
     description: 'Read-only DM plot ledger during combat consult (`search` / `list` only; `add` / `close` writes are disabled while combat agent owns the campaign).',
+  },
+  dnd_faction: {
+    keys: ['action', 'id', 'name', 'category'],
+    actions: ['list', 'show'],
+    description: 'Read-only DM faction table during combat consult (`list` / `show` only; `update` / `adjust` / `note` writes are disabled while combat agent owns the campaign).',
   },
 };
 
@@ -80,7 +85,8 @@ export function consultTool(full: DndToolDefinition): DndToolDefinition | undefi
       }
       const restrictedKeys = Object.keys(input).filter((key) => !view.keys.includes(key));
       if (restrictedKeys.length > 0 || !view.actions.includes(String(input.action))) {
-        throw new Error('战斗咨询期主 DM 仅可只读查询编年史（search / list），不能在战斗代理接管期间执行 add / close 写入团档');
+        const label = full.name === 'dnd_chronicle' ? '编年史' : (full.name === 'dnd_faction' ? '势力表' : full.name);
+        throw new Error(`战斗咨询期主 DM 仅可只读查询${label}（${view.actions.join(' / ')}），不能在战斗代理接管期间写入团档`);
       }
       return full.execute(args, exec);
     },

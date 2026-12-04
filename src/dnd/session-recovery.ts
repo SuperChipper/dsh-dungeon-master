@@ -23,7 +23,15 @@ export function recoveryLines(c: Campaign): string[] {
 export function preparationLines(c: Campaign): string[] {
   const prep = c.preparation;
   if (!prep) return [];
+  const extra: string[] = [];
+  if (prep.unpackTargets !== undefined && prep.unpackTargets.length > 0) {
+    extra.push(`待精拆目标：${prep.unpackTargets.join('、')}`);
+  }
+  if (prep.adaptationNotes !== undefined && prep.adaptationNotes.trim().length > 0) {
+    extra.push(`改编/调难备注：${prep.adaptationNotes.trim()}`);
+  }
   return ['【备团计划 · DM 私有 · 尚未发生】',
     prep.state === campaignState(c) ? '计划对应当前团况，仍须等玩家选择，不得自动触发事件、发奖励或透露秘密。' : '团况已变化，这份计划需要重新核对，不能直接照演。',
-    prep.text];
+    prep.text,
+    ...extra];
 }

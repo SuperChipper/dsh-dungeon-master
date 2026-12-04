@@ -2,7 +2,7 @@
 import { join } from 'node:path';
 import { roomGraph } from '../adventure.ts';
 import {
-  assertNoPending, fightRooms, inInitiative, isAbsent, isControlledBy, isDmDelegated, isOut, isStationedNpc, moveParty, partyPositions, requireCharacter, roomOf,
+  assertNoPending, fightRooms, inInitiative, isAbsent, isControlledBy, isDmDelegated, isOut, isStationedNpc, moveParty, partyAverageLevel, partyPositions, requireCharacter, roomOf,
 } from '../campaign.ts';
 import { findRoom,resolveRoom } from '../dungeon.ts';
 import { assertCombatExit } from '../battlefield.ts';
@@ -119,6 +119,23 @@ export function registerExploreTools(kit: ToolKit): void {
         }
         if (result.firstSiteVisit && result.site.arrival) lines.push(`【抵达「${result.site.name}」，可以念】${result.site.arrival}`);
         if (result.firstSiteVisit && result.site.features) lines.push(`【DM】「${result.site.name}」通用规则：${result.site.features}`);
+        if (result.site.status === 'outline') {
+          const avgLv = partyAverageLevel(c);
+          const activePcCount = c.characters.filter((ch) => ch.kind === 'pc' && !isAbsent(ch)).length;
+          const recText = result.site.recommendedLevels !== undefined
+            ? `${result.site.recommendedLevels.min}-${result.site.recommendedLevels.max} 级`
+            : '未标明';
+          const refParts = [
+            result.site.sourceRef?.book ? `原书：${result.site.sourceRef.book}` : '',
+            result.site.sourceRef?.chapter ? `章节：${result.site.sourceRef.chapter}` : '',
+            result.site.sourceRef?.notes ? `备注：${result.site.sourceRef.notes}` : '',
+          ].filter(Boolean);
+          lines.push(
+            `【DM · 未精拆大纲副本（outline）】「${result.site.name}」(${result.site.id}) 当前为大纲占位场景：当前全队均级 ${avgLv}（在场 PC ${activePcCount} 人）vs 推荐等级 ${recText}`
+            + `${refParts.length > 0 ? `；${refParts.join('｜')}` : ''}。`
+            + `请先用 dnd_lookup(kind="source") 查原书/改编层文档做叙事过渡，停团后在 dnd_prepare(action="save", unpack_targets=["${result.site.id}"]) 登记按需精拆。`,
+          );
+        }
         lines.push(`【玩家视角，可以描述】${result.view.playerView}`, `【DM 机密，勿念】${result.view.dmNotes}`);
         const activeFlags = roomActiveFlags(c, adventure, result.room.id);
         if (activeFlags.length > 0) {

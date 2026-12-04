@@ -26,7 +26,7 @@ export interface ConsultToolGuardExec {
 /**
  * 战斗私下咨询期的运行态工具守卫：当主 DM 处于 `consulting` 或静默捕获期间，
  * 严禁调用任何外发/写档/终端/非只读工具（如 qqbot_speak、qqbot_send_file、ask_user_question、
- * qqbot_notes、pwsh/write/edit 及所有写类 dnd_*），仅放行 dnd_lookup、dnd_srd 与只读 dnd_chronicle。
+ * qqbot_notes、pwsh/write/edit 及所有写类 dnd_*），仅放行 dnd_lookup、dnd_srd 与只读 dnd_chronicle / dnd_faction。
  */
 export function createConsultToolGuard(deps: {
   findByAgent(agent: DshAgent): SessionRecord | undefined;
@@ -49,7 +49,14 @@ export function createConsultToolGuard(deps: {
       if (action === 'search' || action === 'list') return undefined;
       return '战斗私下咨询期间仅允许只读查询 dnd_chronicle（search / list），严禁写入或关闭账本条目';
     }
-    return `战斗私下咨询期间主 DM 处于严格只读静默模式，仅允许调用 dnd_lookup / dnd_srd / dnd_chronicle(search|list)，已拦截「${exec.name}」`;
+    if (exec.name === 'dnd_faction') {
+      const action = typeof exec.arguments === 'object' && exec.arguments !== null
+        ? (exec.arguments as { action?: unknown }).action
+        : undefined;
+      if (action === 'list' || action === 'show') return undefined;
+      return '战斗私下咨询期间仅允许只读查询 dnd_faction（list / show），严禁修改或写入势力表';
+    }
+    return `战斗私下咨询期间主 DM 处于严格只读静默模式，仅允许调用 dnd_lookup / dnd_srd / dnd_chronicle(search|list) / dnd_faction(list|show)，已拦截「${exec.name}」`;
   };
 }
 

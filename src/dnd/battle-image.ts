@@ -6,7 +6,8 @@
  * 规则（移动、借机、触及）仍然只看 areas，底图只是给人看的；模型看的照旧是字符网格。
  */
 import { mkdirSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname } from 'node:path';
+import { resolveAdventureImagePath } from './adaptation.ts';
 import type { Adventure } from './adventure.ts';
 import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
 import type { Campaign, Character } from './campaign.ts';
@@ -828,12 +829,9 @@ interface SharpImage {
 }
 type SharpFactory = (input: string | Buffer | { create: { width: number; height: number; channels: 3; background: string } }) => SharpImage;
 
-/** 底图路径必须在模组目录里 */
+/** 底图路径必须在模组目录或已声明的只读底座目录里 */
 function artPath(adv: Adventure, image: string): string | undefined {
-  if (adv.dir === undefined) return undefined;
-  const full = resolve(adv.dir, image);
-  const rel = relative(adv.dir, full);
-  return rel.startsWith('..') || isAbsolute(rel) ? undefined : full;
+  return resolveAdventureImagePath(adv, image);
 }
 
 /** 从书里的地图上裁出这间屋（超出原图的部分补黑），缩放到每格 CELL 像素 */

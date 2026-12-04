@@ -1,8 +1,8 @@
 ---
 name: dnd-module-authoring
-description: 编写、拆分、校验与维护 dsh-dungeon-master 的 D&D 5e 跑团模组 JSON（adventure.json、sites/*.json、build/ 分片合并、玩家版迷雾地图与战斗场地图）。当用户要求写跑团模组、把本地备团资料/剧本转成可运行模组、标注地图矩形或排查模组加载错误与警告时加载。
+description: 编写、拆分、改编、校验与维护 dsh-dungeon-master 的 D&D 5e/5R 跑团模组 JSON（adventure.json、sites/*.json、build/ 分片合并、adaptation.json 多底座改编层、outline 大纲占位与 prep-queue.json 按需精拆、玩家版迷雾地图与战斗场地图）。当用户要求写跑团模组、改编或整合多本模组、把本地备团资料/剧本转成可运行模组、按备团队列精拆后续副本、标注地图矩形或排查模组加载错误与警告时加载。
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # 跑团模组编写与维护
@@ -12,6 +12,24 @@ metadata:
 > **版权与仓库边界**：商业模组（官方冒险、付费 PDF）整理出的文本、图片与 JSON 只放在本机 `<dnd.root>/adventures/`，严禁提交进插件仓库或随包分发。`playerView` 等面向玩家的文本一律用自己的话转述，不要照抄原书朗读框。
 
 ## 工作流
+
+> **两条路线按需选用**：
+> - **经典原样拆书路线**（单本原创或按原书从头拆全）：直接走 **阶段 A（可选）→ 阶段 B → 阶段 C**。
+> - **可选模组改编升级路线**（单本魔改、多本官方模组整合，或大体量模组「先总纲开团、再按队列按需精拆」）：走 **Phase 0（AI DM 改编规划）→ 阶段 A（底座资料只读准备）→ Phase B1（总纲全拆 + 首发区精拆 + 其余 `outline`）→ 阶段 C（`--strict` 验收）→ 跑团期 Phase B2（读 `prep-queue.json` + 团档按需精拆快车道）**。
+
+### Phase 0：AI DM 改编规划（可选改编路线起点）
+
+改编单本或整合多本原书时，**原书目录全程作为只读底座**（绝不写回原书目录内的正文、图片或 `adventure.json`），新战役独立存放于 `<dnd.root>/adventures/<campaignId>/`：
+
+1. **扫底本目录与索引（禁止全书正文硬塞上下文）**：仅读取挂载底本的 `00-索引.md`、`00-图片索引.md`、`译名对照表.md` 及已有 `adventure.json` / `sites/*.json` 概览，摸清章节结构、等级跨度、核心 NPC/势力与可用 `-player.webp` 玩家图。
+2. **输出 5 块 `PLAN.md`**（落盘到 `<campaignId>/PLAN.md` 供审阅）：
+   - **① 底本挂载与取舍范围**：声明挂载哪些只读底座（`bases`）、保留或裁剪哪些章节/场景/NPC（`include` / `exclude`）。
+   - **② 跨本实体去重与主线改编**：列出多底本同名或同 ID 的 NPC、场景、势力合并方案（`entities` 的 `canonicalId`、跨本 `aliases`、`canonNote` 防串味），以及反派动机/幕后真相/剧情覆写（`overrides`）。
+   - **③ 战略时钟与势力关系表**：规划战役级 `clocks`（倒计时 `countdown` / 正向进度 `progress` 与 `milestones` 里程碑）及 `factions`（初始好感 `standing`、离散态势 `status` 与分档说明）。
+   - **④ 等级曲线、总纲范围与首发精拆区**：确定全战役等级曲线、哪些首发区在 Phase B1 全量精拆（含 `start` 房间），以及其余哪些后期副本先挂 `status: "outline"`（标清 `recommendedLevels` 与 `sourceRef`）。
+   - **⑤ 地图复用与自制需求**：列出通过 `baseId:img/...` 跨本复用的底座 `-player.webp` 地图清单、缺图或改地形需矢量/六边形（`grid: "hex"`）重画的区域，以及待宿主拍板的风险点。
+3. **逐项与宿主确认**：将 `PLAN.md` 的 5 块结论逐项与宿主核对定案；未经确认不擅自更改主线真相或裁撤关键副本。
+4. **落盘 `adaptation.json`**：按确认结果写入 `<campaignId>/adaptation.json`（及可选自由文本设定 `adaptation/*.md`，在 `dnd_lookup(kind="source")` 中优先级最高），字段格式见 [`guide.md`](./guide.md)。
 
 ### 阶段 A：整理本地备团目录（长篇模组前置，可选）
 
@@ -93,10 +111,15 @@ writeFileSync(join(here, '..', 'adventure.json'), JSON.stringify(out, null, 2));
    - **防单房鞋盒**：单房支持到 `40×40` 格；遇 `5×5`/`6×6` 小室时，不要紧贴门框死切，应主动把门外主走廊、相邻拐角或连通前厅画进 `outside`（未探邻室涂黑/画墙），保证远程风筝、大体型展开与邻室增援顺畅。
    - **方格 vs 六边形（`"grid": "hex"`）**：探索图（`60-maps.json`）一律沿用原书玩家版地图揭迷雾；战斗图（`61-battlemaps.json`）按场景分流——带官方 5 尺方格底图（`art`）的直角室内地城保持默认 `square`，野外遭遇、天然溶洞、圆形大厅、浮空堡/龙巢或纯矢量无底图房间直接写 `"grid": "hex"`（6 向等距 + 1/3/7/12 格花簇，且免去逐像素标 `art`）。
    - **大体型怪物、忠于原书与单格物件命名**：龙、巨人、食人魔、魔像、绳妖等大型及以上生物务必填写 `size` 与非 5 尺 `reach`（超巨型可补 `footprint`），并确认所在房 `battlemap` 容得下其占地；有官方底图或正文已写清布局的地城/据点房间，**只画原图或正文明确提及的柱子/高差/家具/障碍，严禁凭空脑补多余 `object`**（免得卡死大体型、破坏手绘底图观感或诱发搜刮现编；只有原书无配图的纯野外遭遇可补少量不挡路的自然地形掩体）；`1×1` 单格方格或单格六边形的 `object.name` 尽量写 **2 个汉字短名**（如 `石柱`、`木桌`、`兵架`、`岩坎`），避免带区域编号前缀（如 `10A钟乳石柱` 渲染时会被截成 `10`）。
+4. **可选改编路线 · Phase B1（总纲全拆 + 首发区精拆 + 其余副本标 `status: "outline"`）**：
+   - **独立目录与只读底座**：所有产物写进 `<dnd.root>/adventures/<campaignId>/`（`adaptation.json`、可选 `adaptation/*.md`、`adventure.json`、`sites/*.json`），严禁修改挂载的原书底座目录。
+   - **总纲全拆**：写全顶层 `truth`、`hook`、`opening`、`chapters`、`flags`、`quests`、`leads`、`routes`、`milestones`、`clocks`（战略时钟）、`factions`（势力表）与核心跨章 `npcs`；多底座重名或同 ID 的 NPC/场景/势力必须在 `adaptation.json` 的 `entities` 中显式合并（可用 `primaryBook` 指定主底座以免后序短条目覆盖详尽设定）或 `exclude`（可附 `reason` 说明裁剪原因），并给关键改动实体补 `canonNote` / `override` 防串味。
+   - **首发区精拆**：开局 `start` 所在场景及首场必经区按完整规范拆出全部 `rooms`、`exits`、`encounter`、`battlemap`、`triggers` 与 `maps`；引用只读底座玩家图时直接写 `"baseId:img/..."`（如 `"baseA:img/scene-player.webp"`），不要复制大文件，且严禁 `..` 路径逃逸。
+   - **其余副本标 `status: "outline"`**：暂不提前细拆后期地城，在 `sites`（或 `sites/<siteId>.json`）保留占位骨架：`status: "outline"`、`entry`（建议固定为 `<siteId>-entry` 或最终真实入口房 id）、`knownWhen`、`summary`、`arrival`、`recommendedLevels: { min, max }`、`sourceRef: { book, chapter, notes }`，可省略 `rooms`（加载器自动合成稳定入口房，校验器免报无房间/战图误警）。
 
 ### 阶段 C：交付前自检
 
-1. **结构、空间与像素校验**：在插件仓库根目录运行一键校验脚本（推荐加 `--strict` 把警告视为未通过），确保 **0 错误**，并逐条核查警告（未设来源的 `flag`、发布人 `offers` 漏列任务、指向隐藏场景少于 2 条的 `leads`、不可达房间、怪物漏填大体型 `size`、大体型塞不下/战图过小、缺 `outside`、疑似误用 DM 版地图，以及安装 `sharp` 时的 `site.maps` / `battlemap.art` 像素越界检查）：
+1. **结构、空间与像素校验**：在插件仓库根目录运行一键校验脚本（推荐加 `--strict` 把警告视为未通过），确保 **0 错误**，并逐条核查警告（未设来源的 `flag`、发布人 `offers` 漏列任务、指向隐藏场景少于 2 条的 `leads`、不可达房间、怪物漏填大体型 `size`、大体型塞不下/战图过小、缺 `outside`、疑似误用 DM 版地图，以及安装 `sharp` 时的 `site.maps` / `battlemap.art` 像素越界检查；走改编路线时还会硬拦截未声明的跨本重名/同 ID 实体冲突与 `baseId:img/...` 越界路径）：
    ```bash
    npm run validate:adventures -- ../dnd/adventures --id <模组id> --strict
    ```
@@ -105,5 +128,22 @@ writeFileSync(join(here, '..', 'adventure.json'), JSON.stringify(out, null, 2));
    - `playerView` 只含进门即见即闻的内容，埋伏预兆、陷阱、暗门一律放 `dmNotes`，暗门出口标 `hidden: true`。
    - `site.maps` 与 `battlemap.art` 只引用无房间号、无「S」暗门标的玩家版地图（校验器会自动报警带 `dm` 字样或同目录存在 `-player` 兄弟图的引用）。
    - 具名反派与可被俘审问的 NPC，`knows` 同时写清「知道什么」和「不知道什么」；头目写成 NPC 时在 `dmNotes` 提醒开战调 `dnd_story action=npc fight=true`（带伤/被俘可加 `hp=<当前值>`）。
-   - **动态地下城联动核对**：邻室驻军增援只写在邻室 `encounter`（切勿重复写进当前房 `trigger.spawn` 导致双刷，改在 `dmNotes` 标注轮次提醒与 `dnd_initiative reinforce from_room=...`）；有逃跑、暗道或增援线的房间确保 `battlemap` 画齐对应 `door(to)` 与 `outside`；有智力首领/人质房标清交涉/挟持/逃跑目标房（提示 `dnd_initiative pause / ready`）；涉及黎明机关重置、休息换防或按天倒计时的内容拆进 `site.features` / `dmNotes` 并标注建议的 `dnd_clock` 节奏；可破坏护盾节点或二阶段 Boss 注明事先征兆与 `dnd_rule`（`while_alive` / `phase_shift`）。
+   - **动态地下城联动核对**：邻室驻军增援只写在邻室 `encounter`（切勿重复写进当前房 `trigger.spawn` 导致双刷，改在 `dmNotes` 标注轮次提醒与 `dnd_initiative reinforce from_room=...`）；有逃跑、暗道或增援线的房间确保 `battlemap` 画齐对应 `door(to)` 与 `outside`；有智力首领/人质房标清交涉/挟持/逃跑目标房（提示 `dnd_initiative pause / ready`）；涉及黎明机关重置、休息换防或按天倒计时的内容拆进 `site.features` / `dmNotes` 并标注建议的 `dnd_clock` 节奏（或写入顶层 `clocks` / `factions`）；可破坏护盾节点或二阶段 Boss 注明事先征兆与 `dnd_rule`（`while_alive` / `phase_shift`）。
    - 若旧团档已在该房间开过战，改完模组里的 `battlemap` 后提醒 DM 用 `dnd_position action=clear_terrain` 恢复模组预设图。
+
+### Phase B2：跑团期按需精拆快车道（读 `prep-queue.json` + 团档）
+
+开团进入停团备团循环后，DM 会通过 `dnd_prepare(action="save", unpack_targets=[...], adaptation_notes=...)` 把下一场即将踏入的 `outline` 副本写进 `<campaignId>/prep-queue.json`，并在群停团确认末尾提示宿主安排备团精拆。收到宿主指令后按以下 4 步走快车道：
+
+1. **读双真源（严禁手改团档）**：
+   - 读 `<dnd.root>/adventures/<campaignId>/prep-queue.json`，获取待精拆的 `siteId` 列表与 DM 备团附注（`adaptation_notes`）；
+   - 只读读取对应团档 `dnd/campaigns/<key>.json`（或相关团档），提取：**队伍当前均级 / 最低等级、在场 PC 人数与职业配置、已达成 `flags`、活跃 `clocks` 进度、势力 `factions` 好感与态势**，以及最近 `preparation` 导演笔记。
+2. **分级决策（常规调难直出 vs 主线大改先确认）**：
+   - **常规调难 / 按原书精拆**：依据目标场景的 `sourceRef` 查阅对应只读底座章节正文，结合当前队伍等级与人数微调遭遇规模、补全 `rooms` / `exits` / `encounter` / `battlemap` / `triggers` / `maps`（优先 `baseId:img/...`）以及衔接已有 `flags` / `clocks` / `factions` 条件后，**直接落盘精拆 `sites/<siteId>.json`**（将 `status` 改为 `"unpacked"` 或省略），并在交付回复中附一份《**调难与改动清单**》（标明原书推荐基准 vs 本桌实装数值、引用/重绘地图情况、联动时钟/势力）。
+   - **涉及主线真相、反派动机、核心 NPC 归属或跨章势力格局大改**：**先暂停写盘，向宿主列出改动方案与影响面确认**，获批后再同步更新 `sites/<siteId>.json`、`adaptation.json` 及 `adaptation/*.md`。
+3. **稳定 `entry` 无损热替换**：
+   - 新精拆的 `sites/<siteId>.json` **推荐沿用原 `outline` 场景的 `entry` 房间 ID**（如 `<siteId>-entry` 或原显式 `entry`）；即便正式精拆更换了 `entry` ID，只要同 `site` 仍在，加载器与 `reconcileAdventureState` 也会自动把旧团档中失效的旧入口房迁移至新 `site.entry`，保障热重载零破坏旧团档里的 `currentRoom`、`revealed` 与 `knownSites`。
+   - 若旧房间已在先前场次开过战，避免无故改动其 `battlemap`（确需更新时务必提醒 DM 调 `dnd_position action=clear_terrain`）。
+4. **严格校验并标记队列已处理**：
+   - 运行 `npm run validate:adventures -- ../dnd/adventures --id <campaignId> --strict` 确认 0 错误与无遗留警告；
+   - 验收通过后，更新 `prep-queue.json` 中对应条目的 `status` 为 `"done"`（或移除已完成的 `unpackTargets`），保持 JSON 结构完整。

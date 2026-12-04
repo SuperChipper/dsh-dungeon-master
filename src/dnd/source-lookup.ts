@@ -1,29 +1,54 @@
 /**
- * 受控的模组原书只读检索器（供 `dnd_lookup(kind="source")` 使用）。
+ * 受控的模组原书与改编文档只读检索器（供 `dnd_lookup(kind="source")` 使用）。
  *
  * 设计目标：
- * - 严格限制在当前模组目录内只读访问，拒绝路径穿越与内部编译产物（adventure.json / build / img / sites / _source.json）。
+ * - 严格限制在当前模组目录及声明的只读底座目录内访问，拒绝路径穿越与内部编译/状态文件
+ *   （adventure.json / adaptation.json / prep-queue.json / build / img / sites / _source.json）。
  * - 单次输出硬限 `MAX_SOURCE_CHARS`（默认 3000 字符），彻底避免裸 `grep`/`read` 把 15k–50k 字符原书文本灌爆上下文。
- * - 优先检索中文原书与顶层参考文件（如 `text-zh/`、`译名对照表.md`），仅在中文无命中或显式点名英文文件时回退 `text-en/`。
+ * - 检索优先级：改编层 `adaptation/*.md` 及战役顶层文档 > 各挂载底座（中文/顶层 > data > 英文）。
+ * - 命中改编层去重/覆写实体或已裁剪实体时，顶部置顶「【改编覆写优先】」/「【本战役已裁剪/移除】」卡片
+ *   （置顶卡片总预算 ≤ 600 字），防 AI DM 读原书串味。
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
+import {
+  DEFAULT_CANON_CARD_CHARS,
+  type ResolvedAdaptation,
+  entityCanonNotesForText,
+  excludedNoticesForText,
+} from './adaptation.ts';
+import type { SourceDirEntry } from './adventure.ts';
 
 export const MAX_SOURCE_CHARS = 3000;
 
 const SKIP_DIRS = new Set(['build', 'img', 'sites', 'node_modules']);
-const SKIP_FILES = new Set(['adventure.json', '_source.json']);
+const SKIP_FILES = new Set(['adventure.json', '_source.json', 'adaptation.json', 'prep-queue.json']);
 const TEXT_EXTS = new Set(['.md', '.txt', '.json']);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_DEPTH = 4;
 
+export type SourceFileTier = 'adaptation' | 'primary' | 'data' | 'secondary';
+
 export interface SourceFileEntry {
-  /** 相对于模组目录的正斜杠路径 */
+  /** 相对于模组目录的正斜杠路径（多底座时底座文件带 `<baseId>:` 前缀） */
   rel: string;
   abs: string;
   ext: string;
-  /** 0 = 顶层参考 / text-zh 中文原书，1 = data 结构化数据，2 = text-en 英文原书 / 其他 */
+  /** 数值越小优先级越高（改编层 0，底座按挂载顺序递增） */
   priority: number;
+  /** 文件所属层级 */
+  tier?: SourceFileTier;
+  /** 来源底座 ID（改编战役顶层/单本模组为空或 'adaptation'） */
+  sourceId?: string;
+}
+
+export interface SourceLookupTarget {
+  /** 当前模组或改编战役目录 */
+  dir?: string;
+  /** 多源检索目录（改编层 + 各挂载只读底座，按 priority 升序） */
+  sourceDirs?: readonly SourceDirEntry[];
+  /** 改编层解析结果（用于置顶【改编覆写优先】与【本战役已裁剪/移除】卡片） */
+  adaptation?: ResolvedAdaptation;
 }
 
 interface MarkdownSection {
@@ -44,11 +69,13 @@ export interface LookupSourceOptions {
   maxChars?: number;
 }
 
-function classifyPriority(rel: string): number {
+function classifyLocalTier(rel: string, isAdaptationRoot: boolean): { tier: SourceFileTier; localOrder: number } {
   const lower = rel.toLowerCase();
-  if (lower.startsWith('text-zh/') || !lower.includes('/')) return 0;
-  if (lower.startsWith('data/')) return 1;
-  return 2;
+  if (lower.startsWith('adaptation/')) return { tier: 'adaptation', localOrder: 0 };
+  if (isAdaptationRoot && !lower.includes('/')) return { tier: 'adaptation', localOrder: 0 };
+  if (lower.startsWith('text-zh/') || !lower.includes('/')) return { tier: 'primary', localOrder: 1 };
+  if (lower.startsWith('data/')) return { tier: 'data', localOrder: 2 };
+  return { tier: 'secondary', localOrder: 3 };
 }
 
 function isInsideRoot(rootReal: string, targetReal: string): boolean {
@@ -57,8 +84,10 @@ function isInsideRoot(rootReal: string, targetReal: string): boolean {
   return targetReal.startsWith(prefix);
 }
 
-/** 扫描模组目录下可供 DM 只读查阅的文本/数据文件（过滤图片、构建产物、隐藏文件与越界符号链接） */
-export function listSourceFiles(moduleDir: string): SourceFileEntry[] {
+function scanSingleRoot(
+  moduleDir: string,
+  opts: { prefix?: string; priorityBase: number; isAdaptationRoot: boolean; sourceId?: string },
+): SourceFileEntry[] {
   if (!existsSync(moduleDir)) return [];
   let rootReal: string;
   try {
@@ -94,12 +123,70 @@ export function listSourceFiles(moduleDir: string): SourceFileEntry[] {
       if (depth === 0 && SKIP_FILES.has(name)) continue;
       const ext = extname(name).toLowerCase();
       if (!TEXT_EXTS.has(ext) || stat.size > MAX_FILE_BYTES) continue;
-      const rel = relative(rootReal, resolve(full)).replace(/\\/g, '/');
-      if (rel.startsWith('..')) continue;
-      files.push({ rel, abs: full, ext, priority: classifyPriority(rel) });
+      const localRel = relative(rootReal, resolve(full)).replace(/\\/g, '/');
+      if (localRel.startsWith('..')) continue;
+      const { tier, localOrder } = classifyLocalTier(localRel, opts.isAdaptationRoot);
+      const rel = opts.prefix ? `${opts.prefix}:${localRel}` : localRel;
+      files.push({
+        rel,
+        abs: full,
+        ext,
+        priority: opts.priorityBase + localOrder,
+        tier,
+        ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+      });
     }
   };
   walk(rootReal, 0);
+  files.sort((a, b) => a.priority - b.priority || a.rel.localeCompare(b.rel));
+  return files;
+}
+
+/** 扫描模组目录下可供 DM 只读查阅的文本/数据文件（过滤图片、构建产物、隐藏文件与越界符号链接） */
+export function listSourceFiles(moduleDir: string): SourceFileEntry[] {
+  return scanSingleRoot(moduleDir, { priorityBase: 0, isAdaptationRoot: false });
+}
+
+function normalizeTarget(target: string | SourceLookupTarget | undefined): {
+  roots: SourceDirEntry[];
+  adaptation: ResolvedAdaptation | undefined;
+} {
+  if (target === undefined) return { roots: [], adaptation: undefined };
+  if (typeof target === 'string') {
+    return {
+      roots: [{ id: '', dir: target, priority: 0, isAdaptation: false }],
+      adaptation: undefined,
+    };
+  }
+  if (target.sourceDirs !== undefined && target.sourceDirs.length > 0) {
+    const roots = [...target.sourceDirs].sort((a, b) => a.priority - b.priority);
+    return { roots, adaptation: target.adaptation };
+  }
+  if (target.dir !== undefined) {
+    return {
+      roots: [{ id: '', dir: target.dir, priority: 0, isAdaptation: target.adaptation !== undefined }],
+      adaptation: target.adaptation,
+    };
+  }
+  return { roots: [], adaptation: target.adaptation };
+}
+
+function listTargetSourceFiles(roots: readonly SourceDirEntry[]): SourceFileEntry[] {
+  const multi = roots.length > 1;
+  const files: SourceFileEntry[] = [];
+  roots.forEach((root, idx) => {
+    const isAdapt = root.isAdaptation === true;
+    const prefix = multi && !isAdapt && root.id.length > 0 ? root.id : undefined;
+    const priorityBase = isAdapt ? 0 : (idx + (multi ? 1 : 0)) * 10;
+    files.push(
+      ...scanSingleRoot(root.dir, {
+        ...(prefix !== undefined ? { prefix } : {}),
+        priorityBase,
+        isAdaptationRoot: isAdapt,
+        ...(root.id.length > 0 ? { sourceId: root.id } : {}),
+      }),
+    );
+  });
   files.sort((a, b) => a.priority - b.priority || a.rel.localeCompare(b.rel));
   return files;
 }
@@ -146,7 +233,6 @@ function parseQueryTerms(query: string): string[] {
 
 /**
  * 从超长章节中围绕关键词命中行抽取上下文窗口，避免无二级标题的大章从第 1 行截断后只剩引言。
- * 返回窗口文本及建议续读的 1-based 行号。
  */
 function extractKeywordSnippet(
   sec: MarkdownSection,
@@ -194,7 +280,6 @@ function extractKeywordSnippet(
       merged.push({ ...w });
     }
   }
-  // 优先展示得分最高的命中窗口，再按行号顺序补其他窗口直至触及字符预算
   const primaryIdx = scoredLines[0]!.idx;
   const primaryWin = merged.find((w) => primaryIdx >= w.start && primaryIdx <= w.end) ?? merged[0]!;
   const ordered = [primaryWin, ...merged.filter((w) => w !== primaryWin)];
@@ -226,7 +311,6 @@ function scoreSection(sec: MarkdownSection, terms: readonly string[]): { score: 
     if (!inHeading && !inBody) continue;
     matchedTerms += 1;
     score += inHeading ? 12 : 3;
-    // 额外奖励重复出现（有上限，防止超长章节占便宜）
     let idx = 0;
     let hits = 0;
     while (hits < 5) {
@@ -241,30 +325,49 @@ function scoreSection(sec: MarkdownSection, terms: readonly string[]): { score: 
   return { score, matchedTerms };
 }
 
-function resolveSourceFile(moduleDir: string, files: readonly SourceFileEntry[], id: string): SourceFileEntry | undefined {
+function resolveSourceFile(roots: readonly SourceDirEntry[], files: readonly SourceFileEntry[], id: string): SourceFileEntry | undefined {
   const normalized = id.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-  if (normalized.length === 0 || normalized.includes('..')) {
+  if (
+    normalized.length === 0
+    || normalized.includes('..')
+    || normalized.startsWith('/')
+    || /^[a-zA-Z]:\//.test(normalized)
+  ) {
     throw new Error(`dnd_lookup source: 非法文件路径「${id}」（不允许跨目录访问）`);
   }
-  // 校验绝对/相对路径不逃逸 moduleDir
-  let rootReal: string;
-  try {
-    rootReal = realpathSync(moduleDir);
-  } catch {
-    return undefined;
+
+  // 检查直接路径（含 <baseId>:<subPath>）是否试图通过符号链接逃逸声明目录
+  const colonIdx = normalized.indexOf(':');
+  const candidateRoots = colonIdx > 0
+    ? roots.filter((r) => r.id === normalized.slice(0, colonIdx))
+    : roots;
+  const subPath = colonIdx > 0 ? normalized.slice(colonIdx + 1) : normalized;
+  if (subPath.startsWith('/') || subPath.includes('..')) {
+    throw new Error(`dnd_lookup source: 非法文件路径「${id}」（不允许跨目录访问）`);
   }
-  const directCandidate = resolve(rootReal, normalized);
-  if (existsSync(directCandidate)) {
+  for (const root of candidateRoots) {
+    let rootReal: string;
     try {
-      const real = realpathSync(directCandidate);
-      if (!isInsideRoot(rootReal, real)) throw new Error(`dnd_lookup source: 非法文件路径「${id}」（超出当前模组目录）`);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('非法文件路径')) throw err;
+      rootReal = realpathSync(root.dir);
+    } catch {
+      continue;
+    }
+    const directCandidate = resolve(rootReal, subPath);
+    if (existsSync(directCandidate)) {
+      try {
+        const real = realpathSync(directCandidate);
+        if (!isInsideRoot(rootReal, real)) {
+          throw new Error(`dnd_lookup source: 非法文件路径「${id}」（超出当前模组目录）`);
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('非法文件路径')) throw err;
+      }
     }
   }
+
   const lower = normalized.toLowerCase();
   return files.find((f) => f.rel.toLowerCase() === lower)
-    ?? files.find((f) => f.rel.toLowerCase().endsWith(`/${lower}`))
+    ?? files.find((f) => f.rel.toLowerCase().endsWith(`/${lower}`) || f.rel.toLowerCase().endsWith(`:${lower}`))
     ?? files.find((f) => f.rel.toLowerCase().includes(lower));
 }
 
@@ -305,13 +408,17 @@ function searchJsonLines(entry: SourceFileEntry, content: string, terms: readonl
 
 function formatDirectoryListing(files: readonly SourceFileEntry[], limit: number): string {
   if (files.length === 0) return '当前模组目录下没有可供只读查阅的原书文本文件。';
-  const primary = files.filter((f) => f.priority === 0);
-  const data = files.filter((f) => f.priority === 1);
-  const secondary = files.filter((f) => f.priority === 2);
+  const adaptationFiles = files.filter((f) => f.tier === 'adaptation');
+  const primary = files.filter((f) => f.tier === 'primary');
+  const data = files.filter((f) => f.tier === 'data');
+  const secondary = files.filter((f) => f.tier === 'secondary');
 
   const lines: string[] = [
     '【模组原书索引 · DM 私有】先优先查当前房间/NPC 卡片（dnd_lookup room/npc）；卡片未展开细则时再传 id 或 query 精确检索（单次输出硬限 3000 字）。',
   ];
+  if (adaptationFiles.length > 0) {
+    lines.push(`改编层文档（优先，${adaptationFiles.length} 个）：${adaptationFiles.slice(0, 16).map((f) => f.rel).join('、')}${adaptationFiles.length > 16 ? '…' : ''}`);
+  }
   if (primary.length > 0) {
     lines.push(`中文原书与参考（${primary.length} 个）：${primary.slice(0, 24).map((f) => f.rel).join('、')}${primary.length > 24 ? '…' : ''}`);
   }
@@ -322,8 +429,7 @@ function formatDirectoryListing(files: readonly SourceFileEntry[], limit: number
     lines.push(`其他/英文原书（${secondary.length} 个）：${secondary.slice(0, 16).map((f) => f.rel).join('、')}${secondary.length > 16 ? '…' : ''}`);
   }
 
-  // 若存在 00-索引.md 或 00-目录.md，附带紧凑目录摘要
-  const indexFile = files.find((f) => /(?:^|\/)00-(?:索引|目录)\.md$/i.test(f.rel));
+  const indexFile = files.find((f) => /(?:^|\/|:)00-(?:索引|目录)\.md$/i.test(f.rel));
   if (indexFile !== undefined) {
     try {
       const content = readFileSync(indexFile.abs, 'utf8');
@@ -340,14 +446,61 @@ function formatDirectoryListing(files: readonly SourceFileEntry[], limit: number
 }
 
 /**
- * 受控读取或检索模组原书目录，严格限制单次返回体积 ≤ maxChars（默认 3000）。
+ * 构建顶部防串味置顶卡片（【改编覆写优先】+【本战役已裁剪/移除】），严格遵守总预算 ≤ 600 字，
+ * 避免吃光 3000 字原书查询空间。
  */
-export function lookupModuleSource(moduleDir: string | undefined, options: LookupSourceOptions = {}): string {
-  if (moduleDir === undefined) {
+function buildAdaptationHeader(
+  adaptation: ResolvedAdaptation | undefined,
+  contextText: string,
+  limit: number,
+): string {
+  if (adaptation === undefined) return '';
+  const maxCard = Math.min(DEFAULT_CANON_CARD_CHARS, Math.floor(limit * 0.45));
+  const canonTitle = '【改编覆写优先】以下实体已在改编层去重/覆写，一切以此为准：';
+  const excludedTitle = '【本战役已裁剪/移除】以下原书实体不在本战役出场：';
+
+  const advStub = { adaptation };
+  const excludedLines = excludedNoticesForText(advStub, contextText, Math.min(200, Math.floor(maxCard * 0.45)));
+  const excludedBlock = excludedLines.length > 0 ? `${excludedTitle}\n${excludedLines.join('\n')}` : '';
+
+  const canonBudget = Math.max(
+    40,
+    maxCard - canonTitle.length - 1 - (excludedBlock.length > 0 ? excludedBlock.length + 1 : 0),
+  );
+  const canonLines = entityCanonNotesForText(advStub, contextText, canonBudget);
+  const canonBlock = canonLines.length > 0 ? `${canonTitle}\n${canonLines.join('\n')}` : '';
+
+  const combined = [canonBlock, excludedBlock].filter(Boolean).join('\n');
+  if (combined.length === 0) return '';
+  return combined.length <= maxCard ? combined : `${combined.slice(0, maxCard - 1).trimEnd()}…`;
+}
+
+function prependAdaptationHeader(
+  adaptation: ResolvedAdaptation | undefined,
+  matchContext: string,
+  body: string,
+  limit: number,
+  tailHint?: string,
+): string {
+  const header = buildAdaptationHeader(adaptation, matchContext, limit);
+  if (header.length === 0) return clampOutput(body, limit, tailHint);
+  return clampOutput(`${header}\n\n${body}`, limit, tailHint);
+}
+
+/**
+ * 受控读取或检索模组原书与改编层文档，严格限制单次返回体积 ≤ maxChars（默认 3000）。
+ * 向下兼容 `string`（单个模组目录）传参，同时支持 `SourceLookupTarget`（多底座 + 防串味卡片）。
+ */
+export function lookupModuleSource(
+  target: string | SourceLookupTarget | undefined,
+  options: LookupSourceOptions = {},
+): string {
+  const { roots, adaptation } = normalizeTarget(target);
+  if (roots.length === 0) {
     return '当前模组没有独立原书目录，请用 dnd_lookup 的 room / npc / site / quest 查询模组卡片。';
   }
   const limit = Math.min(Math.max(400, Math.trunc(options.maxChars ?? MAX_SOURCE_CHARS)), MAX_SOURCE_CHARS);
-  const files = listSourceFiles(moduleDir);
+  const files = listTargetSourceFiles(roots);
   const id = options.id?.trim();
   const query = options.query?.trim();
   const offset = options.offset;
@@ -359,7 +512,7 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
 
   // 模式 B：指定了文件 id
   if (id) {
-    const entry = resolveSourceFile(moduleDir, files, id);
+    const entry = resolveSourceFile(roots, files, id);
     if (entry === undefined) {
       const sample = files.slice(0, 10).map((f) => f.rel).join('、') || '（无）';
       throw new Error(`模组原书目录里找不到「${id}」。可用示例：${sample}`);
@@ -367,14 +520,18 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
     const content = readFileSync(entry.abs, 'utf8');
     if (query) {
       const terms = parseQueryTerms(query);
-      if (entry.ext === '.json') return searchJsonLines(entry, content, terms, limit);
+      if (entry.ext === '.json') {
+        const jsonBody = searchJsonLines(entry, content, terms, limit);
+        return prependAdaptationHeader(adaptation, `${id}\n${query}\n${jsonBody}`, jsonBody, limit, '缩小 query 或指定 offset 续读');
+      }
       const sections = splitMarkdownSections(content);
       const ranked = sections
         .map((sec) => ({ sec, ...scoreSection(sec, terms) }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.matchedTerms - a.matchedTerms || b.score - a.score || a.sec.startLine - b.sec.startLine);
       if (ranked.length === 0) {
-        return `在 ${entry.rel} 中未找到匹配「${query}」的章节；可换用更短关键词或省略 query 查看目录与前段。`;
+        const miss = `在 ${entry.rel} 中未找到匹配「${query}」的章节；可换用更短关键词或省略 query 查看目录与前段。`;
+        return prependAdaptationHeader(adaptation, `${id}\n${query}`, miss, limit);
       }
       const header = `【模组原书 · ${entry.rel}｜命中 ${ranked.length} 节】`;
       const parts: string[] = [header];
@@ -393,7 +550,8 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
       if (others.length > 0) {
         parts.push(`\n其他命中：${others.map((o) => `${o.sec.heading}(L${o.sec.startLine})`).join('；')}`);
       }
-      return clampOutput(parts.join(''), limit, `传 id="${entry.rel}" offset=<行号> 精读`);
+      const rawBody = parts.join('');
+      return prependAdaptationHeader(adaptation, `${id}\n${query}\n${rawBody}`, rawBody, limit, `传 id="${entry.rel}" offset=<行号> 精读`);
     }
 
     // 指定文件但未给 query：返回章节提纲（若从头读）+ 受控行片段
@@ -412,16 +570,18 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
     const budget = Math.max(400, limit - prefix.length - 100);
     const { excerpt, endLine, totalLines } = readBoundedLines(content, start, budget);
     const more = endLine < totalLines ? `\n…（已读至 L${endLine}/${totalLines}，续读传 id="${entry.rel}" offset=${endLine + 1} 或加 query 精查）` : `\n（已到文件末尾，共 ${totalLines} 行）`;
-    return clampOutput(`${prefix}\n${excerpt}${more}`, limit);
+    const rawBody = `${prefix}\n${excerpt}${more}`;
+    return prependAdaptationHeader(adaptation, `${id}\n${rawBody}`, rawBody, limit);
   }
 
-  // 模式 C：跨文件按 query 精确检索（优先中文原书，中文无命中再查英文/数据）
+  // 模式 C：跨文件按 query 精确检索（改编层 adaptation/*.md 及顶层文档 > 挂载底座中文/顶层 > 英文/其他）
   const terms = parseQueryTerms(query!);
   if (terms.length === 0) return formatDirectoryListing(files, limit);
 
   const mdFiles = files.filter((f) => f.ext === '.md' || f.ext === '.txt');
-  const primaryFiles = mdFiles.filter((f) => f.priority === 0);
-  const fallbackFiles = mdFiles.filter((f) => f.priority > 0);
+  const adaptationFiles = mdFiles.filter((f) => f.tier === 'adaptation');
+  const primaryFiles = mdFiles.filter((f) => f.tier === 'primary');
+  const fallbackFiles = mdFiles.filter((f) => f.tier === 'data' || f.tier === 'secondary');
 
   const searchPool = (pool: readonly SourceFileEntry[]) => {
     const matches: Array<{ file: SourceFileEntry; sec: MarkdownSection; score: number; matchedTerms: number }> = [];
@@ -441,10 +601,14 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
     return matches;
   };
 
-  let matches = searchPool(primaryFiles);
+  // 改编层文档永远严格排在挂载底座原书之前，原书中文/顶层无命中时才回退英文/data
+  const adaptMatches = searchPool(adaptationFiles);
+  const primaryMatches = searchPool(primaryFiles);
+  let matches = [...adaptMatches, ...primaryMatches];
   if (matches.length === 0) matches = searchPool(fallbackFiles);
   if (matches.length === 0) {
-    return `模组原书中未找到匹配「${query}」的章节；可先查 dnd_lookup(kind="room"|"npc")，或传 dnd_lookup(kind="source") 查看可用文件列表。`;
+    const miss = `模组原书中未找到匹配「${query}」的章节；可先查 dnd_lookup(kind="room"|"npc")，或传 dnd_lookup(kind="source") 查看可用文件列表。`;
+    return prependAdaptationHeader(adaptation, query!, miss, limit);
   }
 
   const header = `【模组原书检索 · 「${query}」｜命中 ${matches.length} 节（最多展示前 2 节精要）】`;
@@ -464,5 +628,6 @@ export function lookupModuleSource(moduleDir: string | undefined, options: Looku
   if (rest.length > 0) {
     parts.push(`\n更多命中：${rest.map((m) => `${m.file.rel} · ${m.sec.heading}(L${m.sec.startLine})`).join('；')}`);
   }
-  return clampOutput(parts.join(''), limit, '传 id="<文件>" 与 offset 精读指定小节');
+  const rawBody = parts.join('');
+  return prependAdaptationHeader(adaptation, `${query}\n${rawBody}`, rawBody, limit, '传 id="<文件>" 与 offset 精读指定小节');
 }

@@ -9,7 +9,9 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { DshAgent,SessionManager,SessionRecord } from '../../session/index.ts';
 import { recentSenderIds } from '../../session/session-manager.ts';
 import type { Logger } from '../../types.ts';
-import { ATTITUDES,type Adventure,type Attitude,type Npc,QUEST_STATUSES,type QuestStatus,findNpc,findQuest,roomGraph } from '../adventure.ts';
+import { ATTITUDES,type Adventure,type Attitude,type Npc,QUEST_STATUSES,type QuestStatus,type Site,findNpc,findQuest,findSite,roomGraph } from '../adventure.ts';
+import { type ExcludedEntityMeta, adaptationSummaryLines, findExcludedEntity, resolveEntityAlias } from '../adaptation.ts';
+import { factionSummaryLines, findFaction, formatFaction } from '../factions.ts';
 import { type Advantage,type Roller,rollD20,rollExpression } from '../dice.ts';
 import {
 type Campaign,
@@ -1141,17 +1143,163 @@ export function storyAction(
   throw new Error(`dnd_story 不认识的 action: ${action}`);
 }
 
+function excludedEntityMessage(meta: ExcludedEntityMeta): string {
+  const kindLabel: Record<ExcludedEntityMeta['kind'], string> = {
+    npc: 'NPC',
+    site: '场景',
+    chapter: '章节',
+    faction: '势力',
+    quest: '任务',
+  };
+  const reason = meta.reason ? `（原因：${meta.reason}）` : '';
+  return `【本战役已裁剪/移除】${kindLabel[meta.kind]}「${meta.name}」（${meta.id}）不在本战役出场${reason}。`;
+}
+
+function entityAdaptationHint(adventure: Adventure, kind: 'npc' | 'site', canonicalId: string): string | undefined {
+  const entity = resolveEntityAlias(adventure, canonicalId, kind);
+  if (entity === undefined) return undefined;
+  const parts: string[] = [];
+  if (entity.canonNote !== undefined && entity.canonNote.trim().length > 0) {
+    parts.push(entity.canonNote.trim());
+  }
+  if (entity.override !== undefined && Object.keys(entity.override).length > 0) {
+    parts.push(`已覆写字段：${Object.keys(entity.override).join('、')}`);
+  }
+  if (entity.sources.length > 1) {
+    parts.push(`跨本合并来源：${entity.sources.map((s) => `${s.book}:${s.ref}`).join(' + ')}`);
+  }
+  return parts.length > 0 ? `【改编覆写/统一设定】${parts.join('｜')}` : undefined;
+}
+
+function siteAdaptationLines(adventure: Adventure, site: Site): string[] {
+  const lines: string[] = [];
+  if (site.status === 'outline') {
+    const lvl = site.recommendedLevels !== undefined ? `｜推荐等级 ${site.recommendedLevels.min}-${site.recommendedLevels.max} 级` : '';
+    const refParts = [
+      site.sourceRef?.book ? `原书：${site.sourceRef.book}` : '',
+      site.sourceRef?.chapter ? `章节：${site.sourceRef.chapter}` : '',
+      site.sourceRef?.notes ? site.sourceRef.notes : '',
+    ].filter(Boolean);
+    lines.push(`【大纲占位场景（outline）】尚未精拆${lvl}${refParts.length > 0 ? `｜${refParts.join('；')}` : ''}`);
+  } else {
+    if (site.recommendedLevels !== undefined) {
+      lines.push(`推荐等级：${site.recommendedLevels.min}-${site.recommendedLevels.max} 级`);
+    }
+    if (site.sourceRef !== undefined) {
+      const refParts = [
+        site.sourceRef.book ? `原书：${site.sourceRef.book}` : '',
+        site.sourceRef.chapter ? `章节：${site.sourceRef.chapter}` : '',
+        site.sourceRef.notes ? site.sourceRef.notes : '',
+      ].filter(Boolean);
+      if (refParts.length > 0) lines.push(`原书参考：${refParts.join('｜')}`);
+    }
+  }
+  const adaptHint = entityAdaptationHint(adventure, 'site', site.id);
+  if (adaptHint !== undefined) lines.push(adaptHint);
+  return lines;
+}
+
+/** 安全应用时钟/里程碑触发的 flag：已声明的调用 setFlag 落盘并写日志，未声明的给温和告警行继续完成。 */
+export function applyClockFlags(c: Campaign, adventure: Adventure, flagIds: readonly string[]): string[] {
+  if (flagIds.length === 0) return [];
+  const declared = new Set(adventure.flags.map((f) => f.id));
+  const lines: string[] = [];
+  for (const rawId of flagIds) {
+    const flagId = rawId.trim();
+    if (!flagId) continue;
+    if (!declared.has(flagId)) {
+      lines.push(`⚠ 时钟里程碑引用了未在模组 flags 声明的「${flagId}」（已跳过自动设置，时钟仍正常推进）`);
+      continue;
+    }
+    const changed = setFlag(c, adventure, flagId, true);
+    for (const line of changed) {
+      if (line.startsWith('flag +')) pushLog(c, line);
+    }
+    lines.push(...changed);
+  }
+  return lines;
+}
+
 /** dnd_lookup：模组内容的 DM 视角卡片；不传 id 时列出这一类 */
 export function lookup(c: Campaign, adventure: Adventure, kind: string, id: string | undefined, brief = false): string {
   if (kind === 'leads') return leadsCard(c, adventure);
+  if (kind === 'faction') {
+    if (id === undefined) {
+      const lines = factionSummaryLines(c, true);
+      if (lines.length > 0) return lines.join('\n');
+      if (adventure.factions !== undefined && adventure.factions.length > 0) {
+        return ['【DM · 势力表（模组预设）】', ...adventure.factions.map((f) => `- ${f.name}(${f.id})：${f.summary ?? f.goal ?? '暂无简介'}`)].join('\n');
+      }
+      return '当前战役没有记录势力。';
+    }
+    const faction = findFaction(c, adventure, id);
+    if (faction !== undefined) return formatFaction(faction, !brief);
+    const excluded = findExcludedEntity(adventure, 'faction', id);
+    if (excluded !== undefined) return excludedEntityMessage(excluded);
+    throw new Error(`没有这个势力: ${id}`);
+  }
+  if (kind === 'adaptation') {
+    if (id !== undefined) {
+      const excluded = findExcludedEntity(adventure, undefined, id);
+      if (excluded !== undefined) return excludedEntityMessage(excluded);
+      const entity = resolveEntityAlias(adventure, id);
+      if (entity !== undefined) {
+        return [
+          `【改编实体 · ${entity.kind}】${entity.name}（${entity.canonicalId}）`,
+          ...(entity.aliases?.length ? [`别名：${entity.aliases.join('、')}`] : []),
+          `来源底座：${entity.sources.map((s) => `${s.book}:${s.ref}`).join(' + ')}${entity.primaryBook ? `（主条目：${entity.primaryBook}）` : ''}`,
+          ...(entity.canonNote ? [`统一设定：${entity.canonNote}`] : []),
+          ...(entity.override ? [`覆写字段：${JSON.stringify(entity.override)}`] : []),
+        ].join('\n');
+      }
+    }
+    const summary = adaptationSummaryLines(adventure);
+    const outlines = adventure.sites.filter((s) => s.status === 'outline');
+    if (summary.length === 0 && outlines.length === 0) {
+      return id !== undefined ? `改编层中未找到「${id}」，当前模组也未配置 adaptation.json。` : '当前模组未配置改编清单（adaptation.json）。';
+    }
+    const lines = [...summary];
+    if (!brief && adventure.adaptation !== undefined) {
+      const canonList = adventure.adaptation.entities.filter((e) => (e.canonNote !== undefined && e.canonNote.trim().length > 0) || e.override !== undefined);
+      if (canonList.length > 0) {
+        lines.push('【改编覆写/统一设定清单】');
+        for (const e of canonList.slice(0, 12)) {
+          lines.push(`- ${e.name}(${e.canonicalId})：${e.canonNote?.trim() ?? `覆写 ${Object.keys(e.override ?? {}).join('、')}`}`);
+        }
+      }
+      if (adventure.adaptation.excluded.length > 0) {
+        lines.push('【本战役已裁剪实体】');
+        for (const ex of adventure.adaptation.excluded.slice(0, 12)) {
+          lines.push(`- ${ex.name}(${ex.id}) [${ex.kind}]${ex.reason ? `：${ex.reason}` : ''}`);
+        }
+      }
+    }
+    if (outlines.length > 0) {
+      lines.push('【未精拆大纲副本（outline）】');
+      for (const s of outlines) {
+        const lvl = s.recommendedLevels !== undefined ? `推荐 ${s.recommendedLevels.min}-${s.recommendedLevels.max} 级` : '未标等级';
+        const ref = [s.sourceRef?.book, s.sourceRef?.chapter].filter(Boolean).join('·');
+        lines.push(`- ${s.name}(${s.id})｜${lvl}${ref ? `｜${ref}` : ''}`);
+      }
+    }
+    if (id !== undefined) lines.unshift(`改编层未直接命中「${id}」，以下为全战役改编概览：`);
+    return lines.join('\n');
+  }
   if (kind === 'npc') {
     if (id === undefined) {
       if (adventure.npcs.length === 0) return '这个模组没有具名 NPC。';
       return adventure.npcs.map((n) => `- ${n.id} ${n.name}：${n.role}（${npcRoom(c, n)}${npcAlive(c, n.id) ? '' : '，已死'}）`).join('\n');
     }
     const npc = findNpc(adventure, id);
-    if (npc === undefined) throw new Error(`没有这个 NPC: ${id}`);
-    return brief ? npcBrief(c, npc) : npcCard(c, adventure, npc);
+    if (npc === undefined) {
+      const excluded = findExcludedEntity(adventure, 'npc', id);
+      if (excluded !== undefined) return excludedEntityMessage(excluded);
+      throw new Error(`没有这个 NPC: ${id}`);
+    }
+    if (brief) return npcBrief(c, npc);
+    const card = npcCard(c, adventure, npc);
+    const adaptHint = entityAdaptationHint(adventure, 'npc', npc.id);
+    return adaptHint !== undefined ? `${adaptHint}\n${card}` : card;
   }
   if (kind === 'quest') {
     if (id === undefined) {
@@ -1159,19 +1307,45 @@ export function lookup(c: Campaign, adventure: Adventure, kind: string, id: stri
       return adventure.quests.map((q) => `- ${q.id} ${q.name}：${c.quests[q.id] ?? '还没提出'}`).join('\n');
     }
     const quest = findQuest(adventure, id);
-    if (quest === undefined) throw new Error(`没有这个任务: ${id}`);
+    if (quest === undefined) {
+      const excluded = findExcludedEntity(adventure, 'quest', id);
+      if (excluded !== undefined) return excludedEntityMessage(excluded);
+      throw new Error(`没有这个任务: ${id}`);
+    }
     return questCard(c, adventure, quest);
   }
   if (kind === 'site') {
-    const site = id === undefined ? undefined : adventure.sites.find((s) => s.id === id || s.name === id);
-    if (site !== undefined) return siteCard(c, adventure, site.id);
-    if (adventure.sites.length === 1) return siteCard(c, adventure, adventure.sites[0]!.id);
+    const lowerId = id?.trim().toLowerCase();
+    const site = id === undefined
+      ? undefined
+      : (findSite(adventure, id) ?? adventure.sites.find((s) => s.name === id || s.name.toLowerCase() === lowerId));
+    if (site !== undefined) {
+      const card = siteCard(c, adventure, site.id);
+      const extra = siteAdaptationLines(adventure, site);
+      return extra.length > 0 ? `${card}\n${extra.join('\n')}` : card;
+    }
+    if (id !== undefined) {
+      const excluded = findExcludedEntity(adventure, 'site', id);
+      if (excluded !== undefined) return excludedEntityMessage(excluded);
+    }
+    if (id === undefined && adventure.sites.length === 1) {
+      const only = adventure.sites[0]!;
+      const card = siteCard(c, adventure, only.id);
+      const extra = siteAdaptationLines(adventure, only);
+      return extra.length > 0 ? `${card}\n${extra.join('\n')}` : card;
+    }
     // 没找到（常见是传了模组 id）就列出全部场景
-    return (id === undefined ? '' : `没有场景「${id}」，模组里的场景：\n`) + adventure.sites.map((s) => `- ${s.id} ${s.name}${c.knownSites.includes(s.id) ? '' : '（玩家还不知道）'}${s.summary ? `：${s.summary}` : ''}`).join('\n');
+    return (id === undefined ? '' : `没有场景「${id}」，模组里的场景：\n`) + adventure.sites.map((s) => `- ${s.id} ${s.name}${s.status === 'outline' ? '[outline]' : ''}${c.knownSites.includes(s.id) ? '' : '（玩家还不知道）'}${s.summary ? `：${s.summary}` : ''}`).join('\n');
   }
   if (kind === 'room') {
     const room = resolveRoom(roomGraph(adventure), id ?? resolveFightRoom(c));
-    if (room === undefined) throw new Error(`没有这个房间: ${id}`);
+    if (room === undefined) {
+      if (id !== undefined) {
+        const excluded = findExcludedEntity(adventure, undefined, id);
+        if (excluded !== undefined) return excludedEntityMessage(excluded);
+      }
+      throw new Error(`没有这个房间: ${id}`);
+    }
     return brief ? roomBrief(c, adventure, room) : roomCard(c, adventure, room);
   }
   throw new Error(`dnd_lookup 不认识的 kind: ${kind}`);

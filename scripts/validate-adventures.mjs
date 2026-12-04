@@ -4,23 +4,25 @@
  *   npm run validate:adventures -- ../dnd/adventures [--id <advId>] [--strict]
  *
  * 校验内容：
- * 1. validateAdventure 结构、引用、怪物数值与体型、场地图边界与门指向校验（失败直接返回非零退出码）；
- * 2. adventureWarnings 逻辑与空间巡检（不可达房间、缺线索、未设 flag、大体型塞不下/漏写 size、缺 outside 等）；
- * 3. adventureImageWarnings 地图与战斗底图路径、存在性、防误用 DM 版原图校验；
+ * 1. loadAdventureFromDir + validateAdventure 结构、多底座合并与跨本实体冲突拦截、引用、怪物数值与体型、场地图边界与门指向校验（失败直接返回非零退出码）；
+ * 2. adventureWarnings 逻辑与空间巡检（不可达房间、缺线索、未设 flag、大体型塞不下/漏写 size、缺 outside 等；outline 占位场景免报误警）；
+ * 3. adventureImageWarnings 地图与战斗底图路径（含跨本 baseId:img/... 安全解析）、存在性、防误用 DM 版原图校验；
  * 4. 若安装 sharp，额外做像素级校验：核对 site.maps 房间框与 battlemap.art 裁剪框是否越出原图尺寸（防 10/20 尺比例尺忘除 cell）。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 
 async function loadModules() {
   try {
     const advMod = await import('../src/dnd/adventure.ts');
+    const adaptMod = await import('../src/dnd/adaptation.ts');
     const sizeMod = await import('../src/dnd/size.ts');
-    return { ...advMod, ...sizeMod };
+    return { ...advMod, ...adaptMod, ...sizeMod };
   } catch {
     const advMod = await import('../dist/dnd/adventure.js');
+    const adaptMod = await import('../dist/dnd/adaptation.js');
     const sizeMod = await import('../dist/dnd/size.js');
-    return { ...advMod, ...sizeMod };
+    return { ...advMod, ...adaptMod, ...sizeMod };
   }
 }
 
@@ -46,14 +48,29 @@ function parseArgs(argv) {
   return { dir: resolve(dir), filterId, strict };
 }
 
-async function checkImagePixels(adv, sharp) {
+function peekCandidateId(entryPath, name, isDir) {
+  const candidates = isDir
+    ? [join(entryPath, 'adaptation.json'), join(entryPath, 'adventure.json')]
+    : [entryPath];
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof parsed?.id === 'string' && parsed.id.trim().length > 0) return parsed.id.trim();
+    } catch {
+      /* ignore; full load will report syntax error */
+    }
+  }
+  return name.replace(/\.json$/i, '');
+}
+
+async function checkImagePixels(adv, sharp, resolveAdventureImagePath) {
   const warnings = [];
-  if (!sharp || !adv.dir) return warnings;
+  if (!sharp || (!adv.dir && !adv.baseDirs)) return warnings;
   const dimCache = new Map();
   const getDim = async (relImage) => {
-    const full = resolve(adv.dir, relImage);
-    const rel = relative(adv.dir, full);
-    if (rel.startsWith('..') || isAbsolute(rel) || !existsSync(full)) return undefined;
+    const full = resolveAdventureImagePath(adv, relImage);
+    if (!full || !existsSync(full)) return undefined;
     if (!dimCache.has(full)) {
       try {
         const meta = await sharp(full).metadata();
@@ -101,7 +118,13 @@ async function main() {
     console.error(`模组目录不存在：${dir}`);
     process.exit(1);
   }
-  const { validateAdventure, adventureWarnings, adventureImageWarnings, defaultSpanForSize } = await loadModules();
+  const {
+    loadAdventureFromDir,
+    adventureWarnings,
+    adventureImageWarnings,
+    resolveAdventureImagePath,
+    defaultSpanForSize,
+  } = await loadModules();
   const sharp = await loadSharpSafe();
 
   let totalLoaded = 0;
@@ -112,33 +135,30 @@ async function main() {
     const entryPath = join(dir, name);
     const isDir = statSync(entryPath).isDirectory();
     if (!isDir && extname(name).toLowerCase() !== '.json') continue;
-    const mainFile = isDir ? join(entryPath, 'adventure.json') : entryPath;
-    if (!existsSync(mainFile)) continue;
+    if (isDir && !existsSync(join(entryPath, 'adventure.json')) && !existsSync(join(entryPath, 'adaptation.json'))) {
+      continue;
+    }
+
+    const candidateId = peekCandidateId(entryPath, name, isDir);
+    if (filterId && candidateId !== filterId && name !== filterId && name !== `${filterId}.json`) continue;
 
     try {
-      const data = JSON.parse(readFileSync(mainFile, 'utf8'));
-      const candidateId = data.id ?? name.replace(/\.json$/i, '');
-      if (filterId && candidateId !== filterId && name !== filterId) continue;
-
-      const siteDir = join(entryPath, 'sites');
-      const siteFiles = isDir && existsSync(siteDir)
-        ? readdirSync(siteDir).filter((f) => extname(f).toLowerCase() === '.json').sort().map((f) => join(siteDir, f))
-        : [];
-      const sites = [...(data.sites ?? []), ...siteFiles.map((f) => JSON.parse(readFileSync(f, 'utf8')))];
-      const adv = validateAdventure({ ...data, sites });
-      if (isDir) adv.dir = entryPath;
+      const adv = loadAdventureFromDir(entryPath, { adventuresRoot: dir });
+      if (filterId && adv.id !== filterId && name !== filterId) continue;
 
       const warnings = [
         ...adventureWarnings(adv),
         ...adventureImageWarnings(adv, isDir),
-        ...(await checkImagePixels(adv, sharp)),
+        ...(await checkImagePixels(adv, sharp, resolveAdventureImagePath)),
       ];
 
       let rooms = 0;
       let bmSquare = 0;
       let bmHex = 0;
       let largeMonsters = 0;
+      let outlineSites = 0;
       for (const site of adv.sites) {
+        if (site.status === 'outline') outlineSites++;
         rooms += site.rooms.length;
         for (const room of site.rooms) {
           if (room.battlemap) {
@@ -160,12 +180,14 @@ async function main() {
       totalLoaded++;
       totalWarnings += warnings.length;
       const status = warnings.length === 0 ? 'OK' : `WARN(${warnings.length})`;
+      const adaptTag = adv.adaptation ? `, bases=${adv.adaptation.bases.length}` : '';
+      const outlineTag = outlineSites > 0 ? `, outline=${outlineSites}` : '';
       console.log(
-        `[${status}] ${adv.id} (${adv.name}) — sites=${adv.sites.length}, rooms=${rooms}, battlemaps=${bmSquare + bmHex} (square:${bmSquare}/hex:${bmHex}), large+=${largeMonsters}`,
+        `[${status}] ${adv.id} (${adv.name}) — sites=${adv.sites.length}${outlineTag}, rooms=${rooms}, battlemaps=${bmSquare + bmHex} (square:${bmSquare}/hex:${bmHex}), large+=${largeMonsters}${adaptTag}`,
       );
       for (const w of warnings) console.log(`  ⚠ ${w}`);
     } catch (err) {
-      if (filterId && name !== filterId && name !== `${filterId}.json`) continue;
+      if (filterId && candidateId !== filterId && name !== filterId && name !== `${filterId}.json`) continue;
       totalErrors++;
       console.error(`[FAIL] ${name}: ${err instanceof Error ? err.message : String(err)}`);
     }

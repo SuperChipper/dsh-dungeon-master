@@ -32,7 +32,7 @@ import {
 export type DndToolLevel = 'none' | 'paused' | 'active';
 
 /** 停团期间仍然用得上的工具：都是 active ?? saved 两种团档都认的（不含战斗代理专属 dnd_consult_dm） */
-export const PAUSED_DND_TOOLS: readonly string[] = ['dnd_chronicle', 'dnd_clock', 'dnd_prepare', 'dnd_end', 'dnd_lookup', 'dnd_character', 'dnd_resource', 'dnd_rule', 'dnd_undo'];
+export const PAUSED_DND_TOOLS: readonly string[] = ['dnd_chronicle', 'dnd_clock', 'dnd_faction', 'dnd_prepare', 'dnd_end', 'dnd_lookup', 'dnd_character', 'dnd_resource', 'dnd_rule', 'dnd_undo'];
 
 /** 仅战斗子代理可见的工具：主 DM 在所有视图下都必须隐藏 */
 const COMBAT_ONLY_DND_TOOLS: readonly string[] = ['dnd_consult_dm'];

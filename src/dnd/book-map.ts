@@ -10,7 +10,8 @@
  * 调用方退回示意图。
  */
 import { mkdirSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname } from 'node:path';
+import { resolveAdventureImagePath } from './adaptation.ts';
 import type { Campaign } from './campaign.ts';
 import { partyPositions } from './campaign.ts';
 import { type Adventure, type MapRect, type SiteMap, mapRects, siteOfRoom } from './adventure.ts';
@@ -36,13 +37,9 @@ export function pickSiteMap(c: Campaign, adv: Adventure): SiteMap | undefined {
   return maps.find((m) => m.rooms[c.currentRoom] !== undefined) ?? maps.find((m) => m.reveal === 'full');
 }
 
-/** 图片必须在模组目录里：路径来自模组 JSON，不能让它读到别处的文件 */
+/** 图片必须在模组目录或已声明的只读底座目录里：路径来自模组 JSON，严禁越界 */
 function imagePath(adv: Adventure, map: SiteMap): string | undefined {
-  if (adv.dir === undefined) return undefined;
-  const full = resolve(adv.dir, map.image);
-  const rel = relative(adv.dir, full);
-  if (rel.startsWith('..') || isAbsolute(rel)) return undefined;
-  return full;
+  return resolveAdventureImagePath(adv, map.image);
 }
 
 export function planFog(c: Campaign, adv: Adventure): FogPlan | undefined {

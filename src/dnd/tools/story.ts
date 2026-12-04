@@ -1,5 +1,5 @@
 /** 剧情：dnd_story、dnd_lookup、dnd_chronicle、dnd_hook。 */
-import { findNpc } from '../adventure.ts';
+import { type ClockMilestone, FACTION_STATUSES, type FactionStatus, findNpc } from '../adventure.ts';
 import {
 type CharacterInput,pushLog,requireCharacter
 } from '../campaign.ts';
@@ -12,16 +12,21 @@ formatEntry
 } from '../chronicle.ts';
 import {
 CLOCK_CADENCES,
+CLOCK_MODES,
 type ClockCadence,
+type ClockMode,
 activeClocks,
 addClock,
 formatClock,
 removeClock,
+setClockValue,
 tickClock,
 } from '../clocks.ts';
+import { findFaction, formatFaction, updateFaction } from '../factions.ts';
 import { HOOK_TIERS,type HookResponse,addHook,closeHook,hookHint,hookLine,planHook,updateHook,useHook } from '../hooks.ts';
 import { lookupModuleSource } from '../source-lookup.ts';
 import {
+applyClockFlags,
 str,
 int,
 strList,readChronicle,storyAction,
@@ -77,13 +82,13 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_lookup',
-    'Read adventure data (DM-only, never read aloud wholesale): npc/quest/site/room/leads/character (party sheets, also while paused)/source (bounded 3000-char read-only module source lookup; check room/npc cards first). Omit `id` to list.',
+    'Read adventure data (DM-only, never read aloud wholesale): npc/quest/site/room/leads/faction/adaptation/character (party sheets, also while paused)/source (bounded 3000-char read-only module source lookup; check room/npc cards first). Omit `id` to list.',
     {
-      kind: { type: 'string', enum: ['npc', 'quest', 'site', 'room', 'leads', 'character', 'source'] },
+      kind: { type: 'string', enum: ['npc', 'quest', 'site', 'room', 'leads', 'character', 'source', 'faction', 'adaptation'] },
       id: { type: 'string', description: 'Id/name (or source file keyword); omit to list.' },
       query: { type: 'string', description: 'source: keywords/section title (capped at 3000 chars).' },
       offset: { type: 'integer', minimum: 1, description: 'source(with id): 1-based start line.' },
-      brief: { type: 'boolean', description: 'npc/room: 1-line summary.' },
+      brief: { type: 'boolean', description: 'npc/room/faction/adaptation: compact summary.' },
     },
     ['kind'],
     (args, exec) => {
@@ -95,11 +100,18 @@ export function registerStoryTools(kit: ToolKit): void {
         const id = str(args.id);
         const query = str(args.query);
         const offset = int(args.offset);
-        return lookupModuleSource(adventure.dir, {
-          ...(id !== undefined ? { id } : {}),
-          ...(query !== undefined ? { query } : {}),
-          ...(offset !== undefined ? { offset } : {}),
-        });
+        return lookupModuleSource(
+          {
+            ...(adventure.dir !== undefined ? { dir: adventure.dir } : {}),
+            ...(adventure.sourceDirs !== undefined ? { sourceDirs: adventure.sourceDirs } : {}),
+            ...(adventure.adaptation !== undefined ? { adaptation: adventure.adaptation } : {}),
+          },
+          {
+            ...(id !== undefined ? { id } : {}),
+            ...(query !== undefined ? { query } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+          },
+        );
       }
       if (args.kind === 'character') {
         // 只给队伍这边的卡：怪物数值停团也不该顺手查出来
@@ -238,16 +250,35 @@ export function registerStoryTools(kit: ToolKit): void {
 
   register(
     'dnd_clock',
-    'DM-only world/faction clocks auto-settled by `dnd_rest` (works active or paused). add/tick/list/remove.',
+    'DM-only world/faction strategic clocks (countdown/progress, milestones, auto-settled by `dnd_rest`; works active or paused). add/tick/set/list/remove.',
     {
-      action: { type: 'string', enum: ['add', 'tick', 'list', 'remove'] },
-      id: { type: 'integer', description: 'tick/remove: clock id.' },
-      name: { type: 'string', description: 'Clock name (required for add).' },
+      action: { type: 'string', enum: ['add', 'tick', 'set', 'list', 'remove'] },
+      id: { type: 'integer', description: 'tick/set/remove: clock id.' },
+      key: { type: 'string', description: 'add/tick/set/remove: unique clock key.' },
+      name: { type: 'string', description: 'Clock name (required for add; query for tick/set/remove).' },
       effect: { type: 'string', description: 'add: DM-only event on trigger.' },
+      mode: { type: 'string', enum: [...CLOCK_MODES], description: 'add: countdown (default) or progress.' },
       ticks: { type: 'integer', minimum: 1, description: 'add: total ticks (default 1).' },
-      cadence: { type: 'string', enum: [...CLOCK_CADENCES], description: 'add: default long_rest.' },
+      initial: { type: 'integer', minimum: 0, description: 'add: initial value (0..ticks).' },
+      cadence: { type: 'string', enum: [...CLOCK_CADENCES], description: 'add: default long_rest (countdown) or manual (progress).' },
       repeat: { type: 'boolean', description: 'add: auto-reset after firing.' },
-      steps: { type: 'integer', minimum: 1, description: 'tick: default 1.' },
+      milestones: {
+        type: 'array',
+        description: 'add: optional stage milestones [{at, text, setFlags?}].',
+        items: {
+          type: 'object',
+          properties: {
+            at: { type: 'integer', minimum: 1 },
+            text: { type: 'string' },
+            setFlags: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['at', 'text'],
+          additionalProperties: false,
+        },
+      },
+      notes: { type: 'string', description: 'add: optional DM notes.' },
+      steps: { type: 'integer', description: 'tick: non-zero steps (positive advances, negative rewinds/delays; default 1).' },
+      value: { type: 'integer', minimum: 0, description: 'set: target value (current in progress mode, remaining in countdown mode).' },
       include_closed: { type: 'boolean', description: 'list: include closed clocks.' },
     },
     ['action'],
@@ -259,34 +290,171 @@ export function registerStoryTools(kit: ToolKit): void {
         if (found === undefined) throw new Error('这个群没有团档');
         const list = args.include_closed === true ? (found.campaign.clocks ?? []) : activeClocks(found.campaign);
         if (list.length === 0) return '当前没有世界/派系时钟。';
-        return `【DM · 世界/派系时钟】\n${list.map((ck) => `- ${formatClock(ck)}`).join('\n')}`;
+        const lines = list.map((ck) => {
+          const base = `- ${formatClock(ck)}`;
+          if (ck.milestones === undefined || ck.milestones.length === 0) return base;
+          const reached = new Set(ck.reachedMilestones ?? []);
+          const msText = ck.milestones
+            .map((m) => `@${m.at}/${ck.total}${reached.has(m.at) ? '[已触发]' : ''}:${m.text}${m.setFlags?.length ? `(flag:${m.setFlags.join(',')})` : ''}`)
+            .join('；');
+          return `${base}\n  里程碑：${msText}`;
+        });
+        return `【DM · 世界/派系时钟】\n${lines.join('\n')}`;
       }
-      return mutate(exec, (c) => {
+      return mutate(exec, (c, adventure) => {
         if (action === 'add') {
+          const rawMode = str(args.mode);
+          if (rawMode !== undefined && !CLOCK_MODES.includes(rawMode as ClockMode)) {
+            throw new Error(`dnd_clock add 不认识的 mode: ${rawMode}（可用：${CLOCK_MODES.join('/')}）`);
+          }
           const rawCadence = str(args.cadence);
           if (rawCadence !== undefined && !CLOCK_CADENCES.includes(rawCadence as ClockCadence)) {
             throw new Error(`dnd_clock add 不认识的 cadence: ${rawCadence}（可用：${CLOCK_CADENCES.join('/')}）`);
           }
+          let milestones: ClockMilestone[] | undefined;
+          if (args.milestones !== undefined) {
+            if (!Array.isArray(args.milestones)) throw new Error('dnd_clock add 的 milestones 必须是数组');
+            milestones = args.milestones.map((raw, idx) => {
+              if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+                throw new Error(`dnd_clock milestones[${idx}] 必须是对象`);
+              }
+              const obj = raw as Record<string, unknown>;
+              const at = int(obj.at);
+              if (at === undefined) throw new Error(`dnd_clock milestones[${idx}] 缺少整数 at`);
+              const setFlags = strList(obj.setFlags ?? obj.set_flags);
+              return {
+                at,
+                text: String(obj.text ?? ''),
+                ...(setFlags !== undefined && setFlags.length > 0 ? { setFlags } : {}),
+              };
+            });
+          }
           const clock = addClock(c, {
+            ...(str(args.key) !== undefined ? { key: str(args.key)! } : {}),
             name: String(args.name ?? ''),
             effect: String(args.effect ?? ''),
+            ...(rawMode !== undefined ? { mode: rawMode as ClockMode } : {}),
             ...(int(args.ticks) !== undefined ? { ticks: int(args.ticks)! } : {}),
+            ...(int(args.initial) !== undefined ? { initial: int(args.initial)! } : {}),
             ...(rawCadence !== undefined ? { cadence: rawCadence as ClockCadence } : {}),
             repeat: args.repeat === true,
+            ...(milestones !== undefined ? { milestones } : {}),
+            ...(str(args.notes) !== undefined ? { notes: str(args.notes)! } : {}),
           });
           return `已登记世界时钟：${formatClock(clock)}`;
         }
-        const ref = int(args.id) ?? str(args.name);
-        if (ref === undefined) throw new Error(`dnd_clock ${action} 需要提供 id 或 name`);
+        const ref = int(args.id) ?? str(args.key) ?? str(args.name);
+        if (ref === undefined) throw new Error(`dnd_clock ${action} 需要提供 id、key 或 name`);
         if (action === 'tick') {
-          const res = tickClock(c, ref, int(args.steps) ?? 1);
-          return res.lines.join('\n');
+          if (args.steps !== undefined && int(args.steps) === undefined) {
+            throw new Error('dnd_clock tick 的 steps 必须是整数');
+          }
+          const steps = int(args.steps) ?? 1;
+          if (steps === 0) throw new Error('dnd_clock tick 的 steps 不能为 0');
+          const res = tickClock(c, ref, steps);
+          const flagLines = applyClockFlags(c, adventure, res.setFlags);
+          return [...res.lines, ...flagLines].join('\n');
+        }
+        if (action === 'set') {
+          const value = int(args.value);
+          if (value === undefined) throw new Error('dnd_clock set 需要提供整数 value');
+          const res = setClockValue(c, ref, value);
+          const flagLines = applyClockFlags(c, adventure, res.setFlags);
+          return [...res.lines, ...flagLines].join('\n');
         }
         if (action === 'remove') {
           const removed = removeClock(c, ref);
           return `已移除世界时钟：#${removed.id}「${removed.name}」`;
         }
         throw new Error(`dnd_clock 不认识的 action: ${action}`);
+      }, { allowPaused: true });
+    },
+  );
+
+  register(
+    'dnd_faction',
+    'DM-only campaign faction table (standing, discrete status, notes; never expose raw table to players). list/show (active, paused, or consult read-only); update/adjust/note (active or paused, undo-safe).',
+    {
+      action: { type: 'string', enum: ['list', 'show', 'update', 'adjust', 'note'] },
+      id: { type: 'string', description: 'Faction id, name, or alias.' },
+      name: { type: 'string', description: 'Faction display name (query or improvised faction name).' },
+      category: { type: 'string', description: 'Optional category/tag filter (list) or summary tag.' },
+      status: { type: 'string', enum: [...FACTION_STATUSES], description: 'Discrete faction status.' },
+      standing: { type: 'integer', description: 'Set standing value directly (mutually exclusive with delta).' },
+      delta: { type: 'integer', description: 'Adjust standing relatively (+/-).' },
+      notes: { type: 'string', description: 'DM notes for this faction.' },
+      append: { type: 'boolean', description: 'true appends to existing notes; false replaces.' },
+      reason: { type: 'string', description: 'Optional change reason for faction & campaign log.' },
+      create: { type: 'boolean', description: 'update: allow creating a new improvised faction.' },
+      summary: { type: 'string', description: 'Optional short DM summary.' },
+      goal: { type: 'string', description: 'Optional faction goal.' },
+    },
+    ['action'],
+    (args, exec) => {
+      const action = String(args.action ?? '');
+      if (action === 'list' || action === 'show') {
+        const key = recordOf(exec, { allowConsultRead: true }).sessionKey;
+        const found = service.active(key) ?? service.saved(key);
+        if (found === undefined) throw new Error('这个群没有团档（或模组文件丢失）');
+        const { campaign, adventure } = found;
+        if (action === 'list') {
+          const category = str(args.category)?.toLowerCase();
+          const all = Object.values(campaign.factions ?? {});
+          const filtered = category === undefined
+            ? all
+            : all.filter((f) => [f.id, f.name, f.summary ?? '', f.notes ?? '', ...(f.aliases ?? [])]
+              .some((s) => s.toLowerCase().includes(category)));
+          if (filtered.length === 0) {
+            return category !== undefined ? `当前没有匹配分类「${str(args.category)}」的势力。` : '当前战役没有势力记录。';
+          }
+          return ['【DM · 势力表】', ...filtered.map((f) => `- ${formatFaction(f, false)}`)].join('\n');
+        }
+        const query = str(args.id) ?? str(args.name);
+        if (query === undefined) throw new Error('dnd_faction show 需要提供 id 或 name');
+        const faction = findFaction(campaign, adventure, query);
+        if (faction === undefined) throw new Error(`找不到势力「${query}」`);
+        return formatFaction(faction, true);
+      }
+
+      if (!['update', 'adjust', 'note'].includes(action)) {
+        throw new Error(`dnd_faction 不认识的 action: ${action}`);
+      }
+
+      return mutate(exec, (c, adventure) => {
+        const rawStatus = str(args.status);
+        if (rawStatus !== undefined && !FACTION_STATUSES.includes(rawStatus as FactionStatus)) {
+          throw new Error(`dnd_faction 无效态势 status: ${rawStatus}（可用：${FACTION_STATUSES.join('/')}）`);
+        }
+        const standing = int(args.standing);
+        const delta = int(args.delta);
+        if (args.standing !== undefined && standing === undefined) {
+          throw new Error('dnd_faction standing 必须是整数');
+        }
+        if (args.delta !== undefined && delta === undefined) {
+          throw new Error('dnd_faction delta 必须是整数');
+        }
+        if (action === 'adjust' && delta === undefined && standing === undefined) {
+          throw new Error('dnd_faction adjust 需要提供整数 delta（或 standing）');
+        }
+        if (action === 'note' && args.notes === undefined) {
+          throw new Error('dnd_faction note 需要提供 notes');
+        }
+        const res = updateFaction(c, adventure, {
+          ...(str(args.id) !== undefined ? { id: str(args.id)! } : {}),
+          ...(str(args.name) !== undefined ? { name: str(args.name)! } : {}),
+          ...(str(args.summary) !== undefined
+            ? { summary: str(args.summary)! }
+            : (str(args.category) !== undefined ? { summary: str(args.category)! } : {})),
+          ...(str(args.goal) !== undefined ? { goal: str(args.goal)! } : {}),
+          ...(standing !== undefined ? { standing } : {}),
+          ...(delta !== undefined ? { delta } : {}),
+          ...(rawStatus !== undefined ? { status: rawStatus as FactionStatus } : {}),
+          ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
+          ...(args.append === true ? { appendNotes: true } : {}),
+          ...(str(args.reason) !== undefined ? { reason: str(args.reason)! } : {}),
+          ...(args.create === true ? { create: true } : {}),
+        });
+        return `${res.lines.join('\n')}\n${formatFaction(res.faction, true)}`;
       }, { allowPaused: true });
     },
   );

@@ -9,13 +9,15 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { Roller } from './dice.ts';
 import { cryptoRoller } from './dice.ts';
 import { type Adventure, type AdventureLibrary, findSite, roomGraph, siteOfRoom } from './adventure.ts';
-import { type Campaign, CampaignStore, SUMMARY_MAX_CHARS, addSummary, campaignState, clearAllDelegations, createCampaign, ensureSessionSummary, reconcileKnownSites, resolveFightRoom, restoreAllAbsent, summarize, summarizeCombat } from './campaign.ts';
+import { adaptationSummaryLines, upsertPrepQueueEntry } from './adaptation.ts';
+import { type Campaign, CampaignStore, SUMMARY_MAX_CHARS, addSummary, campaignState, clearAllDelegations, createCampaign, ensureSessionSummary, partyAverageLevel, reconcileAdventureState, resolveFightRoom, restoreAllAbsent, summarize, summarizeCombat } from './campaign.ts';
 import { DEFAULT_RULESET, type DndRuleset, is5r } from './rules.ts';
 import { CustomEffectStore, type CustomEffectDef } from './custom-effects.ts';
 import { PREPARATION_MAX_CHARS, preparationLines, recoveryLines } from './session-recovery.ts';
 import { type CheckIn, rosterOf, rosterPrompt } from './check-in.ts';
 import { chronicleLines } from './chronicle.ts';
 import { clockSummaryLines } from './clocks.ts';
+import { factionSummaryLines } from './factions.ts';
 import { hookPromptLines } from './hooks.ts';
 import { PromptLatch } from '../features/prompt-latch.ts';
 import type { ReplyTarget } from '../types.ts';
@@ -115,8 +117,8 @@ const DM_RULES = [
   CHARACTER_RULE,
   '- 玩家提到以前的事，或你要说「没有这人」「没去过」「没发生过」之前，先查（dnd_chronicle search、dnd_character show、dnd_lookup）。查不到只说「我这边没记录」再问玩家；玩家说得对就照他说的补记。',
   '- 玩家讲的角色来历里没了结的事（找的人、欠的债、逃开的地方），用 dnd_hook add 记成钩子；工具结果里的「背景钩子」接不接你定，1-2 档随手用，再往上先 plan，那个人亲自出现之前先问玩家。',
-  '- 工具记不到的（临场编的人和事须标「即兴」、俘虏、承诺和欠账、线头、背景新发现、本桌裁定）用 dnd_chronicle add 记；随休息/黎明推进的机关重置或派系动向用 dnd_clock add 挂进团档（dnd_rest 自动结算）；一段剧情告一段落、接交任务、快下线时用 dnd_progress 记进度。',
-  '- 收团用 dnd_end（与玩家 /dnd end 同一暂停流程），只存档用 dnd_progress；交接记清具体停点、刚发生的事、已定行动、同行与留守、未结事项和下次第一步。dnd_prepare 用来写下场私有导演笔记（角色聚光灯与个人钩子排期、已有交互/派系因果回响、不焊死在单间房的浮动线索池与主线衔接、强力开场与模组节奏加减法；房间 DC/怪物面板/战利品留给开团时 dnd_lookup 按需现查，不必提前复抄；完整资料用 dnd_prepare show，速览传 brief=true，查原书优先 dnd_lookup kind="source"），不重复总结过去发生的事，也不能当作已发生事实或念给玩家。',
+  '- 工具记不到的（临场编的人和事须标「即兴」、俘虏、承诺和欠账、线头、背景新发现、本桌裁定）用 dnd_chronicle add 记；随休息/黎明推进的机关重置或长期危局用 dnd_clock add 挂进团档（支持 countdown/progress 与里程碑，`dnd_rest` 自动结算）；各派系好感与态势用 dnd_faction 维护（仅 DM 可见，严禁泄露给玩家）；进入尚未精拆的 `outline` 大纲场景时先用 `dnd_lookup(kind="source")` 叙事过渡，停团后在 `dnd_prepare(save, unpack_targets=...)` 登记按需精拆；一段剧情告一段落、接交任务、快下线时用 dnd_progress 记进度。',
+  '- 收团用 dnd_end（与玩家 /dnd end 同一暂停流程），只存档用 dnd_progress；交接记清具体停点、刚发生的事、已定行动、同行与留守、未结事项和下次第一步。dnd_prepare 用来写下场私有导演笔记（角色聚光灯与个人钩子排期、已有交互/派系因果回响、不焊死在单间房的浮动线索池与主线衔接、强力开场与模组节奏加减法；房间 DC/怪物面板/战利品留给开团时 dnd_lookup 按需现查，不必提前复抄；完整资料用 dnd_prepare show，速览传 brief=true，查原书/势力/改编优先 dnd_lookup kind="source"|"faction"|"adaptation"），若传入 unpack_targets 或 adaptation_notes 会自动镜像 prep-queue.json 并在停团确认末尾附 1 句脱敏宿主轻提示（严禁点名未揭示地名或剧透）；不重复总结过去发生的事，也不能当作已发生事实或念给玩家。',
   '- 笔记（qqbot_notes action="save"）只记跨团通用、玩家知道的东西（玩家偏好、DM 约定、角色梗）：DC、怪物数值、DM 笔记、秘密不写；跑团进度只写团档。',
   '- 没有角色卡的玩家，问清名字、职业和阵营再建卡。玩家问规则可以提醒他用 /dnd search、/dnd spells 查 wiki；要看地图用 dnd_map。',
   '- 如果现在是要你写对话的压缩摘要（checkpoint）：技术类小节没有必要就写 (none)，工具用法、文件路径不用留。把篇幅留给 Critical Context，用中文逐条保留跑团剧情：按时间排的关键事件、去过和清空的地点、NPC 身份与关系、俘虏、承诺和欠账、没了结的线头、角色背景要点、玩家长期约定和本桌裁定。战斗中还要写明：这一轮谁已行动、谁用过反应、挂在目标身上的效果（猎人印记、专注、神圣武器）；站位和 HP 团况里有，不用转述。',
@@ -171,7 +173,7 @@ const PAUSED_RULES = [
   '- 说错了就一句改正、给出正确说法；不检讨、不讲自己怎么记混的。',
   CHARACTER_RULE,
   '- 玩家要求建卡或改卡：直接用 dnd_character create/update 写 PC，再用 dnd_resource set 配置法术位和职业资源，不用先开团。player_id 填消息标签里的 U 编号；不翻文件找 openid、不手改团档。工具成功后才说已入库；停团不能建怪、删卡、移动或结算行动。',
-  '- 收到 [系统 · 停团交接与下场备团] 唤醒或玩家明确要求备团时，用 dnd_prepare show/save 梳理下场私有导演笔记（先 dnd_prepare show 核对未结线头、PC 个人钩子、时钟与候选去向，只看速览传 brief=true；仅在需要理顺主线衔接、跨房间联动或改编取舍时用 dnd_lookup kind="room"|"npc"|"source" 查阅，切勿把相邻房间的 DC/怪物数值/战利品清单照抄进计划，留待开团现查；聚焦【角色聚光灯与钩子】【因果与局势情境】【浮动线索池（多入口）】【开场抓手与节奏/改编】，不写过去总结），随休息/黎明推进的派系动向或机关重置顺手用 dnd_clock add 挂进团档，计划与时钟仅 DM 可见，不推进剧情，禁止修改原书文件或发给玩家。收团后补写交接可用 dnd_end summary，补充本桌长期裁定或角色背景可用 dnd_chronicle(action="add", kind="ruling"|"backstory")，误操作需要回退团档可用 dnd_undo（checkpoint/steps），均不用重新 start；不把 DM 计划发到群里。',
+  '- 收到 [系统 · 停团交接与下场备团] 唤醒或玩家明确要求备团时，用 dnd_prepare show/save 梳理下场私有导演笔记（先 dnd_prepare show 核对未结线头、PC 个人钩子、时钟/势力、改编清单与 `outline` 副本预警，只看速览传 brief=true；仅在需要理顺主线衔接、跨房间联动或改编取舍时用 dnd_lookup kind="room"|"npc"|"source"|"faction"|"adaptation" 查阅，切勿把相邻房间的 DC/怪物数值/战利品清单照抄进计划，留待开团现查；聚焦【角色聚光灯与钩子】【因果与局势情境】【浮动线索池（多入口）】【开场抓手与节奏/改编】，不写过去总结）。随休息/黎明推进的机关重置或战略危局用 `dnd_clock`（countdown/progress），派系关系变动用 `dnd_faction`；若存在待按需精拆的 `outline` 副本或改编调难备忘，通过 `dnd_prepare(action="save", plan=..., unpack_targets?, adaptation_notes?)` 同步镜像 `prep-queue.json` 并在群停团确认末尾附 1 句脱敏宿主轻提示（严禁泄露未揭示地名或剧透）。计划、时钟与势力表仅 DM 可见，不推进剧情，禁止修改原书文件或发给玩家。收团后补写交接可用 dnd_end summary，补充本桌长期裁定或角色背景可用 dnd_chronicle(action="add", kind="ruling"|"backstory")，误操作需要回退团档可用 dnd_undo（checkpoint/steps），均不用重新 start；不把 DM 计划发到群里。',
 ].join('\n');
 
 const RULES_5R_COMBAT_ADDENDUM = [
@@ -288,6 +290,47 @@ function upcomingCandidateLines(campaign: Campaign, adventure: Adventure): strin
   return lines.length === 0 ? [] : ['【候选下一站 · DM 参考】', ...lines];
 }
 
+function outlineWarningLines(campaign: Campaign, adventure: Adventure): string[] {
+  const currentSite = siteOfRoom(adventure, campaign.currentRoom);
+  const candidateIds = new Set<string>();
+  if (currentSite?.status === 'outline') candidateIds.add(currentSite.id);
+  for (const id of campaign.knownSites) {
+    if (findSite(adventure, id)?.status === 'outline') candidateIds.add(id);
+  }
+  if (currentSite !== undefined) {
+    for (const route of adventure.routes ?? []) {
+      const otherId = route.from === currentSite.id ? route.to : route.to === currentSite.id ? route.from : undefined;
+      if (otherId !== undefined && findSite(adventure, otherId)?.status === 'outline') candidateIds.add(otherId);
+    }
+  }
+  for (const targetId of campaign.preparation?.unpackTargets ?? []) {
+    if (findSite(adventure, targetId)?.status === 'outline') candidateIds.add(targetId);
+  }
+  if (candidateIds.size === 0) return [];
+
+  const avgLv = partyAverageLevel(campaign);
+  const activePcs = campaign.characters.filter((ch) => ch.kind === 'pc' && ch.absent !== true).length;
+  const partyCount = activePcs > 0 ? activePcs : campaign.characters.filter((ch) => ch.kind === 'pc').length;
+  const lines = ['【DM · 大纲待精拆副本预警（outline）】'];
+  for (const id of candidateIds) {
+    const site = findSite(adventure, id);
+    if (site === undefined) continue;
+    const knownTag = campaign.knownSites.includes(site.id) ? '玩家已知' : '玩家未公开';
+    const recText = site.recommendedLevels !== undefined
+      ? `推荐 ${site.recommendedLevels.min}-${site.recommendedLevels.max} 级`
+      : '未标推荐等级';
+    const refParts = [
+      site.sourceRef?.book ? `原书:${site.sourceRef.book}` : '',
+      site.sourceRef?.chapter ? `章:${site.sourceRef.chapter}` : '',
+      site.sourceRef?.notes ? site.sourceRef.notes : '',
+    ].filter(Boolean);
+    lines.push(
+      `- ${site.name}(${site.id})｜${knownTag}｜当前均级 ${avgLv}（${partyCount} 人）vs ${recText}${refParts.length > 0 ? `｜${refParts.join('·')}` : ''}`,
+    );
+  }
+  return lines;
+}
+
 export class DndService {
   public combatInstructions(key?: string): string {
     if (key === undefined) return COMBAT_AGENT_RULES;
@@ -343,16 +386,19 @@ export class DndService {
     if (campaign === undefined || !campaign.active) return undefined;
     const adventure = this.library.get(campaign.adventureId);
     if (adventure === undefined) return undefined;
-    reconcileKnownSites(campaign, adventure);
+    const notes = reconcileAdventureState(campaign, adventure);
+    if (notes.length > 0) this.store.save(campaign);
     return { campaign, adventure };
   }
 
-  /** 暂停中的团（收团后、下次 /dnd start 前）；供查询、备团与受限写卡使用 */
+  /** 暂停中的团（收团后、下次 /dnd start 前）；供查询、备团与受限写卡使用（仅内存对账，不写盘） */
   public saved(key: string): { campaign: Campaign; adventure: Adventure } | undefined {
     const campaign = this.store.load(key);
     if (campaign === undefined || campaign.active) return undefined;
     const adventure = this.library.get(campaign.adventureId);
-    return adventure === undefined ? undefined : { campaign, adventure };
+    if (adventure === undefined) return undefined;
+    reconcileAdventureState(campaign, adventure);
+    return { campaign, adventure };
   }
 
   /** 进行中的团 + 模组，缺一个就抛给模型看的错误 */
@@ -388,7 +434,7 @@ export class DndService {
       delete existing.endPrep;
       restoreAllAbsent(existing);
       clearAllDelegations(existing);
-      reconcileKnownSites(existing, adventure);
+      reconcileAdventureState(existing, adventure);
       this.store.save(existing);
       this.onStateChange?.(key);
       return { campaign: existing, adventure, resumed: true, carried: [] };
@@ -479,17 +525,54 @@ export class DndService {
     return true;
   }
 
-  public savePreparation(key: string, text: string): void {
+  public savePreparation(
+    key: string,
+    text: string,
+    options: { unpackTargets?: readonly string[]; adaptationNotes?: string } = {},
+  ): { mirroredQueue: boolean; unpackCount: number; hasAdaptationNotes: boolean } {
     const campaign = this.store.load(key);
     if (campaign === undefined) throw new Error('这个群没有团档');
     const value = text.trim();
     if (value.length > PREPARATION_MAX_CHARS) throw new Error(`备团计划超过 ${PREPARATION_MAX_CHARS} 字，未保存，请精简`);
-    if (value.length === 0) delete campaign.preparation;
-    else {
-      campaign.preparation = { at: Date.now(), state: campaignState(campaign), text: value };
-      delete campaign.endPrep;
+    const unpackTargets = [...new Set((options.unpackTargets ?? []).map((s) => s.trim()).filter(Boolean))];
+    const adaptationNotes = options.adaptationNotes?.trim();
+    const hasAdaptationNotes = Boolean(adaptationNotes);
+    if (value.length === 0) {
+      delete campaign.preparation;
+      this.store.save(campaign);
+      return { mirroredQueue: false, unpackCount: 0, hasAdaptationNotes: false };
     }
+    campaign.preparation = {
+      at: Date.now(),
+      state: campaignState(campaign),
+      text: value,
+      ...(unpackTargets.length > 0 ? { unpackTargets } : {}),
+      ...(hasAdaptationNotes ? { adaptationNotes } : {}),
+    };
+    delete campaign.endPrep;
     this.store.save(campaign);
+
+    const adv = this.library.get(campaign.adventureId);
+    let mirroredQueue = false;
+    if (adv?.dir !== undefined && (unpackTargets.length > 0 || hasAdaptationNotes)) {
+      const activePcs = campaign.characters.filter((ch) => ch.kind === 'pc' && ch.absent !== true).length;
+      const partySize = activePcs > 0 ? activePcs : campaign.characters.filter((ch) => ch.kind === 'pc').length;
+      upsertPrepQueueEntry(adv.dir, {
+        campaignKey: key,
+        adventureId: campaign.adventureId,
+        unpackTargets,
+        ...(hasAdaptationNotes ? { adaptationNotes } : {}),
+        partySnapshot: {
+          averageLevel: partyAverageLevel(campaign),
+          partySize,
+          ...(campaign.chapter ? { chapter: campaign.chapter } : {}),
+          ...(campaign.currentRoom ? { currentRoom: campaign.currentRoom } : {}),
+        },
+        status: 'pending',
+      });
+      mirroredQueue = true;
+    }
+    return { mirroredQueue, unpackCount: unpackTargets.length, hasAdaptationNotes };
   }
 
   public buildEndPreparationPrompt(
@@ -510,10 +593,10 @@ export class DndService {
             ? `当前已有停团交接摘要，如需补充未结线头可直接调用 dnd_end(summary=...) 更新；不要重新 start。`
             : '若本场还没有完整六段交接（【位置】【刚刚发生】【已定行动】【同行与留守】【未结事项】【下次接续】），请用 dnd_end(summary=...) 补写玩家已知事实。']),
       '【必须执行的下场备团】现在立刻依次调用：',
-      '1. `dnd_prepare(action="show")` 梳理未结线头、PC 个人钩子、在场/留守 NPC、派系时钟与候选去向；',
-      '2. 仅在需要理顺主线衔接、跨房间联动或模组改编取舍时，用 `dnd_lookup`（原书细则优先 `kind="source"`）查证背景与派系动机，不必逐间预抄陷阱 DC、怪物面板或战利品表（开团现查即可）；',
-      '3. 调用 `dnd_prepare(action="save", plan=...)` 保存不超过 2000 字的 DM 私有导演笔记，聚焦四块：①【角色聚光灯与钩子】盘点戏份较少的 PC 及个人线自然切入点；②【因果与情境】玩家已有选择、俘虏/同伴/反派接下来如何反应，准备情境而非写死路线；③【浮动线索池】列出下场可顺手放出、不焊死在单间房或单次检定的关键真相/主线引导（重要结论留多条入口）；④【开场抓手与节奏】下场开局切入点、模组加减法与跨房间联动提醒（不写已发生总结，也绝不把未来设想当成既定事实）。若存在随休息/黎明推进的派系动向或机关重置，顺手用 `dnd_clock(action="add", ...)` 挂进团档。',
-      '4. 保存完成后，向群里只回复一段简短、不剧透的停团确认（说明进度/角色卡已归档、战斗或探险状态已保留、下场资料已备好，下次 `/dnd start` 继续；严禁透露任何 DM 私有计划、未去过的房间/剧情剧透或怪物 AC/HP/DC）。',
+      '1. `dnd_prepare(action="show")` 梳理未结线头、PC 个人钩子、在场/留守 NPC、战略时钟/势力表、改编清单与 `outline` 副本预警；',
+      '2. 仅在需要理顺主线衔接、跨房间联动或模组改编取舍时，用 `dnd_lookup`（原书/改编文档优先 `kind="source"`，势力/改编查 `kind="faction"|"adaptation"`）查证背景与派系动机，不必逐间预抄陷阱 DC、怪物面板或战利品表（开团现查即可）；',
+      '3. 调用 `dnd_prepare(action="save", plan=...)` 保存不超过 2000 字的 DM 私有导演笔记，聚焦四块：①【角色聚光灯与钩子】盘点戏份较少的 PC 及个人线自然切入点；②【因果与情境】玩家已有选择、俘虏/同伴/反派接下来如何反应，准备情境而非写死路线；③【浮动线索池】列出下场可顺手放出、不焊死在单间房或单次检定的关键真相/主线引导（重要结论留多条入口）；④【开场抓手与节奏】下场开局切入点、模组加减法与跨房间联动提醒（不写已发生总结，也绝不把未来设想当成既定事实）。若候选/已接触 `outline` 大纲场景需要按需精拆或调难，顺手传入 `unpack_targets=[...]` 与 `adaptation_notes="..."`（自动镜像到 `prep-queue.json`）；随休息/黎明推进的时钟用 `dnd_clock`，派系变动用 `dnd_faction`。',
+      '4. 保存完成后，向群里只回复一段简短、不剧透的停团确认（说明进度/角色卡已归档、战斗或探险状态已保留、下场资料已备好，下次 `/dnd start` 继续；若本次保存了 `unpack_targets` 或 `adaptation_notes`，在末尾附 1 句脱敏宿主轻提示如「📌 宿主提醒：下场前有 N 处待精拆/改编备忘已落盘」；严禁透露任何 DM 私有计划、未揭示地名、时钟/势力或怪物 AC/HP/DC）。',
     ];
     return lines.join('\n');
   }
@@ -522,13 +605,16 @@ export class DndService {
     const found = this.active(key) ?? this.saved(key);
     if (found === undefined) throw new Error('这个群没有团档（或模组文件丢失）');
     const { campaign, adventure } = found;
+    const adaptationLines = adaptationSummaryLines(adventure);
+    const factionLines = factionSummaryLines(campaign, true);
+    const outlineLines = outlineWarningLines(campaign, adventure);
     const sourceGuide = adventure.dir !== undefined
       ? (() => {
           const displayDir = formatAdventureDir(adventure.dir, this.cwd);
           const entries = listModuleSourceEntries(adventure.dir);
           return [
             `模组原书目录（只读，优先用 dnd_lookup(kind="source", id/query) 按节查阅且自动限流 3000 字；必要时才用 read/glob/grep 查阅，禁止修改或用 qqbot_send_file 发给玩家）：${displayDir}${entries.length > 0 ? `（含：${entries.join('、')}）` : ''}`,
-            '备团聚焦「导演笔记」而非复抄房间说明书：房间 DC、怪物数值与战利品表留待开团用 dnd_lookup 现查（原书细则优先 dnd_lookup(kind="source", query=...)），dnd_prepare save 的 2000 字优先用来梳理：①PC 聚光灯与个人钩子排期；②已有玩家交互、未结线头与派系/NPC 的因果情境；③不焊死在单间房/单次检定的浮动线索池与主线逻辑衔接；④下场强力开场、节奏加减法与跨房间联动。不重复总结已发生的事，不替玩家选路，不把未来设想当事实，不自动修改任务或资源。',
+            '备团聚焦「导演笔记」而非复抄房间说明书：房间 DC、怪物数值与战利品表留待开团用 dnd_lookup 现查（原书细则优先 dnd_lookup(kind="source", query=...)），dnd_prepare save 的 2000 字优先用来梳理：①PC 聚光灯与个人钩子排期；②已有玩家交互、未结线头与派系/NPC 的因果情境；③不焊死在单间房/单次检定的浮动线索池与主线逻辑衔接；④下场强力开场、节奏加减法与跨房间联动（待精拆大纲副本可用 unpack_targets / adaptation_notes 写入队列）。不重复总结已发生的事，不替玩家选路，不把未来设想当事实，不自动修改任务或资源。',
           ];
         })()
       : [
@@ -539,10 +625,13 @@ export class DndService {
       const prep = preparationLines(campaign);
       const clocks = clockSummaryLines(campaign, true);
       return [
-        '【备团速览 · DM 私有】仅列当前位置、备团计划状态、候选去向与原书入口（完整日志与账本传 brief=false）。',
+        '【备团速览 · DM 私有】仅列当前位置、备团计划状态、战略时钟/势力、大纲预警、候选去向与原书入口（完整日志与账本传 brief=false）。',
         `${adventure.name}｜当前房间：${room?.name ?? campaign.currentRoom}（${campaign.currentRoom}）｜章节：${campaign.chapter || '未设'}`,
         ...(prep.length > 0 ? prep : ['当前尚未保存 DM 备团计划。']),
+        ...adaptationLines,
         ...clocks,
+        ...factionLines,
+        ...outlineLines,
         ...upcomingCandidateLines(campaign, adventure),
         sourceGuide[0]!,
       ].join('\n');
@@ -556,9 +645,11 @@ export class DndService {
       ...extraFullFlags,
       `最近进度：${campaign.summaries.at(-1)?.text ?? '尚未写过；需查账本确认具体停点。'}`,
       ...(campaign.log.length > 5 ? [`近期完整日志（共 ${campaign.log.length} 条）：${campaign.log.join('；')}`] : []),
+      ...adaptationLines,
+      ...outlineLines,
       ...upcomingCandidateLines(campaign, adventure),
       ...recoveryLines(campaign), ...chronicleLines(campaign), ...sceneLines(campaign, adventure),
-      ...hookPromptLines(campaign), ...clockSummaryLines(campaign, true), ...preparationLines(campaign),
+      ...hookPromptLines(campaign), ...clockSummaryLines(campaign, true), ...factionLines, ...preparationLines(campaign),
       ...sourceGuide,
     ].join('\n');
   }

@@ -5,7 +5,8 @@ addSummary,crossesTurn,snapshotRolls,summarize
 import { applyProgressPatch,isEmptyPatch,parseProgressPatch } from '../progress-patch.ts';
 import {
 str,
-int,type ToolKit
+int,
+strList,type ToolKit
 } from './shared.ts';
 
 export function registerSaveTools(kit: ToolKit): void {
@@ -58,11 +59,13 @@ export function registerSaveTools(kit: ToolKit): void {
     'dnd_prepare',
     'Private DM narrative prep / director notes for upcoming scenes (active or paused; never send to players or recap past events). '
     + 'Focus on PC spotlight & personal hooks, evolving situations/consequences from prior play, location-independent floating clues/main-plot bridges, and strong start/pacing/module adjustments (leave room DCs/statblocks/loot tables to on-demand `dnd_lookup`). '
-    + '`show` (`brief=true` omits full logs); `save` stores private plan (max 2000 chars); `clear` deletes it.',
+    + '`show` (`brief=true` omits full logs, surfaces adaptation/factions/outline warnings); `save` stores private plan (max 2000 chars) + optional `unpack_targets`/`adaptation_notes` (mirrored to `prep-queue.json`); `clear` deletes it.',
     {
       action: { type: 'string', enum: ['show', 'save', 'clear'] },
       brief: { type: 'boolean', description: 'show: compact view without full logs.' },
       plan: { type: 'string', description: 'save: private forward-looking director notes (hooks, situations, floating clues, opening/pacing; max 2000 chars).' },
+      unpack_targets: { type: 'array', items: { type: 'string' }, description: 'save: optional outline site ids queued for on-demand unpacking.' },
+      adaptation_notes: { type: 'string', description: 'save: optional adaptation or encounter-tuning memo mirrored to prep-queue.json.' },
     },
     ['action'],
     (args, exec) => {
@@ -73,8 +76,22 @@ export function registerSaveTools(kit: ToolKit): void {
         return '已清除 DM 备团计划，团况未变。';
       }
       if (args.action !== 'save' || str(args.plan) === undefined) throw new Error('dnd_prepare save 要给非空 plan');
-      service.savePreparation(key, str(args.plan)!);
-      return '已保存 DM 私有备团计划；它尚未发生，下次开团会核对团况后供参考，不向玩家转发。';
+      const unpackTargets = strList(args.unpack_targets);
+      const adaptationNotes = str(args.adaptation_notes);
+      const saved = service.savePreparation(key, str(args.plan)!, {
+        ...(unpackTargets !== undefined ? { unpackTargets } : {}),
+        ...(adaptationNotes !== undefined ? { adaptationNotes } : {}),
+      });
+      const base = '已保存 DM 私有备团计划；它尚未发生，下次开团会核对团况后供参考，不向玩家转发。';
+      if (saved.unpackCount === 0 && !saved.hasAdaptationNotes) return base;
+      const countDesc = saved.unpackCount > 0 && saved.hasAdaptationNotes
+        ? `${saved.unpackCount} 处待精拆与 1 条改编备忘`
+        : saved.unpackCount > 0
+          ? `${saved.unpackCount} 处待精拆`
+          : '1 条改编备忘';
+      const mirrorNote = saved.mirroredQueue ? '（已同步镜像写入 prep-queue.json）' : '';
+      const hintCount = saved.unpackCount > 0 ? saved.unpackCount : 1;
+      return `${base}\n已登记 ${countDesc}${mirrorNote}。请在给群里的停团确认回复末尾附 1 句脱敏宿主轻提示（例如：「📌 宿主提醒：下场前有 ${hintCount} 处待精拆/改编备忘已落盘」），严禁点名任何未揭示地名、NPC、时钟、势力或剧透剧情。`;
     },
   );
 

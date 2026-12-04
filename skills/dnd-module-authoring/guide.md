@@ -15,9 +15,10 @@
 | `adventures/<id>.json` | 小模组，一个文件写完（不能挂本地地图图片） |
 | `adventures/<id>/adventure.json` + `adventures/<id>/sites/*.json` | 中型模组，每个场景一个文件，方便分批写 |
 | `adventures/<id>/build/*.json` → 合并成 `adventure.json` | 长篇模组（几十个场景，NPC、线索、地图也要按章分片维护） |
+| `adventures/<campaignId>/adaptation.json` + `adaptation/*.md` + `adventure.json` + `sites/*.json` | 模组改编/多本整合战役：只读挂载一本或多本底座，支持跨本去重、跨本地图、`outline` 大纲占位与 `prep-queue.json` 按需精拆（详见第 7 节） |
 
 拆文件时 `adventure.json` 可以不写 `sites`（或只写一部分），`sites/` 下的 `.json` 按文件名排序后追加进去。
-目录形式的模组里，加载器只读 `adventure.json` 和 `sites/*.json`，同目录下放离线备团资料（`text-en/`、`text-zh/`、`img/`、`data/`、`译名对照表.md`、`build/`）互不干扰，`img/` 里的图片还能直接给场景地图和战斗底图引用。
+目录形式的模组里，加载器只读 `adventure.json`、`sites/*.json`（以及可选的 `adaptation.json` 与 `adaptation/*.md`），同目录下放离线备团资料（`text-en/`、`text-zh/`、`img/`、`data/`、`译名对照表.md`、`build/`、`prep-queue.json`）互不干扰，`img/` 里的图片还能直接给场景地图和战斗底图引用。
 旧的单地城格式（`dungeons/*.json`）还能用，会被当成只有一个场景的模组。
 
 长篇模组用 `build/` 分片时，推荐按文件名定顺序：`00-core.json` 放顶层字段，`10-*.json`、`20-*.json` 按章放 `chapters` / `sites` / `npcs` / `leads` / `quests` / `flags`，`60-maps-*.json`（或 `60-maps.json`）按场景放探索地图矩形，`61-battlemaps-*.json`（或 `61-battlemaps.json`）按场景放战斗场地图。采用「主 Agent 冻结 `00-core.json` + `CONTRACT.md` 契约 → 剧情子 Agent 与地图子 Agent 分片并行拆解 → 主 Agent 合并与 `--strict` 验收」时，按章拆成 `1x-chX-*.json` / `60-maps-chX.json` / `61-battlemaps-chX.json` 可实现零文件冲突并行。合并脚本除拼接同名顶层数组外，支持三个增量键最省事：
@@ -28,7 +29,7 @@
 
 加载与本地校验规则：
 
-- 文件改了会自动重新读（按修改时间），不用重启 bot；但正在跑的团只在下一回合看到新内容。
+- 文件改了会自动重新读（按修改时间，`mtime` 同时监听战役目录与 `adaptation.json` 挂载的底座目录 `baseDirs`），不用重启 bot；但正在跑的团只在下一回合看到新内容。
 - 结构错误：这个模组不加载，日志里有 `im-qqbot: 模组 xxx 加载失败: 原因`。
 - 可疑但不致命的地方（没人设置的 flag、发布人 `offers` 漏列任务、线索太少的场景）：照样加载，日志里打 `im-qqbot: 模组 xxx: 警告`。
 - 不用起 bot 也能在插件目录一行跑完结构、空间、防剧透与像素越界校验（加 `--strict` 可在存在警告时返回非零退出码）：
@@ -96,6 +97,55 @@
 | `chapters` / `sites` / `npcs` / `leads` / `quests` / `flags` | | `sites` 至少一个，其余缺省为空数组 |
 | `routes` | | `[{ "from": "场景a", "to": "场景b", "days": 3, "note": "..." }]`，双向连通。写了就只能沿路在已知场景间移动（地城只能从 `entry` 出发，城镇从哪都能走）；不写则所有已知场景互通 |
 | `milestones` | | `[{ "level": 2, "when": 条件, "text": "说明" }]`，满足时提示一次 |
+| `clocks` | | `AdventureClockDef[]`，模组预设战略时钟，建团自动入档、旧团懒同步且不覆盖已有进度 |
+| `factions` | | `AdventureFactionDef[]`，模组预设势力关系表，建团自动入档，运行期用 `dnd_faction` 读写 |
+
+### 战略时钟（`Adventure.clocks`）与势力表（`Adventure.factions`）
+
+两者均**仅对 DM 可见**（只进 DM 私有 `summarize()` 与 `dnd_prepare`，**严禁**泄露到 `playerStatus()` 或群聊状态）：
+
+- **`Adventure.clocks`（`AdventureClockDef[]`）**：
+  - `id`（必填，模组内唯一时钟 id）/ `name`（必填）/ `effect`（必填，DM 私有后果描述）
+  - `mode`：`CLOCK_MODES` 之一——`'countdown'`（默认，倒计时减至 0 触发）或 `'progress'`（正向累积 `current/total`）
+  - `total`（必填）：总刻度数（正整数 `>= 1`）；`initial?`：可选初始刻度（`progress` 默认 `0`）
+  - `cadence?`：`'long_rest'` | `'short_rest'` | `'any_rest'` | `'manual'`（默认由 `clocks.ts` 处理：`countdown` 默认 `'long_rest'`，`progress` 默认 `'manual'`）
+  - `repeat?`：触发后是否自动重置；`setFlags?`：到期/满格时自动设置的 flag；`notes?`：DM 备注
+  - `milestones?`（`ClockMilestone[]`）：`[{ "at": 2, "text": "阶段提示", "setFlags": ["flag-id"] }]`，`dnd_clock` 支持正/负 `steps` 推进或回退（安全夹紧在 `[0, total]`）。**注意刻度口径**：`progress` 模式下 `at` 按正向进度 `current` 计；`countdown` 模式下 `at` 按**已流逝刻度**（`total - remaining`）计（而 `Condition` 条件里的 `min`/`max` 在 `countdown` 模式下比的是剩余刻度 `remaining`）。多格推进按**区间跨越（`prev < at && at <= next`）**判定里程碑，并在时钟上持久化 `reachedMilestones: number[]`（随 `dnd_undo` 原子回滚，避免负步进回退后再推进重复触发同一里程碑与 `setFlags`）。
+- **`Adventure.factions`（`AdventureFactionDef[]`）**：
+  - `id`（必填，小写短横线）/ `name`（必填）/ `aliases?`（跨本检索别名）
+  - `summary?` / `goal?`：DM 视角简述与势力动机
+  - `standing?`：初始数值好感（默认 `0`）；`minStanding?`（默认 `-10`）/ `maxStanding?`（默认 `10`）/ `tiers?`（分档说明，如 `{ "-5": "敌对追杀", "5": "愿意补给" }`）
+  - `status?`：离散态势，取自 `FACTION_STATUSES` 枚举：`'hostile' | 'wary' | 'neutral' | 'friendly' | 'allied' | 'subdued' | 'recruited' | 'defeated'`（默认 `'neutral'`）
+  - `notes?`：DM 私有初始备注/势力动向
+
+```json
+"clocks": [
+  {
+    "id": "winter-festival",
+    "name": "冬潮祭典筹备",
+    "mode": "progress",
+    "total": 6,
+    "cadence": "long_rest",
+    "effect": "祭典圆满举行，北境盟约正式签署",
+    "milestones": [
+      { "at": 3, "text": "各部族代表抵达镇外营地", "setFlags": ["envoys-arrived"] },
+      { "at": 6, "text": "祭典开启，进入终幕", "setFlags": ["ritual-ready"] }
+    ]
+  }
+],
+"factions": [
+  {
+    "id": "iron-guild",
+    "name": "铁砧行会",
+    "standing": 0,
+    "minStanding": -10,
+    "maxStanding": 10,
+    "tiers": { "-5": "撤销商路担保", "5": "提供半价补给" },
+    "status": "neutral",
+    "notes": "看重商业契约与矿道安全，反感无故动武。"
+  }
+]
+```
 
 ### 章节
 
@@ -108,13 +158,18 @@
 | 字段 | 说明 |
 |---|---|
 | `kind` | `dungeon`（默认）或 `hub`（城镇） |
-| `entry` | 从别的场景过来时进入的房间 |
+| `status` | `'unpacked'`（默认，已完整拆解）或 `'outline'`（大纲占位，用于先总纲开团、后期按 `prep-queue.json` 按需精拆） |
+| `recommendedLevels` | `{ "min": 3, "max": 5 }`，推荐挑战等级区间；进入 `outline` 场景时与队伍当前均级比对提醒 |
+| `sourceRef` | `{ "book": "底座id", "chapter": "第3章", "notes": "原书区域定位说明" }`，指引 Phase B2 精拆或 `dnd_lookup(source)` |
+| `entry` | 从别的场景过来时进入的房间（`outline` 占位可显式指定或省略，省略 `rooms` 时加载器自动合成 `<siteId>-entry`；日后精拆推荐沿用同一 `entry`；即使正式精拆更换了 `entry` ID，旧团档读取时 `reconcileAdventureState` 也会将失效的旧入口房自动迁至新 `site.entry`） |
 | `features` | 通用规则，首次抵达和每回合注入 |
 | `arrival` | 首次抵达时念给玩家 |
 | `summary` | DM 一两句概述 |
 | `knownWhen` | 满足前玩家不知道这个地方；不写 = 一开始就知道。线索 `points.site`（或 `points.room` 落在本场景）揭示后也会变成已知 |
 | `knowledge` | 场景里无名群体知道的事 |
-| `maps` | 书里的玩家版地图：`[{ image, reveal?: "fog"\|"full", rooms: { 房间id: [x,y,宽,高] 或 [[x,y,宽,高], ...] } }]`。`image` 相对模组目录（**只有目录形式的模组能用**，单文件模组会打警告跳过；不能越出模组目录），要用**无房间号、无暗门标记的玩家版图**。`fog`（默认）只露去过的房间、边缘羽化并裁剪画布（不泄露全层有多大），连着房间的走廊可作为第 2 个矩形写进同一房间下，队伍红点画在**第一个矩形**中心；`full` 整张不裁（城镇、区域图），本场景未标进 `rooms` 的小地点也会回退发这张 `full` 图。有可用地图时 `dnd_map` 与 `/dnd map` 优先发它（需装 `sharp`），不再画方框示意图 |
+| `maps` | 书里的玩家版地图：`[{ image, reveal?: "fog"\|"full", rooms: { 房间id: [x,y,宽,高] 或 [[x,y,宽,高], ...] } }]`。`image` 相对模组目录，或用 `"baseId:img/..."` 跨本引用 `adaptation.json` 声明底座的玩家图（由 `resolveAdventureImagePath` 校验严禁 `..` 越界；**只有目录形式的模组能用**，单文件模组会打警告跳过），要用**无房间号、无暗门标记的玩家版图**。`fog`（默认）只露去过的房间、边缘羽化并裁剪画布（不泄露全层有多大），连着房间的走廊可作为第 2 个矩形写进同一房间下，队伍红点画在**第一个矩形**中心；`full` 整张不裁（城镇、区域图），本场景未标进 `rooms` 的小地点也会回退发这张 `full` 图。有可用地图时 `dnd_map` 与 `/dnd map` 优先发它（需装 `sharp`），不再画方框示意图 |
+
+**`outline` 大纲占位规则**：标为 `"status": "outline"` 的场景可省略 `rooms`（或仅留入口占位），`validateAdventure` 与 `--strict` 免报缺房间/缺战图警告；`dnd_move` 进入时不拦截，仅向 DM 输出队伍当前均级/人数与 `recommendedLevels` 的对比及 `sourceRef`，提示用 `dnd_lookup(kind="source")` 叙事过渡并在停团后按需精拆。日后落盘正式 `sites/<siteId>.json` 时即使更换了入口房 ID，只要同 `site` 仍在，`reconcileAdventureState` 会自动把旧团档中失效的 `<siteId>-entry`（或先前大纲入口）在 `currentRoom`、角色 `room` 与 `revealed` 中平滑迁移至新 `site.entry`。
 
 **dungeon**：房间要写坐标 `x y w h`（网格，示意图回退用）和 `exits`，只能走相邻房间，离开场景要回到 `entry`。
 **hub**：地点不用写坐标和出口（自动排成网格），已知地点之间随便走，从任何地点都能出发去别的场景；
@@ -224,6 +279,8 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 | `{ "npc": "id", "alive": false }` | NPC 死了（还能写 `attitude`、`met`） |
 | `{ "lead": "id" }` | 玩家知道这条线索 |
 | `{ "level": 3 }` | 全队最低等级 ≥ 3 |
+| `{ "clock": "时钟id", "min": 2, "max": 5, "triggered": true }` | 战略时钟当前值落在 `[min, max]` 内（`validateAdventure` 仅认时钟 `id`；`progress` 模式比 `current`，`countdown` 模式比剩余刻度 `remaining`）或已触发过至少一次（`triggered` 可选） |
+| `{ "faction": "势力id", "minStanding": 1, "maxStanding": 5, "status": "friendly" }` | 势力好感落在 `[minStanding, maxStanding]` 内，或离散态势匹配 `status`（支持单个值或 `FACTION_STATUSES` 数组） |
 | `{ "all": [...] }` / `{ "any": [...] }` / `{ "not": ... }` | 组合 |
 
 ## 5. 战斗场地图（battlemap）
@@ -281,7 +338,7 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
 }
 ```
 
-- `image` 相对模组目录；`left`、`top` 是格子 `(0,0)` 左上角在原图上的**像素坐标**，`cell` 是一格对应的**原图像素数**（≥ 8，可写小数对齐原图网格线）。**注意**：官方导出的 DM 版与 `-player.webp` 玩家版地图像素分辨率可能不同，务必先将 DM 参考图等比缩放到玩家版尺寸，再以玩家版原图校准 `(origin_x, origin_y, cell)`，避免量图与挂图错位。
+- `image` 相对模组目录（改编战役也支持 `"baseId:img/..."` 跨本引用只读底座里的干净玩家图，严禁 `..` 路径逃逸）；`left`、`top` 是格子 `(0,0)` 左上角在原图上的**像素坐标**，`cell` 是一格对应的**原图像素数**（≥ 8，可写小数对齐原图网格线）。**注意**：官方导出的 DM 版与 `-player.webp` 玩家版地图像素分辨率可能不同，务必先将 DM 参考图等比缩放到玩家版尺寸，再以玩家版原图校准 `(origin_x, origin_y, cell)`，避免量图与挂图错位。
 - `shade` 是 `[x, y, 宽, 高]` 的**场地图格子坐标**（不是像素），标出裁剪框里不属于本房间的区域（隔壁未探索房间、外围岩体）：出图时涂黑，规则上自动算作墙，但 `areas` 里画在上面的 `door` / `outside` 仍然优先通行。
 - 从原书地图批量生成场地图草稿时，可以只标外墙和 `art`：只要 `areas` 里还没有门、石柱这类非墙地形，开战时系统会提示 DM 按房间描述用 `dnd_position terrain` 补上——**保持 `width` 和 `height` 不变重画时，原有的 `art` 底图和 `shade` 会自动保留**。
 
@@ -340,7 +397,87 @@ NPC 只在两种情况下建角色卡：入队（`dnd_story action=npc join=true
   5. 非线性沙盒/多章模组务必为每个 `site` 填准 `chapter` 字段——全队 PC 进入新章场景时系统会自动对齐章节并输出新章 `dmGuide`，无须依赖严格线性 `next`。
   6. 写完先跑一遍 `npm run validate:adventures` 确认 0 报错并核清警告（含不可达房间、防误用 DM 版图与像素越界），再用 `/dnd new <id> blank` 在测试群跑一遍。
 
-## 7. 最小示例
+## 7. 改编层与按需精拆队列（`adaptation.json` / `prep-queue.json`）
+
+多本模组整合或单本深度改编时，战役独立存放在 `adventures/<campaignId>/`，通过只读挂载底座 + 独立改编清单合并运行，**绝不写回原书目录**。
+
+### `adaptation.json`（`AdaptationManifest`）
+
+加载器按「`bases`（按声明顺序合并）→ `adaptation.json`（`include`/`exclude`/`overrides`/`entities` 裁剪与合并）→ 本地 `adventure.json` + `sites/*.json`」顺序在内存中组装最终 `Adventure`：
+
+| 字段 | 类型 / 结构 | 说明 |
+|---|---|---|
+| `id` / `name` | `string`（推荐显式填写） | 改编战役唯一 ID 与标题；**`id` 缺省取战役目录名，且严禁与 `bases[].id` 任一挂载底座 ID 相同**（避免覆盖原底座） |
+| `summary` / `notes` | `string` / `string[]` | 可选改编主题总纲与 DM 私有设计要点 |
+| `bases` | `[{ id, dir?, label?, priority? }]` | 挂载的一本或多本只读底座（兼容已拆 `adventure.json` 底座与仅含 `text-en/`、`text-zh/`、`img/`、`data/` 的纯原书资料底座）。`dir` 缺省按 `id` 定位同级 `adventures/<id>/`，可用 `priority` 控制同层顺序 |
+| `include` / `exclude` | 按章节 / 场景 / NPC 过滤 | 显式纳入或排除底座中的章节、场景或 NPC（支持附可选裁剪原因 `reason?`；保留已裁剪实体的 id/name/aliases/kind/reason 元数据，供 `dnd_lookup` 与 `source` 检索明确提示「【本战役已裁剪/移除】」，且被 `exclude` 的重名实体不触发跨本冲突报错） |
+| `overrides` | 动机 / 真相 / 场景 / 房间覆写 | 对底座 `truth`、`site`、`room`、`npc` 等作局部或整体覆写 |
+| `entities` | `AdaptationEntity[]` | 跨本实体去重与别名映射表（详见下表） |
+
+**`entities` 去重表（`AdaptationEntity`）与多底座归并优先级**：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `canonicalId` | ✓ | 合并后的全战役唯一 ID |
+| `kind` | ✓ | `'npc' \| 'site' \| 'faction' \| 'lore'` |
+| `name` | ✓ | 统一显示名 |
+| `aliases` | | 旧名或各底座异名列表；`dnd_lookup`、`findNpc`、`findSite` 搜任一旧 ID 或别名均解析到 `canonicalId` |
+| `primaryBook` | | 指定主底座 ID（缺省取 `sources[0].book`）；多底座归并时**以主底座作完整主条目 → 其余底座仅补充 `aliases`、`knows`（按 `fact.id` 去重）、缺失可选字段与 `source` 引用（绝不覆盖主底座已有非空字段）→ `override` 最高优先级覆写**，防止后序底座的过场短条目覆盖详尽设定 |
+| `sources` | ✓ | `[{ "book": "<baseId>", "ref": "<原书id或章节定位>" }]`，声明该实体合并自哪些底座条目 |
+| `canonNote` | | 一两句 DM 防串味定调；`entityCanonNotesForText` 大小写不敏感匹配 `canonicalId`、`name` 及全部中英文 `aliases`，命中时在 `dnd_lookup(kind="source")` 顶部置顶「【改编覆写优先】」卡片（总预算硬限 600 字，超出截断并提示余项数，避免挤爆 3000 字检索预算） |
+| `override` | | 可选结构化覆写字段（优先级最高） |
+
+> **跨本冲突硬拦截**：若多个底座存在同 ID 或同名的 NPC / 场景 / 势力，且既未在 `entities` 显式声明合并也未在 `exclude` 排除，`validateAdventure` 与 `npm run validate:adventures --strict` 会直接报错拦截。
+
+```json
+{
+  "id": "twin-bells-adapted",
+  "name": "双钟改编战役",
+  "bases": [
+    { "id": "base-a", "label": "原书底座 A", "priority": 1 },
+    { "id": "base-b", "dir": "../base-b", "label": "原书底座 B", "priority": 2 }
+  ],
+  "exclude": {
+    "sites": [{ "id": "unused-side-cave", "reason": "本战役裁剪支线洞窟，改由主城线推进" }]
+  },
+  "entities": [
+    {
+      "canonicalId": "lord-veil",
+      "kind": "npc",
+      "name": "维尔领主",
+      "aliases": ["幕后使者", "Baron Veil"],
+      "primaryBook": "base-a",
+      "sources": [
+        { "book": "base-a", "ref": "npc-veil" },
+        { "book": "base-b", "ref": "baron-v" }
+      ],
+      "canonNote": "在本改编战役中已脱离原教团，真实目的是夺取古钟封印，不再效忠原书反派。"
+    }
+  ],
+  "overrides": {
+    "truth": ["两条线索幕后均为维尔领主在调虎离山。"]
+  }
+}
+```
+
+### 改编文档检索优先级与跨本地图路径
+
+- **检索优先级（`dnd_lookup(kind="source")`）**：按「`adaptation/*.md` 及战役顶层文档 → 各挂载底座（中文/顶层 → `data` → 英文）」顺序检索，单次硬限 3000 字符；自动跳过 `adaptation.json` 与 `prep-queue.json`；当大小写不敏感命中 `entities` 中含 `canonNote` / `override` 的实体（含 `canonicalId`、`name` 与全部中英文 `aliases`）时置顶「【改编覆写优先】」卡片（≤ 600 字预算，超出提示余项），命中已 `exclude` 实体时置顶「【本战役已裁剪/移除】」提醒。
+- **跨本地图引用（`baseId:img/...`）**：`site.maps[].image` 与 `room.battlemap.art.image` 支持写 `"base-a:img/castle-player.webp"`，由 `resolveAdventureImagePath(adv, relImage)` 解析并校验路径严禁包含 `..` 越出战役目录或声明底座目录。
+
+### `prep-queue.json`（`PrepQueueFile` / `PrepQueueEntry`）与备团联动
+
+DM 在停团或备团期间调用 `dnd_prepare(action="save", plan=..., unpack_targets=[...], adaptation_notes=...)` 时，引擎除写入团档外，还会通过 `upsertPrepQueueEntry(adventureDir, entry)` 将待精拆队列原子镜像到 `<adventure.dir>/prep-queue.json`：
+
+- **`PrepQueueFile`**：`{ "version": 1, "updatedAt": 1733290000000, "entries": PrepQueueEntry[] }`，不会进入 `dnd_lookup(kind="source")` 检索结果。
+- **`PrepQueueEntry` 核心字段**：
+  - `campaignKey`（团档 `sessionKey`）与 `adventureId`（战役 id）
+  - `unpackTargets`（对应 `dnd_prepare` 的 `unpack_targets`：`string[]`，待精拆的 `outline` 场景 ID 列表）
+  - `adaptationNotes?`（对应 `dnd_prepare` 的 `adaptation_notes`：`string`，DM 针对下场队伍等级/剧情分支留下的调难与改编备忘）
+  - `partySnapshot?`（可选：`{ averageLevel, partySize, chapter?, currentRoom? }`，辅助 Phase B2 调难）
+  - `status?`（`'pending' | 'done'`，供 Phase B2 拆完并 `--strict` 通过后更新为 `'done'`）与 `updatedAt`
+
+## 8. 最小示例
 
 ```json
 {

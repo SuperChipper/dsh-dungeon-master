@@ -12,7 +12,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { parseProgress } from './progress-patch.ts';
 import { rollD20, rollExpression, type Roller, cryptoRoller } from './dice.ts';
-import { type CampaignClock, clockSummaryLines } from './clocks.ts';
+import { type CampaignClock, clockSummaryLines, syncAdventureClocks } from './clocks.ts';
+import { type FactionState, factionSummaryLines, syncAdventureFactions } from './factions.ts';
 import type { ChronicleEntry } from './chronicle.ts';
 import { buildFormulaContext, evalIntFormula } from './formula.ts';
 import type { CardSpell } from './spell-links.ts';
@@ -703,7 +704,15 @@ export interface Campaign {
   summaries: CampaignSummary[];
   handoff?: SessionHandoff;
   /** 只给 DM 的候选计划，不能作为已经发生的事实 */
-  preparation?: { at: number; state: string; text: string };
+  preparation?: {
+    at: number;
+    state: string;
+    text: string;
+    /** 停团备团登记的待按需精拆大纲场景 ID 列表（同步镜像到 prep-queue.json） */
+    unpackTargets?: string[];
+    /** 停团备团登记的改编/调难备注（同步镜像到 prep-queue.json） */
+    adaptationNotes?: string;
+  };
   /** 停团过渡与后台备团状态（不计入剧情哈希；完成或下次开团时清除） */
   endPrep?: EndPreparationState;
   /** 最近的关键事件（伤害、倒地、移动），摘要里展示最后几条 */
@@ -744,6 +753,12 @@ export interface Campaign {
   customEffects?: Record<string, CustomEffectDef>;
   /** 世界/派系时钟（绑定短休/长休/手动推进，仅 DM 可见，随 undo 回滚） */
   clocks?: CampaignClock[];
+  /** 已手动移除的模组预设时钟 key 墓碑（防 syncAdventureClocks / reconcileAdventureState 重新复活并重触里程碑） */
+  removedClockKeys?: string[];
+  /** 已记录的大纲场景入口映射（oldEntryRoomId → siteId），供 outline 精拆更换自定义 entry 时精准迁移 */
+  outlineEntries?: Record<string, string>;
+  /** 独立势力表（好感、分档、态势与备注，仅 DM 可见，随 undo 回滚） */
+  factions?: Record<string, FactionState>;
   /** 最近一场结束战斗的结构化摘要与账本（仅用于战后交接，不计入剧情哈希） */
   lastCombat?: LastCombatSummary;
 }
@@ -759,7 +774,7 @@ const SUMMARY_LOG_LINES = 5;
 
 export function createCampaign(key: string, adv: Adventure, now = Date.now(), ruleset?: DndRuleset): Campaign {
   const startSite = siteOfRoom(adv, adv.start);
-  return {
+  const c: Campaign = {
     version: 2,
     key,
     ...(ruleset !== undefined ? { ruleset } : {}),
@@ -786,6 +801,19 @@ export function createCampaign(key: string, adv: Adventure, now = Date.now(), ru
     begun: false,
     chronicle: [],
   };
+  syncAdventureClocks(c, adv, now);
+  syncAdventureFactions(c, adv, now);
+  recordOutlineEntries(c, adv);
+  return c;
+}
+
+function recordOutlineEntries(c: Campaign, adv: Adventure): void {
+  for (const site of adv.sites) {
+    if (site.status === 'outline' && site.entry.length > 0) {
+      c.outlineEntries ??= {};
+      c.outlineEntries[site.entry] = site.id;
+    }
+  }
 }
 
 /**
@@ -840,6 +868,198 @@ export function reconcileKnownSites(c: Campaign, adv: Adventure): string[] {
   const added = adv.sites.filter((s) => s.knownWhen === undefined && !c.knownSites.includes(s.id)).map((s) => s.id);
   c.knownSites.push(...added);
   return added;
+}
+
+/** 队伍在场 PC 的平均等级（无在场 PC 时回退全部 PC，无 PC 返回 0；保留 1 位小数） */
+export function partyAverageLevel(c: Campaign): number {
+  const active = c.characters.filter((ch) => ch.kind === 'pc' && ch.absent !== true);
+  const pcs = active.length > 0 ? active : c.characters.filter((ch) => ch.kind === 'pc');
+  if (pcs.length === 0) return 0;
+  const sum = pcs.reduce((acc, ch) => acc + ch.level, 0);
+  return Math.round((sum / pcs.length) * 10) / 10;
+}
+
+/**
+ * 统一对账团档与当前模组（幂等）：
+ * 1) 补齐已知场景（reconcileKnownSites）；
+ * 2) 同步模组预设战略时钟（syncAdventureClocks，绝不覆盖已有进度）；
+ * 3) 同步模组预设势力表（syncAdventureFactions，绝不覆盖已有进度）；
+ * 4) outline 热替换房间坐标兜底：将已失效的 `<siteId>-entry`（或同场景前缀旧房 ID）
+ *    自动迁移至对应有效场景的 `site.entry`，保住旧团档零破坏。
+ */
+export function reconcileAdventureState(c: Campaign, adv: Adventure): string[] {
+  const notes: string[] = [];
+
+  const addedSites = reconcileKnownSites(c, adv);
+  if (addedSites.length > 0) notes.push(`补充已知场景：${addedSites.join('、')}`);
+
+  const addedClocks = syncAdventureClocks(c, adv);
+  if (addedClocks.length > 0) notes.push(`同步模组时钟：${addedClocks.map((ck) => ck.name).join('、')}`);
+
+  const addedFactions = syncAdventureFactions(c, adv);
+  if (addedFactions.length > 0) notes.push(`同步模组势力：${addedFactions.map((f) => f.name).join('、')}`);
+
+  const validRooms = new Set(roomGraph(adv).rooms.map((r) => r.id));
+  recordOutlineEntries(c, adv);
+  const migratedOutlineKeys: string[] = [];
+
+  const resolveMigratedRoom = (oldId: string): { site: Site; to: string } | undefined => {
+    if (validRooms.has(oldId)) return undefined;
+    const recordedSiteId = c.outlineEntries?.[oldId];
+    if (recordedSiteId !== undefined) {
+      const matched = findSite(adv, recordedSiteId);
+      if (matched !== undefined && validRooms.has(matched.entry)) {
+        migratedOutlineKeys.push(oldId);
+        return { site: matched, to: matched.entry };
+      }
+    }
+    if (oldId.endsWith('-entry')) {
+      const baseSiteId = oldId.slice(0, -'-entry'.length);
+      const matched = findSite(adv, baseSiteId);
+      if (matched !== undefined && validRooms.has(matched.entry)) {
+        return { site: matched, to: matched.entry };
+      }
+      return undefined;
+    }
+    const exactSite = findSite(adv, oldId);
+    if (exactSite !== undefined && validRooms.has(exactSite.entry)) {
+      return { site: exactSite, to: exactSite.entry };
+    }
+    return undefined;
+  };
+
+  const migrations = new Map<string, { site: Site; to: string; fields: Set<string> }>();
+  const recordMigration = (oldId: string, resolved: { site: Site; to: string }, field: string): void => {
+    let entry = migrations.get(oldId);
+    if (entry === undefined) {
+      entry = { site: resolved.site, to: resolved.to, fields: new Set() };
+      migrations.set(oldId, entry);
+    }
+    entry.fields.add(field);
+  };
+
+  // 1) 当前主房间
+  if (!validRooms.has(c.currentRoom)) {
+    const resolved = resolveMigratedRoom(c.currentRoom);
+    if (resolved !== undefined) {
+      recordMigration(c.currentRoom, resolved, 'currentRoom');
+      c.currentRoom = resolved.to;
+      if (!c.revealed.includes(resolved.to)) c.revealed.push(resolved.to);
+    }
+  }
+
+  // 2) 各角色房间坐标
+  for (const ch of c.characters) {
+    if (ch.room !== undefined && !validRooms.has(ch.room)) {
+      const resolved = resolveMigratedRoom(ch.room);
+      if (resolved !== undefined) {
+        recordMigration(ch.room, resolved, `角色 ${ch.name}`);
+        ch.room = resolved.to;
+      }
+    }
+  }
+
+  // 3) 已揭示房间列表（去重保留顺序）
+  let revealedChanged = false;
+  const nextRevealed: string[] = [];
+  for (const roomId of c.revealed) {
+    let target = roomId;
+    if (!validRooms.has(roomId)) {
+      const resolved = resolveMigratedRoom(roomId);
+      if (resolved !== undefined) {
+        recordMigration(roomId, resolved, 'revealed');
+        target = resolved.to;
+        revealedChanged = true;
+      }
+    }
+    if (!nextRevealed.includes(target)) {
+      nextRevealed.push(target);
+    } else if (target !== roomId) {
+      revealedChanged = true;
+    }
+  }
+  if (revealedChanged) c.revealed = nextRevealed;
+
+  // 4) 进入方向记录 enteredFrom（同时处理键与值）
+  if (c.enteredFrom !== undefined) {
+    let enteredChanged = false;
+    const nextEntered: Record<string, string> = {};
+    for (const [k, v] of Object.entries(c.enteredFrom)) {
+      const mk = !validRooms.has(k) ? resolveMigratedRoom(k) : undefined;
+      const mv = !validRooms.has(v) ? resolveMigratedRoom(v) : undefined;
+      const nextK = mk?.to ?? k;
+      const nextV = mv?.to ?? v;
+      if (mk !== undefined) {
+        recordMigration(k, mk, 'enteredFrom');
+        enteredChanged = true;
+      }
+      if (mv !== undefined) {
+        recordMigration(v, mv, 'enteredFrom');
+        enteredChanged = true;
+      }
+      if (nextK === nextV && (mk !== undefined || mv !== undefined)) continue;
+      if (nextEntered[nextK] === undefined || (mk === undefined && mv === undefined)) {
+        nextEntered[nextK] = nextV;
+      }
+    }
+    if (enteredChanged) {
+      if (Object.keys(nextEntered).length > 0) c.enteredFrom = nextEntered;
+      else delete c.enteredFrom;
+    }
+  }
+
+  // 5) 剧情 NPC 位置与活跃先攻战场坐标兜底
+  for (const [npcId, state] of Object.entries(c.npcs)) {
+    if (state.room !== undefined && !validRooms.has(state.room)) {
+      const resolved = resolveMigratedRoom(state.room);
+      if (resolved !== undefined) {
+        recordMigration(state.room, resolved, `NPC ${npcId}`);
+        state.room = resolved.to;
+      }
+    }
+  }
+  if (c.initiative !== undefined) {
+    if (c.initiative.room !== undefined && !validRooms.has(c.initiative.room)) {
+      const resolved = resolveMigratedRoom(c.initiative.room);
+      if (resolved !== undefined) {
+        recordMigration(c.initiative.room, resolved, '先攻战场');
+        c.initiative.room = resolved.to;
+      }
+    }
+    for (const cell of Object.values(c.initiative.positions ?? {})) {
+      if (!validRooms.has(cell.room)) {
+        const resolved = resolveMigratedRoom(cell.room);
+        if (resolved !== undefined) {
+          recordMigration(cell.room, resolved, '战场站位');
+          cell.room = resolved.to;
+        }
+      }
+    }
+    for (const cell of Object.values(c.initiative.marks ?? {})) {
+      if (!validRooms.has(cell.room)) {
+        const resolved = resolveMigratedRoom(cell.room);
+        if (resolved !== undefined) {
+          recordMigration(cell.room, resolved, '战场标记');
+          cell.room = resolved.to;
+        }
+      }
+    }
+  }
+
+  if (c.outlineEntries !== undefined) {
+    for (const oldKey of migratedOutlineKeys) {
+      delete c.outlineEntries[oldKey];
+    }
+    if (Object.keys(c.outlineEntries).length === 0) delete c.outlineEntries;
+  }
+
+  for (const [oldId, info] of migrations) {
+    const msg = `场景「${info.site.name}」热替换房间迁移：${oldId} → ${info.to}（${[...info.fields].join('、')}）`;
+    notes.push(msg);
+    pushLog(c, msg);
+  }
+
+  return notes;
 }
 
 /**
@@ -3573,7 +3793,7 @@ export function addSummary(c: Campaign, text: string, now = Date.now()): void {
 
 /** 元数据变化不代表剧情推进；备团计划和停团过渡标记也不能混进已发生事实。 */
 export function campaignState(c: Campaign): string {
-  const { summaries, handoff, preparation, lastCombat, endPrep, active, updatedAt, sessionStartedAt, rollSeq, ...state } = c;
+  const { summaries, handoff, preparation, lastCombat, endPrep, outlineEntries, active, updatedAt, sessionStartedAt, rollSeq, ...state } = c;
   const normalized = state.characters === undefined
     ? state
     : { ...state, characters: state.characters.map(({ absent: _absent, delegated: _delegated, ...rest }) => rest) };
@@ -3715,6 +3935,7 @@ export function summarize(c: Campaign, adv: Adventure): string {
     lines.push(pendingSummaryLine(c.pending));
   }
   lines.push(...clockSummaryLines(c));
+  lines.push(...factionSummaryLines(c));
   lines.push(...storySummaryLines(c, adv, occupied));
   if (c.log.length > 0) lines.push(`最近：${c.log.slice(-SUMMARY_LOG_LINES).join('；')}`);
   return lines.join('\n');

@@ -30,6 +30,7 @@ import { advanceClocksOnRest } from '../clocks.ts';
 import { adjustAnchorOnResize, assertCombatExit, canReact } from '../battlefield.ts';
 import { eligibleSpellReactors, holdNotice, hostileSpellcasterHints } from '../pending-attack.ts';
 import {
+applyClockFlags,
 SECRET_NOTE,
 parseReactions,str,
 int,
@@ -1092,7 +1093,7 @@ export function registerCharacterTools(kit: ToolKit): void {
       hit_dice: { type: 'object', additionalProperties: { type: 'integer' }, description: 'short rest: character → dice to spend.' },
     },
     ['kind'],
-    (args, exec) => mutate(exec, (c) => {
+    (args, exec) => mutate(exec, (c, adventure) => {
       const unknownKeys = Object.keys(args).filter((k) => !['kind', 'characters', 'hit_dice'].includes(k));
       if (unknownKeys.length > 0) {
         throw new Error(`dnd_rest: 不认识的参数 ${unknownKeys.join('、')}（可用：kind、characters、hit_dice）`);
@@ -1117,8 +1118,10 @@ export function registerCharacterTools(kit: ToolKit): void {
       }
       const results = rest(c, rawKind, strList(args.characters), spend, service.roller);
       const clockRes = advanceClocksOnRest(c, rawKind);
+      const flagLines = applyClockFlags(c, adventure, clockRes.setFlags);
       const body = `${rawKind === 'long' ? '长休' : '短休'}完成：\n${results.map((r) => `${r.name}：${r.lines.join('，') || '无变化'}`).join('\n')}`;
-      return clockRes.lines.length > 0 ? `${body}\n${clockRes.lines.join('\n')}` : body;
+      const clockSection = [...clockRes.lines, ...flagLines];
+      return clockSection.length > 0 ? `${body}\n${clockSection.join('\n')}` : body;
     }),
   );
 }
