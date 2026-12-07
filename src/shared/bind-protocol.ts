@@ -31,6 +31,9 @@ export const BIND_PERSONAS_OPEN_PATH = '/qqbot/im-qqbot/personas/open';
 /** 检查插件是否有新版本（只读查询 npm registry，带内存缓存） */
 export const BIND_UPDATE_CHECK_PATH = '/qqbot/im-qqbot/update-check';
 
+/** 宿主可用模型目录（按 Provider 分组，含推理档位、角标与模态元数据，零密钥） */
+export const BIND_MODELS_PATH = '/qqbot/im-qqbot/models';
+
 /** 线上协议（HTTP 路由序列化形态） */
 export type BindStateWire =
   | { phase: 'starting' }
@@ -80,4 +83,56 @@ export interface UpdateCheckResponse {
   checkedAt: number;
   cached: boolean;
   error?: string;
+}
+
+export type ModelCatalogBadgeTone = 'neutral' | 'info' | 'success' | 'warning';
+
+export interface ModelCatalogBadgeWire {
+  text: string;
+  tone: ModelCatalogBadgeTone;
+}
+
+export interface ModelCatalogReasoningEffortWire {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ModelCatalogReasoningWire {
+  efforts: ModelCatalogReasoningEffortWire[];
+  defaultEffort?: string;
+}
+
+export interface ModelCatalogModelWire {
+  id: string;
+  name: string;
+  description?: string;
+  inputModalities?: string[];
+  badge?: ModelCatalogBadgeWire;
+  reasoning?: ModelCatalogReasoningWire;
+}
+
+export interface ModelCatalogGroupWire {
+  id: string;
+  name: string;
+  models: ModelCatalogModelWire[];
+}
+
+export interface ModelCatalogFailureWire {
+  id: string;
+  name: string;
+  message: string;
+}
+
+export interface ModelCatalogDefaultWire {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
+
+export interface ModelsCatalogResponse {
+  default?: ModelCatalogDefaultWire;
+  groups: ModelCatalogGroupWire[];
+  failures: ModelCatalogFailureWire[];
+  source: 'host' | 'settings' | 'empty';
 }

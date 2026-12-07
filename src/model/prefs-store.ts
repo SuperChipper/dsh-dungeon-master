@@ -136,6 +136,30 @@ export class PrefsStore {
     return deleted;
   }
 
+  /** 按 sessionId 反查对应的 sessionKey（用于 Web UI 外部切换同步回 model-prefs.json） */
+  findSessionKeyBySessionId(sessionId: string, keyPrefix?: string): string | undefined {
+    if (!sessionId) return undefined;
+    for (const [key, storedId] of this.sessionIds.entries()) {
+      if (storedId !== sessionId) continue;
+      if (keyPrefix && !key.startsWith(keyPrefix)) continue;
+      return key;
+    }
+    return undefined;
+  }
+
+  /** 列出当前偏好账本中所有已知的 sessionKey（含仅存有 override/preset、尚未落盘 sessionIds 的派生 ID 会话） */
+  listKnownSessionKeys(keyPrefix?: string): string[] {
+    const keys = new Set<string>();
+    for (const map of [this.sessionIds, this.overrides, this.presets] as const) {
+      for (const key of map.keys()) {
+        if (!key) continue;
+        if (keyPrefix && !key.startsWith(keyPrefix)) continue;
+        keys.add(key);
+      }
+    }
+    return [...keys];
+  }
+
   // ── Preset 操作 ──
 
   getPreset(sessionKey: string): string | undefined {

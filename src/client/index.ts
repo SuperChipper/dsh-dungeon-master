@@ -19,7 +19,13 @@ import { createElement, type ReactNode } from 'react';
 import { BIND_STATE_PATH } from '../shared/bind-protocol.ts';
 import { BindPanelBody } from './bind-page.ts';
 import { ConfigPanel } from './config-panel.ts';
-import { readClientHostServices, registerClientEffect, type SidebarRightLike } from './host-adapter.ts';
+import { notifyHostModelCatalogInvalidated } from './config-panel/model-catalog.ts';
+import {
+  readClientHostServices,
+  registerClientEffect,
+  subscribeHostModelCatalogInvalidation,
+  type SidebarRightLike,
+} from './host-adapter.ts';
 
 export const name = 'im-qqbot-client';
 export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs'];
@@ -63,6 +69,9 @@ export function apply(ctx: Context): void {
   const { tabs, right, slots } = readClientHostServices(ctx);
 
   const disposers: Array<() => void> = [];
+
+  // 可选监听宿主模型目录变更（增删 Provider、刷新模型、凭证变更或重连），自动刷新设置页模型选择器
+  disposers.push(subscribeHostModelCatalogInvalidation(ctx, notifyHostModelCatalogInvalidated));
 
   // 1. 设置页「QQ Bot」栏目（绑定状态常驻展示）
   if (slots !== undefined) {

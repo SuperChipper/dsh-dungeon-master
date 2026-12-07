@@ -106,6 +106,38 @@ export interface HostLlmCapabilitiesLike {
   resolveCallConfig?(config: { provider: string; model: string; reasoningEffort?: string }): Promise<unknown> | unknown;
 }
 
+/** 宿主 Provider 列表项最小契约（兼容旧版纯字符串与新版 { id, name }） */
+export interface HostLlmProviderInfo {
+  readonly id: string;
+  readonly name?: string;
+}
+
+/** 宿主模型目录角标最小契约（对齐 `@deepseek-ai/dsh-llm` LlmModelBadge） */
+export interface HostLlmBadgeLike {
+  readonly text: string | Readonly<Record<string, string>>;
+  readonly tone?: string;
+}
+
+/** 宿主模型目录项最小契约（对齐 `@deepseek-ai/dsh-llm` LlmModelInfo） */
+export interface HostLlmModelInfo {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly inputModalities?: readonly string[];
+  readonly badge?: HostLlmBadgeLike;
+}
+
+/** 宿主 `ctx.llm` 模型目录查询最小契约 */
+export interface HostLlmRegistryLike extends HostLlmCapabilitiesLike {
+  listProviders(): readonly (HostLlmProviderInfo | string)[];
+  listModels(providerId: string): Promise<readonly HostLlmModelInfo[]> | readonly HostLlmModelInfo[];
+}
+
+/** 宿主 `ctx.llm` 流式生成最小契约（供健康探测等轻量调用复用） */
+export interface HostLlmStreamLike extends HostLlmCapabilitiesLike {
+  stream(options: unknown): AsyncIterable<unknown>;
+}
+
 /** 0.2.x 宿主 Agent 原生模型选择结构（对齐 `@deepseek-ai/dsh-agent` ModelSelection） */
 export interface HostAgentModelSelection {
   readonly provider: string;
@@ -192,6 +224,48 @@ export function getHostLlmCapabilities(ctx: Context | undefined): HostLlmCapabil
   return llm;
 }
 
+/** 安全获取宿主 `ctx.llm` 模型目录注册表（要求同时具备 `listProviders` 与 `listModels`）。 */
+export function getHostLlmRegistry(ctx: Context | undefined): HostLlmRegistryLike | undefined {
+  if (ctx === undefined) return undefined;
+  const llm = getHostService<Partial<HostLlmRegistryLike>>(ctx, 'llm');
+  if (llm === undefined || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+    return undefined;
+  }
+  return llm as HostLlmRegistryLike;
+}
+
+/** 安全获取宿主 `ctx.llm` 流式接口（要求具备 `stream` 方法）。 */
+export function getHostLlmStream<T = HostLlmStreamLike>(ctx: Context | undefined): T | undefined {
+  if (ctx === undefined) return undefined;
+  const llm = getHostService<Partial<HostLlmStreamLike>>(ctx, 'llm');
+  if (llm === undefined || typeof llm.stream !== 'function') {
+    return undefined;
+  }
+  return llm as unknown as T;
+}
+
+/** 安全读取宿主 `agentDefaultModel.currentSelection()`（未挂载或失败时返回 `undefined`）。 */
+export function readHostDefaultModelSelection(ctx: Context | undefined): HostAgentModelSelection | undefined {
+  if (ctx === undefined) return undefined;
+  const svc = getHostService<{
+    currentSelection?: () => Partial<HostAgentModelSelection> | undefined;
+  }>(ctx, 'agentDefaultModel');
+  if (typeof svc?.currentSelection !== 'function') return undefined;
+  try {
+    const sel = svc.currentSelection();
+    if (!sel || typeof sel.provider !== 'string' || typeof sel.model !== 'string') return undefined;
+    const provider = sel.provider.trim();
+    const model = sel.model.trim();
+    if (provider === '' || model === '') return undefined;
+    const reasoningEffort = typeof sel.reasoningEffort === 'string' && sel.reasoningEffort.trim() !== ''
+      ? sel.reasoningEffort.trim()
+      : undefined;
+    return reasoningEffort === undefined ? { provider, model } : { provider, model, reasoningEffort };
+  } catch {
+    return undefined;
+  }
+}
+
 /** 读取 0.2.x 宿主原生 `agent.model` 接口；旧宿主未暴露时返回 `undefined`。 */
 export function readAgentModelService(agent: unknown): HostAgentModelLike | undefined {
   if (agent === null || agent === undefined || typeof agent !== 'object') return undefined;
@@ -199,6 +273,29 @@ export function readAgentModelService(agent: unknown): HostAgentModelLike | unde
   if (model === null || model === undefined || typeof model !== 'object') return undefined;
   if (typeof model.current !== 'function' || typeof model.select !== 'function') return undefined;
   return model as HostAgentModelLike;
+}
+
+/** 0.1.x 旧宿主 Web 控制器为单个 agent 持有的共享模型选择引用（仅在无 0.2.x `agent.model` 时兼容复用） */
+export interface LegacyWebModelSelectionLike {
+  current?: { provider: string; model: string; reasoningEffort?: string };
+  assembled?: { provider: string; model: string; reasoningEffort?: string };
+}
+
+/** 读取 0.1.x 旧宿主 `sessionController.agents.selectionFor(agent)` 私有兼容入口；新版本或缺失时返回 `undefined`。 */
+export function readLegacyWebModelSelection(
+  ctx: Context | undefined,
+  agent: unknown,
+): LegacyWebModelSelectionLike | undefined {
+  if (ctx === undefined || agent === null || agent === undefined) return undefined;
+  const controller = getHostService<{
+    agents?: { selectionFor?(target: unknown): LegacyWebModelSelectionLike | undefined };
+  }>(ctx, 'sessionController');
+  if (typeof controller?.agents?.selectionFor !== 'function') return undefined;
+  try {
+    return controller.agents.selectionFor(agent);
+  } catch {
+    return undefined;
+  }
 }
 
 /** 安全获取宿主 `ctx.schedule` 定时任务服务（至少提供 `edit` 方法）。 */

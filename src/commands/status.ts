@@ -20,7 +20,7 @@ export function statusCommand({ manager }: CommandDeps): CategorizedCommand {
         `会话: ${status.sessionId ? status.sessionId.slice(0, 8) : '—'}`,
         `模型: ${modelInfo}`,
         ...(status.reasoningEffort ? [`推理强度: ${status.reasoningEffort}`] : []),
-        `Preset: ${status.preset ?? '无'}`,
+        `Preset: ${status.preset ?? (status.presetUnknown ? '未知' : '无')}`,
         `消息数: ${status.messageCount ?? 0}`,
         `最后活动: ${formatRelativeTime(status.lastActivity)}`,
       ].join('\n');

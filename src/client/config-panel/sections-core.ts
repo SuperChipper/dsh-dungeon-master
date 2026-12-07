@@ -1,6 +1,8 @@
 import { createElement, Fragment, type ReactNode } from 'react';
 import type { GroupTriggerMode } from '../../config.ts';
 import { AreaRow, FieldRow, ListRow, NumberRow, SegmentedRow, SelectRow, SwitchRow } from './controls.ts';
+import type { ModelCatalogState } from './model-catalog.ts';
+import { ModelRoutePicker } from './model-picker.ts';
 import { PersonasManager } from './personas-manager.ts';
 import {
   GROUP_TRIGGER_OPTIONS,
@@ -18,7 +20,15 @@ import {
 } from './types.ts';
 
 /** 首屏必看区：访问范围、主人 openid（含 /bot-me 指引）与群触发方式。 */
-export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch: PatchFn }): ReactNode {
+export function QuickStartCoreSection({
+  form,
+  patch,
+  modelCatalog,
+}: {
+  form: ConfigWire;
+  patch: PatchFn;
+  modelCatalog: ModelCatalogState;
+}): ReactNode {
   const access: AccessControlWire = form.access ?? { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] };
   const replyDesire: ReplyDesireWire = {
     enabled: false, threshold: 0.6, names: [], engagedMs: 90000, engagedMaxTurns: 8,
@@ -32,6 +42,9 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
   const patchJudge = (next: Partial<ReplyJudgeWire>): void => {
     patchDesire({ judge: { ...judge, enabled: true, ...next } });
   };
+  const inheritedPrimaryRoute = form.provider?.trim() && form.model?.trim()
+    ? { provider: form.provider.trim(), model: form.model.trim() }
+    : (modelCatalog.data?.default ?? null);
   const effectiveTriggerMode: GroupTriggerMode = form.groupTriggerMode ?? (
     form.requireMention === false
       ? 'all'
@@ -105,20 +118,25 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
         help: '窗口内靠打分接的轮数到上限就关窗（这一条仍接）；0 = 关闭对话窗口，默认 8',
         onChange: (v) => { patchDesire({ engagedMaxTurns: v }); },
       }),
-      createElement(FieldRow, {
-        label: '打分 provider', value: judge.provider, placeholder: '留空 = 这个群的主模型',
-        help: '灰区回复欲望裁判使用的 Provider ID；建议配低延迟小模型以控制群聊成本',
-        onChange: (v) => { patchJudge({ provider: v.trim() }); },
-      }),
-      createElement(FieldRow, {
-        label: '打分模型', value: judge.model, placeholder: '留空 = 这个群的主模型',
-        help: '支持 image 输入的模型会在对话窗口内自动看图打分；纯文本模型自动退回文本打分',
-        onChange: (v) => { patchJudge({ model: v.trim() }); },
-      }),
-      createElement(FieldRow, {
-        label: '推理档位', value: judge.reasoningEffort, placeholder: '留空 = 自动选最低档',
-        help: '启动后第一次打分会在日志里列出这个模型支持的档位',
-        onChange: (v) => { patchJudge({ reasoningEffort: v.trim() }); },
+      createElement(ModelRoutePicker, {
+        label: '打分模型与推理强度',
+        catalog: modelCatalog,
+        provider: judge.provider,
+        model: judge.model,
+        reasoningEffort: judge.reasoningEffort,
+        supportsReasoning: true,
+        highlightImageCapable: true,
+        emptyLabel: '跟随当前群主模型',
+        inheritedRoute: inheritedPrimaryRoute,
+        emptyEffortLabel: '自动选最低档',
+        help: '灰区回复欲望裁判使用的宿主模型与推理档位；建议配低延迟小模型控制成本，带「支持看图」标记的模型会在对话窗口内自动看图打分',
+        onChange: ({ provider, model, reasoningEffort }) => {
+          patchJudge({
+            provider,
+            model,
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          });
+        },
       }),
       createElement(NumberRow, {
         label: '安静多久才打分（毫秒）', value: judge.debounceMs, min: 0, max: 60000, step: 500,
@@ -145,7 +163,15 @@ export function QuickStartCoreSection({ form, patch }: { form: ConfigWire; patch
 }
 
 /** 折叠抽屉 2：管理员、会话工具权限、上下文压缩、表情/人设、模型覆写与清理策略。 */
-export function AdvancedSessionSection({ form, patch }: { form: ConfigWire; patch: PatchFn }): ReactNode {
+export function AdvancedSessionSection({
+  form,
+  patch,
+  modelCatalog,
+}: {
+  form: ConfigWire;
+  patch: PatchFn;
+  modelCatalog: ModelCatalogState;
+}): ReactNode {
   const fileAccess = form.fileAccess ?? { sensitivePaths: [] };
   const toolAccess: ToolAccessWire = form.toolAccess ?? {
     enabled: true, fullAccessGroups: [], fullAccessUsers: [], readRoots: [],
@@ -318,15 +344,18 @@ export function AdvancedSessionSection({ form, patch }: { form: ConfigWire; patc
     }),
 
     createElement('div', { className: 'imqb2-group-title' }, '模型与人设'),
-    createElement(FieldRow, {
-      label: 'Provider', value: form.provider ?? '', placeholder: '留空继承宿主默认',
-      help: 'QQ 会话默认使用的模型 Provider ID（需已在 DSH 配好）；主人/管理员可在 QQ 用 /model 按会话临时切换',
-      onChange: (v) => { patch('provider', v); },
-    }),
-    createElement(FieldRow, {
-      label: 'Model', value: form.model ?? '', placeholder: '留空继承宿主默认',
-      help: 'QQ 会话默认使用的模型 ID（属于上方或宿主默认 Provider）；切换人设时会保留当前会话实际选用的模型',
-      onChange: (v) => { patch('model', v); },
+    createElement(ModelRoutePicker, {
+      label: '默认会话模型',
+      catalog: modelCatalog,
+      provider: form.provider ?? '',
+      model: form.model ?? '',
+      emptyLabel: '继承宿主默认',
+      inheritedRoute: modelCatalog.data?.default ?? null,
+      help: 'QQ 会话默认使用的宿主模型（直接读取 DSH 已配置的 Provider 目录）；主人/管理员可在 QQ 用 /model 按会话临时切换，切换人设时会保留当前会话实际选用的模型',
+      onChange: ({ provider, model }) => {
+        patch('provider', provider);
+        patch('model', model);
+      },
     }),
     createElement(FieldRow, {
       label: 'Preset', value: form.preset ?? '', placeholder: '留空继承宿主默认（如 code / ptc）',

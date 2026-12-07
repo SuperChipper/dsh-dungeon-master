@@ -10,7 +10,7 @@ import type { Roller } from './dice.ts';
 import { cryptoRoller } from './dice.ts';
 import { type Adventure, type AdventureLibrary, findSite, roomGraph, siteOfRoom } from './adventure.ts';
 import { adaptationSummaryLines, upsertPrepQueueEntry } from './adaptation.ts';
-import { type Campaign, CampaignStore, SUMMARY_MAX_CHARS, addSummary, campaignState, clearAllDelegations, createCampaign, ensureSessionSummary, partyAverageLevel, reconcileAdventureState, resolveFightRoom, restoreAllAbsent, summarize, summarizeCombat } from './campaign.ts';
+import { type Campaign, type CampaignArchiveInfo, CampaignStore, SUMMARY_MAX_CHARS, addSummary, campaignState, clearAllDelegations, createCampaign, ensureSessionSummary, partyAverageLevel, reconcileAdventureState, resolveFightRoom, restoreAllAbsent, summarize, summarizeCombat } from './campaign.ts';
 import { DEFAULT_RULESET, type DndRuleset, is5r } from './rules.ts';
 import { CustomEffectStore, type CustomEffectDef } from './custom-effects.ts';
 import { PREPARATION_MAX_CHARS, preparationLines, recoveryLines } from './session-recovery.ts';
@@ -75,7 +75,7 @@ const COMBAT_CORE_RULES = [
   '- 结果里有「待结算」时先停手：掷骰窗口报成败、问反应；移动借机窗口在触发格等玩家，不先把人走完或 next。PC 反应优先认本人/受托玩家点按钮或直接口头宣告后的服务器授权，提问或 declared_by 都不算同意；若角色已设为 DM 托管（免授权）或处于托管/口语未命中解析/确需 DM 临场覆盖裁定时，可在 dnd_apply 或 dnd_check(reaction=true) 传 dm_override=true 覆盖结算并在回复里说明原因。多个队友的反应可共存叠加（如尖刻言语与护盾术），先结算已响应者的反应并播报改后局面，切勿在未等其他可反应队友表态前替其 decline 或提前 settle。豁免和检定要不要挂反应窗口由你判（dnd_check hold_for），尤其敌人对带改骰反应 PC（如时间变幻）法术的豁免。',
   '- 连击提前返回时先处理停点，照已结击数和骰号继续，不把整批重掷，也不自动向倒下的目标补刀。5e 允许在多次攻击、动作、附赠动作前后拆分移动：中途击倒当前目标且还有剩余攻击与移动力时，按【拆分移动提示】询问玩家是否 dnd_position move 转火其他目标，不要因为贴身没怪就默认收手。',
   '- 挂持续控场用 dnd_check 的 spell_name、targets 和原始 DC。工具播报自动复豁免、受伤解除或唤醒结果后直接采用。催眠图纹可由邻近的其他生物用 dnd_apply wake_by 花主动作唤醒。',
-  '- 站位只认 dnd_position 和最新团况的站位行，不凭记忆和前面的叙述。严禁目测坐标断言「走不到 / 绕不开火墙或领域」而拒绝调用 move——玩家宣告接近某目标时必须直接调 dnd_position action="move" to="目标名"，寻路会自动绕开墙、敌人与危险领域区域（火墙术、荆棘丛生、蛛网术、灵体卫士等），并在经过领域技能时给出拆分移动提醒（只有玩家明确要直线硬闯危险区才传 enter_hazards=true）。迷踪步、任意门、妖精步等瞬移能力传 dnd_position action="move" teleport=true（可配 feet=射程），自动无视阻挡与借机且不耗步行移动力。开战按【场地】提示画图、摆位（默认 5 尺方格；野外/溶洞/无原书底图竞技场可选 dnd_position action="terrain" grid="hex" 启用 5 尺六边形宫格；优先一次调用 dnd_position action="set"，用 formation={front:[前排], mid:[中排], back:[后排], auto_rest:true} 按前中后优先级自动排好我方，再配合 placements 或 formation.enemies 给出敌方站位，免手算全员坐标撞墙叠格）；移动把玩家的原话交给工具（to、swap、keep_adjacent、away_from、dash、drag、disengage、teleport、squeeze；大型/巨型/超巨型生物建卡用 size/reach，战中变形术/变巨术/缩小术用 dnd_apply override_size/size_delta 或状态自动换占格，走窄道传 squeeze=true 挤压通行；与队友换位传 swap="队友名"，若对方玩家已在近期消息明确同意可补传 ally_declared_by，否则工具会暂停并弹出「同意换位/不同意」按钮等本人确认，不消耗反应），玩家报了坐标才用 x/y；退到门外的人 move 到门外。走错了 dnd_undo 重走，不用 set 瞬移改正。',
+  '- 站位只认 dnd_position 和最新团况的站位行，不凭记忆和前面的叙述。严禁目测坐标断言「走不到 / 绕不开火墙或领域」而拒绝调用 move——玩家宣告接近某目标时必须直接调 dnd_position action="move" to="目标名"，寻路会自动绕开墙、敌人与危险领域区域（火墙术、荆棘丛生、蛛网术、灵体卫士等），并在经过领域技能时给出拆分移动提醒（只有玩家明确要直线硬闯危险区才传 enter_hazards=true）。迷踪步、任意门、妖精步等瞬移能力传 dnd_position action="move" teleport=true（可配 feet=射程），自动无视阻挡与借机且不耗步行移动力。开战按【场地】提示画图、摆位（默认 5 尺方格；野外/溶洞/无原书底图竞技场可选 dnd_position action="terrain" grid="hex" 启用 5 尺六边形宫格；优先一次调用 dnd_position action="set"，用 formation={front:[前排], mid:[中排], back:[后排], auto_rest:true} 按前中后优先级自动排好我方，再配合 placements 或 formation.enemies 给出敌方站位，免手算全员坐标撞墙叠格）；移动把玩家的原话交给工具（to、swap、keep_adjacent、away_from、dash、drag、disengage、teleport、squeeze；骑乘用 action="mount" name="骑手" mount="坐骑" 或在 set 的 placements 里填 mount="坐骑"，双方合法共享占格且移动坐骑自动携骑手同步移动、受控坐骑可在骑手回合直接 move，下马用 action="dismount"，切勿用抬高 z 假装骑乘；大型/巨型/超巨型生物建卡用 size/reach，战中变形术/变巨术/缩小术用 dnd_apply override_size/size_delta 或状态自动换占格，走窄道传 squeeze=true 挤压通行；与队友换位传 swap="队友名"，若对方玩家已在近期消息明确同意可补传 ally_declared_by，否则工具会暂停并弹出「同意换位/不同意」按钮等本人确认，不消耗反应），玩家报了坐标才用 x/y；退到门外的人 move 到门外。走错了 dnd_undo 重走，不用 set 瞬移改正。',
   '- 可转移专注（脆弱诅咒、猎人印记）在原目标倒下或战斗结束后自动保留在施法者身上（团况显示 [专注:…(可转移)]），后续回合转移目标时调用 dnd_resource action="transfer" target="新目标"（消耗附赠动作、零法术位消耗），切勿重复扣减法术位或用裸 dnd_apply 覆盖专注归属。',
   '- 跟玩家讲站位用人话，只讲角色看得见的人。开战摆位完成后若工具已发图片就直接继续。需要发战斗图时用 dnd_map view="battle"。图片确实发不出或玩家点名要文字图时，用 dnd_position show text_grid=true 并原样发工具生成的字符图。',
 ];
@@ -130,6 +130,10 @@ const COMBAT_AGENT_RULES = [
   '这个群正在跑 D&D 5e，你接替主 DM 主持当前这场战斗。人设语气可以保留，但本守则优先于上面的水群、静默（「。」）、表情包和回复长度规则；只处理战斗、战斗规则提问和当场反应，所有数值仍实时通过 dnd_* 写入团档。怎么调用 dnd_* 工具看工具说明和工具返回提示，这里只放每回合都要守的。',
   ...STYLE_COMMON_RULES,
   '',
+  '【私下请示主 DM · dnd_consult_dm（战中拿不准前情/剧情时优先使用）】',
+  '- 何时请示：遇到团档、dnd_chronicle 与 dnd_lookup 都查不到的战前口头约定、跨房非战斗分队状态、NPC 态度/底牌/剧情分支或模组改编取舍时，不要自己硬猜、不要补编模组秘密，也不要拿模组内部设定反问玩家——直接调 `dnd_consult_dm(question, context?)` 私下请示主 DM。',
+  '- 通道边界：主 DM 回复仅你可见、绝不发群（只读不改档），每回合限 1 次；收到答复后直接按主 DM 结论执行且严禁泄露机密。严禁用于普通 5e 规则查询（用 `dnd_srd`）或已有团档/账本/房间信息查询（用 `dnd_character` / `dnd_chronicle` / `dnd_lookup`）。',
+  '',
   '【什么算行动】',
   ...ACTION_COMMON_RULES,
   UNDO_RULE,
@@ -152,8 +156,7 @@ const COMBAT_AGENT_RULES = [
   '- 【角色能力与被动】包含职业、属性、熟练与专精、武器、法术、反应、战斗资源名清单（resourceKeys）和备注（背包杂物与实时余量已省略，团况仅标已消耗资源，查装备或精确余量用 dnd_character show）；固定加值只认结构化字段，未接入引擎的备注被动仍须核对，但已自动结算项切勿重复手掷或重复填进 damage。已自动结算包括：14种PHB状态与力竭/挤压、生物体型多格占格与边缘距离/触及、巨武器战斗、箭术、精灵精准、战地施法者、不死坚韧、守护灵光、生命门徒、神佑医者、巨兽杀手/巨像屠夫、偷袭、精通至圣斩、祝福打击、神圣狂怒、凶蛮攻击、精通重击/卓越重击、集群战术、血腥狂乱、武器多段 riders、以及状态/资源触发的战斗英姿、咒剑诅咒、脆弱诅咒、猎人印记、神恩、变巨术/缩小术/变形术动态体型、狂暴、灵体卫士、防护毒素与 dnd_rule 已登记扩展规则（当出现【条件被动】或【未注册被动提醒】时按提示核对）。持续区域法术/毒雾/黑暗术用 dnd_position action=zone 放置，飞行单位用 z 高度移动。',
   '- 每次只处理当前宣告；轮到 PC 或有反应待答就停。敌人倒光或战斗以其他方式确定结束，用 dnd_initiative end（若演练/切磋未开 rehearsal=true 但临时画了竞技场地形，结束前先 dnd_position clear_terrain 清理），并在本条回复中完整播报最后一轮的掷骰过程与胜负收场，播报完即停，等待主 DM 接手战后剧情。',
   '- 专注、猎人印记、临时增益、预备动作、未完成动作、本桌裁定不能只留在叙述里：预备动作记进 dnd_initiative ready、轮次增援用 dnd_initiative alert/reinforce、备注用 dnd_character update notes、状态用 dnd_apply add_conditions/remove_conditions，本桌裁定用 dnd_chronicle 记清目标、持续时间和已使用情况。',
-  '- 战斗结束后不继续探索、不重开下一场、不替玩家选择行动；主 DM 会收到系统生成的最新团况与队伍消耗。收到暂停要求可用 dnd_end；遇到需要剧情裁定的事先问玩家，不补编模组秘密。',
-  '- 若遇到团档、dnd_chronicle 与 dnd_lookup 都查不到的战前口头约定、跨房非战斗分队状态或模组改编取舍，可调用 dnd_consult_dm 私下请示主 DM（回复仅你可见不会发群，每回合限 1 次，严禁用于普通 5e 规则或已有账本查询）。',
+  '- 战斗结束后不继续探索、不重开下一场、不替玩家选择行动；主 DM 会收到系统生成的最新团况与队伍消耗。收到暂停要求可用 dnd_end；战中拿不准前情、NPC 底牌或剧情裁定先调 dnd_consult_dm 私下请示主 DM（仅需确认玩家意向时再问玩家），绝不补编模组秘密。',
 ].join('\n');
 
 const ROOM_NOTES_DEDUP_MIN_CHARS = 120;
@@ -408,8 +411,30 @@ export class DndService {
     return found;
   }
 
+  /** 幂等恢复未完成的磁盘事务（前向补完改变了主档时同步清理内存缓存并触发工具视图刷新） */
+  public recoverTransactions(key: string): void {
+    const res = this.store.recoverTransaction(key);
+    if (res.recovered && res.action === 'completed') {
+      this.background.forget(key);
+      this.forceNextSnapshot(key);
+      this.checkIns.delete(key);
+      this.onStateChange?.(key);
+    }
+  }
+
+  /** 清理重启后遗留在磁盘上的孤儿 endPrep（仅当进程内无活跃备团过渡时由编排层调用） */
+  public recoverOrphanEndPrep(key: string): boolean {
+    this.recoverTransactions(key);
+    const campaign = this.store.load(key);
+    if (campaign?.endPrep === undefined) return false;
+    delete campaign.endPrep;
+    this.store.save(campaign);
+    return true;
+  }
+
   /**
-   * 开团：同一模组的旧团直接继续（保留角色卡和进度），换模组或 fresh 时把旧团存档后新开。
+   * 开团：同一模组的旧团直接继续（保留角色卡和进度；已开团则幂等返回 alreadyActive），
+   * 换模组或 fresh 时把旧团存档后新开。
    * 新开时默认把旧团的 PC 卡带过来（HP、资源、物品照旧，位置清空）；keepParty=false 从空卡开始。
    */
   public start(
@@ -417,7 +442,8 @@ export class DndService {
     adventureId: string | undefined,
     fresh: boolean,
     options: { keepParty?: boolean; ruleset?: DndRuleset } = {},
-  ): { campaign: Campaign; adventure: Adventure; resumed: boolean; carried: string[] } {
+  ): { campaign: Campaign; adventure: Adventure; resumed: boolean; alreadyActive?: boolean; carried: string[] } {
+    this.recoverTransactions(key);
     const existing = this.store.load(key);
     const id = adventureId ?? existing?.adventureId ?? this.library.list()[0]?.id;
     const adventure = id === undefined ? undefined : this.library.get(id);
@@ -425,21 +451,23 @@ export class DndService {
       const ids = this.library.list().map((a) => a.id).join('、');
       throw new Error(`没有这个模组: ${id ?? '(空)'}。可用：${ids}`);
     }
-    this.background.forget(key);
-    this.forceNextSnapshot(key);
     if (existing !== undefined && existing.adventureId === adventure.id && !fresh) {
-      this.store.saveCheckpoint(key, '开团基线', { auto: true });
-      existing.active = true;
-      existing.sessionStartedAt = Date.now();
-      delete existing.endPrep;
-      restoreAllAbsent(existing);
-      clearAllDelegations(existing);
-      reconcileAdventureState(existing, adventure);
-      this.store.save(existing);
+      if (existing.active) {
+        return { campaign: existing, adventure, resumed: true, alreadyActive: true, carried: [] };
+      }
+      const resumed = this.store.resumeWithBaselineCheckpoint(key, (c) => {
+        c.active = true;
+        c.sessionStartedAt = Date.now();
+        delete c.endPrep;
+        restoreAllAbsent(c);
+        clearAllDelegations(c);
+        reconcileAdventureState(c, adventure);
+      }, '开团基线');
+      this.background.forget(key);
+      this.forceNextSnapshot(key);
       this.onStateChange?.(key);
-      return { campaign: existing, adventure, resumed: true, carried: [] };
+      return { campaign: resumed, adventure, resumed: true, carried: [] };
     }
-    if (existing !== undefined) this.store.archive(key);
     const campaign = createCampaign(key, adventure, undefined, options.ruleset ?? this.defaultRuleset);
     campaign.sessionStartedAt = Date.now();
     if (existing !== undefined && options.keepParty !== false) {
@@ -450,9 +478,56 @@ export class DndService {
         campaign.characters.push(copy);
       }
     }
-    this.store.save(campaign);
+    this.store.replaceWithNew(key, campaign);
+    this.background.forget(key);
+    this.forceNextSnapshot(key);
+    this.checkIns.delete(key);
     this.onStateChange?.(key);
     return { campaign, adventure, resumed: false, carried: campaign.characters.map((ch) => ch.name) };
+  }
+
+  /** 列出本会话已归档的历史团档（新→旧），附带解析后的模组显示名 */
+  public listArchives(key: string): Array<CampaignArchiveInfo & { adventureName: string }> {
+    return this.store.listArchives(key).map((item) => ({
+      ...item,
+      adventureName: this.library.get(item.adventureId)?.name ?? item.adventureId,
+    }));
+  }
+
+  /**
+   * 切换到指定归档团档（进行中的团需先停团）：
+   * 当前主档与回退栈/检查点整套自动归档，目标归档连同自身回退栈/检查点恢复为主档（停团待命）。
+   */
+  public switchArchive(key: string, target: string): {
+    switchedTo: Campaign;
+    targetInfo: CampaignArchiveInfo;
+    adventure: Adventure | undefined;
+    archivedPrevious?: { adventureId: string; adventureName: string; ruleset: DndRuleset; archiveId: string };
+  } {
+    this.recoverTransactions(key);
+    const current = this.store.load(key);
+    if (current?.active === true) {
+      throw new Error('当前团还在进行中，请先发送 /dnd end 暂停当前团档后再切换。');
+    }
+    const result = this.store.switchToArchive(key, target, {
+      adventureName: (id) => this.library.get(id)?.name,
+    });
+    this.background.forget(key);
+    this.forceNextSnapshot(key);
+    this.checkIns.delete(key);
+    this.onStateChange?.(key);
+    const adventure = this.library.get(result.switchedTo.adventureId);
+    return {
+      switchedTo: result.switchedTo,
+      targetInfo: result.targetInfo,
+      adventure,
+      ...(result.archivedPrevious !== undefined ? {
+        archivedPrevious: {
+          ...result.archivedPrevious,
+          adventureName: this.library.get(result.archivedPrevious.adventureId)?.name ?? result.archivedPrevious.adventureId,
+        },
+      } : {}),
+    };
   }
 
   public lifecyclePhase(key: string): DndLifecyclePhase {
@@ -487,7 +562,12 @@ export class DndService {
   }
 
   /** 命令和 DM 工具共用一次落盘；暂停后也允许补写交接，不会重新开团。 */
-  public stop(key: string, summary?: string, options?: { endPrepId?: string }): Campaign | undefined {
+  public stop(
+    key: string,
+    summary?: string,
+    options?: { endPrepId?: string; skipStateChange?: boolean },
+  ): Campaign | undefined {
+    this.recoverTransactions(key);
     const campaign = this.store.load(key);
     if (campaign === undefined || (!campaign.active && summary === undefined)) return undefined;
     if (summary !== undefined) {
@@ -512,11 +592,12 @@ export class DndService {
     this.background.forget(key);
     this.forceNextSnapshot(key);
     this.checkIns.delete(key);
-    this.onStateChange?.(key);
+    if (options?.skipStateChange !== true) this.onStateChange?.(key);
     return campaign;
   }
 
   public completeEndPreparation(key: string, id?: string): boolean {
+    this.recoverTransactions(key);
     const campaign = this.store.load(key);
     if (campaign?.endPrep === undefined) return false;
     if (id !== undefined && campaign.endPrep.id !== id) return false;
@@ -530,6 +611,7 @@ export class DndService {
     text: string,
     options: { unpackTargets?: readonly string[]; adaptationNotes?: string } = {},
   ): { mirroredQueue: boolean; unpackCount: number; hasAdaptationNotes: boolean } {
+    this.recoverTransactions(key);
     const campaign = this.store.load(key);
     if (campaign === undefined) throw new Error('这个群没有团档');
     const value = text.trim();

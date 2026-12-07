@@ -1,14 +1,14 @@
 /**
  * 上游健康监测与主备切换。
  *
- * 两条链路互为主备：opencode-go（有公开状态接口）与 commandcode（没有，只能自己探）。
- * 任何一侧降级就切到另一侧，而不是退回官方源——官方源是兜底，不是日常对等选项。
- *
  * 两种探测方式：
  * - `status`：读 opencode 的公开状态页，免费、按模型细分，但有 5 分钟粒度。
- * - `request`：发一个 max_tokens=8 的流式请求，量首 token 时延。要花 token，
- *   但能测到"真的应答"这一层——网关挂了和模型挂了在这里是同一个信号。
+ * - `request`：发一个极小流式请求，量首 token 时延（TTFT）。
+ *   优先通过宿主 `ctx.llm.stream()` 探测（直接复用宿主已配置的任意 Provider 协议、端点与凭证库，
+ *   拿到首个增量即刻中断停流，无需重复配置 apiKeyEnv）；未传入 `llm` 时保留旧版直连 HTTP 兜底。
  */
+import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import { QQBOT_MESSAGE_SOURCE } from '../shared/message-source.ts';
 
 export type HealthState = 'operational' | 'degraded' | 'outage' | 'unknown';
 
@@ -24,12 +24,22 @@ export interface Health {
 export interface ProbeSpec {
   provider: string;
   model: string;
-  /** 请求探测用的凭据环境变量名；状态接口方式不需要 */
+  /** @deprecated 仅在无宿主 `ctx.llm` 走旧版直连 HTTP 探测兜底时使用 */
   apiKeyEnv?: string;
   /** 探测方式；不写就按 provider 推断 */
   kind?: 'status' | 'request';
-  /** 请求探测的聊天端点；不写按 provider 推断 */
+  /** 请求探测的自定义聊天端点；仅在显式覆盖裸 HTTP 探测时使用 */
   endpoint?: string;
+}
+
+/** 宿主 `ctx.llm` 流式探测最小接口 */
+export interface ProbeLlmStreamLike {
+  stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+  resolveModelInfo?(provider: string, model: string): Promise<{
+    reasoning?: { readonly efforts: readonly { readonly id: string }[] };
+  } | undefined> | {
+    reasoning?: { readonly efforts: readonly { readonly id: string }[] };
+  } | undefined;
 }
 
 const STATUS_URL = 'https://opencode.ai/status/api/status';
@@ -39,7 +49,7 @@ const REQUEST_PROVIDERS: Record<string, string> = {
   commandcode: 'https://api.commandcode.ai/provider/v1/chat/completions',
 };
 
-/** 这个 provider 归哪个监测管 */
+/** 历史内置可直连探测的 provider（无宿主 `ctx.llm` 时兜底校验用） */
 export function isWatchedProvider(provider: string): boolean {
   return STATUS_PROVIDERS.has(provider) || REQUEST_PROVIDERS[provider] !== undefined;
 }
@@ -106,25 +116,210 @@ export async function probeStatus(spec: ProbeSpec, timeoutMs = 10_000): Promise<
 }
 
 export interface ProbeOptions {
+  /** 优先使用的宿主 `ctx.llm` 流式服务（免配凭据、兼容任意宿主 Provider） */
+  llm?: ProbeLlmStreamLike;
+  /** @deprecated 仅在无宿主 `llm` 回退裸 HTTP 探测时使用 */
   apiKeyEnv?: string;
   endpoint?: string;
   thresholdMs?: number;
   timeoutMs?: number;
-  /** 可选凭证解析器（优先于 process.env，供宿主 credentials 服务注入） */
+  /** @deprecated 仅在无宿主 `llm` 回退裸 HTTP 探测时使用 */
   resolveKey?: (ref: string) => Promise<string | undefined>;
+}
+
+const AUTH_OR_CONFIG_FAILURE_RE = /missing.*(?:api.?key|key|credential|token)|no.*credential|unauthorized|forbidden|invalid.*api.?key|unknown provider|provider.*not (?:found|registered)|model.*not found|not configured/i;
+const NETWORK_OR_TIMEOUT_RE = /timeout|timed out|abort|network|fetch failed|econn|enotfound|ehostunreach|socket|tls|ssl|dns/i;
+
+function classifyStreamFailure(
+  model: string,
+  failure: { code?: string; message?: string; status?: number },
+  elapsed: number,
+): Health {
+  const message = (failure.message ?? '').trim();
+  const code = (failure.code ?? '').trim();
+  const status = failure.status;
+
+  if (/MODEL_NOT_IN_PLAN/i.test(message) || /MODEL_NOT_IN_PLAN/i.test(code)) {
+    return { state: 'unknown', reason: 'not-in-plan', ttftMs: elapsed, detail: `${model} 不在当前套餐里` };
+  }
+  if (status === 401 || status === 403 || status === 404 || AUTH_OR_CONFIG_FAILURE_RE.test(`${code} ${message}`)) {
+    return {
+      state: 'unknown',
+      reason: status !== undefined ? `http-${status}` : (code || 'config'),
+      ttftMs: elapsed,
+      detail: `${model} 鉴权或配置不可用：${message || code || `HTTP ${status}`}`,
+    };
+  }
+  if (status === 429 || (status !== undefined && status >= 500) || /rate.?limit|overloaded|server.?error|service.?unavailable/i.test(`${code} ${message}`)) {
+    return {
+      state: 'outage',
+      reason: status !== undefined ? `http-${status}` : (code || 'upstream'),
+      ttftMs: elapsed,
+      detail: `${model} 上游故障（${status !== undefined ? `HTTP ${status}` : (code || 'error')}${message ? `：${message}` : ''}）`,
+    };
+  }
+  if (NETWORK_OR_TIMEOUT_RE.test(`${code} ${message}`)) {
+    return {
+      state: 'degraded',
+      reason: 'network',
+      ttftMs: elapsed,
+      detail: `${model} 连接失败（${elapsed}ms）：${message || code}`,
+    };
+  }
+  return {
+    state: 'degraded',
+    reason: code || 'upstream',
+    ttftMs: elapsed,
+    detail: `${model} 探测异常（${elapsed}ms）：${message || code || 'unknown error'}`,
+  };
+}
+
+async function resolveLowestReasoningEffort(
+  llm: ProbeLlmStreamLike,
+  provider: string,
+  model: string,
+): Promise<string | undefined> {
+  if (typeof llm.resolveModelInfo !== 'function') return undefined;
+  try {
+    const info = await llm.resolveModelInfo(provider, model);
+    const first = info?.reasoning?.efforts?.[0]?.id?.trim();
+    return first && first !== '' ? first : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 通过宿主 `ctx.llm.stream()` 发极小流式请求测量首 token 时延（TTFT）。
+ *
+ * - 直接复用宿主已配置的 Provider 协议、网关地址与凭证库，无需重复配置 `apiKeyEnv`；
+ * - 若模型声明了推理档位，自动选用最低档降低耗时与开销；
+ * - 收到首个 `text-delta` 或 `reasoning-delta` 立即中止流（`AbortController.abort()`），压低 token 消耗。
+ */
+export async function probeLlmStream(
+  spec: ProbeSpec,
+  options: ProbeOptions & { llm: ProbeLlmStreamLike },
+): Promise<Health> {
+  const threshold = options.thresholdMs ?? 8_000;
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const lowestEffort = await resolveLowestReasoningEffort(options.llm, spec.provider, spec.model);
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let gotFirstToken = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+
+  const started = performance.now();
+  let firstDelta: number | undefined;
+  let finishReason: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined;
+
+  const request: GenerateOptions = {
+    provider: spec.provider,
+    model: spec.model,
+    ...(lowestEffort !== undefined ? { reasoningEffort: lowestEffort as GenerateOptions['reasoningEffort'] } : {}),
+    messages: [createUserMessage({
+      content: [{ type: 'text', text: 'hi' }],
+      source: QQBOT_MESSAGE_SOURCE,
+    })],
+    maxTokens: 16,
+    signal: controller.signal,
+  };
+
+  try {
+    for await (const chunk of options.llm.stream(request)) {
+      if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text.length > 0) {
+        firstDelta = performance.now() - started;
+        gotFirstToken = true;
+        controller.abort();
+        break;
+      }
+      if (chunk.type === 'finish') {
+        finishReason = chunk.reason;
+      }
+    }
+  } catch (err) {
+    if (!gotFirstToken) {
+      const elapsed = Math.round(performance.now() - started);
+      if (timedOut) {
+        return {
+          state: 'degraded',
+          reason: 'timeout',
+          ttftMs: elapsed,
+          detail: `${spec.model} 探测超时（${elapsed}ms）`,
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return classifyStreamFailure(spec.model, { message }, elapsed);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (firstDelta !== undefined) {
+    const elapsed = Math.round(firstDelta);
+    if (elapsed > threshold) {
+      return {
+        state: 'degraded',
+        reason: 'ttft',
+        ttftMs: elapsed,
+        detail: `${spec.model} 首 token ${elapsed}ms，超过阈值 ${threshold}ms`,
+      };
+    }
+    return {
+      state: 'operational',
+      reason: 'ok',
+      ttftMs: elapsed,
+      detail: `${spec.model} 正常（首 token ${elapsed}ms）`,
+    };
+  }
+
+  const elapsed = Math.round(performance.now() - started);
+  if (timedOut) {
+    return {
+      state: 'degraded',
+      reason: 'timeout',
+      ttftMs: elapsed,
+      detail: `${spec.model} 探测超时（${elapsed}ms）`,
+    };
+  }
+  if (finishReason?.kind === 'error') {
+    return classifyStreamFailure(spec.model, finishReason.failure, elapsed);
+  }
+  if (finishReason?.kind === 'aborted') {
+    return {
+      state: 'unknown',
+      reason: 'aborted',
+      ttftMs: elapsed,
+      detail: `${spec.model} 探测被中断：${finishReason.failure.message}`,
+    };
+  }
+  return {
+    state: 'degraded',
+    reason: 'no-output',
+    ttftMs: elapsed,
+    detail: `${spec.model} 连上了但 ${elapsed}ms 内没有任何输出`,
+  };
 }
 
 /**
  * 发一个极小的流式请求，量到首个内容增量的时延。
  *
- * `max_tokens` 压到 8：探测目的是"这条链路通不通、快不快"，不是回答问题。
- * 超过阈值判 degraded，而不是 outage——慢和断是两件事，快速失败才叫断。
+ * 优先走宿主 `ctx.llm.stream()`（自动复用宿主凭据与协议）；未注入 `llm`（或显式覆盖了
+ * 自定义 HTTP `endpoint`）时保留旧版裸 HTTP 探测兜底。
  */
 export async function probeRequest(
   spec: ProbeSpec,
   options: ProbeOptions = {},
 ): Promise<Health> {
-  const endpoint = options.endpoint ?? REQUEST_PROVIDERS[spec.provider];
+  if (options.llm !== undefined && options.endpoint === undefined && spec.endpoint === undefined) {
+    return probeLlmStream(spec, { ...options, llm: options.llm });
+  }
+
+  const endpoint = options.endpoint ?? spec.endpoint ?? REQUEST_PROVIDERS[spec.provider];
   if (endpoint === undefined) {
     return { state: 'unknown', reason: 'no-endpoint', detail: `${spec.provider} 没有配置聊天端点` };
   }
@@ -213,10 +408,12 @@ export async function probe(
 }
 
 export interface ModelWatchOptions {
-  /** 主用（默认 opencode 那条） */
+  /** 主用 */
   primary: ProbeSpec;
-  /** 备用（默认 commandcode 那条） */
+  /** 备用 */
   backup: ProbeSpec;
+  /** 宿主 `ctx.llm` 流式接口（优先用于 request 探测，免配凭据） */
+  llm?: ProbeLlmStreamLike;
   /** 轮询间隔，默认 5 分钟 */
   intervalMs?: number;
   /** 连续几次异常才切走，默认 1 */
@@ -225,7 +422,7 @@ export interface ModelWatchOptions {
   recoverThreshold?: number;
   /** 请求探测的时延阈值（毫秒），默认 8000 */
   ttftThresholdMs?: number;
-  /** 可选凭证解析器（优先查宿主 credentials，再退回 process.env） */
+  /** @deprecated 仅在无宿主 `llm` 回退裸 HTTP 探测时使用 */
   resolveKey?: (ref: string) => Promise<string | undefined>;
   /** 重启前磁盘里已处于备用故障转移态：为 true 时以备用态起步，主用恢复后能正常触发 switchBack 清掉持久化 failover */
   initialUsingBackup?: boolean;
@@ -298,6 +495,7 @@ export class ModelWatch {
   public async tick(): Promise<void> {
     const probeOptions: ProbeOptions = {
       thresholdMs: this.options.ttftThresholdMs ?? 8_000,
+      ...(this.options.llm !== undefined ? { llm: this.options.llm } : {}),
       ...(this.options.resolveKey !== undefined ? { resolveKey: this.options.resolveKey } : {}),
     };
     // 测试可注入 __probe：真打网络会让用例不稳定，也不该消耗额度

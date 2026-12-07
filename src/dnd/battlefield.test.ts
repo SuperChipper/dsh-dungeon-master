@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import type { Roller } from './dice.ts';
 import { AdventureLibrary, adventureFromDungeon } from './adventure.ts';
-import { CampaignStore, applyDamage, changeCondition, createCampaign, findCharacter, nextTurn, startInitiative, summarize, upsertCharacter } from './campaign.ts';
+import { CampaignStore, applyDamage, changeCondition, checkAllAirborneCrashes, createCampaign, findCharacter, nextTurn, startInitiative, summarize, upsertCharacter } from './campaign.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { DndService } from './dnd-service.ts';
 import { combatTurnPrompt, registerDndTools, srdMonsterInput } from './dnd-tools.ts';
-import { areaReport, attackRangeNote, battleGridLines, battleLines, cellOf, distanceFeet, distancesFrom, moveOnGrid, moveResultText, setBattleMap, setPositions, turnPositionNote, unplaced } from './battlefield.ts';
+import { areaReport, attackRangeNote, battleGridLines, battleLines, cellOf, dismountOnGrid, distanceFeet, distancesFrom, mountOf, mountOnGrid, moveOnGrid, moveResultText, ridersOf, setBattleMap, setPositions, turnPositionNote, unplaced } from './battlefield.ts';
 
 const BELL = adventureFromDungeon(SUNKEN_BELL);
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
@@ -601,5 +601,140 @@ describe('站位示意图', () => {
     expect(grid).toContain('图外：狼(30,0)');
     // 22 列一格 2 个字符
     expect(grid.find((l) => l.startsWith('  0'))).toBe(`  0${['A', 'K'].map((g) => g.padStart(2)).join('')}${' .'.repeat(20)}`);
+  });
+});
+
+describe('骑乘重叠、同步移动、大型共享触及与飞行坐骑', () => {
+  function mountedArena() {
+    const c = createCampaign('group:mount', BELL);
+    upsertCharacter(c, { name: '骑士', maxHp: 40, ac: 18, speed: 30, weapons: [{ name: '长剑', damage: '1d8' }] });
+    upsertCharacter(c, { name: '战马', kind: 'npc', maxHp: 30, ac: 12, speed: 60, size: 'large' });
+    upsertCharacter(c, { name: '狮鹫', kind: 'npc', maxHp: 59, ac: 12, speed: 30, flySpeed: 80, size: 'large' });
+    upsertCharacter(c, { name: '大地精', kind: 'monster', maxHp: 20, ac: 15, room: c.currentRoom });
+    startInitiative(c, () => 10);
+    return c;
+  }
+
+  it('set 中传 mount 绑定骑乘后合法共享占格不报重叠，共享大型坐骑 5 尺贴身/触及与 AoE', () => {
+    const c = mountedArena();
+    const notes = setPositions(c, [
+      { name: '战马', x: 2, y: 2 },
+      { name: '骑士', mount: '战马' },
+      { name: '大地精', x: 4, y: 3 }, // 紧贴战马东侧 (3,3)，距 (2,2) 原锚点原本为 10 尺
+    ]);
+    expect(notes).toEqual([]);
+    expect(mountOf(c, '骑士')?.name).toBe('战马');
+    expect(ridersOf(c, '战马').map((r) => r.name)).toEqual(['骑士']);
+    expect(cellOf(c, ch(c, '骑士'))).toMatchObject({ x: 2, y: 2 });
+
+    // 站位行与字符图例带骑乘标记，且骑士共享大型坐骑贴身与 5 尺近战触及
+    const lines = battleLines(c, (id) => id).join('\n');
+    expect(lines).toContain('骑士(2,2)[骑乘:战马]');
+    expect(lines).toContain('贴身：');
+    expect(lines).toContain('骑士-大地精');
+    expect(distancesFrom(c, '骑士')).toContain('大地精 5 尺');
+    const atkNote = attackRangeNote(c, ch(c, '骑士'), ch(c, '大地精'), { weapon: ch(c, '骑士').weapons![0] });
+    expect(atkNote).toContain('距离 5 尺');
+    expect(atkNote).not.toContain('够不到');
+    expect(turnPositionNote(c, '骑士')).toContain('骑乘中：移动坐骑 战马');
+    expect(battleGridLines(c, (id) => id)!.join('\n')).toContain('[骑:战马]');
+
+    // 火球罩住战马东南角 (3,3) 时同步罩住背上的骑士
+    const aoe = areaReport(c, { shape: 'sphere', size: 5, x: 4, y: 3 });
+    expect(aoe).toContain('战马');
+    expect(aoe).toContain('骑士');
+  });
+
+  it('未绑定骑乘时直接撞友方或同格摆位给出 action=mount 引导，不建议抬高 z', () => {
+    const c = mountedArena();
+    const setNotes = setPositions(c, [
+      { name: '战马', x: 2, y: 2 },
+      { name: '骑士', x: 2, y: 2 },
+    ]);
+    expect(setNotes.join('\n')).toContain('占格重叠');
+    expect(setNotes.join('\n')).toContain('action="mount"');
+    expect(setNotes.join('\n')).toContain('无需抬高 z');
+
+    setPositions(c, [{ name: '骑士', x: 1, y: 2 }]);
+    expect(() => moveOnGrid(c, '骑士', { x: 2, y: 2 })).toThrow(/action="mount"/);
+  });
+
+  it('战中上马/坐骑携骑手同步移动/坐骑内微调/下马与移动自动下马均按 5e 半速与解绑结算', () => {
+    const c = mountedArena();
+    setPositions(c, [
+      { name: '战马', x: 2, y: 2 },
+      { name: '骑士', x: 1, y: 2 },
+      { name: '大地精', x: 10, y: 2 },
+    ]);
+
+    // 5 尺内上马扣半速 15 尺
+    const mountMsg = mountOnGrid(c, '骑士', '战马');
+    expect(mountMsg).toContain('花费 15 尺移动力');
+    expect(c.initiative!.moved?.['骑士']).toBe(15);
+    expect(cellOf(c, ch(c, '骑士'))).toMatchObject({ x: 2, y: 2 });
+
+    // 骑士可在大型坐骑 2×2 占格内调整落位而不解除骑乘
+    const shiftRes = moveOnGrid(c, '骑士', { x: 3, y: 3 });
+    expect(mountOf(c, '骑士')?.name).toBe('战马');
+    expect(shiftRes.to).toMatchObject({ x: 3, y: 3 });
+
+    // 移动坐骑自动携带骑手保持相对偏移 (dx=1,dy=1) 同步移动
+    const rideRes = moveOnGrid(c, '战马', { x: 6, y: 2 });
+    expect(rideRes.to).toMatchObject({ x: 6, y: 2 });
+    expect(rideRes.carriedRiders).toEqual([{ name: '骑士', to: { x: 7, y: 3, room: c.currentRoom } }]);
+    expect(cellOf(c, ch(c, '骑士'))).toMatchObject({ x: 7, y: 3 });
+    expect(moveResultText(rideRes)).toContain('携骑手 骑士→(7,3)');
+
+    // 明确下马：可指定大型坐骑任意 5 尺相邻侧（如东侧 (8,2)），仅扣半速 15 尺
+    c.initiative!.moved = {};
+    const dismountMsg = dismountOnGrid(c, '骑士', { x: 8, y: 2 });
+    expect(dismountMsg).toContain('从 战马 下马');
+    expect(mountOf(c, '骑士')).toBeUndefined();
+    expect(c.initiative!.moved?.['骑士']).toBe(15);
+    expect(cellOf(c, ch(c, '骑士'))).toMatchObject({ x: 8, y: 2 });
+
+    // 重新上马后，直接 move 离开坐骑范围会自动扣半速下马并提醒（(6,2)→(5,2) 步行 5 尺 + 下马 15 尺 = 20 尺）
+    c.initiative!.moved = {};
+    mountOnGrid(c, '骑士', '战马');
+    c.initiative!.moved = {};
+    const walkOff = moveOnGrid(c, '骑士', { x: 5, y: 2 });
+    expect(mountOf(c, '骑士')).toBeUndefined();
+    expect(walkOff.totalFeet).toBe(20); // 15 尺下马 + 5 尺步进
+    expect(walkOff.notes.join('\n')).toContain('下马并解除骑乘');
+  });
+
+  it('飞行坐骑载无飞行速度骑手升空 z=30 免误坠机；坐骑倒地坠机时骑手同步坠落解绑', () => {
+    const c = mountedArena();
+    setPositions(c, [
+      { name: '狮鹫', x: 2, y: 2 },
+      { name: '骑士', mount: '狮鹫' },
+    ]);
+
+    // 狮鹫起飞至 z=30，无飞行速度的骑士随坐骑同步升空至 z=30
+    const fly = moveOnGrid(c, '狮鹫', { x: 4, y: 2, z: 30 });
+    expect(fly.to).toMatchObject({ x: 4, y: 2, z: 30 });
+    expect(cellOf(c, ch(c, '骑士'))).toMatchObject({ x: 4, y: 2, z: 30 });
+
+    // 高空检测：骑士正由飞行狮鹫托举，不会误坠落
+    expect(checkAllAirborneCrashes(c, () => 3)).toEqual([]);
+    expect(cellOf(c, ch(c, '骑士'))?.z).toBe(30);
+
+    // 狮鹫高空陷入倒地 → 狮鹫坠地（3d6=9），无飞行能力的骑士随之坠地（3d6=9）并解除骑乘
+    changeCondition(c, '狮鹫', '倒地', true, { roller: () => 3 });
+    expect(cellOf(c, ch(c, '狮鹫'))?.z).toBeUndefined();
+    expect(cellOf(c, ch(c, '骑士'))?.z).toBeUndefined();
+    expect(mountOf(c, '骑士')).toBeUndefined();
+    expect(ch(c, '骑士').hp).toBe(40 - 9);
+  });
+
+  it('地面坐骑归零倒下时自动解绑骑手并在事件里提示 5e 反应落地规则', () => {
+    const c = mountedArena();
+    setPositions(c, [
+      { name: '战马', x: 2, y: 2 },
+      { name: '骑士', mount: '战马' },
+    ]);
+    const dmg = applyDamage(c, '战马', 50);
+    expect(mountOf(c, '骑士')).toBeUndefined();
+    expect(dmg.events.join('\n')).toContain('骑手 骑士 从倒下的 战马 背上脱离');
   });
 });

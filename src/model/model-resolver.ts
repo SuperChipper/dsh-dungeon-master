@@ -141,6 +141,13 @@ export class ModelResolver {
   }
 
   /**
+   * 读取指定 sessionKey 的显式 per-peer 模型覆盖（无覆盖返回 undefined）
+   */
+  getOverride(sessionKey: string): ModelRoute | undefined {
+    return this.prefs.getOverride(sessionKey);
+  }
+
+  /**
    * 获取指定 sessionKey 的最新 sessionId（fork 后记录，重启恢复用）
    */
   getSessionId(sessionKey: string): string | undefined {
@@ -159,6 +166,20 @@ export class ModelResolver {
    */
   clearSessionId(sessionKey: string): void {
     this.prefs.clearSessionId(sessionKey);
+  }
+
+  /**
+   * 按 sessionId 反查已持久化的 sessionKey（未命中返回 undefined）
+   */
+  findSessionKeyBySessionId(sessionId: string, keyPrefix?: string): string | undefined {
+    return this.prefs.findSessionKeyBySessionId(sessionId, keyPrefix);
+  }
+
+  /**
+   * 列出偏好账本中所有已知的 sessionKey（用于派生 sessionId 反查）
+   */
+  listKnownSessionKeys(keyPrefix?: string): string[] {
+    return this.prefs.listKnownSessionKeys(keyPrefix);
   }
 
   /**
@@ -205,6 +226,24 @@ export class ModelResolver {
     if (fromHost) return fromHost;
 
     return { provider: 'deepseek-official', model: 'deepseek-v4-flash' };
+  }
+
+  /**
+   * 当前 scope 是否跟随宿主 `agentDefaultModel` 全局默认（而非静态配置/settings.yaml/兜底硬编码）。
+   * 跟随宿主默认时，Web UI 切模型会先同步发 `model/selection` 再异步保存全局默认，
+   * 不能拿事件瞬间的旧宿主默认把新选择固化为永久 per-peer override。
+   */
+  isFollowingHostDefault(scope?: 'group' | 'c2c'): boolean {
+    if (scope === 'group' && this.config.groupProvider && this.config.groupModel) {
+      return false;
+    }
+    if (this.config.provider && this.config.model) {
+      return false;
+    }
+    if (this.settings.readDefaultRoute() !== undefined) {
+      return false;
+    }
+    return this.readFromHost() !== undefined;
   }
 
   /**

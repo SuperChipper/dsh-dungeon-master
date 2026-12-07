@@ -390,7 +390,8 @@ describe('DM 私有备团', () => {
     const target = { scope: 'group' as const, targetId: 'G1', msgId: 'M-END' };
     const first = manager.endDndSession({ scope: 'group', peerId: 'G1', senderId: 'U1', target });
     const dup = await manager.endDndSession({ scope: 'group', peerId: 'G1', senderId: 'U1', target });
-    expect(dup).toEqual({ status: 'busy' });
+    expect(dup.status).toBe('busy');
+    expect(dup.status === 'busy' && dup.message).toBeTruthy();
     expect(await first).toEqual({ status: 'handed_off' });
 
     expect(childHandle.agent.cancel).toHaveBeenCalledOnce();

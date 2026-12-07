@@ -387,4 +387,63 @@ describe('2026-12-03 实战故障回归（镜子 flag / 分队交战房 / 瞬移
     const leaveFight = await call('dnd_move', { room: 'r50', who: ['卡厄斯'] });
     expect(leaveFight).toContain('卡厄斯进入「50. 生命禁锢之镜」');
   });
+
+  it('MOUNT-1: 受控坐骑可在骑手回合由骑手指挥移动、携骑手同步，且触发借机时敌方可改打骑手', async () => {
+    const { service, key, call } = setupTomb();
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '战马', kind: 'npc', maxHp: 30, ac: 12, speed: 60, size: 'large', room: 'r48' });
+    });
+    // 经典 5e 受控坐骑：战马不在先攻表里，与骑手卡厄斯共享回合
+    await call('dnd_initiative', { action: 'start', participants: ['卡厄斯', '陶俑武士1'] });
+
+    // 开战摆位直接用 mount 绑定
+    const placed = await call('dnd_position', {
+      action: 'set',
+      placements: [
+        { name: '战马', x: 2, y: 2 },
+        { name: '卡厄斯', mount: '战马' },
+        { name: '陶俑武士1', x: 4, y: 3 }, // 紧贴大型战马东侧 (3,3)
+      ],
+    });
+    expect(placed).toContain('卡厄斯(2,2)[骑乘:战马]');
+    expect(placed).not.toContain('占格重叠');
+
+    // 其他玩家（U2）无权指挥卡厄斯（U1）的受控坐骑移动
+    await expect(call('dnd_position', {
+      action: 'move', name: '战马', x: 0, y: 2, declared_by: 'U2',
+    })).rejects.toThrow(/指挥坐骑移动/);
+
+    // 卡厄斯本人（U1）在其回合内直接指挥未进先攻表的战马远离陶俑武士1 -> 触发借机暂停
+    const ride = await call('dnd_position', {
+      action: 'move', name: '战马', x: 0, y: 2, declared_by: 'U1',
+    });
+    expect(ride).toContain('【移动待结算】');
+    expect(ride).toContain('陶俑武士1·借机攻击');
+    expect(ride).toContain('可选择以坐骑或骑手（卡厄斯）为目标');
+
+    // 5e 规则：借机攻击者可以选择改打坐骑背上的骑手卡厄斯，即使卡厄斯锚点在 (2,2) 而武士在 (4,3) 也共享 5 尺贴身
+    const oa = await call('dnd_check', {
+      type: 'attack', character: '陶俑武士1', target: '卡厄斯', reaction: true,
+    });
+    expect(oa).toContain('陶俑武士1');
+    // 借机落账后继续完成坐骑与骑手的剩余移动
+    const st = service.require(key).campaign.initiative!;
+    if (st.pending !== undefined) {
+      await call('dnd_apply', {
+        target: st.pending.target,
+        decline: st.pending.reactors.map((r) => r.character),
+        settle: true,
+        dm_override: true,
+      });
+    }
+    const resumed = await call('dnd_apply', { target: '战马', settle: true });
+    expect(resumed).toContain('战马 (2-3,2-3)[大型]→(0-1,2-3)[大型]');
+    expect(resumed).toContain('携骑手 卡厄斯→(0,2)');
+
+    // 骑手可调用 action=dismount 下马，再 action=mount 上马
+    const dis = await call('dnd_position', { action: 'dismount', name: '卡厄斯', declared_by: 'U1' });
+    expect(dis).toContain('从 战马 下马');
+    const remount = await call('dnd_position', { action: 'mount', name: '卡厄斯', mount: '战马', declared_by: 'U1' });
+    expect(remount).toContain('骑上 战马');
+  });
 });

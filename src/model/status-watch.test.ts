@@ -7,9 +7,18 @@
  * - 备用未验证时不切；备用自己坏了而主用健康时立刻回主用
  * - 恢复要连续够次数
  */
-import { describe, expect, it } from 'vitest';
-import { ModelWatch, isWatchedProvider, probeKindOf, probeRequest, probeStatus } from './status-watch.ts';
-import type { Health } from './status-watch.ts';
+import { describe, expect, it, vi } from 'vitest';
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
+import {
+  ModelWatch,
+  isWatchedProvider,
+  probeKindOf,
+  probeLlmStream,
+  probeRequest,
+  probeStatus,
+  type Health,
+  type ProbeLlmStreamLike,
+} from './status-watch.ts';
 
 function reply(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -98,6 +107,132 @@ describe('probeRequest 凭证解析', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe('probeLlmStream / 宿主 ctx.llm 流式探测', () => {
+  it('收到首个 text-delta 或 reasoning-delta 立即 abort 停流，并自动选最低推理档位', async () => {
+    let seenOptions: GenerateOptions | undefined;
+    let abortedOnFirstDelta = false;
+    let yieldedAfterFirst = false;
+
+    const llm: ProbeLlmStreamLike = {
+      resolveModelInfo: async () => ({
+        reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] },
+      }),
+      stream: async function* (options: GenerateOptions): AsyncIterable<StreamChunk> {
+        seenOptions = options;
+        try {
+          yield { type: 'reasoning-delta', index: 0, text: 't' };
+          yieldedAfterFirst = true;
+          yield { type: 'text-delta', index: 1, text: 'never' };
+        } finally {
+          abortedOnFirstDelta = options.signal?.aborted === true;
+        }
+      },
+    };
+
+    const health = await probeRequest(
+      { provider: 'any-host-provider', model: 'deepseek-r1' },
+      { llm, thresholdMs: 5_000 },
+    );
+    expect(health.state).toBe('operational');
+    expect(health.reason).toBe('ok');
+    expect(health.ttftMs).toBeTypeOf('number');
+    expect(seenOptions?.provider).toBe('any-host-provider');
+    expect(seenOptions?.model).toBe('deepseek-r1');
+    expect(seenOptions?.reasoningEffort).toBe('low');
+    expect(seenOptions?.maxTokens).toBe(16);
+    expect(abortedOnFirstDelta).toBe(true);
+    expect(yieldedAfterFirst).toBe(false);
+  });
+
+  it('首 token 超过阈值时判 degraded(ttft)', async () => {
+    const llm: ProbeLlmStreamLike = {
+      stream: async function* (): AsyncIterable<StreamChunk> {
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        yield { type: 'text-delta', index: 0, text: 'hi' };
+      },
+    };
+    const health = await probeLlmStream(
+      { provider: 'custom', model: 'slow-model' },
+      { llm, thresholdMs: 5 },
+    );
+    expect(health.state).toBe('degraded');
+    expect(health.reason).toBe('ttft');
+  });
+
+  it('准确分类 429/5xx(outage)、鉴权或套餐缺失(unknown)、超时(degraded) 与无输出(no-output)', async () => {
+    const rateLimitLlm: ProbeLlmStreamLike = {
+      stream: async function* (): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: 'too many requests', status: 429 } } };
+      },
+    };
+    expect((await probeLlmStream({ provider: 'p', model: 'm' }, { llm: rateLimitLlm })).state).toBe('outage');
+
+    const authLlm: ProbeLlmStreamLike = {
+      stream: async function* (): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNAUTHORIZED', message: 'missing api key', status: 401 } } };
+      },
+    };
+    expect((await probeLlmStream({ provider: 'p', model: 'm' }, { llm: authLlm })).state).toBe('unknown');
+
+    const planLlm: ProbeLlmStreamLike = {
+      stream: async function* (): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_IN_PLAN', message: 'MODEL_NOT_IN_PLAN', status: 403 } } };
+      },
+    };
+    expect((await probeLlmStream({ provider: 'p', model: 'm' }, { llm: planLlm }))).toMatchObject({
+      state: 'unknown',
+      reason: 'not-in-plan',
+    });
+
+    const emptyLlm: ProbeLlmStreamLike = {
+      stream: async function* (): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    };
+    expect((await probeLlmStream({ provider: 'p', model: 'm' }, { llm: emptyLlm }))).toMatchObject({
+      state: 'degraded',
+      reason: 'no-output',
+    });
+
+    const timeoutLlm: ProbeLlmStreamLike = {
+      stream: async function* (options: GenerateOptions): AsyncIterable<StreamChunk> {
+        await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      },
+    };
+    expect((await probeLlmStream({ provider: 'p', model: 'm' }, { llm: timeoutLlm, timeoutMs: 25 }))).toMatchObject({
+      state: 'degraded',
+      reason: 'timeout',
+    });
+
+    // ModelWatch 透传 llm 给 probe
+    const switchTo = vi.fn(async () => {});
+    const switchBack = vi.fn(async () => {});
+    const spyStream = vi.fn(async function* (options: GenerateOptions): AsyncIterable<StreamChunk> {
+      if (options.provider === 'primary-custom') {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER_ERROR', message: 'down', status: 503 } } };
+      } else {
+        yield { type: 'text-delta', index: 0, text: 'ok' };
+      }
+    });
+    const watch = new ModelWatch({
+      primary: { provider: 'primary-custom', model: 'm1' },
+      backup: { provider: 'backup-custom', model: 'm2' },
+      llm: { stream: spyStream },
+      failThreshold: 1,
+      recoverThreshold: 2,
+      switchTo,
+      switchBack,
+      log: () => {},
+    });
+    await watch.tick();
+    expect(spyStream).toHaveBeenCalledTimes(2);
+    expect(switchTo).toHaveBeenCalledTimes(1);
+    expect(watch.state.usingBackup).toBe(true);
   });
 });
 

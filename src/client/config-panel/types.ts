@@ -403,6 +403,17 @@ export function normalizeChangedConfig(form: ConfigWire, initial: ConfigWire): R
   }
   if (Object.keys(changed).length === 0) return changed;
 
+  if (typeof changed.provider === 'string') {
+    changed.provider = changed.provider.trim();
+  }
+  if (typeof changed.model === 'string') {
+    changed.model = changed.model.trim();
+  }
+  if (changed.vision !== undefined) {
+    const v = changed.vision as VisionWire;
+    changed.vision = { ...v, provider: v.provider.trim(), model: v.model.trim() };
+  }
+
   // 白名单编辑期间保留原始换行/空行（textarea 可正常回车），提交时才规范化
   if (changed.adminOpenids !== undefined) {
     changed.adminOpenids = cleanLines(changed.adminOpenids as string[]);

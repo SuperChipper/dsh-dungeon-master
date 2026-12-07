@@ -18,9 +18,9 @@ import { resolveEffectDef } from '../custom-effects.ts';
 import { buildFormulaContext,evalIntFormula } from '../formula.ts';
 import { ABILITY_NAMES,type Ability,type Skill,SKILLS,parseAbility,parseSkill,proficiencyBonus,skillLabel } from '../rules.ts';
 import { gridOf } from '../grid.ts';
-import { SIZE_NAMES, actorDistanceFeet, effectiveSizeOf, effectiveSpanOf, parseCreatureSize } from '../size.ts';
+import { SIZE_NAMES, effectiveSizeOf, effectiveSpanOf, parseCreatureSize } from '../size.ts';
 import {
-adjustAnchorOnResize,attackRangeNote,canReact,cellOf,combatReachabilityHint,weaponReach
+adjustAnchorOnResize,attackRangeNote,canReact,cellOf,combatDistanceFeet,combatReachabilityHint,weaponReach
 } from '../battlefield.ts';
 import {
 assertReactionAuthorized,eligibleReactors,eligibleSpellReactors,holdNotice,hostileSpellcasterHints,
@@ -418,10 +418,12 @@ export function registerDiceTools(kit: ToolKit): void {
           throw new Error(`先处理 ${movement.target} 与 ${movement.swapWith} 的换位确认窗口（用 dnd_apply target="${movement.target}" settle=true 或 decline=["${movement.swapWith}"]），换位确认不是借机攻击`);
         }
         const dmOverride = args.dm_override === true;
-        if (movement !== undefined && !(args.reaction === true && movement.target === target.name
+        const oaTargetMatches = movement !== undefined
+          && (movement.target === target.name || state?.mounts?.[target.name] === movement.target);
+        if (movement !== undefined && !(args.reaction === true && oaTargetMatches
           && movement.reactors.some((r) => r.character === ch.name)
           && (!movement.declined.includes(ch.name) || dmOverride) && !movement.used.some((r) => r.by === ch.name))) {
-          throw new Error(`先处理 ${movement.target} 的借机窗口，只能由名单中的角色对移动者进行借机攻击`);
+          throw new Error(`先处理 ${movement.target} 的借机窗口，只能由名单中的角色对移动者（或坐骑上的骑手）进行借机攻击`);
         }
         if (args.reaction === true && state !== undefined) {
           if (!inInitiative(c, ch.name)) {
@@ -433,7 +435,7 @@ export function registerDiceTools(kit: ToolKit): void {
           const from = cellOf(c, ch), to = cellOf(c, target);
           if (movement !== undefined && weapon !== undefined && weaponReach(weapon, true) === undefined) throw new Error('借机攻击必须使用近战武器');
           const maxReach = weapon === undefined ? Math.max(5, ch.reach ?? 5) : (weaponReach(weapon, movement !== undefined) ?? Infinity);
-          if ((movement !== undefined || weapon !== undefined) && from !== undefined && to !== undefined && from.room === to.room && actorDistanceFeet(from, ch, to, target, gridOf(c.battlemaps?.[from.room])) > maxReach) {
+          if ((movement !== undefined || weapon !== undefined) && from !== undefined && to !== undefined && from.room === to.room && combatDistanceFeet(c, from, ch, to, target, gridOf(c.battlemaps?.[from.room])) > maxReach) {
             throw new Error('反应近战攻击够不到目标；借机必须在移动触发处结算，不是走完后隔空攻击');
           }
           const counter = state.counterAttacks?.find((r) => r.by === ch.name && r.target === target.name);
@@ -500,7 +502,7 @@ export function registerDiceTools(kit: ToolKit): void {
         const fromCell = cellOf(c, ch);
         const toCell = cellOf(c, target);
         const distanceFt = fromCell !== undefined && toCell !== undefined && fromCell.room === toCell.room
-          ? actorDistanceFeet(fromCell, ch, toCell, target, gridOf(c.battlemaps?.[fromCell.room]))
+          ? combatDistanceFeet(c, fromCell, ch, toCell, target, gridOf(c.battlemaps?.[fromCell.room]))
           : undefined;
         const damageType = str(args.damage_type);
         const explicitDefense = parseDefense(args.defense);

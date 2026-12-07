@@ -1,4 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  filterAndRankCatalogGroups,
+  findCatalogModel,
+  formatEffortDisplay,
+  modelExplicitlyLacksImage,
+  modelSupportsImage,
+  notifyHostModelCatalogInvalidated,
+  orderCatalogGroups,
+  reconcileEffortForModel,
+  scoreTextMatch,
+  subscribeModelCatalogInvalidation,
+} from '../client/config-panel/model-catalog.ts';
+import type { ModelsCatalogResponse } from '../shared/bind-protocol.ts';
 import {
   cleanRoleVoicesMap,
   combatPersonaModeOf,
@@ -102,5 +115,112 @@ describe('config-panel helpers', () => {
     expect(combatPersonaModeOf('none')).toBe('none');
     expect(combatPersonaModeOf('white-dragon')).toBe('standalone');
     expect(combatPersonaModeOf('自定义猫猫')).toBe('standalone');
+  });
+});
+
+describe('model-catalog helpers', () => {
+  const catalog: ModelsCatalogResponse = {
+    source: 'host',
+    default: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+    failures: [],
+    groups: [
+      {
+        id: 'third-party',
+        name: 'OpenRouter',
+        models: [
+          {
+            id: 'claude-sonnet-4',
+            name: 'Claude Sonnet 4',
+            inputModalities: ['text', 'image'],
+            reasoning: {
+              defaultEffort: 'medium',
+              efforts: [
+                { id: 'low', name: '低' },
+                { id: 'medium', name: '中' },
+                { id: 'high', name: '高' },
+              ],
+            },
+          },
+          {
+            id: 'text-only-fast',
+            name: 'Text Fast',
+            inputModalities: ['text'],
+          },
+        ],
+      },
+      {
+        id: 'deepseek-official',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' },
+          { id: 'deepseek-r1', name: 'DeepSeek R1' },
+        ],
+      },
+      {
+        id: 'deepseek-account',
+        name: 'DeepSeek 账号',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+        ],
+      },
+    ],
+  };
+
+  it('orderCatalogGroups 与 filterAndRankCatalogGroups 对齐宿主排序并支持前缀/子串/子序列搜索', () => {
+    expect(orderCatalogGroups(catalog.groups).map((g) => g.id)).toEqual([
+      'deepseek-account',
+      'deepseek-official',
+      'third-party',
+    ]);
+
+    expect(scoreTextMatch('DeepSeek R1', 'deep')!).toBeLessThan(scoreTextMatch('My DeepSeek R1', 'deep')!);
+    expect(scoreTextMatch('Claude Sonnet 4', 'cs4')).not.toBeNull();
+    expect(scoreTextMatch('Claude Sonnet 4', 'zzz')).toBeNull();
+
+    const bySubseq = filterAndRankCatalogGroups(catalog.groups, 'cs4');
+    expect(bySubseq.map((g) => [g.id, g.models.map((m) => m.id)])).toEqual([
+      ['third-party', ['claude-sonnet-4']],
+    ]);
+
+    const byProvider = filterAndRankCatalogGroups(catalog.groups, 'deepseek-official/r1');
+    expect(byProvider.map((g) => [g.id, g.models.map((m) => m.id)])).toEqual([
+      ['deepseek-official', ['deepseek-r1']],
+    ]);
+  });
+
+  it('findCatalogModel、图像模态判定与推理档位和解准确处理边界情况', () => {
+    const sonnet = findCatalogModel(catalog, 'third-party', 'claude-sonnet-4');
+    expect(sonnet?.group.name).toBe('OpenRouter');
+    expect(modelSupportsImage(sonnet?.model)).toBe(true);
+    expect(modelExplicitlyLacksImage(sonnet?.model)).toBe(false);
+
+    const textOnly = findCatalogModel(catalog, 'third-party', 'text-only-fast');
+    expect(modelSupportsImage(textOnly?.model)).toBe(false);
+    expect(modelExplicitlyLacksImage(textOnly?.model)).toBe(true);
+
+    // 未声明 inputModalities 视为未知，不误报缺少看图能力
+    const unknownModality = findCatalogModel(catalog, 'deepseek-official', 'deepseek-v4-flash');
+    expect(modelSupportsImage(unknownModality?.model)).toBe(false);
+    expect(modelExplicitlyLacksImage(unknownModality?.model)).toBe(false);
+
+    expect(formatEffortDisplay('', sonnet?.model.reasoning, '沿用默认')).toBe('沿用默认 (中)');
+    expect(formatEffortDisplay('high', sonnet?.model.reasoning, '沿用默认')).toBe('高');
+    expect(formatEffortDisplay('custom-tier', sonnet?.model.reasoning, '沿用默认')).toBe('custom-tier');
+
+    // 切换模型时合法档位保留，不合法档位或无推理模型自动重置为空
+    expect(reconcileEffortForModel('high', sonnet?.model)).toBe('high');
+    expect(reconcileEffortForModel('xhigh', sonnet?.model)).toBe('');
+    expect(reconcileEffortForModel('high', textOnly?.model)).toBe('');
+    expect(reconcileEffortForModel('', sonnet?.model)).toBe('');
+  });
+
+  it('宿主目录失效事件订阅器正确广播且清理后不再触发', () => {
+    const fn = vi.fn();
+    const unsub = subscribeModelCatalogInvalidation(fn);
+    notifyHostModelCatalogInvalidated();
+    expect(fn).toHaveBeenCalledTimes(1);
+    unsub();
+    notifyHostModelCatalogInvalidated();
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });

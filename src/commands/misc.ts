@@ -2,7 +2,7 @@
  * 杂项命令
  *
  * - /bot-ping /bot-version：QQBot 插件特有（连通性测试、版本信息）
- * - /stop：中止当前生成（对应底层 agent cancel，通用能力）
+ * - /stop：停止本会话当前轮次（通用能力）
  */
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import { getScopePeer, PLUGIN_VERSION, sendMarkdownChunked } from '../shared/index.ts';
@@ -69,25 +69,22 @@ export function meCommand({ config }: CommandDeps): CategorizedCommand {
   };
 }
 
-/** /stop — 中止当前生成（隐藏） */
+/** /stop — 停止本会话当前轮次 */
 export function stopCommand({ manager }: CommandDeps): CategorizedCommand {
   return {
     name: 'stop',
     category: 'agent',
-    description: '中止当前生成',
-    hidden: true,
+    description: '停止当前对话轮次',
     handler: (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
-      const record = manager.getSessionRecord(scope, peerId);
-      // 会话存在不等于正在生成：只有 agent 处于 running 才算有进行中的回复
-      if (record === undefined || record.agent.status !== 'running') {
-        return '当前没有进行中的生成';
+      const agent = manager.getRunningAgent(scope, peerId);
+      if (agent === undefined) {
+        return '当前没有进行中的对话轮次';
       }
 
-      // cancel 会让当前轮以 turn/end (kind=interrupted) 收尾，
-      // 出站侧据此 flush 已生成的文本并关闭流式会话。
-      record.agent.cancel({ kind: 'user' });
-      return '已中止 ⛔';
+      // 保留尚未处理的宿主 inbox 消息，供后续轮次处理。
+      agent.cancel({ kind: 'user' }, { keepInbox: true });
+      return '已请求停止当前轮次 ⛔';
     },
   };
 }

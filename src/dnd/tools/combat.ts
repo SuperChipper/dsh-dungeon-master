@@ -21,9 +21,11 @@ areaReport,battleGridLines,
 battleLines,
 cellOf,
 clearBattleMap,
+dismountOnGrid,
 distancesFrom,
 hiddenFromPlayers,
 mapOf,
+mountOnGrid,
 removeBattleZone,
 removePosition,
 setBattleMap,
@@ -435,13 +437,14 @@ export function registerCombatTools(kit: ToolKit): void {
     'dnd_position',
     'Combat battle grid (5 ft/cell, x east, y south, diagonals 5 ft); sole truth for distance/adjacency/OA. '
     + 'terrain/clear_terrain: define room map (persisted, replaces room map) or clear custom map back to module art. '
-    + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements` for auto front/mid/back setup, or `name`+`x/y`/`near`. '
+    + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements` for auto front/mid/back setup, `mount` to start mounted, or `name`+`x/y`/`near`. '
+    + 'mount/dismount: mount/dismount a willing creature within 5 ft (costs half speed; rider and mount legally share cells and move together—never fake riding with `z`; controlled mounts may move on the rider\'s turn). '
     + 'move/swap: creature movement or consenting ally cell-swap (`swap`). Prefer intent (`to`/`away_from`/`feet`/`keep_adjacent`); auto-detours hazards unless `enter_hazards=true` (always call `move`, never eyeball reach). Pass `teleport=true` (with optional `feet` range) for Misty Step/Dimension Door to bypass walls/enemies/OA without spending walk speed. '
     + 'Pauses before OA -> resolve `dnd_check attack reaction=true` -> `dnd_apply target=mover settle=true`; `swap` pauses for 0-reaction consent unless `ally_declared_by` given. '
     + 'area: preview AoE coverage. zone/remove_zone: persistent hazard/obscurement zones (optional `spend`, auto-expires). '
     + 'show/remove: list positions/distances (use `dnd_map` for image) or drop mark/placement (stepping outside uses `move to` outside, not `remove`).',
     {
-      action: { type: 'string', enum: ['terrain', 'clear_terrain', 'set', 'move', 'swap', 'area', 'zone', 'remove_zone', 'show', 'remove'] },
+      action: { type: 'string', enum: ['terrain', 'clear_terrain', 'set', 'move', 'swap', 'mount', 'dismount', 'area', 'zone', 'remove_zone', 'show', 'remove'] },
       shape: {
         type: 'string',
         enum: ['sphere', 'cube', 'line', 'rect'],
@@ -488,6 +491,7 @@ export function registerCombatTools(kit: ToolKit): void {
             y: { type: 'integer' },
             z: { type: 'integer', description: 'Altitude ft (multiple of 5, default 0).' },
             near: { type: 'string', description: 'Free cell near door/landmark/creature (or anchor with rank).' },
+            mount: { type: 'string', description: 'Start mounted on this creature (auto-syncs cell & z; legally overlaps).' },
             rank: { type: 'string', enum: ['front', 'mid', 'back', '前排', '中排', '后排'], description: 'Auto-rank relative to foes.' },
             mark: { type: 'boolean', description: 'Landmark/uncarded captive (needs x/y).' },
           },
@@ -528,7 +532,8 @@ export function registerCombatTools(kit: ToolKit): void {
       x: { type: 'integer', description: 'Grid x.' },
       y: { type: 'integer', description: 'Grid y.' },
       near: { type: 'string', description: 'set (single): free cell near door/landmark/creature.' },
-      z: { type: 'integer', description: 'move: altitude ft (multiple of 5; 0 to land).' },
+      mount: { type: 'string', description: 'mount / set (single): mount creature name (rider & mount share space and move together).' },
+      z: { type: 'integer', description: 'move/dismount: altitude ft (multiple of 5; 0 to land).' },
       radius: { type: 'integer', description: 'zone(sphere): radius ft (multiple of 5).' },
       w: { type: 'integer', description: 'zone(rect): width cells.' },
       h: { type: 'integer', description: 'zone(rect): height cells.' },
@@ -768,20 +773,21 @@ export function registerCombatTools(kit: ToolKit): void {
         assertNoPending(c, '重新摆位');
         const formation = parseFormationInput(args.formation);
         const name = str(args.name);
-        const hasSingle = name !== undefined || args.x !== undefined || args.y !== undefined || args.near !== undefined || args.z !== undefined;
+        const mountArg = str(args.mount);
+        const hasSingle = name !== undefined || args.x !== undefined || args.y !== undefined || args.near !== undefined || args.z !== undefined || mountArg !== undefined;
         if (hasSingle && (name === undefined || args.placements !== undefined)) {
-          throw new Error('单人摆位用 name + x/y 或 near，与 placements 二选一');
+          throw new Error('单人摆位用 name + x/y、near 或 mount，与 placements 二选一');
         }
         const single = name === undefined ? undefined : {
-          name, x: args.x, y: args.y, near: args.near,
-          z: args.z ?? cellOf(c, requireCharacter(c, name))?.z,
+          name, x: args.x, y: args.y, near: args.near, mount: mountArg,
+          z: args.z ?? (mountArg !== undefined ? undefined : cellOf(c, requireCharacter(c, name))?.z),
         };
         const notes = setPositions(c, parsePlacements(single === undefined ? args.placements : [single], formation !== undefined), formation);
         return [...battleLines(c, roomName), ...notes].join('\n');
       }
-      if (action === 'move' || action === 'swap') {
+      if (action === 'mount' || action === 'dismount') {
         const ch = requireCharacter(c, String(args.name ?? ''));
-        assertNoPending(c, action === 'swap' ? '交换站位' : '移动');
+        assertNoPending(c, action === 'mount' ? '骑乘' : '下马');
         const overrideExemptFromDeclaredBy = args.reaction === true
           || args.use_reaction === true
           || isDelegated(ch);
@@ -795,6 +801,60 @@ export function registerCombatTools(kit: ToolKit): void {
           recentSenders: sendersOf(exec),
           ignoreStateMods: args.ignore_state_mods === true,
           combatOnly: true,
+        });
+        if (args.reaction === true) requireInitiative(c).rebrief = true;
+        if (args.use_reaction === true) {
+          assertDeclaredByOwner(ch, { declaredBy: memberId(exec, args.declared_by, 'declared_by'), recentSenders: sendersOf(exec), dmOverride: args.dm_override === true }, action === 'mount' ? '反应上马' : '反应下马');
+          spendReaction(c, ch.name);
+        }
+        if (action === 'mount') {
+          const mountTarget = str(args.mount) ?? str(args.to) ?? str(args.adjacent_to);
+          if (mountTarget === undefined) throw new Error('dnd_position action="mount" 需要传 mount="坐骑名"');
+          const res = mountOnGrid(c, ch.name, mountTarget, {
+            ...(int(args.x) !== undefined ? { x: int(args.x)! } : {}),
+            ...(int(args.y) !== undefined ? { y: int(args.y)! } : {}),
+            dash: args.dash === true,
+            reaction: args.reaction === true,
+            ignoreStateMods: args.ignore_state_mods === true,
+          });
+          return `${res}${combatLedgerSuffix(c)}`;
+        }
+        const res = dismountOnGrid(c, ch.name, {
+          ...(int(args.x) !== undefined ? { x: int(args.x)! } : {}),
+          ...(int(args.y) !== undefined ? { y: int(args.y)! } : {}),
+          ...(int(args.z) !== undefined ? { z: int(args.z)! } : {}),
+          dash: args.dash === true,
+          reaction: args.reaction === true,
+          ignoreStateMods: args.ignore_state_mods === true,
+          roller: service.roller,
+          globalEffects: service.globalEffects(),
+        });
+        return `${res}${combatLedgerSuffix(c)}`;
+      }
+      if (action === 'move' || action === 'swap') {
+        const ch = requireCharacter(c, String(args.name ?? ''));
+        assertNoPending(c, action === 'swap' ? '交换站位' : '移动');
+        const currentActorName = c.initiative?.order[c.initiative.turn]?.name;
+        const currentActor = currentActorName === undefined ? undefined : findCharacter(c, currentActorName);
+        const isDelegatedControlledMount = action === 'move'
+          && currentActor !== undefined
+          && c.initiative?.mounts?.[currentActor.name] === ch.name
+          && isDelegated(currentActor);
+        const overrideExemptFromDeclaredBy = args.reaction === true
+          || args.use_reaction === true
+          || isDelegated(ch)
+          || isDelegatedControlledMount;
+        if (args.dm_override === true && str(args.declared_by) === undefined && !overrideExemptFromDeclaredBy) {
+          throw new Error('dnd_position: dm_override 还要给 declared_by（委托的玩家编号，如 U4），并在回复里写明是谁委托的（若角色已打托管标记或为反应移动则免填 declared_by）');
+        }
+        assertCanAct(c, ch, {
+          declaredBy: memberId(exec, args.declared_by, 'declared_by'),
+          reaction: args.reaction === true,
+          dmOverride: args.dm_override === true,
+          recentSenders: sendersOf(exec),
+          ignoreStateMods: args.ignore_state_mods === true,
+          combatOnly: true,
+          allowControlledMount: action === 'move',
         });
         if (args.reaction === true) requireInitiative(c).rebrief = true;
         if (args.use_reaction === true) {

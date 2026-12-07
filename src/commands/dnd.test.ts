@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
@@ -81,7 +81,9 @@ describe('/dnd 子命令只认英文', () => {
     });
 
     nextOutcome = { status: 'busy' };
-    expect(await run('end')).toEqual({ kind: 'noop' });
+    expect(await run('end')).toContain('停团');
+    nextOutcome = { status: 'busy', message: '⏳ 正在备团收尾，请稍候。' };
+    expect(await run('end')).toBe('⏳ 正在备团收尾，请稍候。');
 
     nextOutcome = { status: 'inactive' };
     expect(await run('end')).toBe('现在没有进行中的团。');
@@ -91,6 +93,83 @@ describe('/dnd 子命令只认英文', () => {
 
     await run('start sunken-bell');
     expect(waitForDndTransition).toHaveBeenCalledWith('group', 'G1');
+  });
+
+  it('重复 /dnd start 同模组已开团时幂等提示，不重发签到也不清暂离/托管', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-idem-'));
+    const dndService = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
+    const openCheckIn = vi.fn(() => Promise.resolve(true));
+    const manager = { dndService, dndButtons: { openCheckIn }, sessionKey: (s: string, id: string) => `${s}:${id}` };
+    const cmd = dndCommand({ manager, config: {} } as never);
+    const run = (raw: string) => cmd.handler({
+      message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
+      command: { raw },
+    } as never);
+
+    expect(await run('start sunken-bell')).toEqual({ kind: 'noop' });
+    expect(openCheckIn).toHaveBeenCalledTimes(1);
+
+    const key = 'group:G1';
+    dndService.store.update(key, (c) => {
+      upsertCharacter(c, { name: '卡厄斯', kind: 'pc', player: '小卡', playerId: 'U1', maxHp: 30 });
+      c.characters[0]!.absent = true;
+      c.characters[0]!.delegated = { mode: 'dm', at: Date.now() };
+    });
+    const beforeStartedAt = dndService.store.load(key)!.sessionStartedAt;
+
+    const repeated = await run('start sunken-bell');
+    expect(repeated).toContain('当前团已在进行中');
+    expect(repeated).toContain('/dnd checkin');
+    expect(repeated).toContain('/dnd new');
+    expect(openCheckIn).toHaveBeenCalledTimes(1);
+    const after = dndService.store.load(key)!;
+    expect(after.characters[0]!.absent).toBe(true);
+    expect(after.characters[0]!.delegated?.mode).toBe('dm');
+    expect(after.sessionStartedAt).toBe(beforeStartedAt);
+  });
+
+  it('start/new/switch 优先经由 SessionManager 统一编排入口执行并正确透传忙碌/错误提示', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-unified-'));
+    const dndService = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
+    const startDndSession = vi.fn(async () => ({ status: 'busy' as const, message: '⏳ 正在停团备团，请稍后再试开团。' }));
+    const switchDndSession = vi.fn(async () => ({ status: 'busy' as const, message: '⏳ 正在停团备团，请稍后再试切换团档。' }));
+    const manager = {
+      dndService,
+      sessionKey: (s: string, id: string) => `${s}:${id}`,
+      startDndSession,
+      switchDndSession,
+    };
+    const cmd = dndCommand({ manager, config: {} } as never);
+    const run = (raw: string) => cmd.handler({
+      message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
+      command: { raw },
+    } as never);
+
+    expect(await run('start sunken-bell 5r')).toBe('⏳ 正在停团备团，请稍后再试开团。');
+    expect(startDndSession).toHaveBeenCalledWith({
+      scope: 'group',
+      peerId: 'G1',
+      adventureId: 'sunken-bell',
+      fresh: false,
+      keepParty: true,
+      ruleset: '5r',
+    });
+
+    expect(await run('new sunken-bell blank')).toBe('⏳ 正在停团备团，请稍后再试开团。');
+    expect(startDndSession).toHaveBeenLastCalledWith({
+      scope: 'group',
+      peerId: 'G1',
+      adventureId: 'sunken-bell',
+      fresh: true,
+      keepParty: false,
+    });
+
+    expect(await run('switch 1')).toBe('⏳ 正在停团备团，请稍后再试切换团档。');
+    expect(switchDndSession).toHaveBeenCalledWith({
+      scope: 'group',
+      peerId: 'G1',
+      target: '1',
+    });
   });
 });
 
@@ -281,6 +360,98 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
     const released = await runAs('U1', 'delegate none');
     expect(released).toContain('已解除托管');
     expect(service.active(key)!.campaign.characters.find((x) => x.name === '卡厄斯')!.delegated).toBeUndefined();
+  });
+
+  it('/dnd switch 列出并来回切换团档，完整隔离各自的规则版本、回退栈与检查点，且拦截进行中切换', async () => {
+    const { run, service } = setupWithService();
+    const key = 'group:G1';
+
+    // 1) 主团（5e）：建卡、产生一次回退快照和手动检查点
+    await run('start sunken-bell 5e');
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '恩佐', kind: 'pc', player: '薯条', playerId: 'U1', maxHp: 60, ac: 16 });
+    }, 'dnd_character 建卡恩佐');
+    service.store.saveCheckpoint(key, '5e主线里程碑');
+    expect(service.store.snapshots(key).length).toBeGreaterThan(0);
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '5e主线里程碑')).toBe(true);
+
+    // 2) 新开 5R 测试团：旧团连同回退栈和检查点一并归档，新团干净不串
+    await run('new sunken-bell blank 5r');
+    expect(service.store.load(key)?.ruleset).toBe('5r');
+    expect(service.store.snapshots(key)).toHaveLength(0);
+    expect(service.store.checkpoints(key)).toHaveLength(0);
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '晓', kind: 'pc', player: 'kisoon', playerId: 'U4', maxHp: 30, ac: 15 });
+    }, 'dnd_character 建卡晓');
+    service.store.saveCheckpoint(key, '5r测试起点');
+
+    // 3) 列表可见当前 5R 与归档 5e；进行中严禁直接 switch
+    const listActive = await run('switch');
+    expect(listActive).toContain('当前：');
+    expect(listActive).toContain('5R（2024）');
+    expect(listActive).toContain('晓');
+    expect(listActive).toContain('1.');
+    expect(listActive).toContain('5e（2014）');
+    expect(listActive).toContain('恩佐');
+    expect(await run('switch 1')).toContain('先发送 /dnd end 暂停');
+
+    // 4) 停团后 /dnd switch 1 切回 5e 主团，原角色、回退栈与检查点完整恢复且处于停团待命态
+    service.stop(key);
+    const switchedTo5e = await run('switch 1');
+    expect(switchedTo5e).toContain('原团档已归档');
+    expect(switchedTo5e).toContain('已切换团档');
+    expect(switchedTo5e).toContain('5e（2014）');
+    expect(switchedTo5e).toContain('恩佐');
+    const restored5e = service.store.load(key)!;
+    expect(restored5e.active).toBe(false);
+    expect(restored5e.ruleset).toBe('5e');
+    expect(restored5e.characters.map((c) => c.name)).toContain('恩佐');
+    expect(restored5e.characters.map((c) => c.name)).not.toContain('晓');
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '5e主线里程碑')).toBe(true);
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '5r测试起点')).toBe(false);
+    expect(service.store.snapshots(key).some((s) => s.label.includes('恩佐'))).toBe(true);
+
+    // 5) 再切回刚刚归档的 5R 测试团（编号 1），5R 检查点与角色「晓」完好回来
+    const switchedBack5r = await run('switch 1');
+    expect(switchedBack5r).toContain('5R（2024）');
+    expect(switchedBack5r).toContain('晓');
+    const restored5r = service.store.load(key)!;
+    expect(restored5r.active).toBe(false);
+    expect(restored5r.ruleset).toBe('5r');
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '5r测试起点')).toBe(true);
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '5e主线里程碑')).toBe(false);
+  });
+
+  it('/dnd switch 兼容无配套 history 的历史裸归档且跳过损坏归档文件不破坏主档', async () => {
+    const { run, service } = setupWithService();
+    const key = 'group:G1';
+
+    await run('start sunken-bell 5r');
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '晓', kind: 'pc', player: 'kisoon', playerId: 'U4', maxHp: 30, ac: 15 });
+    }, 'dnd_character 建卡晓');
+    service.store.saveCheckpoint(key, '当前档检查点');
+    service.stop(key);
+
+    // 人工塞入一个历史裸归档（无配套 history/checkpoints）和一个损坏归档
+    const legacy = structuredClone(service.store.load(key)!);
+    legacy.ruleset = '5e';
+    legacy.characters = [{ name: '旧英雄', kind: 'pc', maxHp: 40, hp: 40, ac: 15, str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10, conditions: [] }];
+    writeFileSync(join(service.store.root, 'group_G1.1700000000000.json'), JSON.stringify(legacy), 'utf8');
+    writeFileSync(join(service.store.root, 'group_G1.1799999999999.json'), '{not-valid-json', 'utf8');
+
+    const listed = await run('switch');
+    expect(listed).toContain('旧英雄');
+    expect(listed).not.toContain('1799999999999');
+
+    const res = await run('switch 1700000000000');
+    expect(res).toContain('旧英雄');
+    expect(service.store.load(key)?.characters[0]?.name).toBe('旧英雄');
+    // 裸归档切回后不会把上一个档的 checkpoint 误留下来
+    expect(service.store.checkpoints(key)).toHaveLength(0);
+    // 而原 5R 档及其检查点仍完好归档，可再次切回
+    await run('switch 1');
+    expect(service.store.checkpoints(key).some((cp) => cp.name === '当前档检查点')).toBe(true);
   });
 });
 

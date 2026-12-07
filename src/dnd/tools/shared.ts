@@ -614,12 +614,13 @@ export function parsePlacements(value: unknown, allowOmit = false): Placement[] 
     const name = typeof o.name === 'string' ? o.name.trim() : '';
     if (name.length === 0) throw new Error('placements 每一项要有 name');
     const near = typeof o.near === 'string' && o.near.trim().length > 0 ? o.near.trim() : undefined;
+    const mount = typeof o.mount === 'string' && o.mount.trim().length > 0 ? o.mount.trim() : undefined;
     const rank = o.rank === undefined ? undefined : parseFormationRank(o.rank);
     if (o.rank !== undefined && rank === undefined) {
       throw new Error(`${name} 的 rank 只能是 front / mid / back（或 前排 / 中排 / 后排）`);
     }
-    if (o.x === undefined && o.y === undefined && near === undefined && rank === undefined) {
-      throw new Error(`${name} 要给 x/y、near，或 rank（front/mid/back 按阵型自动摆位）`);
+    if (o.x === undefined && o.y === undefined && near === undefined && rank === undefined && mount === undefined) {
+      throw new Error(`${name} 要给 x/y、near、mount，或 rank（front/mid/back 按阵型自动摆位）`);
     }
     return {
       name,
@@ -627,6 +628,7 @@ export function parsePlacements(value: unknown, allowOmit = false): Placement[] 
       ...(o.y !== undefined ? { y: o.y as number } : {}),
       ...(o.z !== undefined ? { z: o.z as number } : {}),
       ...(near !== undefined ? { near } : {}),
+      ...(mount !== undefined ? { mount } : {}),
       ...(rank !== undefined ? { rank } : {}),
       ...(o.mark === true ? { mark: true } : {}),
     };

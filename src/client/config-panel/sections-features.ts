@@ -1,5 +1,7 @@
 import { createElement, Fragment, useState, type ReactNode } from 'react';
 import { FieldRow, NumberRow, SelectRow, SwitchRow } from './controls.ts';
+import type { ModelCatalogState } from './model-catalog.ts';
+import { ModelRoutePicker } from './model-picker.ts';
 import {
   COMBAT_PERSONA_MODE_OPTIONS,
   DND_RULESET_OPTIONS,
@@ -51,7 +53,15 @@ export function DndCoreSection({ form, patch }: { form: ConfigWire; patch: Patch
 }
 
 /** 折叠抽屉 1：跑团数据目录、快照节流与独立战斗代理。 */
-export function DndAdvancedSection({ form, patch }: { form: ConfigWire; patch: PatchFn }): ReactNode {
+export function DndAdvancedSection({
+  form,
+  patch,
+  modelCatalog,
+}: {
+  form: ConfigWire;
+  patch: PatchFn;
+  modelCatalog: ModelCatalogState;
+}): ReactNode {
   const dnd = readDndWire(form);
   const combatAgent = dnd.combatAgent ?? { enabled: false, provider: '', model: '', reasoningEffort: '', contextChars: 8000, persona: 'default' };
   const storedMode = combatPersonaModeOf(combatAgent.persona);
@@ -76,25 +86,32 @@ export function DndAdvancedSection({ form, patch }: { form: ConfigWire; patch: P
       help: '开战后的下一次回复交给战斗模型，战后把团况交回主 DM；每场独立上下文，用量可用 /dnd combat 查看',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, enabled: v } }); },
     }),
-    createElement(FieldRow, {
-      label: '战斗 Provider', value: combatAgent.provider, placeholder: '填写已配置的 provider id',
-      help: '独立战斗代理使用的 Provider ID（需已在 DSH 配好凭证）；留空时不会接管，自动由主 DM 主持',
-      onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, provider: v.trim() } }); },
-    }),
-    createElement(FieldRow, {
-      label: '战斗模型', value: combatAgent.model, placeholder: '填写模型 id（如 deepseek-chat / deepseek-v4.1-flash）',
-      help: '建议选用工具调用稳定、响应快的模型；不可用时若启用上游监测会自动回退备用通道或主 DM',
-      onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, model: v.trim() } }); },
+    createElement(ModelRoutePicker, {
+      label: '战斗代理模型与推理强度',
+      catalog: modelCatalog,
+      provider: combatAgent.provider,
+      model: combatAgent.model,
+      reasoningEffort: combatAgent.reasoningEffort,
+      supportsReasoning: true,
+      emptyLabel: '未指定（由主 DM 主持）',
+      emptyEffortLabel: '沿用模型默认',
+      help: '独立战斗代理使用的宿主模型与推理档位（建议选用工具调用稳定、响应快的模型）；留空时不会接管，不可用时自动回退备用通道或主 DM',
+      onChange: ({ provider, model, reasoningEffort }) => {
+        patch('dnd', {
+          ...dnd,
+          combatAgent: {
+            ...combatAgent,
+            provider,
+            model,
+            ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          },
+        });
+      },
     }),
     createElement(NumberRow, {
       label: '战斗交接字数', value: combatAgent.contextChars, min: 1000, max: 30000, step: 1000,
       help: '开战时从主会话摘入战斗子代理的最近对话字数上限（默认 8000），避免复制整段长历史',
       onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, contextChars: v } }); },
-    }),
-    createElement(FieldRow, {
-      label: '战斗推理强度', value: combatAgent.reasoningEffort, placeholder: '留空使用模型默认',
-      help: '可选推理档位（如 low / medium / high，取决于战斗模型支持）；留空沿用模型默认',
-      onChange: (v) => { patch('dnd', { ...dnd, combatAgent: { ...combatAgent, reasoningEffort: v.trim() } }); },
     }),
     createElement(SelectRow, {
       label: '战斗人设模式', value: effectivePersonaMode, options: COMBAT_PERSONA_MODE_OPTIONS,
@@ -129,7 +146,15 @@ export function DndAdvancedSection({ form, patch }: { form: ConfigWire; patch: P
 }
 
 /** 折叠抽屉 4：共享笔记、上游模型故障切换与默认关闭的扩展工具。 */
-export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch: PatchFn }): ReactNode {
+export function NotesAndExtrasSection({
+  form,
+  patch,
+  modelCatalog,
+}: {
+  form: ConfigWire;
+  patch: PatchFn;
+  modelCatalog: ModelCatalogState;
+}): ReactNode {
   const notes: NotesWire = form.notes ?? {
     enabled: true, root: '', autoInject: true, injectTopK: 2, injectMaxChars: 600, injectPerNoteChars: 0, groupInjectMaxChars: 0, injectMinCoverage: 0.4,
   };
@@ -259,7 +284,7 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
     createElement('div', { className: 'imqb2-group-title' }, '上游监测'),
     createElement(SwitchRow, {
       label: '监测 upstream 状态并自动切模型', checked: failover.enabled,
-      help: '目前仅支持 opencode / opencode-go（状态接口）与 commandcode（首 token 时延探测）互为主备；主用降级就切到备用，恢复后再切回',
+      help: 'opencode / opencode-go 优先读免费状态页，其余宿主 Provider 直接通过宿主 ctx.llm 发极小流式请求测首 token 时延（自动复用宿主已配凭据，无需重复填环境变量）；主用降级就切到备用，恢复后再切回',
       onChange: (v) => { patch('modelFailover', { ...failover, enabled: v }); },
     }),
     createElement(NumberRow, {
@@ -277,26 +302,21 @@ export function NotesAndExtrasSection({ form, patch }: { form: ConfigWire; patch
       help: '主用连续恢复正常达到该次数后再切回，避免频繁抖动（默认 3）',
       onChange: (v) => { patch('modelFailover', { ...failover, recoverThreshold: v }); },
     }),
-    createElement(FieldRow, {
-      label: '备用 provider', help: '留空则不启用；切换后所有活跃会话都走这里',
-      value: failover.backupProvider, placeholder: '填写备用 provider id',
-      onChange: (v) => { patch('modelFailover', { ...failover, backupProvider: v }); },
-    }),
-    createElement(FieldRow, {
-      label: '备用模型 id', value: failover.backupModel, placeholder: '填写备用模型 id',
-      help: '属于上方备用 provider 的模型 ID（需已在 DSH 配好对应凭证）',
-      onChange: (v) => { patch('modelFailover', { ...failover, backupModel: v }); },
+    createElement(ModelRoutePicker, {
+      label: '备用模型',
+      catalog: modelCatalog,
+      provider: failover.backupProvider,
+      model: failover.backupModel,
+      emptyLabel: '未指定（不启用故障切换）',
+      help: '主用通道降级时所有活跃会话切换至此备用宿主模型（直接复用宿主已配置的对应 Provider 凭证）；留空则不启用',
+      onChange: ({ provider, model }) => {
+        patch('modelFailover', { ...failover, backupProvider: provider, backupModel: model });
+      },
     }),
     createElement(NumberRow, {
       label: '首 token 时延阈值（毫秒）', value: failover.ttftThresholdMs, min: 1000, max: 60000,
-      help: '没有状态接口的 provider 靠发小请求测时延；超过阈值判降级',
+      help: '没有公开状态接口的 Provider 走宿主 ctx.llm 流式探测并在收到首 token 后立即中止；首 token 超过该阈值判降级',
       onChange: (v) => { patch('modelFailover', { ...failover, ttftThresholdMs: v }); },
-    }),
-    createElement(FieldRow, {
-      label: '备用凭据环境变量', value: failover.backupApiKeyEnv,
-      placeholder: '环境变量名，如 BACKUP_API_KEY',
-      help: '优先读取宿主凭证库，其次环境变量（~/.dsh/.env）；仅 commandcode 等请求探测通道需要',
-      onChange: (v) => { patch('modelFailover', { ...failover, backupApiKeyEnv: v }); },
     }),
     createElement(SwitchRow, {
       label: '切换时通知主人', checked: failover.notify,

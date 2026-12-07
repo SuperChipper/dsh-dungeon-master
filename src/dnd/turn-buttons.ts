@@ -146,11 +146,15 @@ export class DndTurnButtons {
   /** 每个会话最后一次发按钮的回合，同一回合不重复发 */
   private readonly lastSent = new Map<string, string>();
   /** 还没发出去的签到提醒（会话 key → 这一批刚签到的 openid） */
-  private readonly pendingArrivals = new Map<string, { openids: string[]; timer: ReturnType<typeof setTimeout>; target: ReplyTarget }>();
+  private readonly pendingArrivals = new Map<string, { openids: string[]; timer: ReturnType<typeof setTimeout>; target: ReplyTarget; epoch: number }>();
   private disabled = false;
   /** 每个会话最后一次自动发战斗图的那一轮：一轮只发一张，每回合都发会刷屏 */
   private readonly lastImage = new Map<string, string>();
   private readonly sendingImage = new Map<string, Promise<boolean>>();
+  /** per-key 代际号：开停团/换团/切档时递增，令进行中的延时回调自动作废 */
+  private readonly epochs = new Map<string, number>();
+  /** 进行中的 FLUSH_DELAY_MS 延时取消句柄，供 resetSession 立即清理 */
+  private readonly delayWaiters = new Map<string, Set<() => void>>();
 
   public constructor(
     private readonly service: DndService,
@@ -159,31 +163,91 @@ export class DndTurnButtons {
     private readonly logger: Logger,
   ) {}
 
-  /** 先攻指针变了：等这一轮回复结束后，如果轮到 PC 就发按钮 */
-  public schedule(record: SessionRecord): void {
-    if (this.disabled || record.scope !== 'group' || this.scheduled.has(record.sessionKey)) return;
-    this.scheduled.add(record.sessionKey);
-    void record.agent.whenIdle()
-      .catch(() => {})
-      .then(() => new Promise((resolve) => setTimeout(resolve, FLUSH_DELAY_MS)))
-      .then(() => this.flush(record))
-      .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团按钮发送失败: ${err instanceof Error ? err.message : String(err)}`))
-      .finally(() => this.scheduled.delete(record.sessionKey));
+  private epochOf(key: string): number {
+    return this.epochs.get(key) ?? 0;
   }
 
-  private async flush(record: SessionRecord): Promise<void> {
-    const found = this.service.active(record.sessionKey);
+  private waitFlushDelay(key: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const set = this.delayWaiters.get(key);
+        if (set !== undefined) {
+          set.delete(finish);
+          if (set.size === 0) this.delayWaiters.delete(key);
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, FLUSH_DELAY_MS);
+      let set = this.delayWaiters.get(key);
+      if (set === undefined) {
+        set = new Set();
+        this.delayWaiters.set(key, set);
+      }
+      set.add(finish);
+    });
+  }
+
+  /**
+   * 清理指定会话的全部按钮/提醒/战图运行态并递增代际号：
+   * 取消未发出的签到攒批定时器、释放延时等待、清空去重缓存，使过渡前的延时回调自动作废。
+   */
+  public resetSession(key: string): void {
+    this.epochs.set(key, this.epochOf(key) + 1);
+    this.cancelArrivals(key);
+    const waiters = this.delayWaiters.get(key);
+    if (waiters !== undefined) {
+      this.delayWaiters.delete(key);
+      for (const cancel of waiters) cancel();
+    }
+    this.lastSent.delete(key);
+    this.lastImage.delete(key);
+    this.scheduled.delete(key);
+  }
+
+  /** 先攻指针变了：等这一轮回复结束后，如果轮到 PC 就发按钮 */
+  public schedule(record: SessionRecord): void {
+    const key = record.sessionKey;
+    if (this.disabled || record.scope !== 'group' || this.scheduled.has(key)) return;
+    const epoch = this.epochOf(key);
+    this.scheduled.add(key);
+    void record.agent.whenIdle()
+      .catch(() => {})
+      .then(() => {
+        if (this.epochOf(key) !== epoch) return;
+        return this.waitFlushDelay(key);
+      })
+      .then(() => {
+        if (this.epochOf(key) !== epoch) return;
+        return this.flush(record, epoch);
+      })
+      .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团按钮发送失败: ${err instanceof Error ? err.message : String(err)}`))
+      .finally(() => {
+        if (this.epochOf(key) === epoch) this.scheduled.delete(key);
+      });
+  }
+
+  private async flush(record: SessionRecord, expectedEpoch?: number): Promise<void> {
+    const key = record.sessionKey;
+    const epoch = expectedEpoch ?? this.epochOf(key);
+    if (this.epochOf(key) !== epoch) return;
+    const found = this.service.active(key);
     if (found === undefined) return;
     // 待结算期间回合按钮点了也推进不了，落账后会再排一次
     if (reactionWindow(found.campaign) !== undefined) return;
     const pc = currentPc(found.campaign);
     if (pc === undefined) return;
     const mark = `${pc.round}:${pc.turn}:${pc.name}`;
-    if (this.lastSent.get(record.sessionKey) === mark) return;
-    this.lastSent.set(record.sessionKey, mark);
+    if (this.lastSent.get(key) === mark) return;
+    await this.sendRoundImage(record, found.campaign, found.adventure, epoch);
+    if (this.epochOf(key) !== epoch || this.lastSent.get(key) === mark) return;
+    if (this.service.active(key) === undefined) return;
+    this.lastSent.set(key, mark);
     const text = `▶ 第 ${pc.round} 轮 · 轮到 **${pc.name}**${pc.player !== undefined ? `〈${pc.player}〉` : ''}\n`
       + '宣告动作请 @我；动作、附赠动作、移动都用完了点「结束回合」（只有你本人点才算）。';
-    await this.sendRoundImage(record, found.campaign, found.adventure);
     try {
       await this.sender.sendMarkdown(record.replyTarget, text, { keyboard: buildTurnKeyboard(pc.name, pc.round) });
     } catch (err) {
@@ -217,7 +281,10 @@ export class DndTurnButtons {
   }
 
   /** 开战图与每轮第一张图共享发送状态，渲染或发送失败后仍允许重试。 */
-  private async sendRoundImage(record: SessionRecord, campaign: Campaign, adventure: Adventure): Promise<boolean> {
+  private async sendRoundImage(record: SessionRecord, campaign: Campaign, adventure: Adventure, expectedEpoch?: number): Promise<boolean> {
+    const key = record.sessionKey;
+    const epoch = expectedEpoch ?? this.epochOf(key);
+    if (this.epochOf(key) !== epoch) return false;
     const state = campaign.initiative;
     if (state === undefined) return false;
     const room = battleRoom(campaign);
@@ -226,16 +293,16 @@ export class DndTurnButtons {
     if (!visible.some((ch) => cellOf(campaign, ch)) || (state.round === 1 && visible.some((ch) => !cellOf(campaign, ch)))) return false;
     const battle = state.battleId ?? JSON.stringify([campaign.createdAt, state.allParticipants ?? state.order.map((entry) => entry.name)]);
     const mark = JSON.stringify([battle, state.round]);
-    if (this.lastImage.get(record.sessionKey) === mark) return true;
-    const requestKey = JSON.stringify([record.sessionKey, mark]);
+    if (this.lastImage.get(key) === mark) return true;
+    const requestKey = JSON.stringify([key, epoch, mark]);
     const pending = this.sendingImage.get(requestKey);
     if (pending !== undefined) return pending;
     const task = (async () => {
       try {
-        const rendered = await this.battleImage(record.sessionKey, campaign, adventure, false);
-        if (rendered === undefined) return false;
+        const rendered = await this.battleImage(key, campaign, adventure, false);
+        if (rendered === undefined || this.epochOf(key) !== epoch) return false;
         await this.service.sendImage!(record.replyTarget, rendered.path, mapCaption(campaign, adventure, 'battle', this.service.globalEffects(), rendered.room));
-        this.lastImage.set(record.sessionKey, mark);
+        if (this.epochOf(key) === epoch) this.lastImage.set(key, mark);
         return true;
       } catch (err) {
         this.logger.warn(`im-qqbot: 每轮战斗图发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -251,15 +318,26 @@ export class DndTurnButtons {
    * 有人一直不回时由 DM 用 dnd_apply decline 替他跳过。
    */
   public scheduleReaction(record: SessionRecord): void {
+    const key = record.sessionKey;
+    const epoch = this.epochOf(key);
     void record.agent.whenIdle()
       .catch(() => {})
-      .then(() => new Promise((resolve) => setTimeout(resolve, FLUSH_DELAY_MS)))
-      .then(() => this.openReactionWindow(record))
+      .then(() => {
+        if (this.epochOf(key) !== epoch) return;
+        return this.waitFlushDelay(key);
+      })
+      .then(() => {
+        if (this.epochOf(key) !== epoch) return;
+        return this.openReactionWindow(record, epoch);
+      })
       .catch((err: unknown) => this.logger.warn(`im-qqbot: 反应窗口失败: ${err instanceof Error ? err.message : String(err)}`));
   }
 
-  private async openReactionWindow(record: SessionRecord): Promise<void> {
-    const campaign = this.service.active(record.sessionKey)?.campaign;
+  private async openReactionWindow(record: SessionRecord, expectedEpoch?: number): Promise<void> {
+    const key = record.sessionKey;
+    const epoch = expectedEpoch ?? this.epochOf(key);
+    if (this.epochOf(key) !== epoch) return;
+    const campaign = this.service.active(key)?.campaign;
     const p = reactionWindow(campaign);
     if (p === undefined) return;
     const waitingSet = new Set(waitingOn(p));
@@ -295,12 +373,19 @@ export class DndTurnButtons {
   }
 
   private notifyDm(record: SessionRecord, text: string, isStillValid?: () => boolean): void {
+    const key = record.sessionKey;
+    const epoch = this.epochOf(key);
+    const guardedValid = () => this.epochOf(key) === epoch && (isStillValid === undefined || isStillValid());
     const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' as const } });
     if (this.manager.combatAgents !== undefined) {
-      void this.manager.sendDndFollowup(record, message, isStillValid)
-        .then(() => this.schedule(this.manager.getSessionRecord(record.scope, record.peerId) ?? record))
+      void this.manager.sendDndFollowup(record, message, guardedValid)
+        .then(() => {
+          if (this.epochOf(key) === epoch) {
+            this.schedule(this.manager.getSessionRecord(record.scope, record.peerId) ?? record);
+          }
+        })
         .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团按钮消息失败: ${String(err)}`));
-    } else if (isStillValid === undefined || isStillValid()) {
+    } else if (guardedValid()) {
       record.agent.followup(message);
     }
   }
@@ -479,9 +564,12 @@ export class DndTurnButtons {
     if (record !== undefined) {
       this.notifyDm(record, text);
     } else {
+      const epoch = this.epochOf(key);
       const fallbackTarget: ReplyTarget = { scope: 'group', targetId: groupId };
       void this.manager.getOrCreate('group', groupId, clicker ?? 'system', fallbackTarget)
-        .then((created) => this.notifyDm(created, text))
+        .then((created) => {
+          if (this.epochOf(key) === epoch) this.notifyDm(created, text);
+        })
         .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团开场创建会话失败: ${err instanceof Error ? err.message : String(err)}`));
     }
     return true;
@@ -530,14 +618,16 @@ export class DndTurnButtons {
   }
 
   private queueArrival(key: string, target: ReplyTarget, openid: string): void {
+    const epoch = this.epochOf(key);
     const pending = this.pendingArrivals.get(key);
-    if (pending !== undefined) {
+    if (pending !== undefined && pending.epoch === epoch) {
       pending.openids.push(openid);
       pending.target = target;
       return;
     }
-    const timer = setTimeout(() => this.flushArrivals(key), ARRIVAL_BATCH_MS);
-    this.pendingArrivals.set(key, { openids: [openid], timer, target });
+    if (pending !== undefined) clearTimeout(pending.timer);
+    const timer = setTimeout(() => this.flushArrivals(key, epoch), ARRIVAL_BATCH_MS);
+    this.pendingArrivals.set(key, { openids: [openid], timer, target, epoch });
   }
 
   private cancelArrivals(key: string): void {
@@ -547,13 +637,15 @@ export class DndTurnButtons {
     this.pendingArrivals.delete(key);
   }
 
-  private flushArrivals(key: string): void {
+  private flushArrivals(key: string, expectedEpoch?: number): void {
     const pending = this.pendingArrivals.get(key);
+    if (pending === undefined) return;
+    if (expectedEpoch !== undefined && (pending.epoch !== expectedEpoch || this.epochOf(key) !== expectedEpoch)) return;
     this.pendingArrivals.delete(key);
     const found = this.service.active(key);
     const checkIn = this.service.checkIns.get(key);
     // 这几秒里结团了、或者已经开场（开场白会说谁到了）就不发
-    if (pending === undefined || found === undefined || checkIn === undefined || checkIn.started) return;
+    if (found === undefined || checkIn === undefined || checkIn.started) return;
     void this.sender.sendMarkdown(pending.target, arrivalNotice(pending.openids, rosterOf(checkIn, found.campaign)))
       .catch((err: unknown) => this.logger.warn(`im-qqbot: 跑团签到提醒发送失败: ${err instanceof Error ? err.message : String(err)}`));
   }

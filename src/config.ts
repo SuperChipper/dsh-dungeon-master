@@ -261,13 +261,13 @@ export interface ModelFailoverConfig {
   primaryProvider: string;
   /** 主用模型 id */
   primaryModel: string;
-  /** 主用探测用的凭据环境变量（状态接口方式不需要） */
+  /** @deprecated 已由宿主 `ctx.llm` 流式探测自动复用宿主凭据，仅保留兼容读取 */
   primaryApiKeyEnv: string;
   /** 备用 provider */
   backupProvider: string;
   /** 备用模型 id */
   backupModel: string;
-  /** 备用探测用的凭据环境变量 */
+  /** @deprecated 已由宿主 `ctx.llm` 流式探测自动复用宿主凭据，仅保留兼容读取 */
   backupApiKeyEnv: string;
   /** 首 token 时延阈值（毫秒），超过判降级 */
   ttftThresholdMs: number;
@@ -592,10 +592,10 @@ export const ModelFailoverSchema: Schema<ModelFailoverConfig> = Schema.object({
   recoverThreshold: Schema.number().default(3).description('连续几次正常才切回'),
   primaryProvider: Schema.string().default('').description('主用 provider（空=跟随当前配置）'),
   primaryModel: Schema.string().default('').description('主用模型 id'),
-  primaryApiKeyEnv: Schema.string().default('').description('主用探测凭据的环境变量名（状态接口方式不需要）'),
+  primaryApiKeyEnv: Schema.string().default('').description('（已废弃，兼容保留）主用探测凭据的环境变量名'),
   backupProvider: Schema.string().default('').description('备用 provider'),
   backupModel: Schema.string().default('').description('备用模型 id'),
-  backupApiKeyEnv: Schema.string().default('').description('备用探测凭据的环境变量名'),
+  backupApiKeyEnv: Schema.string().default('').description('（已废弃，兼容保留）备用探测凭据的环境变量名'),
   ttftThresholdMs: Schema.number().default(8000).description('首 token 时延阈值（毫秒），超过判降级'),
   notify: Schema.boolean().default(true).description('切换时私聊通知主人（需配置 ownerOpenid）'),
 });

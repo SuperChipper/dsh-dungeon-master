@@ -29,6 +29,7 @@ import {
   onHostToolsExecute,
   onHostToolsPostExecute,
   readAgentModelService,
+  readLegacyWebModelSelection,
   readSessionContentGeneration,
   readSessionEvents,
   tryReadSessionEvents,
@@ -72,6 +73,9 @@ import { collectJudgeLines } from '../middleware/reply-decider.ts';
 import { sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
 import type { ToolAccess } from '../features/tool-access.ts';
 import { DndSnapshotGate, type DndService } from '../dnd/dnd-service.ts';
+import type { Adventure } from '../dnd/adventure.ts';
+import type { Campaign } from '../dnd/campaign.ts';
+import type { DndRuleset } from '../dnd/rules.ts';
 import type { DndCombatAgents } from '../dnd/combat-agent.ts';
 import type { QQBotService } from '../gateway/public-service.ts';
 import type { DndToolScope } from '../dnd/tool-scope.ts';
@@ -144,9 +148,88 @@ const COMPACTION_ERROR_HINTS: Record<string, string> = {
 export type EndDndSessionOutcome =
   | { status: 'handed_off' }
   | { status: 'inactive' }
-  | { status: 'busy' }
+  | { status: 'busy'; message?: string }
   | { status: 'error'; message: string }
   | { status: 'paused_fallback'; message: string };
+
+export type StartDndSessionOutcome =
+  | {
+      status: 'started';
+      campaign: Campaign;
+      adventure: Adventure;
+      resumed: boolean;
+      alreadyActive: boolean;
+      carried: string[];
+    }
+  | { status: 'busy'; message: string }
+  | { status: 'error'; message: string };
+
+export type SwitchDndSessionOutcome =
+  | {
+      status: 'switched';
+      switchedTo: Campaign;
+      adventure: Adventure | undefined;
+      archivedPrevious?: { adventureId: string; adventureName: string; ruleset: DndRuleset; archiveId: string };
+    }
+  | { status: 'busy'; message: string }
+  | { status: 'error'; message: string };
+
+export interface CommitToolDndEndResult {
+  stopped: Campaign | undefined;
+  wasActive: boolean;
+  isChild: boolean;
+}
+
+type DndWaitBlockerReason = 'disposing' | 'persona' | 'transition' | 'end_prep' | 'agent_busy';
+
+interface DndEndPreparingEntry {
+  id: string;
+  releaseLock: () => void;
+  done: Promise<void>;
+  resolveDone: () => void;
+  stage: 'preparing' | 'awaiting_handoff';
+}
+
+/** `/dnd start|new|switch` 撞上过渡/备团/运行中回合时的默认收敛等待时长 */
+const DEFAULT_DND_TRANSITION_WAIT_MS = 8_000;
+/** `/dnd end` 或换团中止运行中代理后的默认 idle 收敛等待时长 */
+const DEFAULT_DND_CANCEL_WAIT_MS = 3_000;
+
+async function waitPromiseWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  if (timeoutMs <= 0) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+    return timedOut;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function formatDndBusyMessage(reason: DndWaitBlockerReason, actionLabel: string): string {
+  switch (reason) {
+    case 'disposing':
+      return `⏳ 系统正在关闭，暂无法执行${actionLabel}。`;
+    case 'persona':
+      return `⏳ 当前正在切换人设，请稍后再试${actionLabel}。`;
+    case 'end_prep':
+      return `⏳ 当前正在停团收尾并准备下场备团，请稍后再试${actionLabel}。`;
+    case 'agent_busy':
+      return `⏳ 当前有回复正在处理中，请稍后再试${actionLabel}。`;
+    case 'transition':
+    default:
+      return `⏳ 当前正在处理跑团状态切换，请稍后再试${actionLabel}。`;
+  }
+}
 
 /** ctx.llm 查模型窗口的最小接口 */
 /** 新会话的第一条消息最多等旧会话压缩这么久，再久就不带交接了（一次压缩通常十几秒） */
@@ -521,6 +604,233 @@ function buildNoteQueryContextFromDeps(
   };
 }
 
+function normalizeOptionalEffort(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+function sameModelRoute(left: ModelRoute | undefined, right: ModelRoute | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.provider === right.provider
+    && left.model === right.model
+    && normalizeOptionalEffort(left.reasoningEffort) === normalizeOptionalEffort(right.reasoningEffort);
+}
+
+function scopeFromSessionKey(sessionKey: string): ChatScope {
+  return sessionKey.includes(':group:') ? 'group' : 'c2c';
+}
+
+interface LegacyModelSelectionEntry {
+  readonly selection: ModelSelectionRef;
+  readonly dispose: () => void;
+}
+
+const LEGACY_MODEL_SELECTIONS_SYM = Symbol.for('dsh-qqbot.legacy-model-selections');
+const LIVE_SELECTION_WATERMARKS_SYM = Symbol.for('dsh-qqbot.live-selection-watermarks');
+
+function getGlobalLegacySelections(): WeakMap<object, LegacyModelSelectionEntry> {
+  const globalObj = globalThis as Record<symbol, unknown>;
+  let map = globalObj[LEGACY_MODEL_SELECTIONS_SYM] as WeakMap<object, LegacyModelSelectionEntry> | undefined;
+  if (map === undefined) {
+    map = new WeakMap<object, LegacyModelSelectionEntry>();
+    globalObj[LEGACY_MODEL_SELECTIONS_SYM] = map;
+  }
+  return map;
+}
+
+function getGlobalLiveSelectionWatermarks(): WeakMap<object, number> {
+  const globalObj = globalThis as Record<symbol, unknown>;
+  let map = globalObj[LIVE_SELECTION_WATERMARKS_SYM] as WeakMap<object, number> | undefined;
+  if (map === undefined) {
+    map = new WeakMap<object, number>();
+    globalObj[LIVE_SELECTION_WATERMARKS_SYM] = map;
+  }
+  return map;
+}
+
+function latestNumericEventSeq(agent: DshAgent | undefined): number | undefined {
+  if (agent === undefined) return undefined;
+  const events = readSessionEvents(agent.session);
+  if (events.length === 0) return -1;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const seq = events[i]?.seq;
+    if (typeof seq === 'number' && Number.isFinite(seq)) return seq;
+  }
+  return undefined;
+}
+
+function markLiveSelectionWatermark(agent: DshAgent | undefined): void {
+  if (agent === undefined) return;
+  const seq = latestNumericEventSeq(agent);
+  if (seq !== undefined) getGlobalLiveSelectionWatermarks().set(agent, seq);
+}
+
+function isAgentStillLive(
+  agents: { get?(sessionId: string): DshAgent | undefined } | undefined,
+  agent: DshAgent | undefined,
+): boolean {
+  const sid = agent?.session?.id;
+  if (!sid || typeof agents?.get !== 'function') return false;
+  try {
+    return agents.get(SessionId(sid)) === agent;
+  } catch {
+    return false;
+  }
+}
+
+function installTrackedFallbackSelection(
+  agent: DshAgent,
+  modelSelections: Map<DshAgent, ModelSelectionRef>,
+  modelSelectionDisposers: Map<DshAgent, () => void> | undefined,
+  initial?: ModelSelectionRef,
+): ModelSelectionRef {
+  const globalSelections = getGlobalLegacySelections();
+  const stale = globalSelections.get(agent);
+  if (stale !== undefined) {
+    globalSelections.delete(agent);
+    try {
+      stale.dispose();
+    } catch {
+      // ignore stale disposer error
+    }
+  }
+  const selection: ModelSelectionRef = {
+    current: initial?.current,
+    assembled: initial?.assembled,
+  };
+  modelSelections.set(agent, selection);
+  const rawDispose = installModelSelection(agent.ctx, selection);
+  const dispose = (): void => {
+    if (typeof rawDispose === 'function') rawDispose();
+    if (globalSelections.get(agent)?.dispose === dispose) globalSelections.delete(agent);
+  };
+  modelSelectionDisposers?.set(agent, dispose);
+  globalSelections.set(agent, { selection, dispose });
+  return selection;
+}
+
+function adoptFallbackModelSelection(
+  ctx: Context | undefined,
+  agent: DshAgent,
+  modelSelections: Map<DshAgent, ModelSelectionRef> | undefined,
+  modelSelectionDisposers: Map<DshAgent, () => void> | undefined,
+): void {
+  if (modelSelections === undefined) return;
+  if (readAgentModelService(agent) !== undefined) return;
+  if (readLegacyWebModelSelection(ctx, agent) !== undefined) return;
+  if (modelSelections.has(agent)) return;
+  const inherited = getGlobalLegacySelections().get(agent);
+  if (inherited === undefined) return;
+  installTrackedFallbackSelection(agent, modelSelections, modelSelectionDisposers, inherited.selection);
+}
+
+function countAgentMessages(agent: DshAgent | undefined): number {
+  const events = readSessionEvents(agent?.session);
+  if (events.length === 0) return 0;
+  let count = 0;
+  for (const event of events) {
+    if ((event.type === 'user/message' && !isRuntimeContextEvent(event)) || event.type === 'assistant/message') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+interface LiveMainAgentLookupHost {
+  sessions?: Map<string, SessionRecord>;
+  agents?: { get?(sessionId: string): DshAgent | undefined };
+  sessionIdFor?(scope: ChatScope, peerId: string): string;
+  currentSessionId?(sessionKey: string): string;
+}
+
+/** 查找该 peer 已存活的主会话 agent（先查插件内 sessions，再兜底宿主进程内尚未挂载的 live agent） */
+function findLiveMainAgent(
+  host: LiveMainAgentLookupHost,
+  scope: ChatScope,
+  peerId: string,
+  key: string,
+): DshAgent | undefined {
+  const fromMap = host.sessions?.get(key)?.agent;
+  if (fromMap !== undefined) return fromMap;
+  if (typeof host.agents?.get !== 'function') return undefined;
+  let rawId: string | undefined;
+  try {
+    if (typeof host.sessionIdFor === 'function') {
+      rawId = host.sessionIdFor(scope, peerId);
+    } else if (typeof host.currentSessionId === 'function') {
+      rawId = host.currentSessionId(key);
+    }
+  } catch {
+    return undefined;
+  }
+  if (!rawId) return undefined;
+  try {
+    return host.agents.get(SessionId(rawId));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 纯读取某个活跃 DshAgent 当前实际生效的模型路由（含 Web UI 切换、原生 agent.model、model/selection 与最近请求头） */
+function readLiveAgentRoute(
+  ctx: Context | undefined,
+  modelSelections: Map<DshAgent, ModelSelectionRef> | undefined,
+  agent: DshAgent,
+): ModelRoute | undefined {
+  const nativeSelected = readAgentModelService(agent)?.current();
+  if (nativeSelected?.provider && nativeSelected.model) {
+    return normalizeModelRoute({
+      provider: nativeSelected.provider,
+      model: nativeSelected.model,
+      ...(nativeSelected.reasoningEffort ? { reasoningEffort: nativeSelected.reasoningEffort } : {}),
+    });
+  }
+  const selected = readLegacyWebModelSelection(ctx, agent)?.current
+    ?? modelSelections?.get(agent)?.current
+    ?? getGlobalLegacySelections().get(agent)?.selection.current;
+  if (selected?.provider && selected.model) {
+    return normalizeModelRoute({
+      provider: selected.provider,
+      model: selected.model,
+      ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
+    });
+  }
+  const events = readSessionEvents(agent.session);
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]!;
+    if (event.type === 'request/header') break;
+    if (event.type === 'model/selection') {
+      const route = event.data as ModelRoute | undefined;
+      if (route?.provider && route.model) return normalizeModelRoute(route);
+    }
+  }
+  const header = agent.session.requestHeader?.()?.config;
+  return header?.provider && header.model
+    ? normalizeModelRoute({
+      provider: header.provider,
+      model: header.model,
+      ...(header.reasoningEffort ? { reasoningEffort: header.reasoningEffort } : {}),
+    })
+    : undefined;
+}
+
+/** 读取 agent 日志中最近一次带可靠事件序号（seq）的 model/selection（仅用于离线水位对账） */
+function readLatestRecordedModelSelectionWithSeq(agent: DshAgent): { route: ModelRoute; seq: number } | undefined {
+  const events = readSessionEvents(agent.session);
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]!;
+    if (event.type === 'model/selection') {
+      if (typeof event.seq !== 'number' || !Number.isFinite(event.seq)) return undefined;
+      const route = event.data as ModelRoute | undefined;
+      if (route?.provider && route.model) {
+        return { route: normalizeModelRoute(route), seq: event.seq };
+      }
+    }
+  }
+  return undefined;
+}
+
 export class SessionManager {
   private sessions = new Map<string, SessionRecord>();
   /** 发送失败（常见于群主动消息无权限）的文本，等下一次用户消息时补发 */
@@ -544,6 +854,10 @@ export class SessionManager {
   private openingSessions = new Map<string, Promise<SessionRecord>>();
   /** 活动 agent → 宿主那套就地换模型的 selection（一个 agent 只装一次监听） */
   private readonly modelSelections = new Map<DshAgent, ModelSelectionRef>();
+  /** 0.1.x 回退选择器的注销函数，避免插件重载后旧监听叠在新监听前覆盖最终请求路由 */
+  private readonly modelSelectionDisposers = new Map<DshAgent, () => void>();
+  /** 重入计数：applyModelSelection 同步触发的 model/selection 事件不回写到 model-prefs.json */
+  private readonly applyingModelSelectionDepth = new Map<string, number>();
   /** provider/model → 上下文窗口（自动压缩阈值用；undefined = 查过但宿主没给） */
   private readonly contextWindows = new Map<string, number | undefined>();
   private readonly evictor: IdleEvictor;
@@ -574,9 +888,11 @@ export class SessionManager {
   /** 切换先完成落盘；期间到来的 QQ 消息等待，不得进入即将离开的人格历史。 */
   private personaTransitions = new Map<string, Promise<SwitchPersonaOutcome>>();
   private personaRoutes = new Map<string, ModelRoute>();
-  /** `/dnd end` 原子停团并唤醒 DM 备团期间的并发锁与完成追踪 */
-  private dndTransitions = new Map<string, Promise<EndDndSessionOutcome>>();
-  private dndEndPreparing = new Map<string, { id: string; releaseLock: () => void }>();
+  /** 跑团 start/new/end/switch 统一 per-key 互斥锁与停团备团保护表 */
+  private dndTransitions = new Map<string, Promise<unknown>>();
+  private dndEndPreparing = new Map<string, DndEndPreparingEntry>();
+  /** 本进程已执行过一次冷启动孤儿恢复的会话 key */
+  private recoveredDndKeys = new Set<string>();
   /** 多步关键事务/切换/待决交互期间阻止后台自动压缩与空闲压缩的锁表 */
   public contextLocks = new ContextLockManager();
   /** 正在进行手动/空闲/交接压缩的会话 key（防重入） */
@@ -586,7 +902,16 @@ export class SessionManager {
   public toolAccess?: ToolAccess;
   /** 由 bootstrap 注入的跑团服务（/dnd 命令 + DM prompt 注入） */
   public dndService?: DndService;
-  public combatAgents?: DndCombatAgents;
+  private _combatAgents?: DndCombatAgents;
+  public get combatAgents(): DndCombatAgents | undefined {
+    return this._combatAgents;
+  }
+  public set combatAgents(value: DndCombatAgents | undefined) {
+    this._combatAgents = value;
+    if (value !== undefined && value.onPausedHandoff === undefined) {
+      value.onPausedHandoff = (k, main, handedOff) => this.handleCombatPausedHandoff(k, main, handedOff);
+    }
+  }
   /** 按团的状态隐藏用不上的 dnd_* 工具（由 bootstrap 注入） */
   public dndToolScope?: DndToolScope;
   /** 按会话与权限范围隐藏确定不可用的非跑团工具（由 bootstrap 注入） */
@@ -633,14 +958,21 @@ export class SessionManager {
       this.sessions,
       config.sessionIdleTimeout,
       (key, record) => {
-        if (this.personaTransitions.has(key)) return;
+        if (this.personaTransitions.has(key) || this.dndTransitions.has(key) || this.dndEndPreparing.has(key)) return;
         this.logger.info(`evicting idle session: key=${key}`);
         this.sessions.delete(key);
         this.contextLocks?.clear(key);
         void this.combatAgents?.release(key);
-        this.modelSelections.delete(record.agent);
+        markLiveSelectionWatermark(record.agent);
         record.agent.cancel({ kind: 'user' });
-        void record.handle.dispose().catch(() => {});
+        void record.handle.dispose().catch(() => {}).finally(() => {
+          if (isAgentStillLive(this.agents, record.agent)) {
+            this.modelSelections?.delete(record.agent);
+            this.modelSelectionDisposers?.delete(record.agent);
+          } else {
+            this.releaseFallbackModelSelection(record.agent);
+          }
+        });
         // 回收会话时统一清理其待答问题/待批审批，避免 pending 悬挂泄漏
         this.questionChannel?.cancelPending(key);
         this.approvalChannel?.cancelPending(key);
@@ -963,7 +1295,15 @@ export class SessionManager {
   // ── 模型相关（委托给 ModelResolver） ──
 
   getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined {
-    return this.modelResolver.getEffectiveRoute(this.sessionKey(scope, peerId));
+    const key = this.sessionKey(scope, peerId);
+    if (peerId !== '') {
+      const agent = findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key);
+      if (agent !== undefined) {
+        const fromAgent = readLiveAgentRoute(this.ctx, this.modelSelections, agent);
+        if (fromAgent !== undefined) return fromAgent;
+      }
+    }
+    return this.modelResolver.getEffectiveRoute(key);
   }
 
   /**
@@ -1008,10 +1348,11 @@ export class SessionManager {
     const key = this.sessionKey(scope, peerId);
     const normalized = normalizeModelRoute(route);
 
+    this.personaRoutes?.delete(key);
     this.modelResolver.setOverride(key, normalized);
 
-    const record = this.sessions.get(key);
-    if (!record) {
+    const targetAgent = findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key);
+    if (!targetAgent) {
       this.logger.info(
         `model pref saved (no active session): key=${key} → ${normalized.provider}/${normalized.model}`
         + (normalized.reasoningEffort ? ` (effort=${normalized.reasoningEffort})` : ''),
@@ -1019,11 +1360,13 @@ export class SessionManager {
       return true;
     }
 
-    this.applyModelSelection(record, normalized);
+    const viaHostLive = !this.sessions.has(key);
+    this.applyModelSelection({ agent: targetAgent }, normalized);
     this.logger.info(
       `model switched in place: key=${key} → ${normalized.provider}/${normalized.model}`
       + (normalized.reasoningEffort ? ` (effort=${normalized.reasoningEffort})` : '')
-      + (record.agent.status === 'idle' ? '' : '（这一轮跑完生效）'),
+      + (viaHostLive ? ' (via live host agent)' : '')
+      + (targetAgent.status === 'idle' ? '' : '（这一轮跑完生效）'),
     );
     return true;
   }
@@ -1087,10 +1430,10 @@ export class SessionManager {
   /** 解析当前会话生效的模型路由及显式推理强度（活跃会话优先读实时 agent 状态，冷会话回退偏好/默认路由） */
   private resolveCurrentRoute(scope: ChatScope, peerId: string): ModelRoute | undefined {
     const key = this.sessionKey(scope, peerId);
-    const record = this.sessions.get(key);
-    if (record !== undefined) {
-      const fromSession = this.personaModelRoute(record);
-      if (fromSession !== undefined) return fromSession;
+    const agent = findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key);
+    if (agent !== undefined) {
+      const fromAgent = readLiveAgentRoute(this.ctx, this.modelSelections, agent);
+      if (fromAgent !== undefined) return fromAgent;
     }
     return this.modelResolver.getEffectiveRoute(key);
   }
@@ -1126,6 +1469,11 @@ export class SessionManager {
     rawEffort: string | undefined,
   ): Promise<ReasoningEffortChangeOutcome> {
     const key = this.sessionKey(scope, peerId);
+    const initialSessionId = typeof this.sessionIdFor === 'function'
+      ? this.sessionIdFor(scope, peerId)
+      : typeof this.currentSessionId === 'function'
+        ? this.currentSessionId(key)
+        : undefined;
     const current = this.resolveCurrentRoute(scope, peerId);
     if (current === undefined) {
       return {
@@ -1143,12 +1491,36 @@ export class SessionManager {
     }
 
     const info = await this.modelResolver.resolveModelInfo(current.provider, current.model);
+
+    // 异步校验/查元数据期间若 Web UI 切了模型或切了人设，拒绝以旧快照覆写，防止倒灌回旧模型
+    const latestSessionId = typeof this.sessionIdFor === 'function'
+      ? this.sessionIdFor(scope, peerId)
+      : typeof this.currentSessionId === 'function'
+        ? this.currentSessionId(key)
+        : undefined;
+    const latestRoute = this.resolveCurrentRoute(scope, peerId);
+    if (
+      latestSessionId !== initialSessionId
+      || latestRoute?.provider !== current.provider
+      || latestRoute?.model !== current.model
+    ) {
+      this.logger.info(
+        `reasoning effort aborted (route changed mid-flight): key=${key} expected=${current.provider}/${current.model} actual=${latestRoute ? `${latestRoute.provider}/${latestRoute.model}` : 'none'}`,
+      );
+      return {
+        ok: false,
+        reason: 'rejected',
+        message: '操作期间当前会话的模型或人设已变化，请重新执行 /effort。',
+      };
+    }
+
     const nextRoute = normalizeModelRoute({
       provider: current.provider,
       model: current.model,
       ...(resolvedEffort !== undefined ? { reasoningEffort: resolvedEffort } : {}),
     });
 
+    this.personaRoutes?.delete(key);
     if (resolvedEffort !== undefined) {
       this.modelResolver.setOverride(key, nextRoute);
     } else if (this.modelResolver.hasOverride(key)) {
@@ -1156,14 +1528,14 @@ export class SessionManager {
       this.modelResolver.setOverride(key, { provider: current.provider, model: current.model });
     }
 
-    const record = this.sessions.get(key);
-    if (record !== undefined) {
-      this.applyModelSelection(record, nextRoute);
+    const targetAgent = findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key);
+    if (targetAgent !== undefined) {
+      this.applyModelSelection({ agent: targetAgent }, nextRoute);
     }
 
     this.logger.info(
       `reasoning effort updated: key=${key} route=${current.provider}/${current.model} effort=${resolvedEffort ?? 'default'}`
-      + (record === undefined ? ' (no active session)' : record.agent.status === 'idle' ? '' : ' (next step)'),
+      + (targetAgent === undefined ? ' (no active session)' : targetAgent.status === 'idle' ? '' : ' (next step)'),
     );
 
     return {
@@ -1172,8 +1544,8 @@ export class SessionManager {
       model: current.model,
       ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
       ...(info?.reasoning?.defaultEffort !== undefined ? { defaultEffort: info.reasoning.defaultEffort } : {}),
-      activeSession: record !== undefined,
-      busy: record?.agent.status === 'running',
+      activeSession: targetAgent !== undefined,
+      busy: targetAgent?.status === 'running',
     };
   }
 
@@ -1234,11 +1606,25 @@ export class SessionManager {
     }
   }
 
+  /** 释放 0.1.x 回退模式安装在 agent.ctx 上的模型选择监听（防热重载后旧监听残留覆盖新路由） */
+  private releaseFallbackModelSelection(agent: DshAgent): void {
+    this.modelSelections?.delete(agent);
+    const dispose = this.modelSelectionDisposers?.get(agent);
+    if (dispose !== undefined) {
+      this.modelSelectionDisposers?.delete(agent);
+      try {
+        dispose();
+      } catch {
+        // ignore cleanup failure on already-disposed agent ctx
+      }
+    }
+  }
+
   /**
    * 和 Web 共用活动 agent 的 selection；0.2.x 优先走原生 `agent.model.select`，
-   * 无原生接口时回退旧宿主 `sessionController.agents.selectionFor` 或本地选择器。
+   * 无原生接口时通过 host-adapter（`readLegacyWebModelSelection`）回退旧宿主共享选择器或本地选择器。
    */
-  private applyModelSelection(record: SessionRecord, route: ModelRoute | undefined): void {
+  private applyModelSelection(record: Pick<SessionRecord, 'agent'>, route: ModelRoute | undefined): void {
     const normalized = route === undefined ? undefined : normalizeModelRoute(route);
     const payload = normalized === undefined
       ? undefined
@@ -1250,29 +1636,149 @@ export class SessionManager {
           reasoningEffort: ReasoningEffortId(normalized.reasoningEffort),
         };
 
-    // 0.2.x 宿主原生接口：内部自带 `model/selection` 持久化与 projection 更新，不改全局默认
-    const agentModel = readAgentModelService(record.agent);
-    if (agentModel !== undefined) {
-      if (payload !== undefined) agentModel.select(payload);
-      return;
+    const sid = record.agent?.session?.id;
+    if (sid && this.applyingModelSelectionDepth !== undefined) {
+      this.applyingModelSelectionDepth.set(sid, (this.applyingModelSelectionDepth.get(sid) ?? 0) + 1);
+    }
+    try {
+      // 0.2.x 宿主原生接口：内部自带 `model/selection` 持久化与 projection 更新，不改全局默认
+      const agentModel = readAgentModelService(record.agent);
+      if (agentModel !== undefined) {
+        if (payload !== undefined) agentModel.select(payload);
+        return;
+      }
+
+      // 兼容 0.1.x 旧宿主：通过 host-adapter 复用 Web 共享选择器，避免 notice 与最终路由分离。
+      let selection = (readLegacyWebModelSelection(this.ctx, record.agent) as ModelSelectionRef | undefined)
+        ?? this.modelSelections.get(record.agent);
+      if (selection === undefined) {
+        // 跨插件重载若旧实例曾对同一存活 0.1.x agent 装过 fallback 监听，先注销旧监听再安装，防止 Cordis waterfall 旧值覆盖新值
+        selection = installTrackedFallbackSelection(
+          record.agent,
+          this.modelSelections,
+          this.modelSelectionDisposers,
+        );
+      }
+      selection.current = payload;
+      if (payload !== undefined) {
+        // 记进会话日志：重启 resume / web GUI 打开同一个会话时据此显示当前路由
+        record.agent.session.append?.('model/selection', { ...payload });
+      }
+    } finally {
+      markLiveSelectionWatermark(record.agent);
+      if (sid && this.applyingModelSelectionDepth !== undefined) {
+        const next = (this.applyingModelSelectionDepth.get(sid) ?? 1) - 1;
+        if (next <= 0) this.applyingModelSelectionDepth.delete(sid);
+        else this.applyingModelSelectionDepth.set(sid, next);
+      }
+    }
+  }
+
+  /**
+   * 监听宿主 `session/event` 的外部 `model/selection`（例如用户在 Web UI 切换模型/推理档位），
+   * 反向同步到 `model-prefs.json`，消除 QQ 与 Web UI 双账本漂移及冷重启后旧偏好倒灌。
+   */
+  syncHostModelSelection(sessionId: string, rawData: unknown): boolean {
+    if (!sessionId) return false;
+    if ((this.applyingModelSelectionDepth?.get(sessionId) ?? 0) > 0) return false;
+    if (this.combatAgents?.findSession?.(sessionId) !== undefined) return false;
+    if (rawData === null || rawData === undefined || typeof rawData !== 'object') return false;
+
+    const data = rawData as { provider?: unknown; model?: unknown; reasoningEffort?: unknown };
+    const provider = typeof data.provider === 'string' ? data.provider.trim() : '';
+    const model = typeof data.model === 'string' ? data.model.trim() : '';
+    if (provider === '' || model === '') return false;
+    const reasoningEffort = normalizeOptionalEffort(data.reasoningEffort);
+    const nextRoute = normalizeModelRoute({
+      provider,
+      model,
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    });
+
+    let matchedKey: string | undefined;
+    for (const record of this.sessions.values()) {
+      if (record.sessionId === sessionId) {
+        matchedKey = record.sessionKey;
+        break;
+      }
+    }
+    if (matchedKey === undefined) {
+      const appId = this.config?.appId?.trim();
+      const prefix = appId ? `qqbot:${appId}:` : undefined;
+      if (typeof this.modelResolver.findSessionKeyBySessionId === 'function') {
+        const candidate = this.modelResolver.findSessionKeyBySessionId(sessionId, prefix);
+        if (candidate !== undefined && (typeof this.currentSessionId !== 'function' || this.currentSessionId(candidate) === sessionId)) {
+          matchedKey = candidate;
+        }
+      }
+      // 兜底已知 QQ peer 的派生 sessionId（存在旧 override/preset 但尚未落盘 sessionIds 时的 Web UI 切换）
+      if (
+        matchedKey === undefined
+        && typeof this.modelResolver.listKnownSessionKeys === 'function'
+        && typeof this.currentSessionId === 'function'
+      ) {
+        for (const candidate of this.modelResolver.listKnownSessionKeys(prefix)) {
+          if (this.currentSessionId(candidate) === sessionId) {
+            matchedKey = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (matchedKey === undefined) return false;
+
+    // Web UI 已显式选择新模型，立即作废待应用的人设交接路由，避免下一条 QQ 消息把活会话覆写回旧模型
+    this.personaRoutes?.delete(matchedKey);
+    const matchedAgent = this.sessions.get(matchedKey)?.agent
+      ?? (typeof this.agents?.get === 'function' ? this.agents.get(SessionId(sessionId)) : undefined);
+    markLiveSelectionWatermark(matchedAgent);
+
+    const failoverActive = typeof this.modelResolver.getFailover === 'function'
+      && this.modelResolver.getFailover() !== undefined;
+    const scope = scopeFromSessionKey(matchedKey);
+    const followingHostDefault = typeof this.modelResolver.isFollowingHostDefault === 'function'
+      && this.modelResolver.isFollowingHostDefault(scope);
+    if (!failoverActive && followingHostDefault) {
+      // 跟随宿主 agentDefaultModel 默认时，宿主 selectModel 先同步发事件再异步写回全局默认；
+      // 不能按事件到达瞬间的旧默认值把新选择误写为永久 per-peer override，直接清掉旧 override 保持跟随默认。
+      const cleared = typeof this.modelResolver.clearOverride === 'function'
+        ? this.modelResolver.clearOverride(matchedKey)
+        : false;
+      if (cleared) {
+        this.logger.info(
+          `model pref cleared from host (following host default): key=${matchedKey} sessionId=${sessionId} → ${nextRoute.provider}/${nextRoute.model}`,
+        );
+      }
+      return cleared;
     }
 
-    // 兼容 0.1.x 旧宿主：Web 已为同一个 agent 安装选择器时复用，避免 notice 与最终路由分离。
-    const controller = this.ctx?.get('sessionController') as {
-      agents?: { selectionFor?: (agent: DshAgent) => ModelSelectionRef };
-    } | undefined;
-    let selection = controller?.agents?.selectionFor?.(record.agent)
-      ?? this.modelSelections.get(record.agent);
-    if (selection === undefined) {
-      selection = { current: undefined, assembled: undefined };
-      this.modelSelections.set(record.agent, selection);
-      installModelSelection(record.agent.ctx, selection);
+    // 未处于全局故障转移时，若 Web UI 选回该会话的静态默认路由（且无显式推理档位差异），清除 override 恢复「跟随默认」
+    const defaultRoute = typeof this.modelResolver.resolveDefault === 'function'
+      ? this.modelResolver.resolveDefault(scope)
+      : undefined;
+    if (!failoverActive && defaultRoute !== undefined && sameModelRoute(nextRoute, defaultRoute)) {
+      const cleared = typeof this.modelResolver.clearOverride === 'function'
+        ? this.modelResolver.clearOverride(matchedKey)
+        : false;
+      if (cleared) {
+        this.logger.info(
+          `model pref cleared from host (back to default): key=${matchedKey} sessionId=${sessionId} → ${nextRoute.provider}/${nextRoute.model}`,
+        );
+      }
+      return cleared;
     }
-    selection.current = payload;
-    if (payload !== undefined) {
-      // 记进会话日志：重启 resume / web GUI 打开同一个会话时据此显示当前路由
-      record.agent.session.append?.('model/selection', { ...payload });
-    }
+
+    const existing = typeof this.modelResolver.getOverride === 'function'
+      ? this.modelResolver.getOverride(matchedKey)
+      : undefined;
+    if (sameModelRoute(existing, nextRoute)) return false;
+
+    this.modelResolver.setOverride(matchedKey, nextRoute);
+    this.logger.info(
+      `model pref synced from host: key=${matchedKey} sessionId=${sessionId} → ${nextRoute.provider}/${nextRoute.model}`
+      + (nextRoute.reasoningEffort ? ` (effort=${nextRoute.reasoningEffort})` : ''),
+    );
+    return true;
   }
 
   /**
@@ -1315,16 +1821,24 @@ export class SessionManager {
    */
   async clearModelOverride(scope: ChatScope, peerId: string): Promise<ModelRoute | undefined> {
     const key = this.sessionKey(scope, peerId);
+    this.personaRoutes?.delete(key);
     const had = this.modelResolver.clearOverride(key);
     const route = this.modelResolver.getEffectiveRoute(key);
-    const record = this.sessions.get(key);
+    const targetAgent = findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key);
     if (!had) {
+      const currentLive = targetAgent ? readLiveAgentRoute(this.ctx, this.modelSelections, targetAgent) : undefined;
+      if (targetAgent && route !== undefined && !sameModelRoute(currentLive, route)) {
+        this.applyModelSelection({ agent: targetAgent }, route);
+        this.logger.info(`model override 本来就没有，已将活跃会话重置到默认: key=${key} -> ${route.provider}/${route.model}`);
+        return route;
+      }
+      markLiveSelectionWatermark(targetAgent);
       this.logger.info("model override 本来就没有: key=" + key);
       return route;
     }
     // route 是清掉覆盖之后的生效路由（下一步的默认/故障转移）；undefined 只会出现在
     // 配置和宿主都没给默认路由的情况下，那就保持 agent 现有的路由不动。
-    if (record) this.applyModelSelection(record, route);
+    if (targetAgent) this.applyModelSelection({ agent: targetAgent }, route);
     const label = route === undefined ? "宿主默认" : route.provider + "/" + route.model;
     this.logger.info("model override 已清除: key=" + key + " -> " + label);
     return route;
@@ -2258,6 +2772,7 @@ export class SessionManager {
     const live = this.agents.get(sessionId);
     if (live !== undefined) {
       agent = live;
+      agentPreset = live.session?.header?.agentPreset;
       this.logger.info(`schedule/resolve-agent reusing live agent: key=${key} sessionId=${expectedSessionId}`);
     } else {
       const presetId = (await this.resolvePersistedPreset(sessionId)) ?? this.getEffectivePresetByKey(key);
@@ -2308,9 +2823,15 @@ export class SessionManager {
     };
 
     this.sessions.set(key, record);
+    this.ensureDndDiskRecoveredOnce(key);
     this.sessionToolScope?.sync(record);
     this.dndToolScope?.sync(record);
-    if (!live) this.syncExplicitRoute(record);
+    if (!live) {
+      this.syncExplicitRoute(record);
+    } else {
+      adoptFallbackModelSelection(this.ctx, live, this.modelSelections, this.modelSelectionDisposers);
+    }
+    markLiveSelectionWatermark(record.agent);
 
     const carriedRoute = this.personaRoutes?.get(key);
     if (carriedRoute) {
@@ -2339,6 +2860,11 @@ export class SessionManager {
 
   getStatus(scope: ChatScope, peerId: string): SessionStatus {
     const record = this.getSessionRecord(scope, peerId);
+    const key = this.sessionKey(scope, peerId);
+    const liveAgent = record === undefined
+      ? findLiveMainAgent(this as unknown as LiveMainAgentLookupHost, scope, peerId, key)
+      : undefined;
+    const activeAgent = record?.agent ?? liveAgent;
     const route = record !== undefined && this.combatAgents?.isChild(record.agent)
       ? record.agent.session.requestHeader?.()?.config ?? this.config.dnd?.combatAgent
       : (record !== undefined && typeof this.personaModelRoute === 'function' ? this.personaModelRoute(record) : undefined)
@@ -2346,16 +2872,19 @@ export class SessionManager {
     const effort = typeof route?.reasoningEffort === 'string' && route.reasoningEffort.trim() !== ''
       ? route.reasoningEffort.trim()
       : undefined;
+    const persistedPreset = record?.agentPreset ?? activeAgent?.session?.header?.agentPreset;
+    const presetUnknown = record === undefined && liveAgent !== undefined && liveAgent.session?.header === undefined;
 
     return {
-      active: !!record,
-      sessionId: record?.sessionId,
+      active: activeAgent !== undefined,
+      sessionId: record?.sessionId ?? liveAgent?.session?.id,
       provider: route?.provider,
       model: route?.model,
       ...(effort !== undefined ? { reasoningEffort: effort } : {}),
-      preset: record?.agentPreset,
+      preset: persistedPreset,
+      ...(presetUnknown ? { presetUnknown: true } : {}),
       lastActivity: record?.lastActivity,
-      messageCount: this.countMessages(record),
+      messageCount: record !== undefined ? this.countMessages(record) : countAgentMessages(liveAgent),
     };
   }
 
@@ -2404,16 +2933,7 @@ export class SessionManager {
   }
 
   private countMessages(record: SessionRecord | undefined): number {
-    const events = sessionEventsOf(record);
-    if (events.length === 0) return 0;
-
-    let count = 0;
-    for (const event of events) {
-      if ((event.type === 'user/message' && !isRuntimeContextEvent(event)) || event.type === 'assistant/message') {
-        count += 1;
-      }
-    }
-    return count;
+    return countAgentMessages(record?.agent);
   }
 
   // ── Session 生命周期管理 ──
@@ -2495,7 +3015,69 @@ export class SessionManager {
 
   async waitForDndTransition(scope: ChatScope, peerId: string): Promise<void> {
     const key = this.sessionKey?.(scope, peerId) ?? `qqbot:${this.config?.appId ?? ''}:${scope}:${peerId}`;
-    await this.dndTransitions?.get(key);
+    while (true) {
+      const pending = this.dndTransitions?.get(key);
+      if (pending === undefined) break;
+      await pending.catch(() => undefined);
+    }
+  }
+
+  private ensureDndDiskRecoveredOnce(key: string): void {
+    const seen = (this.recoveredDndKeys ??= new Set<string>());
+    if (seen.has(key)) return;
+    seen.add(key);
+    this.recoverDndDiskState(key);
+  }
+
+  private recoverDndDiskState(key: string, options?: { allowDuringTransition?: boolean }): void {
+    const service = this.dndService;
+    if (service === undefined) return;
+    try {
+      service.recoverTransactions?.(key);
+    } catch (err) {
+      this.logger?.warn?.(`im-qqbot: 恢复跑团事务日志失败 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const allow = options?.allowDuringTransition === true;
+    if (!this.dndEndPreparing?.has(key) && (allow || !this.dndTransitions?.has(key))) {
+      try {
+        const recovered = service.recoverOrphanEndPrep?.(key);
+        if (recovered) {
+          this.logger?.warn?.(`im-qqbot: 检测到重启残留孤儿 endPrep，已自动清理 key=${key}`);
+        }
+      } catch (err) {
+        this.logger?.warn?.(`im-qqbot: 清理孤儿 endPrep 失败 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  private registerDndEndPreparing(
+    sessionKey: string,
+    id: string,
+    releaseLock: () => void,
+    stage: 'preparing' | 'awaiting_handoff',
+  ): DndEndPreparingEntry {
+    this.dndEndPreparing ??= new Map();
+    const prev = this.dndEndPreparing.get(sessionKey);
+    if (prev !== undefined) {
+      this.dndEndPreparing.delete(sessionKey);
+      prev.releaseLock();
+      prev.resolveDone();
+    }
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+    const entry: DndEndPreparingEntry = { id, releaseLock, done, resolveDone, stage };
+    this.dndEndPreparing.set(sessionKey, entry);
+    return entry;
+  }
+
+  private finishDndEndPreparing(sessionKey: string, id?: string): void {
+    const cur = this.dndEndPreparing?.get(sessionKey);
+    if (cur !== undefined && (id === undefined || cur.id === id)) {
+      this.dndEndPreparing.delete(sessionKey);
+      cur.releaseLock();
+      cur.resolveDone();
+    }
+    this.dndService?.completeEndPreparation(sessionKey, id);
   }
 
   clearDndEndPreparing(sessionKey: string): void {
@@ -2503,6 +3085,297 @@ export class SessionManager {
     if (cur === undefined) return;
     this.dndEndPreparing.delete(sessionKey);
     cur.releaseLock();
+    cur.resolveDone();
+  }
+
+  private handleCombatPausedHandoff(sessionKey: string, main: SessionRecord, handedOff: boolean): void {
+    const cur = this.dndEndPreparing?.get(sessionKey);
+    if (cur === undefined || cur.stage !== 'awaiting_handoff') return;
+    if (!handedOff) {
+      this.finishDndEndPreparing(sessionKey, cur.id);
+      return;
+    }
+    cur.stage = 'preparing';
+    if (typeof main.agent?.whenIdle === 'function') {
+      void main.agent.whenIdle()
+        .catch(() => {})
+        .finally(() => this.finishDndEndPreparing(sessionKey, cur.id));
+    } else {
+      this.finishDndEndPreparing(sessionKey, cur.id);
+    }
+  }
+
+  private getMainAgentForLifecycle(scope: ChatScope, peerId: string, key: string): DshAgent | undefined {
+    const live = this.sessions?.get(key)?.agent;
+    if (live !== undefined) return live;
+    if (this.agents !== undefined && typeof this.sessionIdFor === 'function') {
+      try {
+        return this.agents.get?.(this.sessionIdFor(scope, peerId));
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private currentDndBlocker(
+    scope: ChatScope,
+    peerId: string,
+    key: string,
+  ): { reason: Exclude<DndWaitBlockerReason, 'disposing'>; pending: Promise<unknown> } | undefined {
+    const persona = this.personaTransitions?.get(key);
+    if (persona !== undefined) return { reason: 'persona', pending: persona };
+    const transition = this.dndTransitions?.get(key);
+    if (transition !== undefined) return { reason: 'transition', pending: transition };
+    const prep = this.dndEndPreparing?.get(key);
+    if (prep !== undefined) return { reason: 'end_prep', pending: prep.done };
+    const mainAgent = this.getMainAgentForLifecycle(scope, peerId, key);
+    if (mainAgent !== undefined && mainAgent.status !== 'idle' && typeof mainAgent.whenIdle === 'function') {
+      return { reason: 'agent_busy', pending: mainAgent.whenIdle() };
+    }
+    return undefined;
+  }
+
+  /**
+   * 统一 DND 生命周期互斥获取器（无微任务间隙、无锁序死锁）：
+   * 仅在 personaTransitions / dndTransitions / dndEndPreparing / 主 Agent 全部空闲时同步抢占 dndTransitions。
+   */
+  private async runWithDndTransition<T>(
+    scope: ChatScope,
+    peerId: string,
+    key: string,
+    waitMs: number,
+    lockReason: string,
+    work: () => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false; reason: DndWaitBlockerReason }> {
+    const deadline = Date.now() + Math.max(0, waitMs);
+    while (true) {
+      if (this.disposing) return { acquired: false, reason: 'disposing' };
+      const blocker = this.currentDndBlocker(scope, peerId, key);
+      if (blocker === undefined) {
+        this.dndTransitions ??= new Map();
+        const releaseLock = (this.contextLocks ??= new ContextLockManager()).acquire(key, lockReason, 60_000);
+        const transition = Promise.resolve().then(async () => {
+          try {
+            return await work();
+          } finally {
+            releaseLock();
+            if (this.dndTransitions.get(key) === transition) {
+              this.dndTransitions.delete(key);
+            }
+          }
+        });
+        this.dndTransitions.set(key, transition);
+        return { acquired: true, value: await transition };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { acquired: false, reason: blocker.reason };
+      }
+      const before = Date.now();
+      const timedOut = await waitPromiseWithTimeout(blocker.pending, remaining);
+      if (timedOut) {
+        if (this.disposing) return { acquired: false, reason: 'disposing' };
+        const still = this.currentDndBlocker(scope, peerId, key);
+        if (still === undefined) continue;
+        return { acquired: false, reason: still.reason };
+      }
+      // 同毫秒内 whenIdle 立即 resolve 但 status 尚未翻转时做最小退避，避免忙等又不误判真实快速轮次为 busy
+      if (blocker.reason === 'agent_busy' && Date.now() - before === 0) {
+        const backoff = Math.min(10, Math.max(0, deadline - Date.now()));
+        if (backoff > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, backoff));
+        }
+      }
+    }
+  }
+
+  private async cancelMainAgentIfRunning(
+    scope: ChatScope,
+    peerId: string,
+    key: string,
+    waitMs: number,
+    reason: string,
+  ): Promise<void> {
+    const liveMain = this.getMainAgentForLifecycle(scope, peerId, key);
+    if (liveMain === undefined) return;
+    const isIdle = (): boolean => liveMain.status === 'idle';
+    if (isIdle()) return;
+    try {
+      liveMain.cancel({ kind: 'user', reason });
+    } catch {
+      // best effort
+    }
+    if (waitMs > 0 && typeof liveMain.whenIdle === 'function' && !isIdle()) {
+      const timedOut = await waitPromiseWithTimeout(liveMain.whenIdle(), waitMs);
+      if (timedOut && !isIdle()) {
+        this.logger?.warn?.(`im-qqbot: 停团等待主 DM 回合收敛超时（${waitMs}ms），继续执行 key=${key}`);
+      }
+    }
+  }
+
+  /** `/dnd start` 与 `/dnd new` 的统一并发编排入口 */
+  async startDndSession(params: {
+    scope: ChatScope;
+    peerId: string;
+    adventureId?: string;
+    fresh: boolean;
+    keepParty?: boolean;
+    ruleset?: DndRuleset;
+    waitMs?: number;
+    cancelWaitMs?: number;
+  }): Promise<StartDndSessionOutcome> {
+    if (this.dndService === undefined) {
+      return { status: 'error', message: '跑团功能未启用（配置 dnd.enabled）' };
+    }
+    const { scope, peerId, fresh } = params;
+    const key = this.sessionKey(scope, peerId);
+    const waitMs = params.waitMs ?? DEFAULT_DND_TRANSITION_WAIT_MS;
+    const cancelWaitMs = Math.max(0, params.cancelWaitMs ?? DEFAULT_DND_CANCEL_WAIT_MS);
+    const acquired = await this.runWithDndTransition<StartDndSessionOutcome>(
+      scope,
+      peerId,
+      key,
+      waitMs,
+      'dnd-transition',
+      async () => {
+        if (this.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', fresh ? '重开新团' : '开团') };
+        this.recoverDndDiskState(key, { allowDuringTransition: true });
+        const service = this.dndService!;
+        try {
+          const existing = service.store.load(key);
+          const targetId = params.adventureId ?? existing?.adventureId ?? service.library.list()[0]?.id;
+          const targetAdventure = targetId === undefined ? undefined : service.library.get(targetId);
+          if (targetAdventure === undefined) {
+            const ids = service.library.list().map((a) => a.id).join('、');
+            return { status: 'error', message: `没有这个模组: ${targetId ?? '(空)'}。可用：${ids}` };
+          }
+          const isReplacingCampaign = fresh || (existing !== undefined && existing.adventureId !== targetAdventure.id);
+          if (isReplacingCampaign && this.combatAgents !== undefined) {
+            await this.combatAgents.clearSessionState(key, {
+              reason: fresh ? 'dnd_new' : 'dnd_switch_module',
+              childIdleWaitMs: cancelWaitMs,
+            });
+          }
+          const started = service.start(key, targetAdventure.id, fresh, {
+            ...(params.keepParty !== undefined ? { keepParty: params.keepParty } : {}),
+            ...(params.ruleset !== undefined ? { ruleset: params.ruleset } : {}),
+          });
+          const alreadyActive = started.alreadyActive === true;
+          if (!alreadyActive) {
+            this.dndButtons?.resetSession(key);
+          }
+          return {
+            status: 'started',
+            campaign: started.campaign,
+            adventure: started.adventure,
+            resumed: started.resumed,
+            alreadyActive,
+            carried: started.carried,
+          };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    );
+    if (!acquired.acquired) {
+      return { status: 'busy', message: formatDndBusyMessage(acquired.reason, fresh ? '重开新团' : '开团') };
+    }
+    return acquired.value;
+  }
+
+  /** `/dnd switch <target>` 的统一并发编排入口 */
+  async switchDndSession(params: {
+    scope: ChatScope;
+    peerId: string;
+    target: string;
+    waitMs?: number;
+    cancelWaitMs?: number;
+  }): Promise<SwitchDndSessionOutcome> {
+    if (this.dndService === undefined) {
+      return { status: 'error', message: '跑团功能未启用（配置 dnd.enabled）' };
+    }
+    const { scope, peerId, target } = params;
+    const key = this.sessionKey(scope, peerId);
+    const waitMs = params.waitMs ?? DEFAULT_DND_TRANSITION_WAIT_MS;
+    const cancelWaitMs = Math.max(0, params.cancelWaitMs ?? DEFAULT_DND_CANCEL_WAIT_MS);
+    const acquired = await this.runWithDndTransition<SwitchDndSessionOutcome>(
+      scope,
+      peerId,
+      key,
+      waitMs,
+      'dnd-transition',
+      async () => {
+        if (this.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '切换团档') };
+        this.recoverDndDiskState(key, { allowDuringTransition: true });
+        const service = this.dndService!;
+        const current = service.store.load(key);
+        if (current?.active === true) {
+          return { status: 'error', message: '当前团还在进行中，请先发送 /dnd end 暂停当前团档后再切换。' };
+        }
+        try {
+          const result = service.switchArchive(key, target);
+          await this.combatAgents?.clearSessionState(key, {
+            reason: 'dnd_switch',
+            childIdleWaitMs: cancelWaitMs,
+          });
+          this.dndButtons?.resetSession(key);
+          return {
+            status: 'switched',
+            switchedTo: result.switchedTo,
+            adventure: result.adventure,
+            ...(result.archivedPrevious !== undefined ? { archivedPrevious: result.archivedPrevious } : {}),
+          };
+        } catch (err) {
+          return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    );
+    if (!acquired.acquired) {
+      return { status: 'busy', message: formatDndBusyMessage(acquired.reason, '切换团档') };
+    }
+    return acquired.value;
+  }
+
+  /** `dnd_end` 工具的统一收口入口：与 `/dnd end` 共享 endPrep、dndEndPreparing、contextLocks 与按钮清理语义 */
+  commitToolDndEnd(
+    record: SessionRecord,
+    options?: { summary?: string; isChild?: boolean },
+  ): CommitToolDndEndResult {
+    const service = this.dndService;
+    if (service === undefined) throw new Error('跑团功能未启用（配置 dnd.enabled）');
+    const key = record.sessionKey;
+    const summary = options?.summary;
+    const isChild = options?.isChild ?? (this.combatAgents?.isChild(record.agent) === true);
+    this.recoverDndDiskState(key);
+    const wasActive = service.active(key) !== undefined;
+    if (wasActive && this.dndTransitions?.has(key)) {
+      throw new Error('当前正在处理跑团状态切换，请勿重复停团。');
+    }
+    if (!wasActive) {
+      const stopped = service.stop(key, summary);
+      return { stopped, wasActive: false, isChild };
+    }
+    const endPrepId = randomUUID();
+    const stopped = service.stop(key, summary, { endPrepId });
+    if (stopped === undefined) {
+      return { stopped: undefined, wasActive: false, isChild };
+    }
+    this.dndButtons?.resetSession(key);
+    const releaseLock = (this.contextLocks ??= new ContextLockManager()).acquire(key, 'dnd-end-prep', 3 * 60_000);
+    const entry = this.registerDndEndPreparing(key, endPrepId, releaseLock, isChild ? 'awaiting_handoff' : 'preparing');
+    if (isChild && this.combatAgents !== undefined) {
+      if (this.combatAgents.onPausedHandoff === undefined) {
+        this.combatAgents.onPausedHandoff = (k, main, handedOff) => this.handleCombatPausedHandoff(k, main, handedOff);
+      }
+    } else if (typeof record.agent?.whenIdle === 'function') {
+      void record.agent.whenIdle()
+        .catch(() => {})
+        .finally(() => this.finishDndEndPreparing(key, entry.id));
+    } else {
+      this.finishDndEndPreparing(key, entry.id);
+    }
+    return { stopped, wasActive: true, isChild };
   }
 
   async endDndSession(params: {
@@ -2511,13 +3384,32 @@ export class SessionManager {
     senderId: string;
     target: ReplyTarget;
     summary?: string;
+    cancelWaitMs?: number;
   }): Promise<EndDndSessionOutcome> {
     const { scope, peerId } = params;
     const key = this.sessionKey(scope, peerId);
     this.dndTransitions ??= new Map();
     this.dndEndPreparing ??= new Map();
-    if (this.dndTransitions.has(key) || this.dndEndPreparing.has(key)) return { status: 'busy' };
+    if (this.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
+    if (this.dndTransitions.has(key)) {
+      return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
+    }
+    if (this.dndEndPreparing.has(key)) {
+      return { status: 'busy', message: '⏳ 当前已在停团备团收尾中，请等待 DM 完成停团确认。' };
+    }
+    // 严格遵守锁序（先在 dndTransitions 外等待 personaTransitions），彻底消除双向互等死锁
+    if (this.personaTransitions?.has(key)) {
+      await this.waitForPersonaSwitch(scope, peerId);
+      if (this.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
+      if (this.dndTransitions.has(key) || this.personaTransitions?.has(key)) {
+        return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
+      }
+      if (this.dndEndPreparing.has(key)) {
+        return { status: 'busy', message: '⏳ 当前已在停团备团收尾中，请等待 DM 完成停团确认。' };
+      }
+    }
     if (this.dndService === undefined) return { status: 'error', message: '跑团功能未启用（配置 dnd.enabled）' };
+    this.recoverDndDiskState(key);
     const precheck = this.dndService.validateStop(key, params.summary);
     if (!precheck.ok) {
       return precheck.reason === 'inactive'
@@ -2525,21 +3417,28 @@ export class SessionManager {
         : { status: 'error', message: precheck.message ?? '结团摘要无效' };
     }
 
+    const cancelWaitMs = Math.max(0, params.cancelWaitMs ?? DEFAULT_DND_CANCEL_WAIT_MS);
     const transition = Promise.resolve().then(async (): Promise<EndDndSessionOutcome> => {
-      if (this.disposing) return { status: 'busy' };
+      if (this.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
       const releaseLock = (this.contextLocks ??= new ContextLockManager()).acquire(key, 'dnd-end-prep', 3 * 60_000);
       let handedOff = false;
       const endPrepId = randomUUID();
       try {
-        await this.waitForPersonaSwitch(scope, peerId);
         let stopped = false;
-        const stopNow = () => {
-          stopped = this.dndService!.stop(key, params.summary, { endPrepId }) !== undefined;
+        const stopNow = async (): Promise<void> => {
+          await this.cancelMainAgentIfRunning(scope, peerId, key, cancelWaitMs, 'dnd_end');
+          stopped = this.dndService!.stop(key, params.summary, { endPrepId, skipStateChange: true }) !== undefined;
         };
         const combatPaused = this.combatAgents !== undefined
-          ? await this.combatAgents.pauseForSessionEnd(key, stopNow)
-          : (stopNow(), undefined);
+          ? await this.combatAgents.pauseForSessionEnd(key, stopNow, { childIdleWaitMs: cancelWaitMs })
+          : (await stopNow(), undefined);
         if (!stopped) return { status: 'inactive' };
+        this.dndButtons?.resetSession(key);
+        if (this.dndService!.onStateChange !== undefined) {
+          this.dndService!.onStateChange(key);
+        } else {
+          this.syncDndTools(key);
+        }
         try {
           const main = combatPaused?.main ?? this.sessions.get(key) ?? await this.openSession(scope, peerId, params.senderId, params.target);
           main.replyTarget = params.target;
@@ -2550,30 +3449,28 @@ export class SessionManager {
             ...(params.summary !== undefined ? { userSummary: params.summary } : {}),
             ...(combatPaused?.handoff !== undefined ? { combatHandoff: combatPaused.handoff } : {}),
           });
-          this.dndEndPreparing.set(key, { id: endPrepId, releaseLock });
+          const entry = this.registerDndEndPreparing(key, endPrepId, releaseLock, 'preparing');
           main.agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }));
           handedOff = true;
           void main.agent.whenIdle()
             .catch(() => {})
-            .finally(() => {
-              const cur = this.dndEndPreparing.get(key);
-              if (cur?.id === endPrepId) {
-                this.dndEndPreparing.delete(key);
-                cur.releaseLock();
-              }
-              this.dndService?.completeEndPreparation(key, endPrepId);
-            });
+            .finally(() => this.finishDndEndPreparing(key, entry.id));
           return { status: 'handed_off' };
         } catch (err) {
           const cur = this.dndEndPreparing.get(key);
-          if (cur?.id === endPrepId) this.dndEndPreparing.delete(key);
+          if (cur?.id === endPrepId) {
+            this.dndEndPreparing.delete(key);
+            cur.resolveDone();
+          }
           this.dndService?.completeEndPreparation(key, endPrepId);
           this.logger.warn(`im-qqbot: 停团自动唤醒 DM 备团失败 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
           return { status: 'paused_fallback', message: '⏸ 进度、角色卡与停团交接已保存（自动唤醒 DM 备团失败，可稍后 @ 我备团）。' };
         }
       } finally {
         if (!handedOff) releaseLock();
-        this.dndTransitions.delete(key);
+        if (this.dndTransitions.get(key) === transition) {
+          this.dndTransitions.delete(key);
+        }
       }
     });
     this.dndTransitions.set(key, transition);
@@ -2618,6 +3515,7 @@ export class SessionManager {
     replyTarget: ReplyTarget,
   ): Promise<SessionRecord> {
     const key = this.sessionKey(scope, peerId);
+    this.ensureDndDiskRecoveredOnce(key);
     const existing = this.sessions.get(key);
 
     if (existing) {
@@ -2666,6 +3564,7 @@ export class SessionManager {
     const live = this.agents.get(sessionId);
     if (live) {
       agent = live;
+      agentPreset = live.session?.header?.agentPreset;
       this.logger.info(`reusing live agent: key=${key}`);
     } else {
       // preset 只解析一次：resume/create 共用同一组合，避免重复 resolve/mount 目录。
@@ -2761,7 +3660,25 @@ export class SessionManager {
     this.dndToolScope?.sync(record);
     // 活会话的 Web 选择已经在宿主生效。旧 per-chat 偏好只用于 resume/create，
     // 不在插件重组后重新安装竞争选择器、也不把旧偏好当成一次新的切换。
-    if (!live) this.syncExplicitRoute(record);
+    if (!live) {
+      this.syncExplicitRoute(record);
+      markLiveSelectionWatermark(record.agent);
+    } else {
+      // 0.1.x 兼容：接管旧插件实例留在存活 agent 上的 fallback 选择器为当前实例的单一监听，确保不重发 /model 也保留路由
+      adoptFallbackModelSelection(this.ctx, live, this.modelSelections, this.modelSelectionDisposers);
+      if (typeof this.syncHostModelSelection === 'function' && !this.personaRoutes?.has(key)) {
+        // 仅当存在可靠水位且日志中有严格晚于上次 QQ 决策的 model/selection 事件时才对账，
+        // 避免把历史 /model reset 或交接前旧事件误判成新的离线 Web 选择。
+        const seenSeq = getGlobalLiveSelectionWatermarks().get(live);
+        const recorded = seenSeq !== undefined ? readLatestRecordedModelSelectionWithSeq(live) : undefined;
+        const failover = typeof this.modelResolver?.getFailover === 'function' ? this.modelResolver.getFailover() : undefined;
+        const isFailoverOnly = failover !== undefined && !this.modelResolver?.hasOverride?.(key) && sameModelRoute(recorded?.route, failover);
+        if (recorded !== undefined && seenSeq !== undefined && recorded.seq > seenSeq && !isFailoverOnly) {
+          this.syncHostModelSelection(record.sessionId, recorded.route);
+        }
+      }
+      markLiveSelectionWatermark(live);
+    }
     return record;
   }
 
@@ -2812,11 +3729,14 @@ export class SessionManager {
 
   private async performPersonaSwitch(peerId: string, personaId: string, scope: ChatScope): Promise<SwitchPersonaOutcome> {
     if (this.disposing) return 'busy';
+    const key = this.sessionKey(scope, peerId);
+    await (this.waitForDndTransition ?? SessionManager.prototype.waitForDndTransition).call(this, scope, peerId);
+    if (this.disposing || this.dndTransitions?.has(key) || this.dndEndPreparing?.has(key)) return 'busy';
+    this.recoverDndDiskState(key);
     (this.recoverPersonaTransition ?? SessionManager.prototype.recoverPersonaTransition).call(this, scope, peerId);
     const store = this.personaStore;
     const currentId = store?.currentId(peerId, scope);
     if (store === undefined || currentId === personaId) return 'same';
-    const key = this.sessionKey(scope, peerId);
     // 开团的存档跟着会话走，中途换人设 DM 就换人了
     if (this.dndService?.active(key) !== undefined) return 'dnd';
     let record = this.sessions.get(key);
@@ -2912,7 +3832,7 @@ export class SessionManager {
           return 'busy';
         }
       }
-      if (this.disposing) {
+      if (this.disposing || this.dndTransitions?.has(key) || this.dndEndPreparing?.has(key)) {
         abortTransition();
         return 'busy';
       }
@@ -2934,6 +3854,8 @@ export class SessionManager {
         this.personaRoutes ??= new Map();
         this.personaRoutes.set(key, sourceRoute);
       }
+      const targetLive = typeof this.agents?.get === 'function' ? this.agents.get(SessionId(targetSessionId)) : undefined;
+      markLiveSelectionWatermark(targetLive);
       await this.remove(scope, peerId, targetSessionId);
       store.finishTransition?.(peerId, scope);
       return incomplete ? 'handoff-incomplete' : 'ok';
@@ -2965,40 +3887,9 @@ export class SessionManager {
   }
 
   private personaModelRoute(record: SessionRecord): ModelRoute | undefined {
-    const nativeSelected = readAgentModelService(record.agent)?.current();
-    if (nativeSelected?.provider && nativeSelected.model) {
-      return normalizeModelRoute({
-        provider: nativeSelected.provider,
-        model: nativeSelected.model,
-        ...(nativeSelected.reasoningEffort ? { reasoningEffort: nativeSelected.reasoningEffort } : {}),
-      });
-    }
-    const controller = this.ctx?.get('sessionController') as { agents?: { selectionFor?(agent: DshAgent): ModelSelectionRef } } | undefined;
-    const selected = controller?.agents?.selectionFor?.(record.agent)?.current ?? this.modelSelections?.get(record.agent)?.current;
-    if (selected?.provider && selected.model) {
-      return normalizeModelRoute({
-        provider: selected.provider,
-        model: selected.model,
-        ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
-      });
-    }
-    const events = readSessionEvents(record.agent.session);
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const event = events[i]!;
-      if (event.type === 'request/header') break;
-      if (event.type === 'model/selection') {
-        const route = event.data as ModelRoute | undefined;
-        if (route?.provider && route.model) return normalizeModelRoute(route);
-      }
-    }
-    const header = record.agent.session.requestHeader?.()?.config;
-    return header?.provider && header.model
-      ? normalizeModelRoute({
-        provider: header.provider,
-        model: header.model,
-        ...(header.reasoningEffort ? { reasoningEffort: header.reasoningEffort } : {}),
-      })
-      : (this.getEffectiveModel?.(record.scope, record.peerId) ?? this.modelResolver?.getEffectiveRoute?.(record.sessionKey));
+    return readLiveAgentRoute(this.ctx, this.modelSelections, record.agent)
+      ?? this.getEffectiveModel?.(record.scope, record.peerId)
+      ?? this.modelResolver?.getEffectiveRoute?.(record.sessionKey);
   }
 
   /** 在目标人格自己的历史之后追加，成功写入会话后才记接收版本；下一条新消息在它之后。 */
@@ -3108,15 +3999,22 @@ export class SessionManager {
     this.retiredSessionIds.delete(nextSessionId);
     this.modelResolver.setSessionId(key, nextSessionId);
     this.syncPersonaSessionBinding(scope, peerId, nextSessionId);
+    this.clearDndEndPreparing?.(key);
     this.contextLocks?.clear(key);
 
     if (record) {
       this.sessions.delete(key);
-      this.modelSelections.delete(record.agent);
+      markLiveSelectionWatermark(record.agent);
       if (beforeDispose !== undefined) await beforeDispose(record).catch(() => {});
       record.agent.cancel({ kind: 'user' });
       if (releaseCombat !== undefined) await releaseCombat;
       await record.handle.dispose().catch(() => {});
+      if (isAgentStillLive(this.agents, record.agent)) {
+        this.modelSelections?.delete(record.agent);
+        this.modelSelectionDisposers?.delete(record.agent);
+      } else {
+        this.releaseFallbackModelSelection(record.agent);
+      }
       this.logger.info(`session removed: key=${key}`);
     } else {
       await releaseCombat;
@@ -3136,7 +4034,7 @@ export class SessionManager {
    */
   async compact(scope: ChatScope, peerId: string): Promise<CompactOutcome> {
     const key = this.sessionKey?.(scope, peerId) ?? `qqbot:${this.config?.appId ?? ''}:${scope}:${peerId}`;
-    if (this.personaTransitions?.has(key)) return { ok: false, reason: 'busy' };
+    if (this.personaTransitions?.has(key) || this.dndTransitions?.has(key) || this.dndEndPreparing?.has(key)) return { ok: false, reason: 'busy' };
     const record = this.sessions?.get(key);
     if (record) return this.compactRecord(key, record);
 
@@ -3286,7 +4184,7 @@ export class SessionManager {
    * agent 排队，压完再跑。正忙、正在压缩或还不知道上下文大小时跳过，下一轮再判断。
    */
   maybeAutoCompact(record: SessionRecord): void {
-    if (this.personaTransitions?.has(record.sessionKey)) return;
+    if (this.personaTransitions?.has(record.sessionKey) || this.dndTransitions?.has(record.sessionKey) || this.dndEndPreparing?.has(record.sessionKey)) return;
     if (this.sessions !== undefined && this.sessions.get(record.sessionKey) !== record) return;
     if (this.combatAgents?.current(record.sessionKey) !== undefined) return;
     if (this.combatAgents?.isCombatAgent(record.agent)) return;
@@ -3310,7 +4208,10 @@ export class SessionManager {
     const switchState = this.getPersonaSwitchState?.(record.scope, record.peerId)
       ?? SessionManager.prototype.getPersonaSwitchState.call(this, record.scope, record.peerId);
     if (switchState !== 'idle' && !reasons.includes('persona-switch')) reasons.push('persona-switch');
-    if ((this.dndTransitions?.has(record.sessionKey) || this.dndEndPreparing?.has(record.sessionKey)) && !reasons.includes('dnd-end-prep')) {
+    if (this.dndTransitions?.has(record.sessionKey) && !reasons.includes('dnd-transition')) {
+      reasons.push('dnd-transition');
+    }
+    if (this.dndEndPreparing?.has(record.sessionKey) && !reasons.includes('dnd-end-prep')) {
       reasons.push('dnd-end-prep');
     }
     if (this.questionChannel?.hasPending?.(record.sessionKey) && !reasons.includes('pending-question')) {
@@ -3379,7 +4280,7 @@ export class SessionManager {
     if (minIdleMs <= 0 || minTokens <= 0) return;
 
     for (const record of this.sessions.values()) {
-      if (this.personaTransitions?.has(record.sessionKey)) continue;
+      if (this.personaTransitions?.has(record.sessionKey) || this.dndTransitions?.has(record.sessionKey) || this.dndEndPreparing?.has(record.sessionKey)) continue;
       if (this.combatAgents?.current(record.sessionKey) !== undefined) continue;
       if (record.compacting || record.idleCompactTriedAt === record.lastActivity) continue;
       if (record.agent.status !== 'idle') continue;
@@ -3472,16 +4373,36 @@ export class SessionManager {
     this.disposing = true;
     this.evictor.dispose();
     clearInterval(this.idleCompactTimer);
-    this.dndEndPreparing?.clear();
+    if (this.dndEndPreparing !== undefined) {
+      for (const entry of this.dndEndPreparing.values()) {
+        entry.resolveDone();
+      }
+      this.dndEndPreparing.clear();
+    }
     this.contextLocks?.clearAll();
     this.stagedNoteRecalls.clear();
     const records = [...this.sessions.values()];
+    const trackedAgents = new Set<DshAgent>([
+      ...records.map((r) => r.agent),
+      ...(this.modelSelectionDisposers?.keys() ?? []),
+    ]);
+    for (const agent of trackedAgents) {
+      markLiveSelectionWatermark(agent);
+    }
     this.sessions.clear();
     for (const record of records) {
       record.agent.cancel({ kind: 'user' });
     }
     await this.combatAgents?.dispose();
     await Promise.allSettled(records.map((r) => r.handle.dispose()));
+    for (const agent of [...(this.modelSelectionDisposers?.keys() ?? [])]) {
+      if (isAgentStillLive(this.agents, agent)) {
+        this.modelSelections?.delete(agent);
+        this.modelSelectionDisposers?.delete(agent);
+      } else {
+        this.releaseFallbackModelSelection(agent);
+      }
+    }
     this.logger.info(`all sessions disposed (count=${records.length})`);
   }
 

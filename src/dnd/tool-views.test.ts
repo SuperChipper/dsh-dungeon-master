@@ -169,6 +169,13 @@ describe('主 DM 的探索工具视图', () => {
     expect(narrative).not.toContain('让残敌溃逃');
     expect(full).toContain('让残敌溃逃');
     expect(combat).toContain('让残敌溃逃');
+    // 主 DM 私下请示规则置于战斗子代理守则顶部显眼独立分节（早于【什么算行动】与【战斗】）
+    expect(combat).toContain('【私下请示主 DM · dnd_consult_dm');
+    expect(combat.indexOf('【私下请示主 DM · dnd_consult_dm')).toBeLessThan(combat.indexOf('【什么算行动】'));
+    expect(combat.indexOf('【私下请示主 DM · dnd_consult_dm')).toBeLessThan(combat.indexOf('【战斗】'));
+    // 骑乘规则进入战斗核心守则且明确禁止用抬高 z 假装骑乘
+    expect(combat).toContain('action="mount"');
+    expect(combat).toContain('切勿用抬高 z 假装骑乘');
     // 停团守则同步保留「猜对不确认、猜错不纠正」
     t.service.stop(t.key);
     const paused = t.service.promptSections(t.key).find((s) => s.name === 'qqbot:dnd-paused')!.text;

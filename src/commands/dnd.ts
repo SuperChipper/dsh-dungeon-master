@@ -21,6 +21,8 @@ import {
   setRuleset,
 } from '../dnd/campaign.ts';
 import { parseRuleset, type DndRuleset } from '../dnd/rules.ts';
+import { roomGraph } from '../dnd/adventure.ts';
+import { findRoom } from '../dnd/dungeon.ts';
 import { buildTextMap } from '../dnd/text-map.ts';
 import { type RenderedMap, mapCaption, renderPartyMap, resolveBattleRoom } from '../dnd/map-view.ts';
 import { join } from 'node:path';
@@ -29,6 +31,7 @@ const USAGE = [
   '用法：',
   '/dnd start [模组id] [5e|5r] — 开团（同一模组的旧团会接着跑并沿用原版本），群里会带签到按钮，人齐自动开场',
   '/dnd new [模组id] [blank] [5e|5r] — 存档旧团开新团（默认带上 PC 卡，加 blank 从零建卡，可选指定 5e/5r）',
+  '/dnd switch [编号|归档id|模组] — 查看或切换本会话已归档的团档（进度、回退栈与检查点独立保存；需先 /dnd end 停团）',
   '/dnd ruleset [5e|5r] — 查看或切换当前团档规则版本（5e 2014 / 5R 2024；活跃战斗中不可切换）',
   '/dnd status — 看团况（战斗中发战斗图，带血量、先攻和你到各人的距离）',
   '/dnd combat — 查看最近一场战斗代理的模型与用量（缓存单列）',
@@ -111,14 +114,21 @@ const HELP = [
   '· 回合按钮里的「法术/能力」列出你自己卡上的法术、职业动作与充能能力，带 wiki 链接；卡上还没有就找 DM 补。',
   `· wiki 首页：${RULES_WIKI}`,
   '',
-  '命令：/dnd start｜new｜ruleset｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
+  '命令：/dnd start｜new｜switch｜ruleset｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
 ].join('\n');
+
+function formatArchiveTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '未知时间';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 export function dndCommand({ manager, config, logger }: CommandDeps): CategorizedCommand {
   return {
     name: 'dnd',
     category: 'qqbot',
-    description: '跑团：开团/结团/规则版本/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|ruleset|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
+    description: '跑团：开团/结团/切档/规则版本/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|switch|ruleset|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
     handler: async (cmdCtx) => {
       const service = manager.dndService;
       if (service === undefined) return '跑团功能未启用（配置 dnd.enabled）';
@@ -150,7 +160,6 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
       }
 
       if (sub === 'start' || sub === 'new') {
-        await manager.waitForDndTransition?.(scope, peerId);
         let text: string;
         try {
           // blank 不带旧角色卡；5e/5r 指定新团规则版本；其余的词当模组 id
@@ -170,11 +179,41 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
             }
             if (id === undefined) id = w;
           }
-          const { adventure, resumed, campaign, carried } = service.start(key, id, sub === 'new', {
-            keepParty: !blank,
-            ...(requestedRuleset !== undefined ? { ruleset: requestedRuleset } : {}),
-          });
+
+          let started: {
+            campaign: ReturnType<typeof service.start>['campaign'];
+            adventure: ReturnType<typeof service.start>['adventure'];
+            resumed: boolean;
+            alreadyActive?: boolean;
+            carried: string[];
+          };
+          if (typeof manager.startDndSession === 'function') {
+            const outcome = await manager.startDndSession({
+              scope,
+              peerId,
+              ...(id !== undefined ? { adventureId: id } : {}),
+              fresh: sub === 'new',
+              keepParty: !blank,
+              ...(requestedRuleset !== undefined ? { ruleset: requestedRuleset } : {}),
+            });
+            if (outcome.status === 'busy' || outcome.status === 'error') return outcome.message;
+            started = outcome;
+          } else {
+            await manager.waitForDndTransition?.(scope, peerId);
+            started = service.start(key, id, sub === 'new', {
+              keepParty: !blank,
+              ...(requestedRuleset !== undefined ? { ruleset: requestedRuleset } : {}),
+            });
+          }
+
+          const { adventure, resumed, campaign, carried } = started;
           const activeRuleset = rulesetOf(campaign);
+          if (started.alreadyActive === true) {
+            const note = requestedRuleset !== undefined && requestedRuleset !== activeRuleset
+              ? `\nℹ️ 已有团档沿用 ${rulesetLabel(activeRuleset)}，未修改版本；如需切换请发送 /dnd ruleset ${requestedRuleset}。`
+              : '';
+            return `🎲 「${adventure.name}」[${rulesetLabel(activeRuleset)}] 当前团已在进行中（补发签到请用 /dnd checkin，重开请用 /dnd new）。${note}`;
+          }
           const party = campaign.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name);
           const lines = [
             `🎲 ${resumed ? '继续' : '开团'}：${adventure.name} [${rulesetLabel(activeRuleset)}]`,
@@ -192,6 +231,64 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         // 群里：开团消息本身就是签到表（每次开团清空重来）；按钮不可用时退回纯文字
         if (scope === 'group' && await manager.dndButtons?.openCheckIn(key, target, text, true) === true) return { kind: 'noop' as const };
         return scope === 'group' ? `${text}\n还没有角色的先 @ 我说名字和职业来建卡。` : text;
+      }
+
+      if (sub === 'switch') {
+        const rawTarget = rest.trim();
+        if (rawTarget === '' || rawTarget.toLowerCase() === 'list') {
+          const current = service.store.load(key);
+          const archives = service.listArchives(key);
+          const lines: string[] = ['🗂️ 本会话团档列表：'];
+          if (current !== undefined) {
+            const advName = service.library.get(current.adventureId)?.name ?? current.adventureId;
+            const pcs = current.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name);
+            const stateTag = current.active
+              ? (current.initiative !== undefined ? '进行中·战斗中' : '进行中')
+              : (current.initiative !== undefined ? '停团中·战斗暂停' : '停团中');
+            lines.push(`当前：${advName} [${rulesetLabel(rulesetOf(current))}]（${stateTag}）｜队伍：${pcs.join('、') || '空'}`);
+          } else {
+            lines.push('当前：无挂载团档');
+          }
+          if (archives.length === 0) {
+            lines.push('', '暂无可切换的已归档团档（使用 /dnd new 开新团时，旧团会自动归档到这里）。');
+          } else {
+            lines.push('', '可切换归档（按归档时间从新到旧）：');
+            for (const item of archives) {
+              const combatTag = item.inCombat ? '·战斗暂停' : '';
+              lines.push(`${item.index}. ${item.adventureName} [${rulesetLabel(item.ruleset)}]${combatTag}｜队伍：${item.pcNames.join('、') || '空'}｜归档于 ${formatArchiveTime(item.archivedAt)}`);
+            }
+            lines.push('', '用法：/dnd switch <编号|归档id|模组名>（进行中的团需先 /dnd end 暂停）');
+          }
+          return lines.join('\n');
+        }
+        try {
+          let switchedTo: ReturnType<typeof service.switchArchive>['switchedTo'];
+          let adventure: ReturnType<typeof service.switchArchive>['adventure'];
+          let archivedPrevious: ReturnType<typeof service.switchArchive>['archivedPrevious'];
+          if (typeof manager.switchDndSession === 'function') {
+            const outcome = await manager.switchDndSession({ scope, peerId, target: rawTarget });
+            if (outcome.status === 'busy' || outcome.status === 'error') return outcome.message;
+            switchedTo = outcome.switchedTo;
+            adventure = outcome.adventure;
+            archivedPrevious = outcome.archivedPrevious;
+          } else {
+            await manager.waitForDndTransition?.(scope, peerId);
+            ({ switchedTo, adventure, archivedPrevious } = service.switchArchive(key, rawTarget));
+          }
+          const advName = adventure?.name ?? switchedTo.adventureId;
+          const pcs = switchedTo.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name);
+          const roomName = (adventure !== undefined ? findRoom(roomGraph(adventure), switchedTo.currentRoom)?.name : undefined) ?? switchedTo.currentRoom;
+          const lines: string[] = [];
+          if (archivedPrevious !== undefined) {
+            lines.push(`📦 原团档已归档：${archivedPrevious.adventureName} [${rulesetLabel(archivedPrevious.ruleset)}]（进度、回退栈与检查点已独立保留）`);
+          }
+          lines.push(`🔄 已切换团档：${advName} [${rulesetLabel(rulesetOf(switchedTo))}]`);
+          lines.push(`队伍：${pcs.join('、') || '还没有角色'}｜位置：${roomName}${switchedTo.initiative !== undefined ? '（含暂停中的战斗）' : ''}`);
+          lines.push('发送 /dnd start 即可继续跑这个团档。');
+          return lines.join('\n');
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
       }
 
       if (sub === 'ruleset') {
@@ -242,7 +339,8 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
             target,
             ...(summary !== undefined ? { summary } : {}),
           });
-          if (outcome.status === 'handed_off' || outcome.status === 'busy') return { kind: 'noop' as const };
+          if (outcome.status === 'handed_off') return { kind: 'noop' as const };
+          if (outcome.status === 'busy') return outcome.message ?? '⏳ 当前正在停团收尾或切换跑团状态，请稍后再试。';
           if (outcome.status === 'inactive') return '现在没有进行中的团。';
           return outcome.message;
         }

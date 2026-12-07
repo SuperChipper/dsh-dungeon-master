@@ -9,7 +9,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { resolveAdventureImagePath } from './adaptation.ts';
 import type { Adventure } from './adventure.ts';
-import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
+import { cellOf, hiddenFromPlayers, mapOf, mountOf } from './battlefield.ts';
 import type { Campaign, Character } from './campaign.ts';
 import { isOut } from './campaign.ts';
 import { normalizeCondition } from './conditions.ts';
@@ -60,6 +60,8 @@ export interface Token {
   debuffs?: string[];
   /** 棋子底部紧凑状态角标文字（如「倒地」「失能」「麻痹」「祝·盾」「倒·咒」） */
   badge?: string;
+  /** 正在骑乘的坐骑名称（绘制在坐骑上层并附「骑」角标） */
+  mounted?: string;
 }
 
 interface StateShortMeta {
@@ -264,6 +266,7 @@ export function roomTokens(
     const states = classifyTokenStates(c, ch, down, globalEffects);
     const size = effectiveSizeOf(ch);
     const span = effectiveSpanOf(ch);
+    const mounted = down ? undefined : mountOf(c, ch.name)?.name;
     return {
       name: ch.name,
       label: labels.get(ch.name) ?? '?',
@@ -281,6 +284,7 @@ export function roomTokens(
       ...(states.buffs.length > 0 ? { buffs: states.buffs } : {}),
       ...(states.debuffs.length > 0 ? { debuffs: states.debuffs } : {}),
       ...(states.badge !== undefined ? { badge: states.badge } : {}),
+      ...(mounted !== undefined ? { mounted } : {}),
     };
   });
 }
@@ -495,7 +499,7 @@ function buildHexBattleSvg(
     p.push(`<text x="${cx.toFixed(1)}" y="${(cy + 24).toFixed(1)}" font-family="${FONT}" font-size="12" fill="#fff" stroke="#000" stroke-width="0.5" text-anchor="middle">${esc(m.name.slice(0, 4))}</text>`);
   }
 
-  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1));
+  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1) || Number(a.mounted !== undefined) - Number(b.mounted !== undefined));
   const cellGroups = new Map<string, Token[]>();
   for (const t of orderedTokens) {
     if ((t.span ?? 1) > 1) continue;
@@ -568,7 +572,7 @@ function buildHexBattleSvg(
     if (hexCount > 1) {
       const szText = `${t.size !== undefined ? SIZE_NAMES[t.size] : ''}${hexFootprintCount(span)}格`;
       const sw = Math.max(46, szText.length * 9 + 10);
-      const hasZ = (t.z ?? 0) > 0;
+      const hasZ = (t.z ?? 0) > 0 || t.mounted !== undefined;
       const sx = Math.min(W - sw - 2, Math.max(HEX_MARGIN_L + 2, hasZ ? cx - sw - 2 : cx - sw / 2));
       const sy = Math.max(TITLE_H + 2, cy - r - 15);
       badges.push(`<rect x="${sx.toFixed(1)}" y="${sy.toFixed(1)}" width="${sw}" height="16" rx="8" fill="#14161c" fill-opacity="0.93" stroke="#e8dcc0" stroke-width="1.2"/>`);
@@ -586,9 +590,10 @@ function buildHexBattleSvg(
       badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="${(bh / 2).toFixed(1)}" fill="#14161c" fill-opacity="0.94" stroke="${badgeStroke}" stroke-width="1.3"/>`);
       badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + (hexCount > 1 ? 12 : 9.9)).toFixed(1)}" font-family="${FONT}" font-size="${hexCount > 1 ? 11 : 9.5}" font-weight="bold" fill="${badgeText}" text-anchor="middle">${esc(t.badge)}</text>`);
     }
-    if ((t.z ?? 0) > 0) {
-      const zText = `↑${t.z}'`;
-      const bw = Math.max(28, zText.length * 7 + 8);
+    if ((t.z ?? 0) > 0 || t.mounted !== undefined) {
+      const zText = `${t.mounted !== undefined ? '骑' : ''}${(t.z ?? 0) > 0 ? `↑${t.z}'` : ''}`;
+      const textW = [...zText].reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 10.5 : 7), 0);
+      const bw = Math.max(20, textW + 8);
       const bx = Math.min(W - bw - 2, hexCount > 1 ? cx + 3 : cx + r * 0.42);
       const by = Math.max(TITLE_H + 2, hexCount > 1 ? cy - r - 15 : cy - r - 10);
       badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="16" rx="8" fill="#1b1d22" stroke="#ffd54f" stroke-width="1.4"/>`);
@@ -721,7 +726,7 @@ export function buildBattleSvg(
   }
 
   // 同一平面格有多枚棋子（如高空飞行悬在地面角色头顶）时微错位排布，避免完全遮挡；大体型棋子先画在下层
-  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1));
+  const orderedTokens = [...tokens].sort((a, b) => (b.span ?? 1) - (a.span ?? 1) || Number(a.mounted !== undefined) - Number(b.mounted !== undefined));
   const cellGroups = new Map<string, Token[]>();
   for (const t of orderedTokens) {
     if ((t.span ?? 1) > 1) continue;
@@ -801,9 +806,10 @@ export function buildBattleSvg(
       badges.push(`<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="${(bh / 2).toFixed(1)}" fill="#14161c" fill-opacity="0.94" stroke="${badgeStroke}" stroke-width="1.3"/>`);
       badges.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + (span > 1 ? 12 : 9.9)).toFixed(1)}" font-family="${FONT}" font-size="${span > 1 ? 11 : 9.5}" font-weight="bold" fill="${badgeText}" text-anchor="middle">${esc(t.badge)}</text>`);
     }
-    if ((t.z ?? 0) > 0) {
-      const zText = `↑${t.z}'`;
-      const bw = Math.max(26, zText.length * 7 + 6);
+    if ((t.z ?? 0) > 0 || t.mounted !== undefined) {
+      const zText = `${t.mounted !== undefined ? '骑' : ''}${(t.z ?? 0) > 0 ? `↑${t.z}'` : ''}`;
+      const textW = [...zText].reduce((w, ch) => w + (ch.charCodeAt(0) > 127 ? 10.5 : 7), 0);
+      const bw = Math.max(20, textW + 8);
       const bx = Math.min(W - bw - 2, span > 1 ? px(t.x) + span * CELL - bw - 4 : cx + r * 0.35);
       const by = Math.max(oy + 2, span > 1 ? py(t.y) + 4 : cy - r - 8);
       badges.push(`<rect x="${bx}" y="${by}" width="${bw}" height="15" rx="7" fill="#1b1d22" stroke="#ffd54f" stroke-width="1.4"/>`);

@@ -16,6 +16,7 @@ import { ConfigSchema } from '../config.ts';
 import {
   BIND_CONFIG_PATH,
   BIND_MANUAL_PATH,
+  BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
@@ -1506,6 +1507,126 @@ describe('bind-routes', () => {
       hasUpdate: false,
       cached: false,
       error: 'network timeout',
+    });
+  });
+
+  it('GET models：返回宿主模型目录，并具备未注入兜底、方法守卫、跨源拦截与错误处理', async () => {
+    const { routes } = createHarness({
+      listModelCatalog: async () => ({
+        default: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+        groups: [{
+          id: 'deepseek-official',
+          name: 'DeepSeek',
+          models: [{
+            id: 'deepseek-v4-flash',
+            name: 'DeepSeek V4 Flash',
+            inputModalities: ['text', 'image'],
+            reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'low' },
+          }],
+        }],
+        failures: [],
+        source: 'host',
+      }),
+    });
+
+    expect(routes.has(BIND_MODELS_PATH)).toBe(true);
+
+    const res = fakeRes();
+    await invoke(routes.get(BIND_MODELS_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(json(res)).toEqual({
+      default: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      groups: [{
+        id: 'deepseek-official',
+        name: 'DeepSeek',
+        models: [{
+          id: 'deepseek-v4-flash',
+          name: 'DeepSeek V4 Flash',
+          inputModalities: ['text', 'image'],
+          reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'low' },
+        }],
+      }],
+      failures: [],
+      source: 'host',
+    });
+
+    const postRes = fakeRes();
+    await invoke(routes.get(BIND_MODELS_PATH), fakeReq('POST', { host: '127.0.0.1:3080' }), postRes);
+    expect(postRes.statusCode).toBe(405);
+
+    const evilRes = fakeRes();
+    await invoke(routes.get(BIND_MODELS_PATH), fakeReq('GET', { host: '127.0.0.1:3080', origin: 'https://evil.example' }), evilRes);
+    expect(evilRes.statusCode).toBe(403);
+
+    const { routes: defaultRoutes } = createHarness();
+    const emptyRes = fakeRes();
+    await invoke(defaultRoutes.get(BIND_MODELS_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), emptyRes);
+    expect(emptyRes.statusCode).toBe(200);
+    expect(json(emptyRes)).toEqual({ groups: [], failures: [], source: 'empty' });
+
+    const { routes: errorRoutes } = createHarness({
+      listModelCatalog: async () => { throw new Error('registry crashed'); },
+    });
+    const errRes = fakeRes();
+    await invoke(errorRoutes.get(BIND_MODELS_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), errRes);
+    expect(errRes.statusCode).toBe(500);
+    expect(json(errRes)).toMatchObject({ error: expect.stringContaining('registry crashed') });
+  });
+
+  it('POST config：保存 modelFailover 时自动回填已不再上表单的旧版 primaryApiKeyEnv/backupApiKeyEnv', async () => {
+    const saved: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({
+        modelFailover: {
+          enabled: false,
+          intervalMinutes: 10,
+          failThreshold: 1,
+          recoverThreshold: 3,
+          primaryProvider: '',
+          primaryModel: '',
+          primaryApiKeyEnv: 'LEGACY_PRIMARY_KEY',
+          backupProvider: '',
+          backupModel: '',
+          backupApiKeyEnv: 'LEGACY_BACKUP_KEY',
+          ttftThresholdMs: 8000,
+          notify: true,
+        },
+      }),
+      onUpdateConfig: (cfg) => { saved.push(cfg); return true; },
+    });
+
+    const res = fakeRes();
+    await invoke(
+      routes.get(BIND_CONFIG_PATH),
+      fakeReq(
+        'POST',
+        { host: '127.0.0.1:3080' },
+        JSON.stringify({
+          modelFailover: {
+            enabled: true,
+            intervalMinutes: 5,
+            failThreshold: 1,
+            recoverThreshold: 3,
+            primaryProvider: '',
+            primaryModel: '',
+            backupProvider: 'deepseek-official',
+            backupModel: 'deepseek-v4-flash',
+            ttftThresholdMs: 6000,
+            notify: true,
+          },
+        }),
+      ),
+      res,
+    );
+    expect(res.statusCode).toBe(200);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.modelFailover).toMatchObject({
+      enabled: true,
+      backupProvider: 'deepseek-official',
+      backupModel: 'deepseek-v4-flash',
+      primaryApiKeyEnv: 'LEGACY_PRIMARY_KEY',
+      backupApiKeyEnv: 'LEGACY_BACKUP_KEY',
     });
   });
 });

@@ -20,6 +20,8 @@ import {
 import {
   getHostCommandsService,
   getHostLlmCapabilities,
+  getHostLlmRegistry,
+  getHostLlmStream,
   getHostScheduleService,
   getHostService,
   installHostCompactionGuard,
@@ -32,6 +34,8 @@ import {
   onHostToolsPostExecute,
   readAgentModelService,
   readHostContextProp,
+  readHostDefaultModelSelection,
+  readLegacyWebModelSelection,
   readSessionContentGeneration,
   readSessionEvents,
   registerHostEffect,
@@ -197,6 +201,35 @@ describe('host-adapter', () => {
     expect(readAgentModelService({ model })).toBe(model);
     expect(readAgentModelService({ model: { current: vi.fn() } })).toBeUndefined();
     expect(readAgentModelService(undefined)).toBeUndefined();
+
+    const sharedSel = { current: { provider: 'a', model: 'b' }, assembled: undefined };
+    const legacyCtx = {
+      get: (name: string) => (name === 'sessionController' ? { agents: { selectionFor: () => sharedSel } } : undefined),
+    } as unknown as Context;
+    expect(readLegacyWebModelSelection(legacyCtx, { id: 'a1' })).toBe(sharedSel);
+    expect(readLegacyWebModelSelection(undefined, { id: 'a1' })).toBeUndefined();
+    expect(readLegacyWebModelSelection(
+      { get: () => ({ agents: { selectionFor: () => { throw new Error('boom'); } } }) } as unknown as Context,
+      { id: 'a1' },
+    )).toBeUndefined();
+
+    const registry = { listProviders: vi.fn(() => []), listModels: vi.fn(async () => []), stream: vi.fn() };
+    const defaultSvc = {
+      currentSelection: () => ({ provider: ' deepseek-official ', model: ' deepseek-v4-flash ', reasoningEffort: ' high ' }),
+    };
+    const regCtx = {
+      get: (name: string) => (name === 'llm' ? registry : name === 'agentDefaultModel' ? defaultSvc : undefined),
+    } as unknown as Context;
+    expect(getHostLlmRegistry(regCtx)).toBe(registry);
+    expect(getHostLlmRegistry({ get: () => ({ listProviders: vi.fn() }) } as unknown as Context)).toBeUndefined();
+    expect(getHostLlmStream(regCtx)).toBe(registry);
+    expect(getHostLlmStream({ get: () => ({ listProviders: vi.fn() }) } as unknown as Context)).toBeUndefined();
+    expect(readHostDefaultModelSelection(regCtx)).toEqual({
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      reasoningEffort: 'high',
+    });
+    expect(readHostDefaultModelSelection({ get: () => ({ currentSelection: () => { throw new Error('boom'); } }) } as unknown as Context)).toBeUndefined();
   });
 });
 
@@ -221,6 +254,7 @@ describe('plugin boundary invariants', () => {
       ['symbols.original', /\bsymbols\.original\b/],
       ['compactIfNeeded', /\bcompactIfNeeded\b/],
       ['suppressRuntimeContext', /\bsuppressRuntimeContext\b/],
+      ['legacy selectionFor', /\bselectionFor\b/],
     ];
 
     const violations: string[] = [];

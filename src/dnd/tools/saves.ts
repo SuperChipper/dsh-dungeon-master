@@ -104,9 +104,21 @@ export function registerSaveTools(kit: ToolKit): void {
       const record = recordOf(exec);
       const text = str(args.summary);
       if (args.summary !== undefined && text === undefined) throw new Error('dnd_end: summary 不能为空');
-      const wasActive = service.active(record.sessionKey) !== undefined;
-      const isChild = kit.manager.combatAgents?.isChild(record.agent) === true;
-      const stopped = service.stop(record.sessionKey, text);
+      let stopped: ReturnType<typeof service.stop>;
+      let wasActive: boolean;
+      let isChild: boolean;
+      if (typeof kit.manager.commitToolDndEnd === 'function') {
+        const committed = kit.manager.commitToolDndEnd(record, {
+          ...(text !== undefined ? { summary: text } : {}),
+        });
+        stopped = committed.stopped;
+        wasActive = committed.wasActive;
+        isChild = committed.isChild;
+      } else {
+        wasActive = service.active(record.sessionKey) !== undefined;
+        isChild = kit.manager.combatAgents?.isChild(record.agent) === true;
+        stopped = service.stop(record.sessionKey, text);
+      }
       if (stopped === undefined) return '现在没有进行中的团。';
       if (isChild) {
         return '已暂停并保存进度、停团交接与当前战斗状态。你只需要在本条回复中简短确认已暂停（勿推进战斗或剧情，勿发 DM 私有资料）；随后系统会自动交回主 DM 整理交接与下场备团。';

@@ -54,6 +54,7 @@ import {
 import {
   BIND_CONFIG_PATH,
   BIND_MANUAL_PATH,
+  BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
@@ -61,6 +62,7 @@ import {
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
   type BindStateWire,
+  type ModelsCatalogResponse,
   type PersonaScopeKind,
   type PersonaSummaryWire,
   type UpdateCheckResponse,
@@ -70,6 +72,7 @@ import {
 export {
   BIND_CONFIG_PATH,
   BIND_MANUAL_PATH,
+  BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
@@ -77,7 +80,7 @@ export {
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
 };
-export type { BindStateWire, PersonaScopeKind, PersonaSummaryWire, UpdateCheckResponse };
+export type { BindStateWire, ModelsCatalogResponse, PersonaScopeKind, PersonaSummaryWire, UpdateCheckResponse };
 
 /** dsh-host-webserver 的具名路由注册形状（局部投影，避免硬依赖） */
 export interface WebRoute {
@@ -155,6 +158,10 @@ export interface BindRoutesOptions {
    * 覆盖当前插件版本号（测试可注入）。
    */
   currentVersion?: string;
+  /**
+   * 读取宿主可用模型目录（含 Provider 分组、推理档位与模态元数据，零密钥）。
+   */
+  listModelCatalog?: () => Promise<ModelsCatalogResponse> | ModelsCatalogResponse;
 }
 
 /** 可经 UI 编辑的配置键（白名单：只收用户必要的字段，其余走 patch/env） */
@@ -369,6 +376,11 @@ export function registerBindRoutes(
       kind: 'exact',
       path: BIND_UPDATE_CHECK_PATH,
       handler: (req, res) => handleUpdateCheck(req, res, options, updateCache),
+    }),
+    webServer.register({
+      kind: 'exact',
+      path: BIND_MODELS_PATH,
+      handler: (req, res) => handleModels(req, res, options),
     }),
   ];
   logger.info(`im-qqbot: 端内绑定页已就绪: ${BIND_STATE_PATH}`);
@@ -702,6 +714,19 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
   if (validated.cleanup !== undefined) {
     const currentCleanup = (current.cleanup ?? {}) as Record<string, unknown>;
     validated.cleanup = { ...(validated.cleanup as Record<string, unknown>), rules: currentCleanup.rules ?? [] };
+  }
+  if (validated.modelFailover !== undefined) {
+    const currentFailover = (current.modelFailover ?? {}) as Record<string, unknown>;
+    const failover = validated.modelFailover as Record<string, unknown>;
+    validated.modelFailover = {
+      ...failover,
+      primaryApiKeyEnv: (typeof failover.primaryApiKeyEnv === 'string' && failover.primaryApiKeyEnv !== ''
+        ? failover.primaryApiKeyEnv
+        : currentFailover.primaryApiKeyEnv) ?? '',
+      backupApiKeyEnv: (typeof failover.backupApiKeyEnv === 'string' && failover.backupApiKeyEnv !== ''
+        ? failover.backupApiKeyEnv
+        : currentFailover.backupApiKeyEnv) ?? '',
+    };
   }
 
   const persisted = options.onUpdateConfig === undefined
@@ -1180,5 +1205,32 @@ async function handleUpdateCheck(
       error: err instanceof Error ? err.message : String(err),
     };
     sendJson(res, 200, payload);
+  }
+}
+
+/** 只读返回宿主可用模型目录（按 Provider 分组，含推理档位与输入模态，绝不含密钥或网关 URL） */
+async function handleModels(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: BindRoutesOptions,
+): Promise<void> {
+  if (!trusted(req)) {
+    sendJson(res, 403, { error: 'forbidden' });
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    sendJson(res, 405, { error: 'method not allowed' });
+    return;
+  }
+  if (options.listModelCatalog === undefined) {
+    const empty: ModelsCatalogResponse = { groups: [], failures: [], source: 'empty' };
+    sendJson(res, 200, empty);
+    return;
+  }
+  try {
+    const catalog = await options.listModelCatalog();
+    sendJson(res, 200, catalog);
+  } catch (err) {
+    sendJson(res, 500, { error: `获取宿主模型目录失败: ${err instanceof Error ? err.message : String(err)}` });
   }
 }

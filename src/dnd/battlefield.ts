@@ -15,6 +15,8 @@ import {
   type Weapon,
   type ReactorOption,
   changeCondition,
+  checkAirborneCrash,
+  clearMountLinks,
   findCharacter,
   isAbsent,
   isDmDelegated,
@@ -90,6 +92,7 @@ import {
 } from './grid.ts';
 import {
   SIZE_NAMES,
+  SIZE_RANK,
   actorDistanceFeet,
   canGrappleTarget,
   canPassThroughHostile,
@@ -166,9 +169,116 @@ function placedIn(c: Campaign, room: string): Array<{ ch: Character; cell: Battl
   });
 }
 
+/** 返回某骑手当前同房存活且已摆位的坐骑（不存在或不同房返回 undefined） */
+export function mountOf(c: Campaign, riderName: string): Character | undefined {
+  const mountName = c.initiative?.mounts?.[riderName];
+  if (mountName === undefined) return undefined;
+  const rider = findCharacter(c, riderName);
+  const mount = findCharacter(c, mountName);
+  if (rider === undefined || mount === undefined || isOut(rider) || isOut(mount) || rider.hp <= 0 || mount.hp <= 0) return undefined;
+  const rCell = cellOf(c, rider);
+  const mCell = cellOf(c, mount);
+  if (rCell === undefined || mCell === undefined || rCell.room !== mCell.room) return undefined;
+  return mount;
+}
+
+/** 返回骑在某坐骑背上的全部同房存活骑手 */
+export function ridersOf(c: Campaign, mountName: string): Character[] {
+  const mounts = c.initiative?.mounts;
+  if (mounts === undefined) return [];
+  const mount = findCharacter(c, mountName);
+  if (mount === undefined || isOut(mount) || mount.hp <= 0) return [];
+  const mCell = cellOf(c, mount);
+  if (mCell === undefined) return [];
+  const out: Character[] = [];
+  for (const [riderName, targetMount] of Object.entries(mounts)) {
+    if (targetMount !== mount.name) continue;
+    const rider = findCharacter(c, riderName);
+    if (rider === undefined || isOut(rider) || rider.hp <= 0) continue;
+    const rCell = cellOf(c, rider);
+    if (rCell !== undefined && rCell.room === mCell.room) out.push(rider);
+  }
+  return out;
+}
+
+/** 两个生物是否因骑乘关系允许合法重叠占格（骑手与坐骑，或共乘同一坐骑的两名骑手） */
+export function isMountedRelated(c: Campaign, nameA: string, nameB: string): boolean {
+  const mounts = c.initiative?.mounts;
+  if (mounts === undefined || nameA === nameB) return false;
+  const ma = mounts[nameA];
+  const mb = mounts[nameB];
+  return ma === nameB || mb === nameA || (ma !== undefined && ma === mb);
+}
+
+/** 生物用于测距/贴身/AoE 判定的有效占地（骑乘大型及以上坐骑时共享坐骑占地空间，符合 5e 骑乘规则） */
+function effectiveFootprintOf(c: Campaign, ch: Character, cell: BattleCell): { cell: BattleCell; span: number } {
+  const ownSpan = effectiveSpanOf(ch);
+  const mount = mountOf(c, ch.name);
+  if (mount === undefined) return { cell, span: ownSpan };
+  const mountCell = cellOf(c, mount);
+  if (mountCell === undefined || mountCell.room !== cell.room) return { cell, span: ownSpan };
+  const mountSpan = effectiveSpanOf(mount);
+  return mountSpan >= ownSpan ? { cell: mountCell, span: mountSpan } : { cell, span: ownSpan };
+}
+
+export function combatDistanceFeet(
+  c: Campaign,
+  aCell: BattleCell,
+  aCh: Character,
+  bCell: BattleCell,
+  bCh: Character,
+  grid: GridKind,
+): number {
+  const a = effectiveFootprintOf(c, aCh, aCell);
+  const b = effectiveFootprintOf(c, bCh, bCell);
+  return footprintDistanceFeet(a.cell, a.span, b.cell, b.span, grid);
+}
+
+function occupiedHint(ch: Character, occupied: Character): string {
+  if (isHostile(ch, occupied)) return '';
+  return `（若要骑乘请用 dnd_position action="mount" name="${ch.name}" mount="${occupied.name}"，无需抬高 z；若要与队友换位请用 swap="${occupied.name}"）`;
+}
+
+function syncMountedRiders(
+  c: Campaign,
+  mount: Character,
+  fromMountCell: BattleCell,
+  toMountCell: BattleCell,
+  grid: GridKind,
+  exclude?: ReadonlySet<string>,
+): Array<{ name: string; to: BattleCell }> {
+  const state = c.initiative;
+  if (state?.positions === undefined) return [];
+  const mountSpan = effectiveSpanOf(mount);
+  const mountCells = footprintCells(toMountCell, mountSpan, grid);
+  const mountCellSet = new Set(mountCells.map(cellKey));
+  const moved: Array<{ name: string; to: BattleCell }> = [];
+  for (const rider of ridersOf(c, mount.name)) {
+    if (exclude?.has(rider.name)) continue;
+    const oldCell = state.positions[rider.name];
+    const riderSpan = effectiveSpanOf(rider);
+    const dx = oldCell !== undefined ? oldCell.x - fromMountCell.x : 0;
+    const dy = oldCell !== undefined ? oldCell.y - fromMountCell.y : 0;
+    const cand = { x: toMountCell.x + dx, y: toMountCell.y + dy };
+    const candFits = cand.x >= 0 && cand.y >= 0 && cand.x <= MAX_COORD && cand.y <= MAX_COORD
+      && footprintCells(cand, riderSpan, grid).every((fc) => mountCellSet.has(cellKey(fc)));
+    const nextPos: BattleCell = {
+      x: candFits ? cand.x : toMountCell.x,
+      y: candFits ? cand.y : toMountCell.y,
+      ...(toMountCell.z !== undefined && toMountCell.z > 0 ? { z: toMountCell.z } : {}),
+      room: toMountCell.room,
+    };
+    state.positions[rider.name] = nextPos;
+    moved.push({ name: rider.name, to: nextPos });
+  }
+  return moved;
+}
+
 function occupant(c: Campaign, room: string, at: { x: number; y: number; z?: number }, except: string, span = 1): Character | undefined {
   const grid = gridOfRoom(c, room);
-  return placedIn(c, room).find(({ ch, cell }) => ch.name !== except && footprintsOverlap3D(at, span, cell, effectiveSpanOf(ch), grid))?.ch;
+  return placedIn(c, room).find(
+    ({ ch, cell }) => ch.name !== except && !isMountedRelated(c, except, ch.name) && footprintsOverlap3D(at, span, cell, effectiveSpanOf(ch), grid),
+  )?.ch;
 }
 
 function requireCoord(value: unknown, label: string): number {
@@ -249,6 +359,8 @@ export interface Placement {
   near?: string;
   /** 阵型排位优先级：front（前排）/ mid（中排）/ back（后排），自动按与敌群距离分层摆位 */
   rank?: FormationRank;
+  /** 开战/摆位时直接骑乘该坐骑（省略 x/y 时自动同步到坐骑位置并绑定骑乘） */
+  mount?: string;
   /** 不是角色卡上的东西：门、柱子、没建卡的俘虏 */
   mark?: boolean;
 }
@@ -776,16 +888,17 @@ function placeSideByRanks(
   return { note, examined: solution.examined };
 }
 
-/** 摆位/修正：不算移动力、不触发借机。支持直接坐标、near 锚点，以及按前排/中排/后排（formation / rank）全自动排阵 */
+/** 摆位/修正：不算移动力、不触发借机。支持直接坐标、near 锚点、mount 骑乘绑定，以及按前排/中排/后排（formation / rank）全自动排阵 */
 export function setPositions(
   c: Campaign,
   placements: readonly Placement[],
   formation?: FormationInput,
 ): string[] {
   const state = requireInitiative(c);
-  const { positions, marks } = state;
+  const { positions, marks, mounts } = state;
   if (positions !== undefined) state.positions = { ...positions };
   if (marks !== undefined) state.marks = { ...marks };
+  if (mounts !== undefined) state.mounts = { ...mounts };
   try {
     return placeFormation(c, state, placements, formation);
   } catch (error) {
@@ -793,6 +906,8 @@ export function setPositions(
     else state.positions = positions;
     if (marks === undefined) delete state.marks;
     else state.marks = marks;
+    if (mounts === undefined) delete state.mounts;
+    else state.mounts = mounts;
     throw error;
   }
 }
@@ -809,12 +924,19 @@ function placeFormation(
   const notes: string[] = [];
   const touchedNames: string[] = [];
   const directNames = new Set<string>();
+  const prePositions = new Map<string, BattleCell>(
+    Object.entries(state.positions ?? {}).map(([k, v]) => [k, { ...v }]),
+  );
 
+  const mountedPlacements = placements.filter((p) => p.mark !== true && p.mount !== undefined);
+  for (const p of mountedPlacements) {
+    directNames.add(requireCharacter(c, p.name).name);
+  }
   const directPlacements = placements.filter(
-    (p) => p.mark === true || p.x !== undefined || p.y !== undefined || (p.near !== undefined && p.rank === undefined),
+    (p) => p.mount === undefined && (p.mark === true || p.x !== undefined || p.y !== undefined || (p.near !== undefined && p.rank === undefined)),
   );
   const rankedFromPlacements = placements.filter(
-    (p) => p.mark !== true && p.x === undefined && p.y === undefined && p.rank !== undefined,
+    (p) => p.mark !== true && p.mount === undefined && p.x === undefined && p.y === undefined && p.rank !== undefined,
   );
 
   // 第一阶段：先放置所有地标与显式 x/y、near 单位（如直接给出的敌方站位），供后续阵型自动朝敌排布
@@ -860,8 +982,8 @@ function placeFormation(
     (state.positions ??= {})[ch.name] = { x: at.x, y: at.y, ...(z > 0 ? { z } : {}), room };
     directNames.add(ch.name);
     touchedNames.push(ch.name);
-    if (z > 0 && (ch.flySpeed ?? 0) <= 0 && ch.hover !== true && !hasCondition(ch, '飞行术')) {
-      notes.push(`【DM】${ch.name} 置于高空 ↑${z}尺，但角色卡未记录 fly_speed 且未挂「飞行术」；若天生会飞请用 dnd_character update fly_speed=60 补齐。`);
+    if (z > 0 && (ch.flySpeed ?? 0) <= 0 && ch.hover !== true && !hasCondition(ch, '飞行术') && mountOf(c, ch.name) === undefined) {
+      notes.push(`【DM】${ch.name} 置于高空 ↑${z}尺，但角色卡未记录 fly_speed 且未挂「飞行术」；若天生会飞请用 dnd_character update fly_speed=60 补齐（若为骑乘请勿抬高 z，改用 dnd_position action="mount" 绑定坐骑）。`);
     }
   }
 
@@ -942,13 +1064,71 @@ function placeFormation(
     if (result.note !== undefined) notes.push(result.note);
     for (const item of entries) {
       touchedNames.push(item.ch.name);
-      if (item.z > 0 && (item.ch.flySpeed ?? 0) <= 0 && item.ch.hover !== true && !hasCondition(item.ch, '飞行术')) {
-        notes.push(`【DM】${item.ch.name} 置于高空 ↑${item.z}尺，但角色卡未记录 fly_speed 且未挂「飞行术」；若天生会飞请用 dnd_character update fly_speed=60 补齐。`);
+      if (item.z > 0 && (item.ch.flySpeed ?? 0) <= 0 && item.ch.hover !== true && !hasCondition(item.ch, '飞行术') && mountOf(c, item.ch.name) === undefined) {
+        notes.push(`【DM】${item.ch.name} 置于高空 ↑${item.z}尺，但角色卡未记录 fly_speed 且未挂「飞行术」；若天生会飞请用 dnd_character update fly_speed=60 补齐（若为骑乘请勿抬高 z，改用 dnd_position action="mount" 绑定坐骑）。`);
       }
     }
   }
 
-  // 全部放好再查重叠：同一次调用里两个人互换位置不算冲突
+  // 第二点五阶段：结算显式 mount 骑乘摆位，并同步已被重摆的坐骑所载骑手
+  const touchedSet = new Set(touchedNames);
+  for (const p of mountedPlacements) {
+    const rider = requireCharacter(c, p.name);
+    if (isAbsent(rider)) throw new Error(`${rider.name} 已暂时移出队伍，不能摆位；等本人点「签到」归队或 dnd_character update absent=false`);
+    const mount = requireCharacter(c, p.mount!);
+    if (rider.name === mount.name) throw new Error(`${rider.name} 不能骑乘自己`);
+    if (isAbsent(mount) || isOut(mount) || mount.hp <= 0) throw new Error(`坐骑 ${mount.name} 不在场或已倒下，无法骑乘`);
+    if (isHostile(rider, mount)) throw new Error(`${mount.name} 是敌对单位，不能直接绑定骑乘`);
+    const riderRoom = roomOf(c, rider);
+    const mountCell = cellOf(c, mount);
+    if (mountCell === undefined) throw new Error(`坐骑 ${mount.name} 还没摆位，请在同一批 placements / formation 中先给出坐骑站位`);
+    if (riderRoom !== mountCell.room) throw new Error(`${rider.name} 与坐骑 ${mount.name} 不在同一个房间，不能绑定骑乘`);
+    if (state.mounts?.[mount.name] !== undefined) throw new Error(`${mount.name} 正骑在 ${state.mounts[mount.name]} 身上，不能叠罗汉`);
+    if (ridersOf(c, rider.name).length > 0) throw new Error(`${rider.name} 身上还有骑手，不能同时骑乘其他生物`);
+    const map = mapOf(c, mountCell.room);
+    const grid = gridOf(map);
+    const mountSpan = effectiveSpanOf(mount);
+    const riderSpan = effectiveSpanOf(rider);
+    const z = p.z !== undefined ? requireAltitude(p.z, `${rider.name} 的 z`, map?.ceiling) : (mountCell.z ?? 0);
+    let at: Cell = { x: mountCell.x, y: mountCell.y };
+    if (p.x !== undefined || p.y !== undefined) {
+      at = { x: requireCoord(p.x ?? mountCell.x, `${rider.name} 的 x`), y: requireCoord(p.y ?? mountCell.y, `${rider.name} 的 y`) };
+      if (!footprintsOverlap2D(at, riderSpan, mountCell, mountSpan, grid)) {
+        throw new Error(`${rider.name} 指定坐标 (${at.x},${at.y}) 不在坐骑 ${mount.name}${fmtActorCoord(mount, mountCell, grid)} 的占格范围内`);
+      }
+    }
+    (state.positions ??= {})[rider.name] = { x: at.x, y: at.y, ...(z > 0 ? { z } : {}), room: mountCell.room };
+    (state.mounts ??= {})[rider.name] = mount.name;
+    touchedSet.add(rider.name);
+    touchedNames.push(rider.name);
+    if (SIZE_RANK[effectiveSizeOf(mount)] <= SIZE_RANK[effectiveSizeOf(rider)]) {
+      notes.push(`【DM】按 5e 规则坐骑体型通常须比骑手至少大 1 档（当前 ${mount.name} 为${SIZE_NAMES[effectiveSizeOf(mount)]}、${rider.name} 为${SIZE_NAMES[effectiveSizeOf(rider)]}），请确认本桌裁定。`);
+    }
+  }
+
+  // 若坐骑在本次 set 中被挪位且其骑手未被单独改位，自动携带骑手同步；若骑手被单独移出坐骑范围则自动解绑
+  for (const name of [...touchedSet]) {
+    const ch = findCharacter(c, name);
+    const newCell = state.positions?.[name];
+    if (ch === undefined || newCell === undefined) continue;
+    const oldCell = prePositions.get(name);
+    if (oldCell !== undefined && (oldCell.x !== newCell.x || oldCell.y !== newCell.y || (oldCell.z ?? 0) !== (newCell.z ?? 0))) {
+      const movedRiders = syncMountedRiders(c, ch, oldCell, newCell, gridOfRoom(c, newCell.room), touchedSet);
+      for (const r of movedRiders) touchedNames.push(r.name);
+    }
+    const existingMountName = state.mounts?.[name];
+    if (existingMountName !== undefined && !mountedPlacements.some((p) => requireCharacter(c, p.name).name === name)) {
+      const mCh = findCharacter(c, existingMountName);
+      const mCell = mCh === undefined ? undefined : cellOf(c, mCh);
+      if (mCh === undefined || mCell === undefined || mCell.room !== newCell.room
+        || !footprintsOverlap3D(newCell, effectiveSpanOf(ch), mCell, effectiveSpanOf(mCh), gridOfRoom(c, newCell.room))) {
+        delete state.mounts![name];
+        if (Object.keys(state.mounts!).length === 0) delete state.mounts;
+      }
+    }
+  }
+
+  // 全部放好再查重叠：同一次调用里两个人互换位置或已绑定骑乘不算冲突
   for (const name of [...new Set(touchedNames)]) {
     const ch = requireCharacter(c, name);
     const cell = state.positions?.[ch.name];
@@ -959,10 +1139,13 @@ function placeFormation(
       const otherSpan = effectiveSpanOf(other);
       const otherCell = state.positions?.[other.name];
       const cellGrid = gridOfRoom(c, cell.room);
+      const mountTip = !isHostile(ch, other)
+        ? `（若为骑乘请用 dnd_position action="mount" name="${ch.name}" mount="${other.name}" 绑定，双方合法共享占格并同步移动，无需抬高 z）`
+        : '';
       if (span === 1 && otherSpan === 1) {
-        notes.push(`【DM】${ch.name} 和 ${other.name} 在同一格 ${fmtCoord(cell)}，不是故意的话改一下。`);
+        notes.push(`【DM】${ch.name} 和 ${other.name} 在同一格 ${fmtCoord(cell)}，不是故意的话改一下${mountTip}。`);
       } else {
-        notes.push(`【DM】${ch.name}${fmtActorCoord(ch, cell, cellGrid)} 和 ${other.name}${otherCell ? fmtActorCoord(other, otherCell, cellGrid) : ''} 占格重叠，不是故意的话改一下。`);
+        notes.push(`【DM】${ch.name}${fmtActorCoord(ch, cell, cellGrid)} 和 ${other.name}${otherCell ? fmtActorCoord(other, otherCell, cellGrid) : ''} 占格重叠，不是故意的话改一下${mountTip}。`);
       }
     }
   }
@@ -1048,7 +1231,229 @@ export function removePosition(c: Campaign, name: string): string {
   }
   const ch = requireCharacter(c, name);
   delete state.positions?.[ch.name];
+  clearMountLinks(state, ch.name);
   return `${ch.name} 已从站位上拿掉`;
+}
+
+export interface MountOptions {
+  x?: number;
+  y?: number;
+  dash?: boolean;
+  reaction?: boolean;
+  ignoreStateMods?: boolean;
+}
+
+/** 骑上坐骑（5e：需位于 5 尺内，消耗一半移动力；绑定后双方合法共享占格，移动坐骑自动携带骑手同步移动） */
+export function mountOnGrid(c: Campaign, riderName: string, mountName: string, options: MountOptions = {}): string {
+  const state = requireInitiative(c);
+  const rider = requireCharacter(c, riderName);
+  const mount = requireCharacter(c, mountName);
+  if (rider.name === mount.name) throw new Error('不能骑乘自己');
+  if (isAbsent(rider) || isOut(rider) || rider.hp <= 0) throw new Error(`${rider.name} 不在场或已倒下，无法骑乘`);
+  if (isAbsent(mount) || isOut(mount) || mount.hp <= 0) throw new Error(`坐骑 ${mount.name} 不在场或已倒下，无法骑乘`);
+  if (isHostile(rider, mount) && options.ignoreStateMods !== true) {
+    throw new Error(`${mount.name} 是敌对单位，不能直接骑乘（5e 仅允许骑乘自愿生物；特殊裁定传 ignore_state_mods=true）`);
+  }
+  const riderCell = cellOf(c, rider);
+  const mountCell = cellOf(c, mount);
+  if (riderCell === undefined) throw new Error(`${rider.name} 还没摆位，先 dnd_position set`);
+  if (mountCell === undefined) throw new Error(`坐骑 ${mount.name} 还没摆位，先 dnd_position set`);
+  if (riderCell.room !== mountCell.room) throw new Error(`${rider.name} 与 ${mount.name} 不在同一个房间，无法骑乘`);
+  if (state.mounts?.[mount.name] !== undefined) {
+    throw new Error(`${mount.name} 正骑在 ${state.mounts[mount.name]} 身上，不能叠罗汉`);
+  }
+  const existingRiders = ridersOf(c, rider.name);
+  if (existingRiders.length > 0) {
+    throw new Error(`${rider.name} 身上还有骑手（${existingRiders.map((r) => r.name).join('、')}），不能同时骑乘其他生物`);
+  }
+  const map = mapOf(c, mountCell.room);
+  const grid = gridOf(map);
+  const riderSpan = effectiveSpanOf(rider);
+  const mountSpan = effectiveSpanOf(mount);
+
+  const targetCoord: Cell = options.x !== undefined || options.y !== undefined
+    ? { x: requireCoord(options.x ?? mountCell.x, 'x'), y: requireCoord(options.y ?? mountCell.y, 'y') }
+    : { x: mountCell.x, y: mountCell.y };
+  if (!footprintsOverlap2D(targetCoord, riderSpan, mountCell, mountSpan, grid)) {
+    throw new Error(`指定的 (${targetCoord.x},${targetCoord.y}) 不在坐骑 ${mount.name}${fmtActorCoord(mount, mountCell, grid)} 的占格范围内`);
+  }
+  const nextCell: BattleCell = {
+    x: targetCoord.x,
+    y: targetCoord.y,
+    ...(mountCell.z !== undefined && mountCell.z > 0 ? { z: mountCell.z } : {}),
+    room: mountCell.room,
+  };
+
+  if (state.mounts?.[rider.name] === mount.name) {
+    (state.positions ??= {})[rider.name] = nextCell;
+    return `${rider.name} 已骑在 ${mount.name} 身上（${fmtActorCoord(rider, nextCell, grid)}）。`;
+  }
+
+  const dist = actorDistanceFeet(riderCell, rider, mountCell, mount, grid);
+  if (dist > MELEE_REACH_FEET) {
+    throw new Error(`${rider.name} 离 ${mount.name} 还有 ${dist} 尺，先 dnd_position move to="${mount.name}" 贴近到 5 尺内再上马`);
+  }
+  if (!footprintsOverlap3D(riderCell, riderSpan, mountCell, mountSpan, grid)
+    && wallBetweenFootprints(map, riderCell, riderSpan, mountCell, mountSpan) !== undefined) {
+    throw new Error(`${rider.name} 与 ${mount.name} 之间隔着墙或障碍，无法直接上马`);
+  }
+
+  const reaction = options.reaction === true;
+  let cost = 0;
+  let totalFeet = state.moved?.[rider.name] ?? 0;
+  let speed = rider.speed ?? DEFAULT_SPEED;
+  if (!reaction && options.ignoreStateMods !== true) {
+    const moveInfo = movementSpeedInfo(rider, rider.speed ?? DEFAULT_SPEED);
+    if (moveInfo.zeroSpeed) {
+      throw new Error(`${rider.name} 当前移动速度为 0（${moveInfo.zeroReasons.join('、')}），无法上马`);
+    }
+    const alreadyDashed = state.dashed?.includes(rider.name) === true;
+    const wantsDash = options.dash === true && !alreadyDashed;
+    if (wantsDash) assertTurnActionAllowed(ensureTurnState(c), rider, 'action');
+    const dashed = alreadyDashed || wantsDash;
+    speed = moveInfo.baseSpeed * (dashed ? 2 : 1);
+    cost = Math.floor(moveInfo.baseSpeed / 2);
+    if (totalFeet + cost > speed) {
+      throw new Error(`${rider.name} 上马需消耗一半移动力（${cost} 尺），本回合剩余 ${Math.max(0, speed - totalFeet)}/${speed} 尺不足${dashed ? '' : '（若冲刺请传 dash=true）'}`);
+    }
+    if (wantsDash) {
+      state.dashed = [...(state.dashed ?? []), rider.name];
+      const ts = ensureTurnState(c);
+      if (ts?.actor === rider.name) ts.actionUsed ??= '冲刺';
+    }
+    totalFeet += cost;
+    (state.moved ??= {})[rider.name] = totalFeet;
+  }
+
+  (state.positions ??= {})[rider.name] = nextCell;
+  (state.mounts ??= {})[rider.name] = mount.name;
+  pushLog(c, `${rider.name} 骑上 ${mount.name}（${fmtCoord(nextCell)}）`);
+
+  const lines = [
+    `${rider.name}${cost > 0 ? ` 花费 ${cost} 尺移动力（半速）` : ' '}骑上 ${mount.name}，同步至 ${fmtActorCoord(rider, nextCell, grid)}${cost > 0 ? `（本回合累计 ${totalFeet}/${speed} 尺）` : ''}。`,
+    `此后移动坐骑 ${mount.name} 会自动携带 ${rider.name} 同步移动，双方合法共享占格不判重叠；下马用 dnd_position action="dismount" name="${rider.name}"。`,
+  ];
+  const rSize = effectiveSizeOf(rider);
+  const mSize = effectiveSizeOf(mount);
+  if (SIZE_RANK[mSize] <= SIZE_RANK[rSize]) {
+    lines.push(`【DM】按 5e 规则坐骑体型通常须比骑手至少大 1 档（当前 ${mount.name} 为${SIZE_NAMES[mSize]}、${rider.name} 为${SIZE_NAMES[rSize]}），请确认本桌裁定。`);
+  }
+  return lines.join('\n');
+}
+
+export interface DismountOptions {
+  x?: number;
+  y?: number;
+  z?: number;
+  dash?: boolean;
+  reaction?: boolean;
+  ignoreStateMods?: boolean;
+  roller?: Roller;
+  globalEffects?: Record<string, CustomEffectDef>;
+}
+
+/** 下马（5e：消耗一半移动力，落到坐骑 5 尺内不重叠的相邻空格；高空下马自动判定坠落） */
+export function dismountOnGrid(c: Campaign, riderName: string, options: DismountOptions = {}): string {
+  const state = requireInitiative(c);
+  const rider = requireCharacter(c, riderName);
+  const mountName = state.mounts?.[rider.name];
+  if (mountName === undefined) throw new Error(`${rider.name} 当前没有处于骑乘状态`);
+  const mount = findCharacter(c, mountName);
+  const mountCell = mount === undefined ? undefined : cellOf(c, mount);
+  if (mount === undefined || mountCell === undefined || isOut(mount) || mount.hp <= 0 || mountCell.room !== roomOf(c, rider)) {
+    delete state.mounts![rider.name];
+    if (Object.keys(state.mounts!).length === 0) delete state.mounts;
+    return `${rider.name} 已解除骑乘状态。`;
+  }
+
+  const map = mapOf(c, mountCell.room);
+  const grid = gridOf(map);
+  const riderSpan = effectiveSpanOf(rider);
+  const mountSpan = effectiveSpanOf(mount);
+  const landingZ = options.z !== undefined ? requireAltitude(options.z, 'z', map?.ceiling) : (mountCell.z ?? 0);
+  const occupiedByAnyOther = (at: { x: number; y: number; z?: number }): Character | undefined =>
+    placedIn(c, mountCell.room).find(
+      ({ ch, cell }) => ch.name !== rider.name && footprintsOverlap3D(at, riderSpan, cell, effectiveSpanOf(ch), grid),
+    )?.ch;
+
+  let dest: Cell;
+  if (options.x !== undefined || options.y !== undefined) {
+    dest = { x: requireCoord(options.x ?? mountCell.x, 'x'), y: requireCoord(options.y ?? mountCell.y, 'y') };
+    const oob = grid === 'hex'
+      ? footprintCells(dest, riderSpan, 'hex').some((fc) => fc.x < 0 || fc.y < 0 || fc.x > MAX_COORD || fc.y > MAX_COORD)
+      : (dest.x + riderSpan - 1 > MAX_COORD || dest.y + riderSpan - 1 > MAX_COORD);
+    if (oob) throw new Error(`${rider.name} 下马落点 (${dest.x},${dest.y}) 超出坐标范围 0-${MAX_COORD}`);
+    if (footprintBlocksMove(map, dest, riderSpan, landingZ >= 15)) {
+      const blockedCell = footprintCells(dest, riderSpan, grid).find((fc) => blocksMove(map, fc, landingZ >= 15)) ?? dest;
+      throw new Error(`(${blockedCell.x},${blockedCell.y}) 是${terrainHere(map!, blockedCell)}，无法下马落脚`);
+    }
+    const cand3d = { ...dest, z: landingZ };
+    if (footprintsOverlap3D(cand3d, riderSpan, mountCell, mountSpan, grid)) {
+      throw new Error(`下马落点 ${fmtCoord(cand3d)} 仍在坐骑 ${mount.name} 的占格内，请选坐骑周围 5 尺的空格`);
+    }
+    if (footprintDistanceFeet(cand3d, riderSpan, mountCell, mountSpan, grid) > MELEE_REACH_FEET) {
+      throw new Error(`下马落点 ${fmtCoord(cand3d)} 离坐骑 ${mount.name} 超过 5 尺，请选相邻空格`);
+    }
+    if (wallBetweenFootprints(map, dest, riderSpan, mountCell, mountSpan) !== undefined) {
+      throw new Error(`下马落点 (${dest.x},${dest.y}) 与坐骑 ${mount.name} 之间隔着墙或障碍`);
+    }
+    const clash = occupiedByAnyOther(cand3d);
+    if (clash !== undefined) throw new Error(`${fmtCoord(cand3d)} 已经站着 ${clash.name}，换一格下马`);
+  } else {
+    const taken = (cand: Cell): boolean => {
+      const cand3d = { ...cand, z: landingZ };
+      return footprintsOverlap3D(cand3d, riderSpan, mountCell, mountSpan, grid)
+        || footprintDistanceFeet(cand3d, riderSpan, mountCell, mountSpan, grid) > MELEE_REACH_FEET
+        || wallBetweenFootprints(map, cand, riderSpan, mountCell, mountSpan) !== undefined
+        || occupiedByAnyOther(cand3d) !== undefined;
+    };
+    const free = nearestFree(map, footprintCells(mountCell, mountSpan, grid), taken, riderSpan);
+    if (free === undefined || footprintDistanceFeet({ ...free, z: landingZ }, riderSpan, mountCell, mountSpan, grid) > MELEE_REACH_FEET) {
+      throw new Error(`坐骑 ${mount.name} 周围 5 尺没有可落脚的空格，无法下马`);
+    }
+    dest = free;
+  }
+
+  const reaction = options.reaction === true;
+  let cost = 0;
+  let totalFeet = state.moved?.[rider.name] ?? 0;
+  let speed = rider.speed ?? DEFAULT_SPEED;
+  if (!reaction && options.ignoreStateMods !== true) {
+    const moveInfo = movementSpeedInfo(rider, rider.speed ?? DEFAULT_SPEED);
+    if (moveInfo.zeroSpeed) {
+      throw new Error(`${rider.name} 当前移动速度为 0（${moveInfo.zeroReasons.join('、')}），无法主动下马`);
+    }
+    const alreadyDashed = state.dashed?.includes(rider.name) === true;
+    const wantsDash = options.dash === true && !alreadyDashed;
+    if (wantsDash) assertTurnActionAllowed(ensureTurnState(c), rider, 'action');
+    const dashed = alreadyDashed || wantsDash;
+    speed = moveInfo.baseSpeed * (dashed ? 2 : 1);
+    cost = Math.floor(moveInfo.baseSpeed / 2);
+    if (totalFeet + cost > speed) {
+      throw new Error(`${rider.name} 下马需消耗一半移动力（${cost} 尺），本回合剩余 ${Math.max(0, speed - totalFeet)}/${speed} 尺不足${dashed ? '' : '（若冲刺请传 dash=true）'}`);
+    }
+    if (wantsDash) {
+      state.dashed = [...(state.dashed ?? []), rider.name];
+      const ts = ensureTurnState(c);
+      if (ts?.actor === rider.name) ts.actionUsed ??= '冲刺';
+    }
+    totalFeet += cost;
+    (state.moved ??= {})[rider.name] = totalFeet;
+  }
+
+  const landingCell: BattleCell = { x: dest.x, y: dest.y, ...(landingZ > 0 ? { z: landingZ } : {}), room: mountCell.room };
+  (state.positions ??= {})[rider.name] = landingCell;
+  delete state.mounts![rider.name];
+  if (Object.keys(state.mounts!).length === 0) delete state.mounts;
+  pushLog(c, `${rider.name} 从 ${mount.name} 下马至 ${fmtCoord(landingCell)}`);
+
+  const crashLines = landingZ > 0 ? checkAirborneCrash(c, rider, options.roller ?? cryptoRoller, options.globalEffects) : [];
+  const finalCell = state.positions[rider.name] ?? landingCell;
+  const lines = [
+    `${rider.name}${cost > 0 ? ` 花费 ${cost} 尺移动力（半速）` : ' '}从 ${mount.name} 下马，落位 ${fmtActorCoord(rider, finalCell, grid)}${cost > 0 ? `（本回合累计 ${totalFeet}/${speed} 尺）` : ''}。`,
+    ...crashLines.map((l) => `【DM】${l}`),
+  ];
+  return lines.join('\n');
 }
 
 /** 放置或更新战场持续区域效果（黑暗术、毒雾、蛛网术、荆棘丛生、月华之光等） */
@@ -1203,6 +1608,7 @@ export interface MoveResult {
   /** 走完贴着的敌人 */
   adjacent: string[];
   dragged?: { name: string; to: BattleCell };
+  carriedRiders?: Array<{ name: string; to: BattleCell }>;
   swapped?: { name: string; from: BattleCell; to: BattleCell };
   /** 移动力不够、没走到想去的地方 */
   short?: string;
@@ -1256,9 +1662,22 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const squeezingMove = (request.squeeze === true || hasCondition(ch, '挤压')) && rawSpan > 1;
   const moveSpan = squeezingMove ? Math.max(1, rawSpan - 1) : rawSpan;
   const sizeNotes: string[] = [];
+  const mountedRiders = ridersOf(c, ch.name);
+  const riderNames = new Set(mountedRiders.map((r) => r.name));
+  const currentMount = mountOf(c, ch.name);
+  const currentMountCell = currentMount === undefined ? undefined : cellOf(c, currentMount);
 
   if (swapPartner !== undefined) {
     if (swapPartner.name === ch.name) throw new Error('不能和自己交换站位');
+    if (currentMount !== undefined) {
+      throw new Error(`${ch.name} 正骑在 ${currentMount.name} 身上，无法直接与队友换位（请先下马，或直接移动坐骑 ${currentMount.name}）`);
+    }
+    if (mountedRiders.length > 0) {
+      throw new Error(`${ch.name} 背上正载着 ${mountedRiders.map((r) => r.name).join('、')}，无法直接与队友换位`);
+    }
+    if (mountOf(c, swapPartner.name) !== undefined || ridersOf(c, swapPartner.name).length > 0) {
+      throw new Error(`${swapPartner.name} 当前处于骑乘状态，无法直接与队友交换站位`);
+    }
     if (rawSpan !== effectiveSpanOf(swapPartner)) {
       throw new Error(`${ch.name}（${sizeLabel(moverSize, rawSpan, grid)}）与 ${swapPartner.name}（${sizeLabel(effectiveSizeOf(swapPartner), effectiveSpanOf(swapPartner), grid)}）占地格数不同，无法直接互换站位；请各自移动或由大体型方主动让位`);
     }
@@ -1303,7 +1722,21 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     : (request.z !== undefined ? requireAltitude(request.z, 'z', map?.ceiling) : fromZ);
   const isAirborneMove = fromZ > 0 || targetZ > 0 || allyZ > 0;
   const canFly = (ch.flySpeed ?? 0) > 0 || ch.hover === true || hasCondition(ch, '飞行术');
-  if ((targetZ > 0 || (swapPartner !== undefined && allyZ > 0)) && !canFly && request.ignoreStateMods !== true) {
+  const explicitMove = request.x !== undefined || request.y !== undefined;
+  const targetMove = request.to ?? request.adjacentTo;
+  const pureVerticalMove = swapPartner === undefined && !explicitMove && targetMove === undefined && request.awayFrom === undefined && request.z !== undefined;
+  const stayingOnMount = currentMount !== undefined && currentMountCell !== undefined && (
+    (pureVerticalMove && targetZ === (currentMountCell.z ?? 0))
+    || (explicitMove && targetZ === (currentMountCell.z ?? 0)
+      && footprintsOverlap2D(
+        { x: request.x ?? from.x, y: request.y ?? from.y },
+        moveSpan,
+        currentMountCell,
+        effectiveSpanOf(currentMount),
+        grid,
+      ))
+  );
+  if ((targetZ > 0 || (swapPartner !== undefined && allyZ > 0)) && !canFly && !stayingOnMount && request.ignoreStateMods !== true) {
     if (teleport) {
       sizeNotes.push(`${ch.name} 瞬移至离地 z=${targetZ} 尺（无飞行速度，若无攀爬/蛛行/高台支撑请按坠落结算）`);
     } else {
@@ -1341,15 +1774,21 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const ts = ensureTurnState(c);
   const autoStandUp = isProne && !crawling && ts?.stoodUp !== true;
   const standCost = autoStandUp ? Math.floor(baseSpeed / 2) : 0;
+  const plannedLeaveMount = currentMount !== undefined && currentMountCell !== undefined && !stayingOnMount;
+  const autoDismount = plannedLeaveMount && !teleport && !reaction && request.ignoreStateMods !== true;
+  const dismountCost = autoDismount ? Math.floor(baseSpeed / 2) : 0;
   if (autoStandUp && request.interrupt === true && usedBefore + standCost > plannedSpeed) {
     throw new Error(`${ch.name} 处于「倒地」，起身需先消耗一半速度（${standCost} 尺），但本回合只剩 ${Math.max(0, plannedSpeed - usedBefore)}/${plannedSpeed} 尺移动力；${plannedDash ? '' : '若冲刺请传 dash=true，'}若倒地爬行请传 crawl=true`);
   }
-  const used = usedBefore + standCost;
+  if (autoDismount && request.interrupt === true && usedBefore + standCost + dismountCost > plannedSpeed) {
+    throw new Error(`${ch.name} 正骑在 ${currentMount!.name} 身上，下马需先消耗一半速度（${dismountCost} 尺），但本回合只剩 ${Math.max(0, plannedSpeed - usedBefore - standCost)}/${plannedSpeed} 尺移动力；${plannedDash ? '' : '若冲刺请传 dash=true，'}若本意是骑乘移动请改为移动坐骑 ${currentMount!.name}`);
+  }
+  const used = usedBefore + standCost + dismountCost;
 
   const dragged = request.drag === undefined ? undefined : requireCharacter(c, request.drag);
   if (dragged !== undefined) {
     const at = cellOf(c, dragged);
-    if (at === undefined || at.room !== from.room || actorDistanceFeet(at, dragged, from, ch, grid) > MELEE_REACH_FEET) throw new Error(`${dragged.name} 不在 ${ch.name} 身边，拖不了；先走过去`);
+    if (at === undefined || at.room !== from.room || combatDistanceFeet(c, at, dragged, from, ch, grid) > MELEE_REACH_FEET) throw new Error(`${dragged.name} 不在 ${ch.name} 身边，拖不了；先走过去`);
     if (!canGrappleTarget(moverSize, effectiveSizeOf(dragged))) {
       sizeNotes.push(`${dragged.name}（${SIZE_NAMES[effectiveSizeOf(dragged)]}）比 ${ch.name}（${SIZE_NAMES[moverSize]}）大 2 档以上，按 5e 规则常规擒抱无法拖带，请确认是否有特殊能力`);
     }
@@ -1358,7 +1797,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const keepCell = keep === undefined ? undefined : cellOf(c, keep);
   if (keep !== undefined && (keepCell === undefined || keepCell.room !== from.room)) throw new Error(`${keep.name} 不在这个房间的站位上`);
 
-  const others = placedIn(c, from.room).filter(({ ch: o }) => o.name !== ch.name && o.name !== dragged?.name);
+  const others = placedIn(c, from.room).filter(({ ch: o }) => o.name !== ch.name && o.name !== dragged?.name && !riderNames.has(o.name));
   const foes = others.filter(({ ch: o }) => isHostile(ch, o));
   const moverInvisible = request.ignoreStateMods !== true && isInvisibleState(ch) && !hasCondition(ch, '妖火');
   const reactors = moverInvisible ? [] : foes.filter(({ ch: o }) => inInitiative(c, o.name) && canReact(o) && !hasCondition(o, '失明') && reactionBlocked(c, o.name) === undefined
@@ -1431,7 +1870,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       dest = { x: from.x, y: from.y };
       if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 无法落脚`);
       const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
-      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度`);
+      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度${occupiedHint(ch, occupied)}`);
       const jumpFeet = distanceFeet(from, { ...dest, z: targetZ }, grid);
       if (maxTeleportFeet !== undefined && jumpFeet > maxTeleportFeet) {
         throw new Error(`瞬移距离 ${jumpFeet} 尺超过上限 ${maxTeleportFeet} 尺（起点 ${fmtCoord(from)} → 目标 ${fmtCoord({ ...dest, z: targetZ })}）`);
@@ -1452,7 +1891,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
         throw new Error(`(${blockedCell.x},${blockedCell.y}) 是${terrainHere(map!, blockedCell)}，无法瞬移落脚；换一格或传 to`);
       }
       const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
-      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，无法瞬移到已被占用的格子`);
+      if (occupied !== undefined) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，无法瞬移到已被占用的格子${occupiedHint(ch, occupied)}`);
       const jumpFeet = distanceFeet(from, { ...dest, z: targetZ }, grid);
       if (maxTeleportFeet !== undefined && jumpFeet > maxTeleportFeet) {
         throw new Error(`瞬移距离 ${jumpFeet} 尺超过上限 ${maxTeleportFeet} 尺（起点 ${fmtCoord(from)} → 目标 ${fmtCoord({ ...dest, z: targetZ })}）`);
@@ -1636,7 +2075,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) throw new Error(`(${dest.x},${dest.y}) 无法停靠`);
     const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
     if (occupied !== undefined && occupied.name !== dragged?.name) {
-      throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度`);
+      throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格或换高度${occupiedHint(ch, occupied)}`);
     }
     path = [{ x: from.x, y: from.y }];
     horizFeet = 0;
@@ -1655,7 +2094,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       throw new Error(`(${blockedCell.x},${blockedCell.y}) 是${terrainHere(map!, blockedCell)}，站不上去；要去旁边用 to${sqHint}`);
     }
     const occupied = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
-    if (occupied !== undefined && occupied.name !== dragged?.name) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格，或用 to`);
+    if (occupied !== undefined && occupied.name !== dragged?.name) throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${occupied.name}，换一格，或用 to${occupiedHint(ch, occupied)}`);
     const hasExtraTerrain = map !== undefined || foes.length > 0 || (state.zones?.length ?? 0) > 0
       || c.characters.some((o) => o.name !== ch.name && (o.activeStates?.length ?? 0) > 0);
     if (!hasExtraTerrain) {
@@ -1779,7 +2218,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const blocker = occupant(c, from.room, { ...dest, z: targetZ }, ch.name, moveSpan);
   const allowedSwapOccupant = swapPartner !== undefined && request.swapApproved === true && blocker?.name === swapPartner.name;
   if (blocker !== undefined && blocker.name !== dragged?.name && !allowedSwapOccupant) {
-    throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${blocker.name}，换一格，或用 to`);
+    throw new Error(`${fmtCoord({ ...dest, z: targetZ })} 已经站着 ${blocker.name}，换一格，或用 to${occupiedHint(ch, blocker)}`);
   }
   if (keepCell !== undefined && footprintDistanceFeet({ ...dest, z: targetZ }, moveSpan, keepCell, effectiveSpanOf(keep!), grid) > MELEE_REACH_FEET) {
     throw new Error(`走到 ${fmtCoord({ ...dest, z: targetZ })} 就不贴着 ${keep!.name} 了；不给坐标、传 to + keep_adjacent，工具会挑贴着他的格子`);
@@ -1906,8 +2345,12 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     }
   }
 
+  const actuallyLeftMount = currentMount !== undefined && currentMountCell !== undefined
+    && !footprintsOverlap3D({ ...fullDest, z: fullDestZ }, moveSpan, currentMountCell, effectiveSpanOf(currentMount), grid);
+  const finalDismountCost = autoDismount && actuallyLeftMount ? dismountCost : 0;
+
   // 未超出基础速度前就因借机或等待队友同意换位暂停时，不提前扣掉冲刺和主动作；等后续 settle 继续超速路段时再落账
-  const actualTotal = usedBefore + standCost + feet;
+  const actualTotal = usedBefore + standCost + finalDismountCost + feet;
   const pausedForConsent = swapPartner !== undefined && request.swapApproved !== true && opportunity === undefined;
   const deferDash = (opportunity !== undefined || pausedForConsent) && wantsDash && !alreadyDashed && actualTotal <= baseSpeed;
   if (deferDash && opportunity !== undefined) {
@@ -1973,7 +2416,9 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const finalStep = path3d.at(-1)!;
   const to: BattleCell = { x: finalStep.x, y: finalStep.y, ...(finalStep.z !== undefined && finalStep.z > 0 ? { z: finalStep.z } : {}), room: from.room };
   (state.positions ??= {})[ch.name] = to;
+  const carriedRiders = mountedRiders.length > 0 ? syncMountedRiders(c, ch, from, to, grid) : [];
   let draggedTo: { name: string; to: BattleCell } | undefined;
+  let draggedDismountedFrom: string | undefined;
   if (dragged !== undefined) {
     // 拖着的人落在你走过的最后一格（多格生物时挑紧邻新占格且不重叠的最近空格）
     const behind = path3d.length >= 2 ? path3d[path3d.length - 2]! : undefined;
@@ -1994,6 +2439,11 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       }
       state.positions[dragged.name] = cell;
       draggedTo = { name: dragged.name, to: cell };
+      if (state.mounts?.[dragged.name] !== undefined) {
+        draggedDismountedFrom = state.mounts[dragged.name];
+        delete state.mounts[dragged.name];
+        if (Object.keys(state.mounts).length === 0) delete state.mounts;
+      }
     }
   }
   let swapped: MoveResult['swapped'];
@@ -2045,6 +2495,21 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   if (dragged !== undefined && dragFactor === 1) {
     notes.push(`${ch.name}（${SIZE_NAMES[moverSize]}）比 ${dragged.name}（${SIZE_NAMES[effectiveSizeOf(dragged)]}）大至少 2 档，拖带免双倍移动力惩罚`);
   }
+  if (draggedDismountedFrom !== undefined) {
+    notes.push(`${dragged!.name} 被拖离坐骑 ${draggedDismountedFrom}，已自动解除骑乘绑定`);
+  }
+  if (actuallyLeftMount && currentMount !== undefined) {
+    delete state.mounts?.[ch.name];
+    if (state.mounts !== undefined && Object.keys(state.mounts).length === 0) delete state.mounts;
+    if (finalDismountCost > 0) {
+      notes.push(`已自动花费 ${finalDismountCost} 尺移动力从 ${currentMount.name} 下马并解除骑乘（若本意是骑乘移动，请 dnd_undo 后改移动坐骑 ${currentMount.name}）`);
+    } else {
+      notes.push(`已解除与坐骑 ${currentMount.name} 的骑乘绑定`);
+    }
+  }
+  if (carriedRiders.length > 0 && (provokes.length > 0 || opportunity !== undefined)) {
+    notes.push(`坐骑 ${ch.name} 触发借机时（5e 规则），敌方借机攻击可选择以坐骑或骑手（${carriedRiders.map((r) => r.name).join('、')}）为目标`);
+  }
   if (autoStandUp) {
     changeCondition(c, ch.name, '倒地', false);
     if (ts !== undefined && ts.actor === ch.name) ts.stoodUp = true;
@@ -2052,7 +2517,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   } else if (crawling) {
     notes.push(`${ch.name} 保持倒地爬行（每格算双倍耗速）`);
   }
-  if (!teleport && !reaction) moved[ch.name] = (moved[ch.name] ?? 0) + standCost + feet;
+  if (!teleport && !reaction) moved[ch.name] = (moved[ch.name] ?? 0) + standCost + finalDismountCost + feet;
   state.moved = moved;
 
   const hazardLines = settleMovementHazards(c, ch, path3d, options.roller ?? cryptoRoller, options.globalEffects, moveSpan);
@@ -2189,6 +2654,10 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
       `领域/拆分移动提醒：本次移动经过「${crossedDomains.join('、')}」。5e 允许在动作、多次攻击、附赠动作前后拆分移动${splitTips.length > 0 ? `——${splitTips.join('；')}` : ''}`,
     );
   }
+  if (carriedRiders.length > 0 && (crossedHazards.length > 0 || crossedDomains.length > 0)) {
+    const touched = [...new Set([...crossedHazards, ...crossedDomains])];
+    notes.push(`骑手 ${carriedRiders.map((r) => r.name).join('、')} 随 ${ch.name} 同步经过「${touched.join('、')}」，请按法术效果确认骑手是否同样受影响`);
+  }
 
   if (swapped !== undefined && swapPartner !== undefined) {
     const allyHazardLines = settleMovementHazards(c, swapPartner, [swapped.from, swapped.to], options.roller ?? cryptoRoller, options.globalEffects);
@@ -2267,6 +2736,7 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     ...(area !== undefined && area.kind !== 'wall' ? { where: areaName(area) } : {}),
     adjacent: adjacentFoes(c, ch, postPos),
     ...(draggedTo !== undefined ? { dragged: draggedTo } : {}),
+    ...(carriedRiders.length > 0 ? { carriedRiders } : {}),
     ...(swapped !== undefined ? { swapped } : {}),
     ...(short !== undefined ? { short } : {}),
     notes,
@@ -2293,6 +2763,9 @@ export function moveResultText(r: MoveResult): string {
   ].filter(Boolean);
   const partnerSuffix = [
     r.dragged !== undefined ? `；${r.dragged.name} 在 ${fmtCoord(r.dragged.to)}` : '',
+    r.carriedRiders !== undefined && r.carriedRiders.length > 0
+      ? `；携骑手 ${r.carriedRiders.map((cr) => `${cr.name}→${fmtCoord(cr.to)}`).join('、')}`
+      : '',
     r.swapped !== undefined ? `；${r.swapped.name} 换至 ${fmtCoord(r.swapped.to)}` : '',
   ].join('');
   lines.push(`现在：${now.join('；')}${partnerSuffix}`);
@@ -2320,11 +2793,11 @@ export function moveResultText(r: MoveResult): string {
   return lines.join('\n');
 }
 
-/** 敌对且贴身的人（按占地边缘距离 ≤ 5 尺判定） */
+/** 敌对且贴身的人（按占地边缘距离 ≤ 5 尺判定；骑乘大型及以上坐骑时共享坐骑占地空间） */
 function adjacentFoes(c: Campaign, ch: Character, cell: BattleCell): string[] {
   const grid = gridOfRoom(c, cell.room);
   return placedIn(c, cell.room)
-    .filter(({ ch: other, cell: at }) => other.name !== ch.name && isHostile(ch, other) && actorDistanceFeet(cell, ch, at, other, grid) <= MELEE_REACH_FEET)
+    .filter(({ ch: other, cell: at }) => other.name !== ch.name && isHostile(ch, other) && combatDistanceFeet(c, cell, ch, at, other, grid) <= MELEE_REACH_FEET)
     .map(({ ch: other }) => other.name);
 }
 
@@ -2413,10 +2886,13 @@ export function combatReachabilityHint(
     return best;
   };
 
+  const myFp = effectiveFootprintOf(c, ch, from);
   const reachable: string[] = [];
   for (const foe of foes) {
     const foeSpan = effectiveSpanOf(foe.ch);
-    if (footprintDistanceFeet(from, chSpan, foe.cell, foeSpan, grid) <= meleeReach && wallBetweenFootprints(map, from, chSpan, foe.cell, foeSpan) === undefined) continue;
+    const foeFp = effectiveFootprintOf(c, foe.ch, foe.cell);
+    if (footprintDistanceFeet(myFp.cell, myFp.span, foeFp.cell, foeFp.span, grid) <= meleeReach
+      && wallBetweenFootprints(map, myFp.cell, myFp.span, foeFp.cell, foeFp.span) === undefined) continue;
     const safeFeet = minFeetToFoe(safeReached, foe.cell, foeSpan);
     const anyFeet = minFeetToFoe(anyReached, foe.cell, foeSpan);
     if (safeFeet !== undefined) {
@@ -2449,17 +2925,20 @@ export function turnPositionNote(c: Campaign, name: string, globalEffects?: Reco
   const grid = gridOf(map);
   const area = map === undefined || (cell.z ?? 0) >= 15 ? undefined : areaAt(map, cell);
   const zonesHere = zonesAtFootprint(c, cell.room, cell, effectiveSpanOf(ch));
-  let where = `【站位】${ch.name}${fmtActorCoord(ch, cell, grid)}${area !== undefined && area.kind !== 'wall' ? `（${areaName(area)}）` : ''}${zonesHere.length > 0 ? `（处于区域：${zonesHere.map((z) => z.name).join('、')}）` : ''}`;
+  const mountedOn = mountOf(c, ch.name);
+  const mountTag = mountedOn !== undefined ? `[骑乘:${mountedOn.name}]` : '';
+  let where = `【站位】${ch.name}${fmtActorCoord(ch, cell, grid)}${mountTag}${area !== undefined && area.kind !== 'wall' ? `（${areaName(area)}）` : ''}${zonesHere.length > 0 ? `（处于区域：${zonesHere.map((z) => z.name).join('、')}）` : ''}`;
   if (adjacent.length > 0) where += `，贴身：${adjacent.join('、')}`;
   else if (foes.length > 0) {
-    const nearest = foes.map((f) => ({ name: f.ch.name, feet: actorDistanceFeet(cell, ch, f.cell, f.ch, grid) })).sort((a, b) => a.feet - b.feet)[0]!;
+    const nearest = foes.map((f) => ({ name: f.ch.name, feet: combatDistanceFeet(c, cell, ch, f.cell, f.ch, grid) })).sort((a, b) => a.feet - b.feet)[0]!;
     where += `，最近的敌人 ${nearest.name} ${nearest.feet} 尺`;
   }
+  const mountTip = mountedOn !== undefined ? `（骑乘中：移动坐骑 ${mountedOn.name} 将自动携 ${ch.name} 同步移动；下马用 dnd_position action="dismount"）` : '';
   const reachHint = combatReachabilityHint(c, ch, globalEffects);
   const reachSuffix = reachHint !== undefined ? `；${reachHint}` : '';
   // 打到一半才上线这功能的战斗没有开战提示，在回合提示里补要
   const noMap = map === undefined ? '这间还没有场地图：先 dnd_position terrain 照现有站位把墙、门、门外走廊、障碍画上。' : '';
-  return `${where}${reachSuffix}。${hint}${noMap}`;
+  return `${where}${mountTip}${reachSuffix}。${hint}${noMap}`;
 }
 
 /** 玩家看站位时要藏起来的：隐形、躲着的怪。位置正是它们要瞒的东西（被妖火照出形迹的不再藏） */
@@ -2505,7 +2984,10 @@ export function battleLines(c: Campaign, roomName: (id: string) => string, visib
     const grid = gridOf(map);
     const roomMarks = marks.filter(([, cell]) => cell.room === room).map(([n, cell]) => `${n}(${cell.x},${cell.y})`);
     const gridTag = grid === 'hex' ? '六边形宫格·格=5尺·odd-r' : '格=5尺，x东y南';
-    lines.push(`站位｜${roomName(room)}（${gridTag}）：${members.map(({ ch, cell }) => `${ch.name}${fmtActorCoord(ch, cell, grid)}`).join('、') || '无'}`
+    lines.push(`站位｜${roomName(room)}（${gridTag}）：${members.map(({ ch, cell }) => {
+      const m = mountOf(c, ch.name);
+      return `${ch.name}${fmtActorCoord(ch, cell, grid)}${m !== undefined ? `[骑乘:${m.name}]` : ''}`;
+    }).join('、') || '无'}`
       + `${pairs.length > 0 ? `；贴身：${pairs.join('、')}` : ''}`
       + `${roomMarks.length > 0 ? `；标记：${roomMarks.join('、')}` : ''}`);
     if (map !== undefined) lines.push(`　${terrainLine(map)}`);
@@ -2711,13 +3193,19 @@ export function battleGridLines(c: Campaign, roomName: (id: string) => string, v
       .filter((p) => effectiveSpanOf(p.ch) > 1)
       .map((p) => [p.ch.name, sizeLabel(effectiveSizeOf(p.ch), effectiveSpanOf(p.ch), gridOfRoom(c, p.cell.room))]),
   );
+  const mountByKey = new Map(
+    placed
+      .map((p) => [p.ch.name, mountOf(c, p.ch.name)?.name] as const)
+      .filter((pair): pair is readonly [string, string] => pair[1] !== undefined),
+  );
   const legend = [...glyph]
     .filter(([key]) => shownGlyphs.has(key))
     .map(([key, g]) => {
       const label = key.replace(/^mark:/, '');
       const z = altByKey.get(key);
       const sz = sizeByKey.get(key);
-      return `${g}=${label}${sz !== undefined ? `[${sz}]` : ''}${z !== undefined ? `(↑${z}尺)` : ''}`;
+      const m = mountByKey.get(key);
+      return `${g}=${label}${sz !== undefined ? `[${sz}]` : ''}${m !== undefined ? `[骑:${m}]` : ''}${z !== undefined ? `(↑${z}尺)` : ''}`;
     });
   const terrain = [...terrainNames].map(([g, names]) => `${g}=${[...names].join('/')}`);
   out.push([...legend, ...stacked].join('　'));
@@ -2742,14 +3230,14 @@ export function distancesFrom(c: Campaign, name: string, visible: (ch: Character
   const cell = cellOf(c, ch);
   if (cell === undefined) throw new Error(`${ch.name} 还没摆位，先 dnd_position set`);
   const grid = gridOfRoom(c, cell.room);
-  const mySpan = effectiveSpanOf(ch);
+  const myFp = effectiveFootprintOf(c, ch, cell);
   const others = placedIn(c, cell.room)
     .filter(({ ch: other }) => other.name !== ch.name && visible(other))
-    .map(({ ch: other, cell: at }) => ({ name: other.name, feet: actorDistanceFeet(cell, ch, at, other, grid), foe: isHostile(ch, other) }))
+    .map(({ ch: other, cell: at }) => ({ name: other.name, feet: combatDistanceFeet(c, cell, ch, at, other, grid), foe: isHostile(ch, other) }))
     .sort((a, b) => a.feet - b.feet);
   const marks = Object.entries(c.initiative?.marks ?? {})
     .filter(([, at]) => at.room === cell.room)
-    .map(([n, at]) => `${n} ${footprintDistanceFeet(cell, mySpan, at, 1, grid)} 尺`);
+    .map(([n, at]) => `${n} ${footprintDistanceFeet(myFp.cell, myFp.span, at, 1, grid)} 尺`);
   const who = others.map((o) => `${o.foe ? '敌 ' : ''}${o.name} ${o.feet} 尺`).join('、') || '房间里没有别人';
   return `${ch.name}${fmtActorCoord(ch, cell, grid)} 到：${who}${marks.length > 0 ? `；标记：${marks.join('、')}` : ''}`;
 }
@@ -2803,8 +3291,11 @@ export function areaReport(c: Campaign, req: AreaRequest): string {
     : req.shape === 'cube'
       ? (at: Cell): boolean => at.x >= point.x && at.y >= point.y && at.x < point.x + req.size / 5 && at.y < point.y + req.size / 5
       : lineCells(casterCell, point, req.size, casterSpan, grid);
-  // 球与立方也可能罩住施法者；线的起点由 lineCells 自身排除，不能统一豁免施法者；大体型生物任一占地格落入即算覆盖（去重只计一次）。
-  const inside = placedIn(c, point.room).filter(({ ch, cell }) => footprintCells(cell, effectiveSpanOf(ch), grid).some(cells));
+  // 球与立方也可能罩住施法者；线的起点由 lineCells 自身排除，不能统一豁免施法者；大体型生物及骑手共享占格任一格落入即算覆盖（去重只计一次）。
+  const inside = placedIn(c, point.room).filter(({ ch, cell }) => {
+    const fp = effectiveFootprintOf(c, ch, cell);
+    return footprintCells(fp.cell, fp.span, grid).some(cells);
+  });
   const marks = Object.entries(c.initiative?.marks ?? {}).filter(([, at]) => at.room === point.room && cells(at)).map(([n]) => n);
   const side = (ch: Character): boolean => (caster !== undefined ? isHostile(caster, ch) : ch.kind === 'monster');
   const foes = inside.filter(({ ch }) => side(ch)).map(({ ch }) => ch.name);
@@ -2891,10 +3382,12 @@ export function attackRangeNote(
   const to = cellOf(c, target);
   if (from === undefined || to === undefined || from.room !== to.room) return undefined;
   const grid = gridOfRoom(c, from.room);
-  const feet = actorDistanceFeet(from, attacker, to, target, grid);
+  const aFp = effectiveFootprintOf(c, attacker, from);
+  const tFp = effectiveFootprintOf(c, target, to);
+  const feet = footprintDistanceFeet(aFp.cell, aFp.span, tFp.cell, tFp.span, grid);
   const parts = [`距离 ${feet} 尺`];
   // 只看直线上有没有墙和障碍：挡住了多半够不着、也看不见；门洞、柱子边上的掩护仍由 DM 判
-  const wall = wallBetweenFootprints(mapOf(c, from.room), from, effectiveSpanOf(attacker), to, effectiveSpanOf(target));
+  const wall = wallBetweenFootprints(mapOf(c, from.room), aFp.cell, aFp.span, tFp.cell, tFp.span);
   // object 是挡路的东西（裂谷、桌子、熔炉、石柱），不一定挡视线：18 号的裂谷让隔坑射箭报了三次「看不见」
   if (wall?.kind === 'wall') parts.push(`中间隔着${areaName(wall)}，多半打不到也看不见；判错了 dnd_undo`);
   else if (wall !== undefined) parts.push(`中间有${areaName(wall)}：坑和矮家具不挡视线，高的柱子、熔炉可能给掩护，你判`);

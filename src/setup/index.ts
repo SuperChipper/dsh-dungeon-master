@@ -15,6 +15,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '../types.ts';
 import { injectHostService, registerHostEffect } from '../host-adapter/index.ts';
+import { buildHostModelCatalog } from '../model/index.ts';
 import { BindingService } from './binding-service.ts';
 import { registerBindRoutes, type WebServerLike } from './bind-routes.ts';
 import { createBrowserPresenter, createTerminalPresenter, isDesktopHost } from './presenters.ts';
@@ -95,6 +96,7 @@ export async function ensureCredentials(
       },
       currentConfig: () => options.config,
       profileDir: options.profileDir,
+      listModelCatalog: () => buildHostModelCatalog(ctx, { logger }),
     });
     // 回调作用域（服务卸载/替换、插件卸载）连带注销路由
     registerHostEffect(scoped, () => disposeRoutes, 'im-qqbot.bind-routes');
@@ -123,6 +125,7 @@ export function registerBoundCredentialRoutes(
       onManualCredentials: (credentials) => persistCredentials(credentials, logger, profileDir),
       currentConfig: () => config,
       profileDir,
+      listModelCatalog: () => buildHostModelCatalog(ctx, { logger }),
     });
     registerHostEffect(scoped, () => disposeRoutes, 'im-qqbot.bind-routes');
   });

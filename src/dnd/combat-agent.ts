@@ -473,6 +473,8 @@ export class DndCombatAgents {
   private disposed = false;
   private readonly starting = new Set<string>();
   private primaryCooldown?: { key: string; until: number; reason: string };
+  /** 战斗子代理因停团（paused）交回主 DM 并触发主 DM 备团回合时通知 SessionManager 衔接保护 */
+  public onPausedHandoff?: (key: string, main: SessionRecord, handedOff: boolean) => void;
 
   public constructor(
     private readonly agents: DshAgentRegistry,
@@ -938,6 +940,9 @@ export class DndCombatAgents {
       this.active.delete(key);
       this.checkpoint(active.run);
       this.syncTools(active.main);
+      if (this.service.active(key) === undefined) {
+        this.onPausedHandoff?.(key, active.main, false);
+      }
       this.logger.warn(`im-qqbot: 战斗子代理被外部释放，已解除悬空绑定 key=${key} child=${active.child.sessionId}`);
       break;
     }
@@ -1311,35 +1316,53 @@ export class DndCombatAgents {
     this.syncTools(main);
     // 先释放子级，保证主模型醒来时再没有另一个 DM 可修改团档。
     await active.child.handle.dispose().catch(() => {});
+    let handedOff = false;
     if (!this.disposed) {
       main.replyTarget = active.child.replyTarget;
       this.settling.set(main.sessionId, run);
-      main.agent.followup(createUserMessage({ content: [{ type: 'text', text: run.handoff }], source: { kind: 'user' } }));
+      try {
+        main.agent.followup(createUserMessage({ content: [{ type: 'text', text: run.handoff }], source: { kind: 'user' } }));
+        handedOff = true;
+      } catch (err) {
+        this.settling.delete(main.sessionId);
+        this.logger.warn(`im-qqbot: 战斗代理交回主 DM 失败 key=${run.sessionKey}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (status === 'paused' || this.service.active(run.sessionKey) === undefined) {
+      this.onPausedHandoff?.(run.sessionKey, main, handedOff);
     }
     this.logger.info(`im-qqbot: 战斗代理交回 key=${run.sessionKey} status=${status}${run.error ? ` reason=${run.error}` : ''} ${Object.entries(run.usage).map(([k, u]) => rowUsage(k, u)).join(' | ')}`);
   }
 
   /**
-   * `/dnd end` 原子交接入口：串行取消并释放战斗子代理、执行停团落盘后返回交接文本，
+   * `/dnd end` 原子交接入口：串行取消并限时等待战斗子代理收敛 idle、释放句柄并执行停团落盘后返回交接文本，
    * 不直接调用 `main.agent.followup`，由 `SessionManager.endDndSession` 统一唤醒主 DM 一次。
    */
   public async pauseForSessionEnd(
     key: string,
-    afterChildStopped?: () => void,
+    afterChildStopped?: () => void | Promise<void>,
+    options?: { childIdleWaitMs?: number },
   ): Promise<{ main: SessionRecord; handoff: string } | undefined> {
     return await this.serial(key, async () => {
       const active = this.active.get(key);
       if (active === undefined) {
-        afterChildStopped?.();
+        await afterChildStopped?.();
         return undefined;
       }
       this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
-      active.child.agent.cancel({ kind: 'user', reason: 'dnd_end' });
+      try { active.child.agent.cancel({ kind: 'user', reason: 'dnd_end' }); } catch { /* best effort */ }
       await this.abortActiveConsultAsync(active, 'dnd_end');
+      const waitMs = Math.max(0, options?.childIdleWaitMs ?? 3_000);
+      if (waitMs > 0 && !isAgentIdle(active.child.agent)) {
+        const settled = await waitForAgentIdle(active.child.agent, waitMs);
+        if (!settled) {
+          this.logger.warn(`im-qqbot: 停团等待战斗子代理 idle 超时（${waitMs}ms），强制释放 key=${key} child=${active.child.sessionId}`);
+        }
+      }
       this.active.delete(key);
       this.failed.delete(key);
       await active.child.handle.dispose().catch(() => {});
-      afterChildStopped?.();
+      await afterChildStopped?.();
       const handoff = this.buildHandoff(active, 'paused');
       const run = active.run;
       run.status = 'paused';
@@ -1351,6 +1374,44 @@ export class DndCombatAgents {
       if (!this.disposed) this.settling.set(active.main.sessionId, run);
       this.logger.info(`im-qqbot: 停团释放战斗代理 key=${key} ${Object.entries(run.usage).map(([k, u]) => rowUsage(k, u)).join(' | ')}`);
       return { main: active.main, handoff };
+    });
+  }
+
+  /**
+   * 强制中止并清理指定会话的全部战斗代理运行态（active / failed / settling），
+   * 不触发停团备团或主 DM 交接（供 /dnd new、换模组 /dnd start、/dnd switch 使用）。
+   */
+  public async clearSessionState(
+    key: string,
+    options?: { reason?: string; childIdleWaitMs?: number },
+  ): Promise<void> {
+    const reason = options?.reason ?? 'dnd_session_reset';
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+    await this.serial(key, async () => {
+      this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+      this.failed.delete(key);
+      for (const [sid, run] of this.settling.entries()) {
+        if (run.sessionKey === key) this.settling.delete(sid);
+      }
+      const active = this.active.get(key);
+      if (active === undefined) return;
+      try { active.child.agent.cancel({ kind: 'user', reason }); } catch { /* best effort */ }
+      await this.abortActiveConsultAsync(active, reason);
+      const waitMs = Math.max(0, options?.childIdleWaitMs ?? 3_000);
+      if (waitMs > 0 && !isAgentIdle(active.child.agent)) {
+        const settled = await waitForAgentIdle(active.child.agent, waitMs);
+        if (!settled) {
+          this.logger.warn(`im-qqbot: 清理战斗子代理等待 idle 超时（${waitMs}ms），强制释放 key=${key} child=${active.child.sessionId}`);
+        }
+      }
+      this.active.delete(key);
+      active.run.status = 'interrupted';
+      active.run.endedAt = Date.now();
+      this.checkpoint(active.run);
+      this.service.forceNextSnapshot?.(key);
+      this.syncTools(active.main);
+      await active.child.handle.dispose().catch(() => {});
+      this.logger.info(`im-qqbot: 已清理会话战斗代理状态 key=${key} reason=${reason}`);
     });
   }
 
@@ -1371,6 +1432,9 @@ export class DndCombatAgents {
     const active = this.active.get(key);
     this.active.delete(key);
     this.failed.delete(key);
+    for (const [sid, run] of this.settling.entries()) {
+      if (run.sessionKey === key) this.settling.delete(sid);
+    }
     if (!active) return;
     this.abortActiveConsultSync(active, 'dnd_combat_released');
     this.syncTools(active.main);
@@ -1388,7 +1452,13 @@ export class DndCombatAgents {
     const active = [...this.active.values()];
     await Promise.allSettled(active.map((a) => this.abortActiveConsultAsync(a, 'dnd_combat_disposed')));
     this.active.clear();
-    for (const a of active) { this.checkpoint(a.run); a.child.agent.cancel({ kind: 'user' }); }
+    for (const a of active) {
+      this.checkpoint(a.run);
+      a.child.agent.cancel({ kind: 'user' });
+      if (this.service.active(a.run.sessionKey) === undefined) {
+        this.onPausedHandoff?.(a.run.sessionKey, a.main, false);
+      }
+    }
     await Promise.allSettled(active.map((a) => a.child.handle.dispose()));
   }
 }

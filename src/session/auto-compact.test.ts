@@ -334,6 +334,7 @@ describe('SessionManager.checkIdleCompact', () => {
       sessions: new Map(),
       agents: { get: vi.fn(() => liveAgent) },
       sessionKey: () => 'qqbot:app:group:g1',
+      ensureDndDiskRecoveredOnce: vi.fn(),
       currentSessionId: () => 'sess-resumed',
       modelResolver: { getEffectiveRoute: () => ({ provider: 'opencode', model: 'gemini-4-argon' }) },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },

@@ -35,7 +35,7 @@ export interface DshAgent {
   /** 底层 session（events / snapshotEvents 用于统计/导出） */
   readonly session: {
     readonly id: string;
-    readonly header?: { cwd?: string };
+    readonly header?: { cwd?: string; agentPreset?: string };
     readonly events?: readonly SessionEventLike[];
     /** 0.2.x 的 Session 只有 snapshotEvents()，没有 events 字段 */
     snapshotEvents?(): readonly SessionEventLike[];
@@ -169,6 +169,8 @@ export interface SessionStatus {
   model?: string;
   reasoningEffort?: string;
   preset?: string;
+  /** 无法同步读到运行中会话的持久化 preset（如无 session.header 的旧宿主/重载态），避免误展示下一会话偏好 */
+  presetUnknown?: boolean;
   lastActivity?: number;
   messageCount?: number;
 }

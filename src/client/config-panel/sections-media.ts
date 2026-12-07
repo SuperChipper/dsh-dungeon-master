@@ -1,6 +1,8 @@
 import { createElement, Fragment, type ReactNode } from 'react';
 import type { ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
 import { AreaRow, FieldRow, ListRow, NumberRow, SelectRow, SwitchRow } from './controls.ts';
+import type { ModelCatalogState } from './model-catalog.ts';
+import { ModelRoutePicker } from './model-picker.ts';
 import {
   parseRoleVoices,
   SPEAK_MODE_OPTIONS,
@@ -20,11 +22,13 @@ import {
 export function MediaConfigSections({
   form,
   patch,
+  modelCatalog,
   speakRoleVoicesText,
   setSpeakRoleVoicesText,
 }: {
   form: ConfigWire;
   patch: PatchFn;
+  modelCatalog: ModelCatalogState;
   speakRoleVoicesText: string;
   setSpeakRoleVoicesText: (raw: string) => void;
 }): ReactNode {
@@ -123,15 +127,18 @@ export function MediaConfigSections({
       help: '主模型路由必须声明支持 image 输入，否则会报错',
       onChange: (v) => { patch('vision', { ...vision, native: v }); },
     }),
-    createElement(FieldRow, {
-      label: '视觉模型 Provider', value: vision.provider, placeholder: '如 deepseek-vision',
-      help: '调用 qqbot_describe_image 识图或视频抽帧兜底时使用的 Provider ID（主模型已原生读图时可留空）',
-      onChange: (v) => { patch('vision', { ...vision, provider: v }); },
-    }),
-    createElement(FieldRow, {
-      label: '视觉模型 Model', value: vision.model, placeholder: '如 deepseek-v4-flash',
-      help: '属于上方视觉 Provider 的多模态模型 ID',
-      onChange: (v) => { patch('vision', { ...vision, model: v }); },
+    createElement(ModelRoutePicker, {
+      label: '外部视觉模型',
+      catalog: modelCatalog,
+      provider: vision.provider,
+      model: vision.model,
+      emptyLabel: '未指定（留空）',
+      highlightImageCapable: true,
+      warnIfNoImage: true,
+      help: '调用 qqbot_describe_image 识图或视频抽帧兜底时使用的多模态宿主模型（主模型已原生读图时可留空）；支持图像输入的模型会带「支持看图」标记',
+      onChange: ({ provider, model }) => {
+        patch('vision', { ...vision, provider, model });
+      },
     }),
     createElement(AreaRow, {
       label: '默认描述 prompt', value: vision.defaultPrompt, rows: 2,

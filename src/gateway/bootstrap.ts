@@ -38,14 +38,17 @@ import { createToolGuard } from '../shared/tool-guard.ts';
 import { updateProfileAllowedGroups } from '../setup/persist.ts';
 import { NOTE_JUDGE_DEFAULTS, type ImQQBotConfig } from '../config.ts';
 import {
+  getHostLlmStream,
   getHostService,
   onHostAgentLifecycle,
   onHostAgentTurnStopping,
   onHostAssistantStream,
   onHostScheduleResolveAgent,
   onHostSessionEvent,
+  readHostDefaultModelSelection,
   registerHostEffect,
 } from '../host-adapter/index.ts';
+import type { ProbeLlmStreamLike } from '../model/status-watch.ts';
 import type { Logger } from '../types.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
 import { bindInteractionHandler, dispatchInteraction } from './interaction.ts';
@@ -56,6 +59,32 @@ import { registerGatewayTools } from './media-tools.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
+
+/**
+ * 注册宿主 `session/event` 监听：
+ * 1) 外部 `model/selection` 反向同步回 model-prefs；
+ * 2) 出站事件路由与媒体审查收尾。
+ * 独立导出以便单测直接覆盖生产接线。
+ */
+export function wireHostSessionEvents(
+  ctx: Context,
+  manager: Pick<SessionManager, 'syncHostModelSelection'>,
+  outbound: Pick<ReturnType<typeof createOutboundHandler>, 'isSilentCapturing' | 'routeSessionEvent'>,
+  mediaReview?: Pick<MediaReviewCoordinator, 'ended'>,
+): void {
+  onHostSessionEvent<
+    Parameters<typeof outbound.routeSessionEvent>[0],
+    Parameters<typeof outbound.routeSessionEvent>[1]
+  >(ctx, (session, event) => {
+    if (event.type === 'model/selection') {
+      manager.syncHostModelSelection(session.header.id, event.data);
+    }
+    const silentCapturing = outbound.isSilentCapturing(session.header.id);
+    outbound.routeSessionEvent(session, event);
+    if (!silentCapturing && event.type === 'turn/end' && !isAutoSteerTurnEnd((event as unknown as { data?: { reason?: unknown }; reason?: unknown }).data?.reason
+      ?? (event as unknown as { reason?: unknown }).reason)) mediaReview?.ended(session.header.id);
+  });
+}
 
 export { dispatchInteraction };
 
@@ -151,15 +180,7 @@ export async function bootstrapGateway(
   const outbound = createOutboundHandler(manager, sender, config, logger, toolsRegistry, stickerStore);
   const mediaReview = new MediaReviewCoordinator(outbound, (message) => logger.warn(message));
   manager.mediaReview = mediaReview;
-  onHostSessionEvent<
-    Parameters<typeof outbound.routeSessionEvent>[0],
-    Parameters<typeof outbound.routeSessionEvent>[1]
-  >(ctx, (session, event) => {
-    const silentCapturing = outbound.isSilentCapturing(session.header.id);
-    outbound.routeSessionEvent(session, event);
-    if (!silentCapturing && event.type === 'turn/end' && !isAutoSteerTurnEnd((event as unknown as { data?: { reason?: unknown }; reason?: unknown }).data?.reason
-      ?? (event as unknown as { reason?: unknown }).reason)) mediaReview.ended(session.header.id);
-  });
+  wireHostSessionEvents(ctx, manager, outbound, mediaReview);
   onHostAgentTurnStopping<DshAgent>(ctx, async ({ agent, signal }) => {
     if (outbound.isSilentCapturing(agent.session.id)) return;
     if (manager.findByAgent(agent)) await mediaReview.stopping(agent, signal);
@@ -275,6 +296,8 @@ export async function bootstrapGateway(
     config,
     manager,
     logger,
+    llm: getHostLlmStream<ProbeLlmStreamLike>(ctx),
+    defaultPrimary: readHostDefaultModelSelection(ctx),
     resolveKey: async (ref) => {
       const credentials = getHostService<{ resolve?(name: string): Promise<{ value?: string } | undefined> }>(ctx, 'credentials');
       return (await credentials?.resolve?.(ref))?.value;

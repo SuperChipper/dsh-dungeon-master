@@ -6,10 +6,22 @@
  * 剧情状态（flag、线索、任务、NPC）的读写在 story.ts，这里只存字段。
  * 写法参考 sticker-store：先写 .tmp 再 rename，避免写一半崩掉留下坏文件。
  */
-import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { writeJsonAtomic } from '../shared/atomic-fs.ts';
+import {
+  type CampaignStoreFsOps,
+  type CampaignTxPaths,
+  type CampaignTxRecord,
+  type CampaignTxRecoveryResult,
+  DEFAULT_CAMPAIGN_FS_OPS,
+  createCampaignTxPaths,
+  executeArchiveTx,
+  executeReplaceNewTx,
+  executeResumeBaselineTx,
+  executeSwitchArchiveTx,
+  recoverCampaignTx,
+} from './campaign-tx.ts';
+export type { CampaignStoreFsOps, CampaignTxRecord, CampaignTxRecoveryResult };
 import { parseProgress } from './progress-patch.ts';
 import { rollD20, rollExpression, type Roller, cryptoRoller } from './dice.ts';
 import { type CampaignClock, clockSummaryLines, syncAdventureClocks } from './clocks.ts';
@@ -613,6 +625,8 @@ export interface InitiativeState {
   rebrief?: boolean;
   /** 站位：角色名 → 格子（见 battlefield.ts） */
   positions?: Record<string, BattleCell>;
+  /** 骑乘绑定：骑手角色名 → 坐骑角色名（合法共享占格、移动坐骑自动携带骑手同步移动、高空飞行坐骑免误坠机） */
+  mounts?: Record<string, string>;
   /** 不是角色卡上的地标：门、柱子、没建卡的俘虏 */
   marks?: Record<string, BattleCell>;
   /** 当前回合已走的尺数；指针一动就清 */
@@ -1489,6 +1503,10 @@ export function applyDamage(c: Campaign, name: string, amount: number, options: 
   }
   if (ch.hp === 0 && before > 0) {
     events.push(...notifyConcentrationTargetDown(c, ch));
+    const detachedRiders = clearMountLinks(c.initiative, ch.name);
+    if (detachedRiders.length > 0) {
+      events.push(`骑手 ${detachedRiders.join('、')} 从倒下的 ${ch.name} 背上脱离（5e：坐骑倒下时骑手可用反应落在 5 尺内不倒地，否则倒地）`);
+    }
   }
   pushLog(c, `${ch.name} 受到 ${dmg} 点伤害（${hpTrail(ch, before, c)}）${events.length > 0 ? `，${events.join('、')}` : ''}`);
   if (ch.hp === 0 || isIncapacitated(ch)) {
@@ -1543,9 +1561,35 @@ export function grantTempHp(c: Campaign, name: string, amount: number): HpChange
   return { name: ch.name, before: ch.hp, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed: 0, events: [] };
 }
 
+/** 清理与某角色相关的骑乘绑定（既清理其作为骑手的记录，也解绑骑在它身上的全部骑手，返回被解绑的骑手名列表） */
+export function clearMountLinks(state: InitiativeState | undefined, name: string): string[] {
+  const mounts = state?.mounts;
+  if (mounts === undefined) return [];
+  delete mounts[name];
+  const detached: string[] = [];
+  for (const [rider, mount] of Object.entries(mounts)) {
+    if (mount === name) {
+      delete mounts[rider];
+      detached.push(rider);
+    }
+  }
+  if (Object.keys(mounts).length === 0) delete state!.mounts;
+  return detached;
+}
+
+function isSupportedByMount(c: Campaign, ch: Character, cell: BattleCell): boolean {
+  const mountName = c.initiative?.mounts?.[ch.name];
+  if (mountName === undefined) return false;
+  const mount = findCharacter(c, mountName);
+  if (mount === undefined || isOut(mount) || mount.hp <= 0) return false;
+  const mountCell = c.initiative?.positions?.[mount.name];
+  if (mountCell === undefined || mountCell.room !== cell.room) return false;
+  return (mountCell.z ?? 0) === (cell.z ?? 0) && (mountCell.z ?? 0) > 0;
+}
+
 /**
  * 检查单个处于高空（z > 0）的角色是否因陷入倒地/失能/速度归 0 或失去飞行能力而坠机（PHB 高空坠落规则）：
- * - 若具备 `hover: true` 或仍维持未死亡的 `飞行术`，可悬浮免于坠落；
+ * - 若具备 `hover: true`、仍维持未死亡的 `飞行术`，或正骑乘同高度存活飞行坐骑，可免于自动坠落；
  * - 否则 `z` 归 0，每 10 尺掷 1d6（上限 20d6）钝击伤害，若受到至少 1 点坠落伤害则陷入「倒地」。
  */
 export function checkAirborneCrash(
@@ -1562,6 +1606,7 @@ export function checkAirborneCrash(
   const fallFeet = cell.z!;
   if (ch.conditions.includes('死亡')) {
     delete cell.z;
+    clearMountLinks(state, ch.name);
     const msg = `${ch.name} 从 ${fallFeet} 尺高空坠落地面`;
     pushLog(c, msg);
     return [msg];
@@ -1570,6 +1615,9 @@ export function checkAirborneCrash(
   const magicalAloft = hasCondition(ch, '飞行术');
   const canHover = ch.hover === true || magicalAloft;
   if (canHover) return [];
+
+  const supportedByMount = isSupportedByMount(c, ch, cell);
+  if (supportedByMount) return [];
 
   const lostFlight = (ch.flySpeed ?? 0) <= 0;
   const incapacitatedOrPinned = hasCondition(ch, '倒地')
@@ -1581,6 +1629,7 @@ export function checkAirborneCrash(
 
   // 先落地归 0，防止后续 applyDamage 再次触发递归坠机
   delete cell.z;
+  clearMountLinks(state, ch.name);
   const diceCount = Math.min(20, Math.floor(fallFeet / 10));
   if (diceCount <= 0) {
     const msg = `【高空坠落】${ch.name} 从 ${fallFeet} 尺高度坠地（未满 10 尺无坠落伤害）`;
@@ -1616,8 +1665,13 @@ export function checkAllAirborneCrashes(
   globalEffects?: Record<string, CustomEffectDef>,
 ): string[] {
   if (c.initiative?.positions === undefined) return [];
+  const mounts = c.initiative.mounts;
+  // 先判非骑手（含坐骑），再判骑手：若飞行坐骑先坠地，骑在背上的无飞行骑手将同步触发坠落
+  const names = Object.keys(c.initiative.positions).sort(
+    (a, b) => Number(mounts?.[a] !== undefined) - Number(mounts?.[b] !== undefined),
+  );
   const out: string[] = [];
-  for (const name of Object.keys(c.initiative.positions)) {
+  for (const name of names) {
     const ch = findCharacter(c, name);
     if (ch !== undefined) out.push(...checkAirborneCrash(c, ch, roller, globalEffects));
   }
@@ -2520,6 +2574,7 @@ function removeFromInitiative(state: InitiativeState, name: string): boolean {
   if (idx === -1) return false;
   state.order.splice(idx, 1);
   delete state.positions?.[name];
+  clearMountLinks(state, name);
   if (idx <= state.turn) state.turn--;
   if (state.turn >= state.order.length) state.turn = state.order.length - 1;
   return true;
@@ -3278,6 +3333,8 @@ export interface ActOptions {
   ignoreStateMods?: boolean;
   /** 仅战斗态允许的战术动作（攻击、战术移动、区域施法）：战中暂停交涉时禁止执行，需先 resume */
   combatOnly?: boolean;
+  /** 允许受控坐骑在当前骑手回合内由骑手指挥移动（5e 受控坐骑规则：与骑手共享先攻回合） */
+  allowControlledMount?: boolean;
   /**
    * 最近真正给 bot 发过消息的人。传入时 declaredBy 必须在里面：
    * 模型照抄角色卡上的 openid 也冒充不了没说话的玩家。
@@ -3319,9 +3376,19 @@ export function assertCanAct(c: Campaign, ch: Character, options: ActOptions = {
     const blocked = actionRestriction(ch);
     if (blocked !== undefined) throw new Error(`${blocked}（若特殊规则允许请传 ignore_state_mods=true）`);
   }
-  // 委托来的行动（玩家自己说「让 Kriv 去谈」）和强制位移不查本人，但仍然只能在轮到他的回合里主动行动
-  if (options.dmOverride !== true) assertDeclaredByOwner(ch, options, '行动');
   const state = c.initiative;
+  const current = state?.order[state.turn];
+  const currentCh = current === undefined ? undefined : findCharacter(c, current.name);
+  const isControlledMountTurn = options.allowControlledMount === true
+    && currentCh !== undefined
+    && state?.mounts?.[currentCh.name] === ch.name
+    && !isOut(ch)
+    && ch.hp > 0
+    && (ch.kind !== 'pc' || ch.playerId === undefined || effectiveControllerId(ch) === effectiveControllerId(currentCh));
+  // 委托来的行动（玩家自己说「让 Kriv 去谈」）和强制位移不查本人，但仍然只能在轮到他的回合里主动行动
+  if (options.dmOverride !== true) {
+    assertDeclaredByOwner(isControlledMountTurn ? currentCh! : ch, options, isControlledMountTurn ? '指挥坐骑移动' : '行动');
+  }
   if (state === undefined) return;
   if (state.paused !== undefined) {
     if (options.combatOnly === true) {
@@ -3331,8 +3398,7 @@ export function assertCanAct(c: Campaign, ch: Character, options: ActOptions = {
     }
     return;
   }
-  const current = state.order[state.turn];
-  if (current !== undefined && current.name !== ch.name) {
+  if (current !== undefined && current.name !== ch.name && !isControlledMountTurn) {
     if (!inInitiative(c, ch.name)) {
       throw new Error(
         `现在是 ${current.name} 的回合，${ch.name} 不能主动行动（且 ${ch.name} 还不在先攻表里：若中途参战请先调用 dnd_initiative action=join participants=["${ch.name}"] 掷先攻并摆位；场外被动/知识检定传 reaction=true）。`,
@@ -4123,43 +4189,319 @@ export interface CampaignCheckpoint {
   state: string;
 }
 
+export interface CampaignArchiveInfo {
+  /** 1-based 排序序号（按归档时间从新到旧） */
+  index: number;
+  /** 归档时间戳 ID（文件名中的 `<ts>`） */
+  archiveId: string;
+  /** 归档时间戳（毫秒） */
+  archivedAt: number;
+  /** 模组 ID */
+  adventureId: string;
+  /** 规则版本 */
+  ruleset: DndRuleset;
+  /** 存档时的房间 ID */
+  currentRoom: string;
+  /** 存档最后更新时间 */
+  updatedAt: number;
+  /** PC 角色名列表 */
+  pcNames: string[];
+  /** 是否停在未结束的战斗中 */
+  inCombat: boolean;
+  /** 是否带有独立归档的回退历史 */
+  hasHistory: boolean;
+  /** 是否带有独立归档的检查点 */
+  hasCheckpoints: boolean;
+}
+
 function safeFileName(key: string): string {
   return key.replace(/[^a-zA-Z0-9_-]+/g, '_');
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export interface CampaignStoreOptions {
+  fs?: Partial<CampaignStoreFsOps>;
+}
+
+function appendCheckpointEntry(
+  existing: CampaignCheckpoint[],
+  label: string,
+  options: { auto?: boolean; state: string; room: string; now: number },
+): { list: CampaignCheckpoint[]; checkpoint: CampaignCheckpoint; changed: boolean } {
+  const newest = existing.at(-1);
+  if (options.auto === true && newest !== undefined && newest.state === options.state && newest.name === label) {
+    return { list: existing, checkpoint: newest, changed: false };
+  }
+  const list = [...existing];
+  let maxNum = 0;
+  for (const cp of list) {
+    const m = /^cp-(\d+)$/.exec(cp.id);
+    if (m !== null) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  const created: CampaignCheckpoint = {
+    id: `cp-${maxNum + 1}`,
+    name: label,
+    at: options.now,
+    room: options.room,
+    ...(options.auto === true ? { auto: true } : {}),
+    state: options.state,
+  };
+  list.push(created);
+  while (list.length > MAX_CHECKPOINTS) {
+    const autoIdx = list.findIndex((cp) => cp.auto === true);
+    list.splice(autoIdx >= 0 ? autoIdx : 0, 1);
+  }
+  return { list, checkpoint: created, changed: true };
+}
+
 export class CampaignStore {
   public readonly root: string;
+  private readonly fs: CampaignStoreFsOps;
 
-  public constructor(root: string) {
+  public constructor(root: string, options: CampaignStoreOptions = {}) {
     this.root = root;
+    this.fs = { ...DEFAULT_CAMPAIGN_FS_OPS, ...options.fs };
+  }
+
+  private txPaths(key: string): CampaignTxPaths {
+    return createCampaignTxPaths(this.root, safeFileName(key));
   }
 
   private pathOf(key: string): string {
     return join(this.root, `${safeFileName(key)}.json`);
   }
 
+  private archivedPathOf(key: string, archiveId: string): string {
+    return join(this.root, `${safeFileName(key)}.${archiveId}.json`);
+  }
+
+  private archivedHistoryPath(key: string, archiveId: string): string {
+    return join(this.root, 'history', `${safeFileName(key)}.${archiveId}.json`);
+  }
+
+  private archivedCheckpointsPath(key: string, archiveId: string): string {
+    return join(this.root, 'checkpoints', `${safeFileName(key)}.${archiveId}.json`);
+  }
+
+  /** 幂等恢复 `.tx/<safeKey>.json` 中尚未完成的磁盘事务（preparing 回滚 / rolling_back 重放回滚 / committing 补完） */
+  public recoverTransaction(key: string): CampaignTxRecoveryResult {
+    return recoverCampaignTx(this.fs, this.txPaths(key), key);
+  }
+
   public load(key: string): Campaign | undefined {
     const path = this.pathOf(key);
-    if (!existsSync(path)) return undefined;
+    if (!this.fs.existsSync(path)) return undefined;
     try {
-      return parseCampaign(readFileSync(path, 'utf8'));
+      return parseCampaign(this.fs.readFileSync(path, 'utf8'));
     } catch {
       return undefined;
     }
   }
 
   public save(c: Campaign, now = Date.now()): void {
+    this.recoverTransaction(c.key);
     c.updatedAt = now;
-    writeJsonAtomic(this.pathOf(c.key), c, { indent: 2, trailingNewline: true });
+    this.fs.writeJsonAtomic(this.pathOf(c.key), c, { indent: 2, trailingNewline: true });
   }
 
-  /** 把旧团改名存档（重新开新团时用），返回存档文件名 */
+  /** 把旧团改名存档（连同回退历史与检查点一并隔离归档），返回存档文件名 */
   public archive(key: string, now = Date.now()): string | undefined {
-    const path = this.pathOf(key);
-    if (!existsSync(path)) return undefined;
-    const archived = join(this.root, `${safeFileName(key)}.${now}.json`);
-    renameSync(path, archived);
-    return archived;
+    return executeArchiveTx(this.fs, this.txPaths(key), key, now)?.path;
+  }
+
+  /** 原子更换为全新团档：先在 `.tx/` 暂存新主档并记录日志，再按需归档旧团及附件并一次性切换主档 */
+  public replaceWithNew(
+    key: string,
+    next: Campaign,
+    options: { archiveCurrent?: boolean; now?: number } = {},
+  ): { archivedPath?: string; archiveId?: string } {
+    const now = options.now ?? Date.now();
+    const prepared: Campaign = { ...next, key, updatedAt: now };
+    const result = executeReplaceNewTx(this.fs, this.txPaths(key), key, prepared, {
+      ...(options.archiveCurrent !== undefined ? { archiveCurrent: options.archiveCurrent } : {}),
+      now,
+    });
+    next.key = key;
+    next.updatedAt = now;
+    return result;
+  }
+
+  /**
+   * 原子续团并写入开团基线检查点：
+   * 先在内存执行 `mutate` 与检查点计算，再通过 `.tx/` 暂存与两阶段日志同时落盘主档与检查点，
+   * 防止写入检查点后主档失败造成半成品状态。
+   */
+  public resumeWithBaselineCheckpoint(
+    key: string,
+    mutate: (c: Campaign) => void,
+    checkpointName = '开团基线',
+    now = Date.now(),
+  ): Campaign {
+    this.recoverTransaction(key);
+    const label = checkpointName.trim();
+    if (label.length === 0) throw new Error('检查点名称不能为空');
+    const paths = this.txPaths(key);
+    if (!this.fs.existsSync(paths.mainPath)) {
+      throw new Error('这个群没有可继续的团档');
+    }
+    const rawLiveMain = this.fs.readFileSync(paths.mainPath, 'utf8');
+    const live = parseCampaign(rawLiveMain);
+    if (live === undefined) {
+      throw new Error('团档格式不可识别，无法继续');
+    }
+    const beforeState = JSON.stringify(live);
+    const cpAppend = appendCheckpointEntry(this.checkpoints(key), label, {
+      auto: true,
+      state: beforeState,
+      room: live.currentRoom,
+      now,
+    });
+    const working = parseCampaign(beforeState);
+    if (working === undefined) {
+      throw new Error('团档序列化状态异常，无法继续');
+    }
+    mutate(working);
+    working.key = key;
+    working.updatedAt = now;
+    executeResumeBaselineTx(this.fs, paths, key, {
+      now,
+      rawLiveMain,
+      nextCampaign: working,
+      ...(cpAppend.changed ? { nextCheckpoints: cpAppend.list } : {}),
+    });
+    return working;
+  }
+
+  /** 列出本会话所有可读取的已归档团档（按归档时间从新到旧） */
+  public listArchives(key: string): CampaignArchiveInfo[] {
+    if (!this.fs.existsSync(this.root)) return [];
+    const pattern = new RegExp(`^${escapeRegExp(safeFileName(key))}\\.(\\d+)\\.json$`);
+    const matched: Array<{ archiveId: string; archivedAt: number; filePath: string }> = [];
+    for (const name of this.fs.readdirSync(this.root)) {
+      const m = pattern.exec(name);
+      if (m === null) continue;
+      const archiveId = m[1]!;
+      matched.push({ archiveId, archivedAt: Number(archiveId), filePath: join(this.root, name) });
+    }
+    matched.sort((a, b) => b.archivedAt - a.archivedAt);
+    const results: CampaignArchiveInfo[] = [];
+    for (const entry of matched) {
+      let parsed: Campaign | undefined;
+      try {
+        parsed = parseCampaign(this.fs.readFileSync(entry.filePath, 'utf8'));
+      } catch {
+        parsed = undefined;
+      }
+      if (parsed === undefined) continue;
+      results.push({
+        index: results.length + 1,
+        archiveId: entry.archiveId,
+        archivedAt: entry.archivedAt,
+        adventureId: parsed.adventureId,
+        ruleset: rulesetOf(parsed),
+        currentRoom: parsed.currentRoom,
+        updatedAt: parsed.updatedAt,
+        pcNames: parsed.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name),
+        inCombat: parsed.initiative !== undefined,
+        hasHistory: this.fs.existsSync(this.archivedHistoryPath(key, entry.archiveId)),
+        hasCheckpoints: this.fs.existsSync(this.archivedCheckpointsPath(key, entry.archiveId)),
+      });
+    }
+    return results;
+  }
+
+  /**
+   * 切换到指定归档团档：把当前主档（连同 history/checkpoints）自动归档，再把目标归档恢复为主档（停团待命）。
+   * 全程走 `.tx/` 两阶段事务：目标主档与附件完全就位后才删除原目标归档；任意一步失败同步回滚且零丢档。
+   */
+  public switchToArchive(
+    key: string,
+    target: string,
+    options: { adventureName?: (id: string) => string | undefined; now?: number } = {},
+  ): {
+    switchedTo: Campaign;
+    targetInfo: CampaignArchiveInfo;
+    archivedPrevious?: { adventureId: string; ruleset: DndRuleset; archiveId: string };
+  } {
+    this.recoverTransaction(key);
+    const q = target.trim();
+    if (q.length === 0) throw new Error('请指定要切换的团档编号、归档 ID 或模组名（发 /dnd switch 查看列表）。');
+    const archives = this.listArchives(key);
+    if (archives.length === 0) {
+      throw new Error('这个会话还没有已归档的旧团档（用 /dnd new 开新团时旧档会自动归档进这里）。');
+    }
+
+    let picked: CampaignArchiveInfo | undefined = archives.find((a) => a.archiveId === q);
+    if (picked === undefined && /^\d+$/.test(q)) {
+      const idx = Number(q);
+      if (idx >= 1 && idx <= archives.length) picked = archives[idx - 1];
+    }
+    if (picked === undefined) {
+      const lower = q.toLowerCase();
+      const exactId = archives.filter((a) => a.adventureId.toLowerCase() === lower);
+      const candidates = exactId.length > 0
+        ? exactId
+        : archives.filter((a) => {
+          const advName = options.adventureName?.(a.adventureId) ?? '';
+          return a.adventureId.toLowerCase().includes(lower) || advName.toLowerCase().includes(lower);
+        });
+      if (candidates.length === 1) {
+        picked = candidates[0];
+      } else if (candidates.length > 1) {
+        const list = candidates
+          .slice(0, 6)
+          .map((a) => `${a.index}. ${options.adventureName?.(a.adventureId) ?? a.adventureId} [${rulesetLabel(a.ruleset)}]`)
+          .join('；');
+        throw new Error(`匹配到多个归档，请改用编号切换（如 /dnd switch ${candidates[0]!.index}）：${list}`);
+      }
+    }
+    if (picked === undefined) {
+      const avail = archives
+        .slice(0, 6)
+        .map((a) => `${a.index}. ${options.adventureName?.(a.adventureId) ?? a.adventureId} [${rulesetLabel(a.ruleset)}]`)
+        .join('；');
+      throw new Error(`找不到团档「${q}」。可切换归档：${avail}`);
+    }
+
+    const targetPath = this.archivedPathOf(key, picked.archiveId);
+    let restored: Campaign | undefined;
+    try {
+      restored = parseCampaign(this.fs.readFileSync(targetPath, 'utf8'));
+    } catch {
+      restored = undefined;
+    }
+    if (restored === undefined) {
+      throw new Error(`归档 ${picked.archiveId} 已损坏或格式不可识别，未改动当前团档。`);
+    }
+
+    const now = options.now ?? Date.now();
+    const hasLive = this.fs.existsSync(this.pathOf(key));
+    const live = hasLive ? this.load(key) : undefined;
+    const archivedLiveCampaign = live === undefined ? undefined : { ...live, active: false, updatedAt: now };
+    restored.key = key;
+    restored.active = false;
+    restored.updatedAt = now;
+
+    const { prevArchiveId } = executeSwitchArchiveTx(this.fs, this.txPaths(key), key, {
+      now,
+      targetArchiveId: picked.archiveId,
+      restoredCampaign: restored,
+      hasLive,
+      ...(archivedLiveCampaign !== undefined ? { archivedLiveCampaign } : {}),
+    });
+
+    const archivedPrevious = live !== undefined && prevArchiveId !== undefined
+      ? { adventureId: live.adventureId, ruleset: rulesetOf(live), archiveId: prevArchiveId }
+      : undefined;
+
+    return {
+      switchedTo: restored,
+      targetInfo: picked,
+      ...(archivedPrevious !== undefined ? { archivedPrevious } : {}),
+    };
   }
 
   /**
@@ -4172,6 +4514,7 @@ export class CampaignStore {
     label: string | (() => string) = '改动',
     options: { allowPaused?: boolean; recordHistory?: boolean } = {},
   ): T {
+    this.recoverTransaction(key);
     const c = this.load(key);
     if (c === undefined || (!c.active && !options.allowPaused)) throw new Error('这个群还没有进行中的团。让玩家发送 /dnd start 开团');
     const before = JSON.stringify(c);
@@ -4203,9 +4546,9 @@ export class CampaignStore {
 
   public snapshots(key: string): Snapshot[] {
     const path = this.historyPath(key);
-    if (!existsSync(path)) return [];
+    if (!this.fs.existsSync(path)) return [];
     try {
-      return JSON.parse(readFileSync(path, 'utf8')) as Snapshot[];
+      return JSON.parse(this.fs.readFileSync(path, 'utf8')) as Snapshot[];
     } catch {
       return [];
     }
@@ -4213,9 +4556,9 @@ export class CampaignStore {
 
   public checkpoints(key: string): CampaignCheckpoint[] {
     const path = this.checkpointsPath(key);
-    if (!existsSync(path)) return [];
+    if (!this.fs.existsSync(path)) return [];
     try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+      const parsed = JSON.parse(this.fs.readFileSync(path, 'utf8')) as unknown;
       return Array.isArray(parsed) ? parsed as CampaignCheckpoint[] : [];
     } catch {
       return [];
@@ -4223,7 +4566,7 @@ export class CampaignStore {
   }
 
   private writeCheckpoints(key: string, list: CampaignCheckpoint[]): void {
-    writeJsonAtomic(this.checkpointsPath(key), list);
+    this.fs.writeJsonAtomic(this.checkpointsPath(key), list);
   }
 
   /**
@@ -4235,6 +4578,7 @@ export class CampaignStore {
     name: string,
     options: { auto?: boolean; state?: string; room?: string; now?: number } = {},
   ): CampaignCheckpoint {
+    this.recoverTransaction(key);
     const label = name.trim();
     if (label.length === 0) throw new Error('检查点名称不能为空');
     const live = options.state === undefined ? this.load(key) : undefined;
@@ -4243,31 +4587,16 @@ export class CampaignStore {
     }
     const state = options.state ?? JSON.stringify(live!);
     const room = options.room ?? live?.currentRoom ?? parseCampaign(state)?.currentRoom ?? '';
-    const list = this.checkpoints(key);
-    const newest = list.at(-1);
-    if (options.auto === true && newest !== undefined && newest.state === state && newest.name === label) {
-      return newest;
-    }
-    let maxNum = 0;
-    for (const cp of list) {
-      const m = /^cp-(\d+)$/.exec(cp.id);
-      if (m !== null) maxNum = Math.max(maxNum, Number(m[1]));
-    }
-    const created: CampaignCheckpoint = {
-      id: `cp-${maxNum + 1}`,
-      name: label,
-      at: options.now ?? Date.now(),
-      room,
-      ...(options.auto === true ? { auto: true } : {}),
+    const appended = appendCheckpointEntry(this.checkpoints(key), label, {
+      ...(options.auto !== undefined ? { auto: options.auto } : {}),
       state,
-    };
-    list.push(created);
-    while (list.length > MAX_CHECKPOINTS) {
-      const autoIdx = list.findIndex((cp) => cp.auto === true);
-      list.splice(autoIdx >= 0 ? autoIdx : 0, 1);
+      room,
+      now: options.now ?? Date.now(),
+    });
+    if (appended.changed) {
+      this.writeCheckpoints(key, appended.list);
     }
-    this.writeCheckpoints(key, list);
-    return created;
+    return appended.checkpoint;
   }
 
   /**
@@ -4275,6 +4604,7 @@ export class CampaignStore {
    * 恢复前会把当前状态压入普通撤销栈，误回退也能一步撤回。
    */
   public restoreCheckpoint(key: string, target: string): { checkpoint: CampaignCheckpoint; restored: Campaign } {
+    this.recoverTransaction(key);
     const q = target.trim();
     if (q.length === 0) throw new Error('请提供要恢复的检查点编号（如 cp-1）或名称');
     const list = this.checkpoints(key);
@@ -4342,11 +4672,12 @@ export class CampaignStore {
   }
 
   private writeSnapshots(key: string, list: Snapshot[]): void {
-    writeJsonAtomic(this.historyPath(key), list);
+    this.fs.writeJsonAtomic(this.historyPath(key), list);
   }
 
   /** 撤销最近 steps 次改动，返回被撤销的改动标签（新→旧） */
   public undo(key: string, steps: number): string[] {
+    this.recoverTransaction(key);
     const list = this.snapshots(key);
     const n = Math.min(Math.max(1, Math.trunc(steps)), list.length);
     if (n === 0) throw new Error('没有可以撤销的改动');

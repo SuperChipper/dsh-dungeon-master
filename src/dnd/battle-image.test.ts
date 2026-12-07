@@ -87,6 +87,28 @@ describe('战斗图：标签和站位', () => {
     expect(svg).toContain('倒·咒');
     expect(svg).toContain('失·狂');
   });
+
+  it('骑乘棋子：坐骑画在下层、骑手画在上层并渲染「骑」/「骑↑」角标', () => {
+    const rider = person('艾琳', 'pc', 20);
+    const mount = { ...person('战马', 'npc', 30), size: 'large' as const };
+    const c = fight([[rider, 1, 1], [mount, 1, 1]], '艾琳');
+    c.initiative!.mounts = { 艾琳: '战马' };
+    const tokens = roomTokens(c, 'hall', () => true);
+    const tRider = tokens.find((t) => t.name === '艾琳')!;
+    expect(tRider.mounted).toBe('战马');
+
+    const map = parseBattleMap({ width: 5, height: 5 });
+    const svg = buildBattleSvg(map, tokens, '骑乘测试', false);
+    expect(svg).toContain('>骑</text>');
+    // 坐骑「战」先绘制在下层，骑手「艾」后绘制在上层
+    expect(svg.indexOf('>战</text>')).toBeLessThan(svg.indexOf('>艾</text>'));
+
+    // 高空飞行坐骑组合显示「骑↑30'」
+    c.initiative!.positions!['艾琳']!.z = 30;
+    c.initiative!.positions!['战马']!.z = 30;
+    const airSvg = buildBattleSvg(map, roomTokens(c, 'hall', () => true), '空骑测试', false);
+    expect(airSvg).toContain(">骑↑30'</text>");
+  });
 });
 
 describe('战斗图：底图和规则', () => {
