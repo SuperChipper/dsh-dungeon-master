@@ -20,14 +20,14 @@
 请帮我在本地安装或升级 DSH 插件 dsh-dungeon-master（插件 ID：im-qqbot）：
 1. 先阅读本仓库的 docs/AGENT_GUIDE.md；如果当前目录还没有该文件，请在安装后读取 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md，或先查看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md，严格遵守其中的操作红线。
 2. 向我确认要使用的 DSH profile（未指定时默认 web），检查 Node（>= 20.3.0）与 dsh 版本；如发现同一 profile 已装过冲突包 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml 再平滑卸载旧包并保留已有凭据。
-3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.12.0（含 0.11.x、0.10.x、0.9.x 或 <0.9.0）升级到 0.12.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
+3. 执行安装或升级（npm：dsh plugin --profile <profile> add dsh-dungeon-master；源码模式请先构建再挂载）。若我是从 <0.13.0（含 0.12.x、0.11.x、0.10.x、0.9.x 或 <0.9.0）升级到 0.13.x，请按 AGENT_GUIDE 的迁移检查表逐项核对我的 cordis.patch.yml，修改前必须先备份，且只用 YAML 解析器合并 im-qqbot 条目。
 4. 绝不在聊天或日志中回显 appSecret、apiKey 或私人 voice_id；也不要编造未确认的第三方网关、模型 ID 或 Key 环境变量名。
 5. 完成后提醒我重启一次 dsh 进程以加载新版后端代码，并引导我打开 DSH Web「插件 → QQ 机器人」安全扫码绑定，用 /bot-me、/bot-doctor（旧版有定时任务可顺手跑 /bot-doctor fix-schedules）和 /dnd start 完成验收。
 ```
 
 完整迁移细则见 **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)**（已随 npm 包附带）。
 
-`0.12.0+` 新增 D&D 5R（2024）规则共存与 SRD 5.2 回退、独立战斗代理私下只读请示主 DM（`dnd_consult_dm`）、独立模组改编层与跨本实体去重（`adaptation.json` / `entities`）、战略时钟与势力表（`dnd_clock` / `dnd_faction`）及大纲按需精拆联动；全面修复 DSH v2/`rrule` 定时任务迁移与重启唤醒接管（`schedule/resolve-agent`），并在 `/bot-doctor` 新增全局定时任务自检与 `/bot-doctor fix-schedules` 安全一键改绑；向后兼容 `0.11.x`/`0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
+`0.13.0+` 新增设置页统一宿主模型目录选择器（`/qqbot/im-qqbot/models` 与 `ModelPicker`，覆盖默认会话、回复欲望、战斗代理、视觉与故障转移五大槽位）及基于宿主 `ctx.llm` 的免凭据流式故障转移探测；新增 D&D 多团档切换 `/dnd switch` 与磁盘 2PC 事务引擎（独立保留各团回退历史与检查点）、5e 骑乘战斗系统（`dnd_position` `mount`/`dismount` 与战棋联携）及开停团/切档串行生命周期编排；同步强化跨通道模型同步、`/stop`（保留排队消息）与内置人设/生图技能规范；向后兼容 `0.12.x`/`0.11.x`/`0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
 
 #### 方式二：手动命令行安装
 
@@ -68,9 +68,9 @@ npx @deepseek-ai/dsh --profile qqbot
 - **完整 5e 战斗引擎**：
   - **反应窗口**：支持借机攻击、护盾术、法术反制（含 60 尺自动挂起与 `DC = 10 + 环阶` 检定）、尖刻言语等，凭按钮或明确宣告生成的一次性 `authorization` 结算。
   - **状态、被动与光环**：覆盖 PHB 主要状态与力竭、可转移专注（`脆弱诅咒` / `猎人印记` 击杀与跨短休保留）、条件被动（巨兽杀手、偷袭、凶蛮攻击等）、圣武士/牧师光环与生命领域加成，并附敌方施法「DM 战术提醒」。
-  - **战场空间与批量结算**：一格 5 尺 Dijkstra 寻路（默认方格，支持按房间可选 `grid="hex"` 六边形宫格）、完整生物体型（微型～超巨型多格占格、边缘测距/触及、变形术/变巨术/缩小术动态换格、体型差穿敌与 `squeeze` 窄道挤压）、`z` 轴飞行与坠落、持续危害区域、多段命中 `attacks` 与命中后 `on_hit`。开战阵型可选 5 / 10 / 15 尺目标间距，也可单独修正一名角色的位置。
+  - **战场空间与批量结算**：一格 5 尺 Dijkstra 寻路（默认方格，支持按房间可选 `grid="hex"` 六边形宫格）、完整生物体型（微型～超巨型多格占格、边缘测距/触及、变形术/变巨术/缩小术动态换格、体型差穿敌与 `squeeze` 窄道挤压）、5e 骑乘战斗（`mount`/`dismount` 共享占格随行、受控坐骑同回合移动与坠落联携）、`z` 轴飞行与坠落、持续危害区域、多段命中 `attacks` 与命中后 `on_hit`。开战阵型可选 5 / 10 / 15 尺目标间距，也可单独修正一名角色的位置。
   - **可扩展规则（`dnd_rule`）**：支持按 `campaign` / `global` 作用域热注册自定义攻击、附伤、抗性（含 `while_alive` 场景护盾节点绑定）、豁免修正、持续状态解除规则、光环、治疗公式与 Boss 神话转阶段（`phase_shift`）。 [扩展规则指南](./skills/dnd-rule-extension/SKILL.md)
-- **状态长期化与回滚**：完整团档落盘为 JSON，保留 40 步细粒度历史快照与独立命名的里程碑检查点（开团基线、开战前、跨场景前自动留档，也可随时手动命名）；支持通过 `dnd_undo`（含停团期）或 `/dnd checkpoint`、`/dnd undo` 按检查点、步数或 `#R` 骰号一键回滚；`/dnd end` 通过状态机原子保存交接、清理实时战斗态并内部唤醒 DM 准备下场内容；`PromptLatch` 支持持久化跨重启复用，`DndSnapshotGate` 采用“同轮锁死、跨轮首步穿透”节流，避免重载或同轮多次工具调用击穿缓存。
+- **状态长期化与回滚**：完整团档落盘为 JSON，保留 40 步细粒度历史快照与独立命名的里程碑检查点（开团基线、开战前、跨场景前自动留档，也可随时手动命名）；支持通过 `dnd_undo`（含停团期）或 `/dnd checkpoint`、`/dnd undo` 按检查点、步数或 `#R` 骰号一键回滚，并通过 `/dnd switch` 与 2PC 磁盘事务引擎在多个已归档团档间无损切换（各自历史与检查点独立保存）；`/dnd end` 通过串行状态机原子保存交接、清理实时战斗态并内部唤醒 DM 准备下场内容；`PromptLatch` 支持持久化跨重启复用，`DndSnapshotGate` 采用“同轮锁死、跨轮首步穿透”节流，避免重载或同轮多次工具调用击穿缓存。
 
 ### 常用命令
 
@@ -78,6 +78,7 @@ npx @deepseek-ai/dsh --profile qqbot
 |------|------|
 | `/dnd start [模组id] [5e\|5r]` | 开团或续跑同模组旧团（新团可选指定 `5e`/`5r`；已有团档沿用原版本），发送签到按钮 |
 | `/dnd new [模组id] [blank] [5e\|5r]` | 归档旧团并重开（默认继承旧角色卡，加 `blank` 从零建卡，可选指定 `5e`/`5r`） |
+| `/dnd switch [编号\|归档id\|模组]` | 查看或切换本会话已归档的团档（进度、回退历史与检查点独立保存；需先 `/dnd end` 停团） |
 | `/dnd ruleset [5e\|5r]` | 查看或切换当前团档规则版本（`5e` 2014 / `5r` 2024；活跃战斗中不可切换） |
 | `/dnd status` | 玩家视角团况（HP、资源、先攻顺序与战斗测距） |
 | `/dnd map [battle\|explore]` | 发送战斗站位图或已探索迷雾图（需 `sharp`，否则发字符图） |
@@ -115,7 +116,7 @@ dnd:
 | 掷骰 | `dnd_roll` / `dnd_check` / `dnd_apply` | 骰子表达式、检定/攻击/群体豁免（含 `attacks` / `on_hit` / `bonus_dice`）、批量伤害治疗与反应结算 |
 | 角色 | `dnd_character` / `dnd_resource` / `dnd_rest` | 建卡改卡（精简变更回显、`append_notes`/`remove_notes` 增量备注、体型 `size`/`reach`）、玩家绑定、`delegate` 托管、NPC `companion_status`（随行/留守/退队）、SRD 刷怪（自动导入体型与触及）、法术位/专长次数管理、`transfer` 转移专注、短休/长休（联动世界时钟自动结算） |
 | 规则 | `dnd_rule` | 热注册/管理 `campaign` 或 `global` 自定义规则钩子（含 `defense_mod.while_alive` 节点护盾与 `phase_shift` Boss 神话转阶段，安全无 `eval` 公式求值） |
-| 战斗 | `dnd_initiative` / `dnd_position` / `dnd_consult_dm` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone`；战斗子代理专属静默只读请示主 DM（`dnd_consult_dm`，每回合限 1 次） |
+| 战斗 | `dnd_initiative` / `dnd_position` / `dnd_consult_dm` | 先攻推进与离场脱战（`leave`）、演练模式（`rehearsal`）、跨房/触发器增援（`reinforce`）、轮次提醒（`alert`）、战中交涉暂歇（`pause`/`resume`）、预备动作（`ready`）、摆位/瞬移（`teleport`）/换位（`swap`）/骑乘（`mount`/`dismount`）/多格体型寻路与挤压（`squeeze`）、3D 高度、`area` 覆盖、持续区域 `zone`；战斗子代理专属静默只读请示主 DM（`dnd_consult_dm`，每回合限 1 次） |
 | 探索与剧情 | `dnd_move` / `dnd_map` / `dnd_story` / `dnd_lookup` / `dnd_hook` / `dnd_chronicle` / `dnd_clock` / `dnd_faction` | 房间移动（含已清空地城单步穿行、非线性自动对齐章节、`outline` 大纲场景软提醒与暗门）、地图推送（支持 `baseId:img/...` 跨本玩家图）、互斥触发器与施法者 `spellbook`/`escort` 刷怪、改编层优先与跨本别名归一的受控原书检索（`source` 限流 3000 字且置顶改编定调）、背景钩子、长期剧情账本（停团可补记 `ruling`/`backstory`）、战略时钟（支持 `progress` 正向进度、里程碑 `milestones` 与休息自动推进）与 DM 私有势力表（`dnd_faction` 含数值好感与 8 档态势，停团可用、战斗咨询只读） |
 | 存档与百科 | `dnd_undo` / `dnd_progress` / `dnd_prepare` / `dnd_end` / `dnd_srd` | 命名检查点与 40 步回滚（停团可用）、分段存进度、DM 私有备团（含 `brief` 速览、时钟/势力快照、`outline` 预警及 `unpack_targets`/`adaptation_notes` 同步写入 `prep-queue.json`）、停团收尾、5e/5R SRD 查询（5R 优先 SRD 5.2 并自动回退 2014） |
 
@@ -147,7 +148,7 @@ dnd:
 | 😺 表情与创作 | 情绪自动收藏（`qqbot_save_sticker`）、哈希匹配（`qqbot_match_sticker`）、[`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md) Q 版透明表情制作与 [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) 生图工作流 |
 | 🖼 多模态 | 图文同发（`caption`）、`qqbot_send_file(as_voice)` 语音/附件可控投递、原生多模态读图、可插拔语音合成（`edge-tts` / OpenAI `/audio/speech` / `tts/v1` Webhook / `ctx.qqbot` 伴生插件）与可配置 ASR，以及统一视频理解与关键帧复查（`qqbot_describe_video`，直接支持本地视频与 B 站链接/BV号/b23短链，含可选字幕/热评与 `skip_video` 纯文本模式） |
 | 🔧 实用工具与扩展 | 同人图挑选（`qqbot_fanart`）、以图搜图（`qqbot_reverse_image`，默认关闭 `enabled: false`）、临时文件定期清理（`/bot-cleanup`），以及面向伴生插件公开的 Cordis `ctx.qqbot` 服务接口（见 [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)） |
-| ⏰ 定时与高可用 | `/new` 与人设切换自动迁移定时任务、群聊主动发送失败补发、`modelFailover` 主备模型自动故障转移 |
+| ⏰ 定时与高可用 | 设置页统一宿主模型选择器（实时读取宿主模型目录与推理档位）、跨通道模型选择同步、`/stop` 中止本轮回复、`/new` 与人设切换自动迁移定时任务、群聊主动发送失败补发、`modelFailover` 宿主 `ctx.llm` 免凭据流式探测与自动故障转移 |
 
 ### 权限与隐私安全
 

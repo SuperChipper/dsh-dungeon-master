@@ -6,6 +6,35 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.13.0] - 2026-12-08
+
+> 本版本向后兼容 `0.12.x` / `0.11.x` / `0.10.x` 团档、角色卡、配置与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存，并刷新浏览器以加载新版前端模型选择器。`modelFailover.primaryApiKeyEnv` / `backupApiKeyEnv` 现已由宿主 `ctx.llm` 流式探测自动复用宿主凭据（标为 `@deprecated`，旧配置保留兼容读取与保存回填）。
+
+### 新功能与增强
+
+- **Web 设置页宿主模型目录选择器（`/qqbot/im-qqbot/models` / `ModelPicker`）与 `ctx.llm` 故障转移探测**：
+  - 新增只读接口 `/qqbot/im-qqbot/models`（零密钥）：优先实时读取宿主 `ctx.llm` 已配置的 Provider 分组、模型、推理强度档位、角标与输入模态，单个 Provider 查询失败隔离至 `failures` 不影响其余渠道，宿主不可用时安全回退只读 `~/.dsh/settings.yaml`；
+  - 设置页升级为宿主 Composer 风格统一模型路由选择器（支持 Provider 吸顶分组、模糊搜索、键盘上下导航、Portal 自适应上下翻转、两级「模型 / 推理强度」下钻、缺失路由琥珀色提示与手动填写兜底），覆盖「默认会话模型」「打分模型与推理强度（回复欲望）」「战斗代理模型与推理强度」「外部视觉模型（带看图能力标注与缺图告警）」与「故障转移备用模型」五大槽位；
+  - 升级 `modelFailover` 上游健康监测：`opencode` / `opencode-go` 继续优先读取免费状态页，其余任意宿主 Provider 优先通过宿主 `ctx.llm.stream()` 发送极小流式请求测量首 token 时延（TTFT，收到首块立即中止，自动选用最低推理档位并直接复用宿主凭据），主用路由留空时自动回落宿主默认路由；`primaryApiKeyEnv` / `backupApiKeyEnv` 标为 `@deprecated` 并保留兼容读取与保存回填。
+- **D&D 多团档切换（`/dnd switch`）与磁盘多文件两阶段提交（2PC）事务引擎**：
+  - 新增命令 `/dnd switch [编号|归档id|模组]`：查看本会话已归档团档并在多个独立战役间无损互换（主档、40 步回退历史 `history/` 与命名检查点 `checkpoints/` 独立归档与恢复，绝不跨团串写）；
+  - 新增团档磁盘 2PC 事务引擎（`campaign-tx.ts`、`.tx/` 事务日志与同盘暂存区），统一承接 `archive`、`replace_new`、`resume_baseline` 与 `switch` 跨文件操作；任意步骤抛错或进程意外崩溃重启后由 `recoverCampaignTx` 自动幂等回滚或前向补完，杜绝主档丢失或目标归档误删。
+- **D&D 5e 骑乘战斗系统（`dnd_position action="mount"|"dismount"` 与战棋联携）**：
+  - `dnd_position` 新增 `mount` / `dismount` 动作，并在 `set` / `placements` 中新增 `mount` 选项：骑手与自愿坐骑可合法共享占格并同步随行移动，受控坐骑支持在骑手回合行动；支持下马/倒地/单独移出范围自动解绑、飞行坐骑坠地联动骑手坠落判定、坐骑与骑手共享占格的边缘测距与 AoE 去重覆盖，以及 SVG/JPEG 战棋图与字符图的骑乘角标与层级绘制。
+
+### 修复与加固
+
+- **D&D 会话全生命周期串行编排与并发防护**：
+  - 在 `SessionManager` 统一收口 `startDndSession`、`switchDndSession`、`endDndSession` 与 `commitToolDndEnd` 的串行互斥协调，避免 `/dnd start`、`/dnd new`、`/dnd switch` 撞上停团收尾（`dndEndPreparing`）或主 Agent 运行回合引发状态错乱；
+  - 对进行中的团重复发送 `/dnd start` 时不再重复开团或清空签到表（保留活跃状态并返回指引，若附带不同规则版本参数则同步提示 `/dnd ruleset` 切换命令）；
+  - `DndTurnButtons` 新增 per-key 代际号 `epoch` 与延时取消句柄，开停团、换团或切档时立即作废残留的延时按钮刷新回调。
+- **跨通道模型选择同步与会话命令打磨**：
+  - 接入宿主 `session/event` 的 `model/selection` 反向同步与存活 agent 水位线对账，插件重载后自动接管存活会话的 fallback 选择器，消除 Web 端与 QQ 端切模型状态漂移；
+  - 将 `/stop` 开放为可见命令，改用 `keepInbox: true` 仅中止当前正在运行的对话轮次而不丢失尚未处理的排队消息；`/status` 在无法同步读取历史持久化 preset 时显示「未知」，避免误展示下一会话偏好。
+- **内置人设与生图 Skill 细化**：
+  - 精简打磨内置人设文案（`personas/*.md` 与 `docs/persona-candidates/*.md`）的对话节奏、自然度与核实表达；
+  - 扩充 `skills/qqbot-image-studio/SKILL.md` 的局改裁切中轴参照、干净母版回拼、动漫长发引导、发图前两级目视核查与纯白底立绘（`background="opaque"`）规范。
+
 ## [0.12.0] - 2026-12-05
 
 > 本版本向后兼容 `0.11.x` / `0.10.x` 团档、角色卡与共享笔记，无需配置或团档数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存。若此前在旧版本中使用过定时任务并切换过人设或执行过 `/new`，建议重启后在 QQ 运行 `/bot-doctor`（并按需执行 `/bot-doctor fix-schedules`）一键排查并无损改绑滞留在旧人设上的定时任务。

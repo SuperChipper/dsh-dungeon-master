@@ -6,6 +6,35 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.13.0] - 2026-12-08
+
+> Backwards-compatible with `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle, and refresh the browser to load the new Settings model picker. `modelFailover.primaryApiKeyEnv` and `backupApiKeyEnv` are now `@deprecated` because host `ctx.llm` streaming probes automatically reuse host credentials (legacy fields remain readable and preserved on save).
+
+### Added & Enhanced
+
+- **Host Model Catalog Picker in Settings (`/qqbot/im-qqbot/models` / `ModelPicker`) & Host `ctx.llm` Failover Probing**:
+  - Added read-only `/qqbot/im-qqbot/models` endpoint (zero secrets): queries live host `ctx.llm` providers, models, reasoning efforts, badges, and input modalities with per-provider error isolation into `failures`, falling back to read-only `~/.dsh/settings.yaml` when `ctx.llm` is unavailable;
+  - Upgraded the Settings panel with a DSH Composer-style unified `ModelPicker` (sticky provider groups, fuzzy search, keyboard navigation, portal auto-flip, two-level model/reasoning-effort drilldown, amber warnings for saved routes absent from the catalog, and manual ID entry) across five slots: default chat model, reply-desire judge model & effort, dedicated combat agent model & effort, external vision model (with image-capability badges & mismatch warning), and failover backup model;
+  - Upgraded `modelFailover` probing: keeps free status-page polling for `opencode` / `opencode-go` while using minimal host `ctx.llm.stream()` TTFT probes (aborting on first chunk, automatically selecting the lowest reasoning effort, and reusing host credentials across any configured provider) for all other providers; empty primary routes now fall back to the host default route, and `primaryApiKeyEnv` / `backupApiKeyEnv` are marked `@deprecated` while kept backwards-compatible.
+- **Multi-Campaign Archive Switching (`/dnd switch`) & Two-Phase Commit (2PC) Disk Transaction Engine**:
+  - Added `/dnd switch [index|archive-id|module]` to list archived campaigns for the current chat and cleanly swap between multiple independent campaigns—preserving each campaign's main save, 40-step rollback `history/`, and named `checkpoints/` separately without cross-campaign leakage;
+  - Added a multi-file 2PC disk transaction engine (`campaign-tx.ts`, `.tx/` journal & same-volume staging) covering `archive`, `replace_new`, `resume_baseline`, and `switch`; synchronous errors or crashes at any step are idempotently rolled back or rolled forward on recovery (`recoverCampaignTx`) so live saves and archives are never lost.
+- **D&D 5e Mounted Combat (`dnd_position action="mount"|"dismount"` & Battlemap Integration)**:
+  - Added `mount` / `dismount` actions to `dnd_position` and a `mount` option to `set` / `placements`: riders and willing mounts legally share cells and move together, controlled mounts can move on the rider's turn, dismounting / falling unconscious / moving away cleanly unbinds mounts, falling flying mounts cascade fall checks to unwinged riders, edge-to-edge distance and AoE deduplication respect shared footprints, and SVG/JPEG & ASCII battlemaps render mounted badges and proper token stacking.
+
+### Fixed & Hardened
+
+- **Serialized D&D Session Lifecycle Orchestration & Race Guards**:
+  - Unified `startDndSession`, `switchDndSession`, `endDndSession`, and `commitToolDndEnd` in `SessionManager` behind serialized per-key transitions so `/dnd start`, `/dnd new`, and `/dnd switch` wait cleanly for in-flight `dndEndPreparing` or active main-agent turns instead of corrupting state;
+  - Made repeated `/dnd start` on an already-active campaign a safe no-op that preserves active state and check-in progress (while still appending the `/dnd ruleset` hint if a different ruleset flag was passed);
+  - Added per-key generation epochs and cancellable flush delay waiters to `DndTurnButtons` so stale delayed button refreshes are invalidated immediately on start/end/new/switch.
+- **Cross-Channel Model Selection Sync & Command Polish**:
+  - Wired host `session/event` `model/selection` reverse-sync with live agent watermarks and reload adoption of fallback selections so external Web/Host model changes and plugin reloads stay in sync;
+  - Made `/stop` a visible command and switched it to `cancel({ kind: 'user' }, { keepInbox: true })` so stopping the active turn preserves queued host inbox messages; updated `/status` to show "unknown" when a live session's persisted preset cannot be read synchronously instead of displaying the next-session preference.
+- **Built-In Persona & Image Studio Skill Refinements**:
+  - Tightened built-in persona prompts (`personas/*.md` and `docs/persona-candidates/*.md`) for more natural pacing and factual grounding;
+  - Expanded `skills/qqbot-image-studio/SKILL.md` with body-axis context rules for local crops, clean-master compositing, anime long-hair guidance, two-level pre-delivery visual verification, and `background="opaque"` `#FFFFFF` guidance for white-background portraits.
+
 ## [0.12.0] - 2026-12-05
 
 > Backwards-compatible with `0.11.x` / `0.10.x` campaign saves, character sheets, and shared notes; no config or save migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle. If you previously used scheduled tasks across persona switches or `/new` on older versions, run `/bot-doctor` (and `/bot-doctor fix-schedules` if flagged) after restarting to audit and safely retarget stale-persona tasks.

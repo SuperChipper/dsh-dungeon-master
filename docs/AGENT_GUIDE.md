@@ -1,6 +1,6 @@
 # Agent 安装与版本迁移指引（`dsh-dungeon-master`）
 
-本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `0.11.x / 0.10.x / 0.9.x / < 0.9.0 → 0.12.x`（含 `0.8.x` 及更早版本）迁移清单。
+本文档面向帮助终端用户安装、初始化、配置或升级 `dsh-dungeon-master`（Cordis 插件 ID：`im-qqbot`）的 AI Agent（如 DSH Agent、Claude Code、Antigravity、Codex 等），提供可直接执行的检查流程、操作红线与 `0.12.x / 0.11.x / 0.10.x / 0.9.x / < 0.9.0 → 0.13.x`（含 `0.8.x` 及更早版本）迁移清单。
 
 ---
 
@@ -88,6 +88,18 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 3. **重启运行态并验证**：
    - 必须重启 `dsh` 进程使新版后端生效（仅重载 profile 不会刷新 Node ESM 缓存），如打开网页面板也顺手刷新一次页面；
    - 通过 `/bot-version` 确认版本号已更新，并运行 `/bot-doctor` 检查配置与依赖状态。
+
+---
+
+### `0.12.x → 0.13.0` 迁移检查表（向后兼容团档与配置，无数据迁移）
+
+`0.13.0` 完全兼容既有 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡、配置与共享笔记，无需配置或团档迁移；升级后**重启一次 `dsh` 进程**并刷新一次浏览器页面以加载新版前端模型选择器，核对以下 2 项即可：
+
+1. **设置页统一宿主模型选择器与 `modelFailover` 免凭据探测（兼容保留旧键）**：
+   - 新增只读端点 `/qqbot/im-qqbot/models`（零密钥，实时读取宿主 `ctx.llm` 模型目录与推理档位；不可用时回退只读 `~/.dsh/settings.yaml`），设置页五大模型槽位（默认会话模型、回复欲望打分、战斗代理、外部视觉、故障转移备用模型）全面升级为宿主 Composer 风格选择器。
+   - `modelFailover` 现优先使用宿主 `ctx.llm.stream()` 流式探测首 token 时延（自动复用宿主凭据，支持任意宿主已配 Provider，主用路由留空时可回落宿主默认）；旧配置中的 `primaryApiKeyEnv` / `backupApiKeyEnv` 标为 `@deprecated`（仍兼容读取并在保存设置时回填保留，无需手动清理或补填）。
+2. **D&D 多团档切换（`/dnd switch`）、2PC 磁盘事务与 5e 骑乘战斗（零迁移增量）**：
+   - 新增 `/dnd switch [编号|归档id|模组]` 与 `campaign-tx.ts` 2PC 事务引擎（`.tx/` 事务日志与同盘暂存区），各团档的主档、`history/` 回退栈与 `checkpoints/` 检查点独立归档与切换；新增 `dnd_position action="mount"|"dismount"` 骑乘战斗与开停团/切档串行生命周期编排；既有团档直接兼容，无需任何迁移。
 
 ---
 
@@ -193,13 +205,17 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 - [ ] `~/.dsh/profiles/<profile>/cordis.patch.yml` 可正常解析为 YAML 数组，且 `id: im-qqbot` 的既有凭据、`ownerOpenid` 与白名单完整保留；
 - [ ] `package.json`（profile 侧）不存在 `@tencent-connect/dsh-qqbot` 与 `dsh-dungeon-master` 并存冲突；
-- [ ] 从 `0.11.x` 升级至 `0.12.0` 时，已重启后运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`；从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.12.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
+- [ ] 从 `0.12.x` 升级至 `0.13.0` 时，已重启 `dsh` 并刷新浏览器确认新版模型选择器可拉取 `/qqbot/im-qqbot/models`（旧 `modelFailover.*ApiKeyEnv` 无需清理）；从 `0.11.x` 升级至 `0.12.0+` 时，已重启后运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`；从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.13.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
 - [ ] 原跑团存档目录（`<dnd.root>/campaigns/` 或 `<cwd>/dnd/campaigns/`）完好；
 - [ ] 已重启 `dsh` 进程使新版后端生效，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
 
 ---
 
 ## 五、常见升级排障速查
+
+**0.13.0+ 增量说明（设置页统一模型选择器、`ctx.llm` 故障转移探测、`/dnd switch` 2PC 切档、5e 骑乘战斗与生命周期编排）：** 向后兼容 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程并刷新浏览器页面。
+- **统一宿主模型目录与免凭据故障转移探测**：新增只读 `/qqbot/im-qqbot/models` 接口与 Composer 风格 `ModelPicker`（覆盖默认会话、回复欲望、战斗代理、外部视觉与故障转移备用五大槽位，含推理强度下钻、模糊搜索、缺图告警与缺失路由兜底）；`modelFailover` 对非状态页 Provider 改为走宿主 `ctx.llm.stream()` 流式首 token 探测并自动复用宿主凭据（`primaryApiKeyEnv`/`backupApiKeyEnv` 标为 `@deprecated` 并保留兼容）；接入宿主 `model/selection` 反向同步与存活水位线对账，开放可见 `/stop`（`keepInbox: true` 保留排队消息）并优化 `/status` 未知 preset 显示。
+- **D&D 多团档 2PC 切换、骑乘战斗与串行生命周期编排**：新增 `/dnd switch [编号|归档id|模组]` 与 `campaign-tx.ts` 磁盘两阶段提交事务引擎（独立维护每套团档的主档、`history/` 与 `checkpoints/` 并支持崩溃自愈）；新增 `dnd_position action="mount"|"dismount"` 骑乘战斗与战棋联携；统一串行编排 `startDndSession` / `switchDndSession` / `endDndSession` / `commitToolDndEnd`，对进行中的团重复 `/dnd start` 改为安全短路保护，并为回合按钮增加 `epoch` 代际防残留；同步精简内置人设文案并扩充 `qqbot-image-studio` 生图规范。
 
 **0.12.0+ 增量说明（D&D 5R 共存、战斗请示主 DM、模组改编层与战略时钟/势力表、定时任务迁移全链路修复与 `/bot-doctor` 自检）：** 向后兼容 `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程，并建议跑一次 `/bot-doctor` 检查历史定时任务挂载。
 - **定时任务迁移全链路修复与宿主唤醒接管**：统一兼容 `ctx.schedule.catalog()` 与磁盘 v2（`target.sessionId`、缺省 `status` 默认 `active`、`rrule`）/ v1 行，`getOrCreate()` 建会话后再原地改绑，待迁移队列持久化防重启丢失，移除 `persona-handoff` 重复下发；接入宿主 `schedule/resolve-agent` 仅接管本 bot 当前活跃绑定 QQ 会话（彻底修复重启/空闲驱逐后空转丢消息），`/new` 同步刷新 `persona-state.json`；新增 `/bot-doctor` 全局定时自检与 `/bot-doctor fix-schedules [dry]` 安全改绑子命令。
