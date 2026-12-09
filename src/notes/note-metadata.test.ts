@@ -15,6 +15,15 @@ import {
 import { chunkMarkdown } from './notes-store.ts';
 
 describe('note-metadata: frontmatter 与目录推导', () => {
+  it.each(['index', 'catalog', '目录', '索引', '目录索引'])('YAML 和引用均接受目录别名 %s', (alias) => {
+    expect(extractFrontmatter(`---\ninject: ${alias}\n---\n正文`).patch?.inject).toBe('index');
+    expect(parseMetaBlockquote(`> 注入：${alias}`)?.inject).toBe('index');
+  });
+
+  it.each(['when', '适用场景', '何时'])('YAML 和引用均接受适用条件键 %s', (key) => {
+    expect(extractFrontmatter(`---\n${key}: 复查实验时\n---\n正文`).patch?.when).toBe('复查实验时');
+    expect(parseMetaBlockquote(`> 注入：目录；${key}: 复查实验时`)).toEqual({ inject: 'index', when: '复查实验时' });
+  });
   it('解析 YAML frontmatter 的范围、触发、预算、来源与替代字段', () => {
     const md = [
       '---',
@@ -85,6 +94,19 @@ describe('note-metadata: frontmatter 与目录推导', () => {
 });
 
 describe('note-metadata: 引用行序列化、无损往返与层级继承', () => {
+  it('输出目录和何时，upsert 保留它们；自动仍省略', () => {
+    const line = formatMetaBlockquote({ inject: 'index', when: '复查实验时' });
+    expect(line).toBe('> 注入：目录 · 何时：复查实验时');
+    const updated = upsertMetaInBlockquote(line, { status: 'superseded' });
+    expect(parseMetaBlockquote(updated)).toEqual({ inject: 'index', when: '复查实验时', status: 'superseded' });
+    expect(formatMetaBlockquote({ inject: 'auto' })).toBe('');
+  });
+
+  it('适用条件里的分号与中点不会误解为别的元数据', () => {
+    const when = 'A & B · 合并；状态：待核对; when:原样保留';
+    expect(parseMetaBlockquote(formatMetaBlockquote({ when, status: 'superseded' })))
+      .toEqual({ when, status: 'superseded' });
+  });
   it('仅有 date 和 source 时精确保持向后兼容格式', () => {
     expect(formatMetaBlockquote({ date: '2026-11-17', source: '群聊' })).toBe('> 记录于 2026-11-17 · 来源：群聊');
   });

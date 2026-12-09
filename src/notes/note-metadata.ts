@@ -11,7 +11,7 @@ import yaml from 'js-yaml';
 
 export type NoteKind = 'general' | 'project' | 'roleplay' | 'chat';
 export type NoteScene = 'group' | 'c2c' | 'dnd' | 'local';
-export type NoteInjectPolicy = 'auto' | 'search-only';
+export type NoteInjectPolicy = 'auto' | 'index' | 'search-only';
 export type NoteStatus = 'active' | 'superseded';
 
 export interface NoteScopeSpec {
@@ -28,6 +28,7 @@ export interface NoteMeta {
   operations?: string[];
   triggers?: string[];
   inject: NoteInjectPolicy;
+  when?: string;
   budgetChars?: number;
   date?: string;
   source?: string;
@@ -65,6 +66,7 @@ export interface RawMetaPatch {
   operations?: string[];
   triggers?: string[];
   inject?: NoteInjectPolicy;
+  when?: string;
   budgetChars?: number;
   date?: string;
   source?: string;
@@ -80,7 +82,11 @@ const PERSONAS_NOTES_DIR = 'personas';
 const FRONT_MATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/;
 const DATE_RE = /(20\d{2}-\d{2}(?:-\d{2})?)/;
 const LEADING_QUOTE_DATE_RE = /^>\s*(20\d{2}-\d{2}(?:-\d{2})?)(?=\D|$)/;
-const META_FIELD_BOUNDARY_RE = /[；;]\s*(?=(?:记录于|来源|范围|项目|人设|场景|模型|操作|operations?|触发|预算|注入|状态|替代|已被替代|已被|date|source|scope|project|persona|scene|model|trigger|budget|inject|status|supersedes|supersededBy)\s*[：: ])/iu;
+const META_FIELD_BOUNDARY_RE = /(?<!&(?:amp|#183|#59|#65307))[；;]\s*(?=(?:记录于|来源|范围|项目|人设|场景|模型|操作|operations?|触发|预算|注入|何时|适用场景|状态|替代|已被替代|已被|date|source|scope|project|persona|scene|model|trigger|budget|inject|when|status|supersedes|supersededBy)\s*[：: ])/iu;
+
+// Keep field separators inside a saved applicability condition from becoming metadata.
+const WHEN_QUOTE_ESCAPES: Record<string, string> = { '&amp;': '&', '&#183;': '·', '&#59;': ';', '&#65307;': '；' };
+const WHEN_QUOTE_ENTITIES = new Map(Object.entries(WHEN_QUOTE_ESCAPES).map(([entity, ch]) => [ch, entity]));
 
 /** 会话键 → 目录名，如 group:ABC → group_ABC */
 export function chatNotesDir(chatKey: string): string {
@@ -181,6 +187,7 @@ function normalizeInject(value: unknown): NoteInjectPolicy | undefined {
   if (v === 'search-only' || v === 'search_only' || v === 'search' || v === 'manual' || v === '仅检索' || v === '不自动注入' || v === 'false') {
     return 'search-only';
   }
+  if (v === 'index' || v === 'catalog' || v === '目录' || v === '索引' || v === '目录索引') return 'index';
   if (v === 'auto' || v === '自动' || v === 'true') return 'auto';
   return undefined;
 }
@@ -221,6 +228,7 @@ export function cloneNoteMeta(meta: NoteMeta): NoteMeta {
     ...(meta.operations === undefined ? {} : { operations: [...meta.operations] }),
     ...(meta.triggers === undefined ? {} : { triggers: [...meta.triggers] }),
     inject: meta.inject,
+    ...(meta.when === undefined ? {} : { when: meta.when }),
     ...(meta.budgetChars === undefined ? {} : { budgetChars: meta.budgetChars }),
     ...(meta.date === undefined ? {} : { date: meta.date }),
     ...(meta.source === undefined ? {} : { source: meta.source }),
@@ -261,6 +269,7 @@ export function mergeNoteMeta(base: NoteMeta, patch: RawMetaPatch): NoteMeta {
   const triggers = mergeUniqueStrings(base.triggers, patch.triggers);
   const supersedes = mergeUniqueStrings(base.supersedes, patch.supersedes);
   const budgetChars = patch.budgetChars !== undefined ? patch.budgetChars : base.budgetChars;
+  const when = patch.when ?? base.when;
   let inject = patch.inject ?? base.inject;
   if (budgetChars === 0) inject = 'search-only';
 
@@ -270,6 +279,7 @@ export function mergeNoteMeta(base: NoteMeta, patch: RawMetaPatch): NoteMeta {
     ...(operations === undefined ? {} : { operations }),
     ...(triggers === undefined ? {} : { triggers }),
     inject,
+    ...(when === undefined ? {} : { when }),
     ...(budgetChars === undefined ? {} : { budgetChars }),
     ...(patch.date !== undefined ? { date: patch.date } : base.date !== undefined ? { date: base.date } : {}),
     ...(patch.source !== undefined ? { source: patch.source } : base.source !== undefined ? { source: base.source } : {}),
@@ -341,6 +351,9 @@ function parseFrontmatterObject(head: Record<string, unknown>): RawMetaPatch {
 
   const inject = normalizeInject(head.inject);
   if (inject !== undefined) patch.inject = inject;
+
+  const when = head.when ?? head['适用场景'] ?? head['何时'];
+  if (typeof when === 'string' && when.trim() !== '') patch.when = when.trim();
 
   const budget = normalizeBudget(head.budget ?? head.budgetChars ?? head.maxInjectChars);
   if (budget !== undefined) {
@@ -501,6 +514,8 @@ export function parseMetaBlockquote(line: string): RawMetaPatch | undefined {
       const inj = normalizeInject(matched[1]!);
       if (inj === undefined) return undefined;
       patch.inject = inj;
+    } else if ((matched = /^(?:何时|适用场景|when)\s*[：:]\s*(.+)$/i.exec(part)) !== null) {
+      patch.when = matched[1]!.trim().replace(/&(?:amp|#183|#59|#65307);/g, (escape) => WHEN_QUOTE_ESCAPES[escape]!);
     } else if ((matched = /^(?:状态|status)\s*[：:]\s*(.+)$/i.exec(part)) !== null) {
       const st = normalizeStatus(matched[1]!);
       if (st === undefined) return undefined;
@@ -534,7 +549,7 @@ export function parseSectionMeta(
   parentMeta: NoteMeta,
   file: string,
   heading: string,
-): { meta: NoteMeta; bodyLines: string[] } {
+): { meta: NoteMeta; bodyLines: string[]; sectionPatch?: RawMetaPatch } {
   const firstNonEmptyIdx = rawLines.findIndex((line) => line.trim() !== '');
   let bodyLines = [...rawLines];
   let sectionPatch: RawMetaPatch | undefined;
@@ -566,7 +581,7 @@ export function parseSectionMeta(
     else if (meta.date === undefined && fileMatch !== null) meta = { ...meta, date: fileMatch[1]! };
   }
 
-  return { meta, bodyLines };
+  return { meta, bodyLines, ...(sectionPatch === undefined ? {} : { sectionPatch }) };
 }
 
 /**
@@ -588,8 +603,14 @@ export function formatMetaBlockquote(meta: Partial<NoteMeta>, fallbackDate?: str
 
   if (meta.operations?.length) parts.push(`操作：${meta.operations.join(', ')}`);
   if (meta.triggers?.length) parts.push(`触发：${meta.triggers.join(', ')}`);
+  if (meta.inject === 'index') parts.push('注入：目录');
   if (meta.inject === 'search-only') parts.push('注入：仅检索');
-  if (meta.budgetChars !== undefined && meta.budgetChars > 0) parts.push(`预算：${meta.budgetChars}字`);
+  const when = meta.when?.replace(/\s+/g, ' ').trim();
+  if (when) {
+    const escaped = when.replace(/[&·;；]/g, (ch) => WHEN_QUOTE_ENTITIES.get(ch)!);
+    parts.push(`何时：${escaped}`);
+  }
+  if (meta.budgetChars !== undefined && meta.budgetChars >= 0) parts.push(`预算：${meta.budgetChars}字`);
   if (meta.status === 'superseded') parts.push('状态：已过期');
   if (meta.supersedes?.length) parts.push(`替代：${meta.supersedes.join(', ')}`);
   if (meta.supersededBy !== undefined && meta.supersededBy !== '') parts.push(`已被替代：${meta.supersededBy}`);

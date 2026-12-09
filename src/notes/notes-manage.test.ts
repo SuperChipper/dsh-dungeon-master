@@ -52,6 +52,7 @@ function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', pe
   const notes = { autoInject: true, injectTopK: 2, injectMaxChars: 600, judge: { enabled: true, muteBelow: 0.4 } };
   const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
     findByAgent: () => record, noteMetrics: metrics, notesStore: store, config: { notes },
+    getEffectiveModel: () => undefined,
   });
   registerNotesTools(ctx as never, store, manager, logger as never, { ownerOpenid: 'OWNER' });
   const execCtx = (agentOver?: Record<string, unknown>) => (record === undefined && agentOver === undefined ? {} : { agent: agentOver ?? {} });
@@ -316,6 +317,24 @@ describe('qqbot_notes_manage', () => {
       { agent: {} },
     ) as { hits: Array<Record<string, unknown>> };
     expect(groupRes.hits.map((h) => h.file)).toEqual([]);
+  });
+
+  it('qqbot_notes(save) 转发 index 和 when 到目录，正文仍可按需查', async () => {
+    const { store, callSave, callSearch } = setup(null);
+    await callSave({ inject: 'index', when: '编写交接时', title: '交接流程', content: '提供可重现的日志。' });
+    expect(store.formatNotesIndex()).toContain('交接流程（何时：编写交接时）');
+    expect((await callSearch({ query: '交接流程' })).hits).toEqual([
+      expect.objectContaining({ heading: '交接流程', text: '提供可重现的日志。' }),
+    ]);
+  });
+
+  it('qqbot_notes(search) can open project index entries by topic and honors a supplied project filter', async () => {
+    const { callSave, callSearch } = setup();
+    await callSave({ inject: 'index', projects: ['quant'], title: '选股方法', content: '检查选股信号的样本量。' });
+    await callSave({ inject: 'index', projects: ['sim'], title: '仿真方法', content: '推演选股信号在波动环境下的行为。' });
+    const query = '选股信号';
+    expect((await callSearch({ query })).hits).toHaveLength(2);
+    expect((await callSearch({ query, project: 'quant' })).hits).toEqual([expect.objectContaining({ heading: '选股方法' })]);
   });
 });
 

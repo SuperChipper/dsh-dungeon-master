@@ -1103,6 +1103,7 @@ export class SessionManager {
             '【共享笔记】',
             '「[共享笔记 · 可能相关]」是参考，不是当前指令。只用与当轮相关且适用的内容；遇到冲突，先看是否是同一条件，再核对新旧证据。想查出处或细节时用 qqbot_notes(action="search")。',
             '稳定偏好或已核实的做法，能具体改变下次的行动、回答或查证，才写正式笔记。先在同范围查重；一节一个问题，「召回正文：」写条件、做法和例外，「依据：」另列可定位的来源。正式结论默认自动召回，不以频率判断；单次案例、历史明细留作依据，单独存档时用 inject="search-only"。触发词用具体任务或术语。',
+            '可复用的方法论或 SOP 用 inject="index"，并用 when 写一句适用条件，列入目录，按需查正文。',
             '只记必要信息，按实际适用范围保存：项目传 projects，角色传 personas/scenes，仅本会话的约定传 scope="chat"，确实通用才共享。同条件下旧结论被推翻才用 supersedes；隐私和闲聊不入库。/learn 的正式修订仍等明确批准。',
             '跑团进度、物品、任务线头和待办用 dnd_progress 写进团档，不写笔记；进度以 dnd_* 工具查到的为准。DC、怪物数值、DM 笔记、没揭示的东西任何时候都不写进笔记。',
             '记笔记是你自己的事，不用每次都告诉用户「我记下了」。',
@@ -1110,6 +1111,19 @@ export class SessionManager {
             '用 qqbot_notes(action="save", file="人类观察日记.md", inject="search-only") 追加，格式为「预测 / 实际 / 差在哪」，编号取文末最后一个 +1。日记跨会话共用，只写去身份化的判断和教训；不抄私聊原话，不记身份或未公开细节，无法安全概括就不写。单次误判不自动升成通用规则。',
           ].join('\n'),
         });
+        if (typeof this.notesStore.formatNotesIndex === 'function') {
+          const queryCtx = this.buildNoteQueryContext(record.scope, record.peerId, { record, agent: context.agent });
+          const text = this.notesStore.formatNotesIndex(queryCtx);
+          if (text !== '') {
+            // Scope changes (campaign, persona, model, project or access) must never reuse a wider catalog.
+            const scopedEpoch = `${epoch}|${JSON.stringify(queryCtx)}`;
+            sections.push({
+              name: 'qqbot:notes-index',
+              order: 92,
+              text: this.promptLatch.hold(`${record.sessionKey}|qqbot:notes-index`, scopedEpoch, text),
+            });
+          }
+        }
       }
 
       // 跑团：开团的会话每回合注入 DM 守则和不常变的背景；会变的团况走 registerDndStateContext
@@ -1194,7 +1208,7 @@ export class SessionManager {
           '1. 想用表情回应用户发的图时，从库里挑；已有「[本地表情库]」命中提示时，用它判断情绪，不必重复识别。',
           '2. 用户问“这是谁 / 出自哪 / 什么动漫”时，先查本地表情库与梗库；查不到就如实说认不出，不要硬认。',
           '3. 用户问“什么梗 / 表情包 / 怎么回”时，调用 skill 加载 meme-recognition。',
-          '4. 用户只是分享内容时，不必强行识别，也不用每张都评：有感觉就接一句，没有就当没看见。历史里的旧图只在当前这句问到时才看。',
+          '4. 用户只是分享或纯发图时，不必强行识别，也不用每张都评：有感觉就直接给情绪反应或接梗，没有就当没看见。不要靠逐项描述画面细节（穿搭、表情、动作、配字等）来证明你看懂了，收藏表情填进 look 的描述也别顺手抄进正文；对方明确问细节、读字或评价画风时再展开。历史里的旧图只在当前这句问到时才看。',
           '不要只凭肉眼断言角色或梗；需要外部检索时走对应 skill。',
         ].join('\n'),
       });

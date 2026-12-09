@@ -13,6 +13,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, appendFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
+import yaml from 'js-yaml';
 import type { Logger } from '../types.ts';
 import { writeTextAtomic } from '../shared/atomic-fs.ts';
 import { EXACT_STRONG_SCORE, scoreExact, type ExactScore } from '../features/exact-match.ts';
@@ -67,6 +68,17 @@ const COARSE_POOL = 50;
 const DISTINCTIVE_CORPUS_MIN_CHUNKS = 8;
 /** 词项出现在不超过此比例的段落里时视为有区分度 */
 const DISTINCTIVE_MAX_DF_RATIO = 0.35;
+/** Keep these in BM25 for explicit search, but not as evidence of a matching topic. */
+const STOP_BIGRAMS = new Set([
+  '怎么', '什么', '具体', '就是', '写的', '可以', '应该', '一下', '这个', '那个', '以及', '如果',
+  '时候', '这里', '那里', '还是', '不是', '觉得', '感觉', '如何', '哪个', '哪些', '这样', '那样',
+  '的话', '吗呢', '那么', '这么', '其实', '而且', '或者', '但是', '因为', '所以', '虽然', '不过',
+  '然后', '现在', '刚才', '一点', '一些', '问题', '方法', '好像', '像就', '顺带',
+  '已有', '现有', '已经', '还得', '顺便', '本来', '原本', '目前', '以后', '以前', '之前', '之后',
+  '另外', '其他', '其它', '这种', '那种', '所有', '全部',
+]);
+/** These describe a note's format, not its topic; keep them available to ordinary search/recall. */
+const CONFLICT_META_TERMS = new Set(['观察', '记录', '笔记', '约定', '总结', '备忘']);
 /** 退役/作废类新证据识别词 */
 const DEPRECATION_RE = /已退役|作废|已废弃|已删除|不再使用|不再保留|整体重写|已停用/;
 /** 历史溯源查询：明确在问旧版/改版前内容时允许召回并注入已过期笔记 */
@@ -88,6 +100,8 @@ export interface NoteHit extends NoteChunk {
   score: number;
   /** 命中的不同查询词个数 */
   matched: number;
+  /** Non-stop matches for loose auto-injection; single digits are too ambiguous. */
+  distinctiveMatched?: number;
   /**
    * 命中的查询词占比（0-1），用于判断是否值得自动注入。
    * 分母只算笔记库里出现过的查询词：「你还记得…吗」这类口语虚词组合不拉低覆盖率。
@@ -130,6 +144,7 @@ export interface SaveNoteInput {
   operations?: string[];
   triggers?: string[];
   inject?: NoteInjectPolicy;
+  when?: string;
   budgetChars?: number;
   supersedes?: string[];
   date?: string;
@@ -168,12 +183,36 @@ export interface NoteInjectionPlan {
   maxChars: number;
 }
 
-interface IndexedChunk extends NoteChunk {
+interface NotesIndexEntry {
+  file: string;
+  heading: string;
+  when?: string;
+  scopeLabel: string;
+}
+
+const NOTES_INDEX_HEADER = '【方法论目录（按需查正文）】\n任务符合「何时」时，用 qqbot_notes(action="search", query="...") 按标题查正文。';
+
+function formatIndexEntry(entry: NotesIndexEntry): string {
+  const brief = (value: string, limit: number) => {
+    const text = value.replace(/\s+/g, ' ').trim();
+    return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+  };
+  const when = entry.when ? `（何时：${brief(entry.when, 150)}）` : '';
+  const scope = entry.scopeLabel === '跨会话通用' ? '' : ` [${brief(entry.scopeLabel, 80)}]`;
+  return `- ${brief(entry.heading, 120)}${when}${scope}`;
+}
+
+interface MarkdownChunk extends NoteChunk {
+  /** Heading that declared a distinct index entry; undefined groups inherited file metadata. */
+  indexHeading?: string;
+}
+
+interface IndexedChunk extends MarkdownChunk {
   rawMeta: NoteMeta;
   meta: NoteMeta;
   replacedByIndices: number[];
   terms: Map<string, number>;
-  headingTerms: Set<string>;
+  leafHeadingTerms: Set<string>;
   length: number;
 }
 
@@ -198,10 +237,9 @@ export function tokenize(text: string): string[] {
   return tokens;
 }
 
-/** 参与检索/算向量的全文：标题路径 + 正文 + 显式触发词 */
+/** 参与检索/算向量的全文：标题路径 + 适用条件 + 正文 + 显式触发词 */
 function embeddingText(chunk: Pick<NoteChunk, 'heading' | 'text' | 'meta'>): string {
-  const trigs = chunk.meta?.triggers?.length ? `\n${chunk.meta.triggers.join(' ')}` : '';
-  return `${chunk.heading}\n${chunk.text}${trigs}`;
+  return [chunk.heading, chunk.meta?.when, chunk.text, chunk.meta?.triggers?.join(' ')].filter(Boolean).join('\n');
 }
 
 function countTerms(tokens: string[]): Map<string, number> {
@@ -234,7 +272,7 @@ function splitLong(text: string): string[] {
  * 按标题把一篇 Markdown 切成段。# / ## / ### 开新段，更深的标题并入当前段。
  * 标题路径作为段的上下文，同时参与检索，并逐级解析/继承元数据。
  */
-export function chunkMarkdown(file: string, markdown: string): NoteChunk[] {
+export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
   const fallbackTitle = basename(file, extname(file));
   const dirMeta = deriveDirMeta(file);
   const { patch: fmPatch, body: markdownBody } = extractFrontmatter(markdown);
@@ -242,7 +280,8 @@ export function chunkMarkdown(file: string, markdown: string): NoteChunk[] {
 
   const stack: string[] = [];
   const metaStack: NoteMeta[] = [fileMeta];
-  const chunks: NoteChunk[] = [];
+  const indexHeadingStack: Array<string | undefined> = [];
+  const chunks: MarkdownChunk[] = [];
   let body: string[] = [];
   let currentLevel = 0;
 
@@ -251,18 +290,28 @@ export function chunkMarkdown(file: string, markdown: string): NoteChunk[] {
     body = [];
     const heading = stack.length > 0 ? stack.join(' › ') : fallbackTitle;
     const parentMeta = currentLevel === 0 ? fileMeta : (metaStack[currentLevel - 1] ?? fileMeta);
-    const { meta, bodyLines } = parseSectionMeta(rawLines, parentMeta, file, heading);
+    const { meta, bodyLines, sectionPatch } = parseSectionMeta(rawLines, parentMeta, file, heading);
     // Directory ownership cannot be rewritten by frontmatter or section metadata.
     if (dirMeta.scope.chatKey !== undefined) {
       meta.scope.chatKey = dirMeta.scope.chatKey;
       meta.kind = 'chat';
     }
-    if (currentLevel >= 1) metaStack[currentLevel] = meta;
+    const indexHeading = meta.inject !== 'index' ? undefined : (
+      sectionPatch?.inject === 'index' || meta.when !== parentMeta.when
+        || (sectionPatch?.scope !== undefined && describeNoteScope(meta) !== describeNoteScope(parentMeta))
+        ? heading : indexHeadingStack[currentLevel - 1]
+    );
+    if (currentLevel >= 1) {
+      metaStack[currentLevel] = meta;
+      indexHeadingStack[currentLevel] = indexHeading;
+    }
     const text = bodyLines.join('\n').trim();
     if (text.length === 0) return;
     const recall = readRecallBody(text);
     const section = recall === undefined ? undefined : { text, recall };
-    for (const part of splitLong(text)) chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }) });
+    for (const part of splitLong(text)) {
+      chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }), ...(indexHeading === undefined ? {} : { indexHeading }) });
+    }
   };
 
   for (const line of markdownBody.split(/\r?\n/)) {
@@ -279,7 +328,12 @@ export function chunkMarkdown(file: string, markdown: string): NoteChunk[] {
     for (let i = 0; i < level - 1; i++) stack[i] ??= fallbackTitle;
 
     metaStack.length = Math.min(metaStack.length, level);
-    for (let i = 1; i < level; i++) metaStack[i] ??= metaStack[i - 1] ?? fileMeta;
+    indexHeadingStack.length = metaStack.length;
+    for (let i = 1; i < level; i++) {
+      if (metaStack[i] !== undefined) continue;
+      metaStack[i] = metaStack[i - 1] ?? fileMeta;
+      indexHeadingStack[i] = indexHeadingStack[i - 1];
+    }
     currentLevel = level;
   }
   flush();
@@ -399,6 +453,18 @@ function matchTargetRef(ref: string, candidate: Pick<IndexedChunk, 'file' | 'hea
     || candidate.heading === normRef;
 }
 
+/** Indexed notes use the same visibility rules in the catalog and on-demand search. */
+function matchesChunkScope(meta: NoteMeta, context: NoteQueryContext, query = ''): boolean {
+  if (meta.inject !== 'index') return matchesNoteScope(meta, context, query);
+  if (meta.scope.models?.length && !context.models?.some((model) => model.trim() !== '')) return false;
+  return matchesNoteScope(meta, {
+    ...context,
+    unscoped: false,
+    // A trusted session already sees the project entry; searching it need not repeat its project slug.
+    ...(context.allowQueryProjectMatch === true && meta.scope.projects?.length ? { projects: meta.scope.projects } : {}),
+  }, query);
+}
+
 function compatibleReplacement(a: IndexedChunk, b: IndexedChunk): boolean {
   // A narrower audience must never invalidate evidence for a broader audience.
   const canonical = (meta: NoteMeta): string => JSON.stringify([
@@ -508,7 +574,7 @@ export class NotesStore {
 
     const vectors: Array<{ id: string; vector: Float32Array }> = [];
     this.chunks.forEach((chunk, index) => {
-      if (!matchesNoteScope(chunk.meta, queryCtx, query)) return;
+      if (!matchesChunkScope(chunk.meta, queryCtx, query)) return;
       const vector = semantic.cache.vectorFor(embeddingText(chunk));
       if (vector !== undefined) vectors.push({ id: String(index), vector });
     });
@@ -541,6 +607,39 @@ export class NotesStore {
     return [...titles.values()];
   }
 
+  /** 目录只暴露当前范围的标题与适用条件，不附带正文或会话目录名。 */
+  public listIndexEntries(queryCtx: NoteQueryContext = {}, options?: { maxChars?: number }): NotesIndexEntry[] {
+    this.refresh();
+    const maxChars = options?.maxChars ?? 1400;
+    let usedChars = NOTES_INDEX_HEADER.length;
+    const entries: NotesIndexEntry[] = [];
+    const seen = new Set<string>();
+    for (const { file, heading, indexHeading, meta } of this.chunks) {
+      if (meta.inject !== 'index' || meta.status === 'superseded' || meta.budgetChars === 0) continue;
+      if (!matchesChunkScope(meta, queryCtx)) continue;
+
+      const key = `${file}\0${indexHeading ?? ''}`;
+      if (seen.has(key)) continue;
+      const entry = {
+        file,
+        heading: indexHeading ?? heading.split(' › ')[0]!,
+        ...(meta.when === undefined ? {} : { when: meta.when }),
+        scopeLabel: describeNoteScope(meta),
+      };
+      const nextChars = usedChars + 1 + formatIndexEntry(entry).length;
+      if (nextChars > maxChars) continue;
+      seen.add(key);
+      entries.push(entry);
+      usedChars = nextChars;
+    }
+    return entries;
+  }
+
+  public formatNotesIndex(queryCtx: NoteQueryContext = {}, options?: { maxChars?: number }): string {
+    const entries = this.listIndexEntries(queryCtx, options);
+    return entries.length === 0 ? '' : [NOTES_INDEX_HEADER, ...entries.map(formatIndexEntry)].join('\n');
+  }
+
   /** BM25 粗检索 + 字面精确/显式触发词 + （可选）语义相似度，三路 RRF 融合 + 新旧关系解析 */
   private rank(
     query: string,
@@ -560,6 +659,7 @@ export class NotesStore {
       chunk: IndexedChunk;
       score: number;
       matched: number;
+      distinctiveMatched: number;
       coverage: number;
       triggeredBy: string[];
       operationMatches: string[];
@@ -573,7 +673,7 @@ export class NotesStore {
     let anyTrigger = false;
 
     this.chunks.forEach((chunk, index) => {
-      if (!matchesNoteScope(chunk.meta, queryCtx, query)) return;
+      if (!matchesChunkScope(chunk.meta, queryCtx, query)) return;
       let score = 0;
       let matched = 0;
       const matchedEntries: Array<{ term: string; idf: number; df: number }> = [];
@@ -591,9 +691,10 @@ export class NotesStore {
 
       matchedEntries.sort((a, b) => (b.idf - a.idf) || (b.term.length - a.term.length));
       const matchedTerms = matchedEntries.slice(0, 4).map((e) => e.term);
+      const qualifying = matchedEntries.filter((e) => !STOP_BIGRAMS.has(e.term) && !/^\d$/.test(e.term));
       const hasDistinctiveTerm = total < DISTINCTIVE_CORPUS_MIN_CHUNKS
-        ? matched > 0 || (similarity?.has(String(index)) ?? false)
-        : matchedEntries.some((e) => e.df / total <= DISTINCTIVE_MAX_DF_RATIO);
+        ? qualifying.length > 0
+        : qualifying.some((e) => e.df / total <= DISTINCTIVE_MAX_DF_RATIO);
 
       const operationMatches = (chunk.meta.operations ?? []).filter((op) =>
         queryCtx.operations?.some((queryOp) => queryOp.normalize('NFKC').trim().toLowerCase() === op.normalize('NFKC').trim().toLowerCase()));
@@ -603,7 +704,8 @@ export class NotesStore {
       const distinctiveSet = new Set<string>();
       for (const term of chunk.terms.keys()) {
         const df = this.docFreq.get(term) ?? 1;
-        if (term.length >= 2 && df <= distinctiveDfCutoff) distinctiveSet.add(term);
+        if (term.length >= 2 && df <= distinctiveDfCutoff && !/^\d+$/.test(term)
+          && !STOP_BIGRAMS.has(term) && !CONFLICT_META_TERMS.has(term)) distinctiveSet.add(term);
       }
 
       candidates.push({
@@ -611,6 +713,7 @@ export class NotesStore {
         chunk,
         score,
         matched,
+        distinctiveMatched: qualifying.length,
         coverage: matched / (knownTerms || 1),
         triggeredBy,
         operationMatches,
@@ -655,7 +758,7 @@ export class NotesStore {
     const fusedById = new Map(fused.map((f) => [f.item.id, f]));
     const originalFused = new Map(fused.map((f) => [f.item.id, f.fused]));
     const rescuedFrom = new Map<string, IndexedChunk>();
-    const rescuedQualifying = new Map<string, { coverage: number; matched: number; strong: boolean }>();
+    const rescuedQualifying = new Set<string>();
 
     // 过期降权 + 替代补召回：若命中了旧记录，把其关联的新记录补进来并压低旧记录权重
     for (const entry of [...fused]) {
@@ -667,6 +770,7 @@ export class NotesStore {
 
       const oldExactScore = exact.get(oldCand.id)?.score ?? 0;
       const oldStrong = oldCand.triggeredBy.length > 0
+        || oldCand.operationMatches.length > 0
         || oldExactScore >= EXACT_STRONG_SCORE
         || entry.similarity !== undefined;
 
@@ -676,11 +780,9 @@ export class NotesStore {
         const existingRep = fusedById.get(repCand.id);
         const recordRescue = (): void => {
           rescuedFrom.set(repCand.id, oldChunk);
-          rescuedQualifying.set(repCand.id, {
-            coverage: oldCand.coverage,
-            matched: oldCand.matched,
-            strong: oldStrong || (oldCand.matched >= INJECT_MIN_MATCHED_TERMS && oldCand.hasDistinctiveTerm),
-          });
+          if (oldStrong || (oldCand.distinctiveMatched >= INJECT_MIN_MATCHED_TERMS && oldCand.hasDistinctiveTerm)) {
+            rescuedQualifying.add(repCand.id);
+          }
         };
         if (existingRep === undefined) {
           const rescuedEntry = {
@@ -713,7 +815,7 @@ export class NotesStore {
       if (chunk.meta.status === 'superseded') {
         for (const repIdx of chunk.replacedByIndices) {
           const repChunk = this.chunks[repIdx];
-          if (repChunk === undefined || repChunk.meta.status === 'superseded' || !matchesNoteScope(repChunk.meta, queryCtx, query)) continue;
+          if (repChunk === undefined || repChunk.meta.status === 'superseded' || !matchesChunkScope(repChunk.meta, queryCtx, query)) continue;
           list.push({
             file: repChunk.file,
             heading: repChunk.heading,
@@ -729,16 +831,20 @@ export class NotesStore {
           if (compareNoteDates(b.chunk.meta.date, chunk.meta.date) <= 0) continue;
 
           let shared = 0;
-          let sharedInHeading = false;
+          let sharedHeadingCount = 0;
           for (const term of cand.distinctiveSet) {
             if (!b.distinctiveSet.has(term)) continue;
             shared++;
-            if (cand.chunk.headingTerms.has(term) || b.chunk.headingTerms.has(term)) {
-              sharedInHeading = true;
-            }
+            if (chunk.leafHeadingTerms.has(term) && b.chunk.leafHeadingTerms.has(term)) sharedHeadingCount++;
           }
+          const sameFile = b.chunk.file === chunk.file;
+          const topicalUpdate = sameFile
+            // Sibling headings can share one generic subject (e.g. 论文), not necessarily the same fact.
+            ? shared >= 2 && (sharedHeadingCount >= 2 || (sharedHeadingCount === 1 && b.chunk.heading === chunk.heading))
+            : sharedHeadingCount >= 2 && shared >= 4
+              && shared >= 0.25 * Math.min(cand.distinctiveSet.size, b.distinctiveSet.size);
 
-          if (DEPRECATION_RE.test(b.chunk.text) && shared >= 2) {
+          if (DEPRECATION_RE.test(b.chunk.text) && shared >= 2 && (sameFile || sharedHeadingCount >= 1)) {
             list.push({
               file: b.chunk.file,
               heading: b.chunk.heading,
@@ -752,7 +858,7 @@ export class NotesStore {
             newerBumpPairs.push({ olderId: cand.id, newerId: b.id });
           } else if (
             activePool.indexOf(other) < 15
-            && ((b.chunk.file === chunk.file && shared >= 2) || (shared >= 3 && sharedInHeading))
+            && topicalUpdate
           ) {
             list.push({
               file: b.chunk.file,
@@ -802,7 +908,6 @@ export class NotesStore {
       const sim = entry.similarity;
       const conflicts = conflictsById.get(cand.id);
       const rescued = rescuedFrom.get(cand.id);
-      const rescuedInfo = rescuedQualifying.get(cand.id);
 
       const why = buildTriggerReason({
         rescuedFrom: rescued,
@@ -817,7 +922,7 @@ export class NotesStore {
       const publicMeta = cloneNoteMeta(chunk.meta);
       delete publicMeta.supersedes;
       delete publicMeta.supersededBy;
-      const visibleReplacement = chunk.replacedByIndices.map((i) => this.chunks[i]!).find((c) => matchesNoteScope(c.meta, queryCtx, query));
+      const visibleReplacement = chunk.replacedByIndices.map((i) => this.chunks[i]!).find((c) => matchesChunkScope(c.meta, queryCtx, query));
       if (visibleReplacement) publicMeta.supersededBy = `${visibleReplacement.file} › ${visibleReplacement.heading}`;
       result.push({
         file: chunk.file,
@@ -827,13 +932,14 @@ export class NotesStore {
         meta: publicMeta,
         score: cand.score,
         matched: cand.matched,
+        distinctiveMatched: cand.distinctiveMatched,
         coverage: cand.coverage,
         scopeLabel: describeNoteScope(chunk.meta),
         ...(cand.operationMatches.length ? { why: `操作「${cand.operationMatches.slice(0, 2).join('、')}」${why ? ` + ${why}` : ''}`, operationMatches: cand.operationMatches } : why === undefined ? {} : { why }),
         ...(cand.triggeredBy.length === 0 ? {} : { triggeredBy: cand.triggeredBy }),
         ...(cand.matchedTerms.length === 0 ? {} : { matchedTerms: cand.matchedTerms }),
         hasDistinctiveTerm: cand.hasDistinctiveTerm,
-        ...(rescuedInfo !== undefined && rescuedInfo.strong ? { rescuedFromQualifying: true } : {}),
+        ...(rescuedQualifying.has(cand.id) ? { rescuedFromQualifying: true } : {}),
         ...(exactScore === undefined ? {} : { exact: exactScore }),
         ...(sim === undefined ? {} : { similarity: sim }),
         ...(conflicts === undefined ? {} : { conflicts }),
@@ -846,6 +952,7 @@ export class NotesStore {
   public save(input: SaveNoteInput): SaveNoteResult {
     const title = input.title.replace(/\s+/g, ' ').trim().slice(0, 80);
     const content = input.content.trim();
+    const when = input.when?.replace(/\s+/g, ' ').trim();
     if (title.length === 0) throw new Error('笔记标题不能为空');
     if (content.length === 0) throw new Error('笔记内容不能为空');
     if (content.length > MAX_SAVE_CHARS) throw new Error(`笔记内容过长（${content.length} 字，上限 ${MAX_SAVE_CHARS}）`);
@@ -862,23 +969,27 @@ export class NotesStore {
       ...(input.scenes?.length ? { scenes: input.scenes } : {}),
       ...(input.models?.length ? { models: input.models } : {}),
     };
+    const created = !existsSync(path);
+    const useIndexFrontmatter = created && input.inject === 'index';
     const metaObj: Partial<NoteMeta> = {
       date: input.date ?? today(),
       ...(input.source ? { source: input.source } : {}),
       scope,
       ...(input.operations?.length ? { operations: input.operations } : {}),
       ...(input.triggers?.length ? { triggers: input.triggers } : {}),
-      ...(input.inject === 'search-only' ? { inject: 'search-only' } : {}),
+      ...(useIndexFrontmatter || input.inject === undefined ? {} : { inject: input.inject }),
+      ...(!useIndexFrontmatter && when ? { when } : {}),
       ...(input.budgetChars !== undefined && input.budgetChars >= 0 ? { budgetChars: input.budgetChars } : {}),
       ...(input.supersedes?.length ? { supersedes: input.supersedes } : {}),
     };
     const meta = formatMetaBlockquote(metaObj, today());
-    const created = !existsSync(path);
 
     if (created) {
-      writeTextAtomic(path, `# ${title}\n\n${meta}\n\n${content}\n`);
+      const head = useIndexFrontmatter ? `---\n${yaml.dump({ inject: 'index', ...(when ? { when } : {}) }, { lineWidth: -1 })}---\n` : '';
+      writeTextAtomic(path, `${head}# ${title}\n\n${meta}\n\n${content}\n`);
     } else {
-      appendFileSync(path, `\n## ${title}\n\n${meta}\n\n${content}\n`, 'utf8');
+      const override = input.inject === 'auto' ? ' · 注入：自动' : '';
+      appendFileSync(path, `\n## ${title}\n\n${meta}${override}\n\n${content}\n`, 'utf8');
     }
     this.lastScan = 0; // 下次检索立即重建索引
 
@@ -1120,14 +1231,14 @@ ${readFileSync(source, 'utf8')}
       for (const chunk of chunkMarkdown(file.rel, markdown)) {
         const meta = chunk.meta ?? deriveDirMeta(chunk.file);
         const tokens = tokenize(embeddingText(chunk));
-        const headingTerms = new Set(tokenize(chunk.heading));
+        const leafHeadingTerms = new Set(tokenize(chunk.heading.split(' › ').at(-1)!));
         chunks.push({
           ...chunk,
           meta: cloneNoteMeta(meta),
           rawMeta: cloneNoteMeta(meta),
           replacedByIndices: [],
           terms: countTerms(tokens),
-          headingTerms,
+          leafHeadingTerms,
           length: tokens.length,
         });
       }
@@ -1230,7 +1341,7 @@ export function formatConflictsSummary(conflicts: readonly NoteConflict[] | unde
 const INJECT_MIN_MATCHED_TERMS = 2;
 
 function allowsAutoInjection(meta: NoteHit['meta'], allowSuperseded = false): boolean {
-  return meta?.inject !== 'search-only' && meta?.budgetChars !== 0
+  return meta?.inject !== 'search-only' && meta?.inject !== 'index' && meta?.budgetChars !== 0
     && (allowSuperseded || meta?.status !== 'superseded');
 }
 
@@ -1247,14 +1358,17 @@ export function selectNotesForInjection(
   const allowSuperseded = options.query !== undefined && isHistoricalQuery(options.query);
   return hits
     .filter((hit) => {
+      const explicitMatch = (hit.operationMatches?.length ?? 0) > 0 || (hit.triggeredBy?.length ?? 0) > 0;
+      if (hit.meta?.inject === 'index') {
+        return explicitMatch && hit.meta.status !== 'superseded' && hit.meta.budgetChars !== 0;
+      }
       if (!allowsAutoInjection(hit.meta, allowSuperseded)) return false;
       return hit.rescuedFromQualifying === true
-        || (hit.operationMatches?.length ?? 0) > 0
-        || (hit.triggeredBy?.length ?? 0) > 0
+        || explicitMatch
         || (hit.exact?.score ?? 0) >= EXACT_STRONG_SCORE
         || hit.similarity !== undefined
         || (hit.coverage >= options.minCoverage
-          && hit.matched >= INJECT_MIN_MATCHED_TERMS
+          && (hit.distinctiveMatched ?? hit.matched) >= INJECT_MIN_MATCHED_TERMS
           && hit.hasDistinctiveTerm !== false);
     })
     .slice(0, Math.max(0, options.topK));

@@ -31,7 +31,7 @@ export const NOTES_MANAGE_TOOL_NAME = 'qqbot_notes_manage';
 const SEARCH_SNIPPET_CHARS = 800;
 
 const NOTES_DESCRIPTION =
-  'Scoped long-term notes library. "search": query sections; "save": store distilled notes (for /learn search first; use question title + `召回正文：` + `依据：` paragraphs; set `projects`/`personas`/`scenes` or `scope="chat"` for private chat/TRPG; never save DM secrets).';
+  'Search scoped long-term notes or save distilled guidance, including on-demand methodology entries. For /learn, search first; use a question title + `召回正文：` + `依据：`. Scope private notes to the right chat; never save DM secrets.';
 
 const MANAGE_DESCRIPTION =
   'Owner-only (owner c2c/local) notes maintenance: stats (injection/relevance ledger), mute/unmute (auto-injection), revise (exact `expected_content` -> `content`), supersede, archive (moves to .archive/).';
@@ -92,6 +92,7 @@ interface NotesArgs {
   operations?: string[];
   triggers?: string[];
   inject?: NoteInjectPolicy;
+  when?: string;
   budget_chars?: number;
   supersedes?: string[];
 }
@@ -165,7 +166,7 @@ export function registerNotesTools(
         limit: { type: 'integer', description: 'search: 1-8 (default 4).' },
         project: { type: 'string', description: 'search: project filter.' },
         persona: { type: 'string', description: 'search: persona filter.' },
-        all_scopes: { type: 'boolean', description: 'search (owner/local): search all scopes.' },
+        all_scopes: { type: 'boolean', description: 'search (owner/local): bypass project/persona/scene/model filters for non-index notes.' },
         title: { type: 'string', description: 'save: required short title.' },
         content: { type: 'string', description: 'save: required distilled markdown body.' },
         file: { type: 'string', description: 'save: existing filename to append.' },
@@ -197,9 +198,10 @@ export function registerNotesTools(
         },
         inject: {
           type: 'string',
-          enum: ['auto', 'search-only'],
-          description: 'save: auto(default) or search-only.',
+          enum: ['auto', 'index', 'search-only'],
+          description: 'save: auto (default), index (list methodology; body on demand or explicit trigger), or search-only.',
         },
+        when: { type: 'string', description: 'save: one-line applicability condition for an index entry.' },
         budget_chars: {
           type: 'integer',
           description: 'save: auto-inject char budget (60-2000).',
@@ -262,7 +264,7 @@ export function registerNotesTools(
         }
 
         if (ownerOrLocal && typeof project === 'string' && project.trim() !== '') {
-          queryCtx = { ...queryCtx, projects: [project.trim()] };
+          queryCtx = { ...queryCtx, projects: [project.trim()], allowQueryProjectMatch: false };
         }
         if (ownerOrLocal && typeof persona === 'string' && persona.trim() !== '') {
           queryCtx = { ...queryCtx, personas: [persona.trim()] };
@@ -298,7 +300,7 @@ export function registerNotesTools(
         throw new Error(`qqbot_notes: 不支持的 action="${String(input.action)}"`);
       }
 
-      const { title, content, file, scope, projects, personas, scenes, operations, triggers, inject, budget_chars, supersedes } = input;
+      const { title, content, file, scope, projects, personas, scenes, operations, triggers, inject, when, budget_chars, supersedes } = input;
       if (typeof title !== 'string' || typeof content !== 'string') {
         throw new Error('qqbot_notes: action="save" 时 `title` 和 `content` 必须是字符串');
       }
@@ -312,11 +314,12 @@ export function registerNotesTools(
 
       const record = exec.agent !== undefined ? manager.findByAgent(exec.agent as DshAgent) : undefined;
       const source = record === undefined ? '本机会话' : (record.scope === 'group' ? '群聊' : '私聊');
+      const condition = typeof when === 'string' ? when.replace(/\s+/g, ' ').trim() : '';
       // 本会话开着团时，笔记会在之后的消息里被自动检索出来，DM 机密一旦写进去就可能被念给玩家
-      checkCampaignContent(manager, record?.sessionKey, `${title}\n${content}`);
+      checkCampaignContent(manager, record?.sessionKey, `${title}\n${condition}\n${content}`);
       // 本机会话没有「本会话」可言，一律记到共享区
       const chatOnly = record !== undefined
-        && (scope === 'chat' || (scope === undefined && looksLikeCampaignNote(title, content)));
+        && (scope === 'chat' || (scope === undefined && looksLikeCampaignNote(title, `${condition}\n${content}`)));
 
       const cleanProjects = cleanStringArray(projects);
       const cleanPersonas = cleanStringArray(personas);
@@ -337,7 +340,8 @@ export function registerNotesTools(
         ...(cleanScenes === undefined || cleanScenes.length === 0 ? {} : { scenes: cleanScenes }),
         ...(cleanStringArray(operations) === undefined ? {} : { operations: cleanStringArray(operations) }),
         ...(cleanTriggers === undefined ? {} : { triggers: cleanTriggers }),
-        ...(inject === 'auto' || inject === 'search-only' ? { inject } : {}),
+        ...(inject === 'auto' || inject === 'index' || inject === 'search-only' ? { inject } : {}),
+        ...(condition ? { when: condition } : {}),
         ...(budgetChars === undefined ? {} : { budgetChars }),
         ...(cleanSupersedes === undefined ? {} : { supersedes: cleanSupersedes }),
       });

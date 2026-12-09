@@ -149,6 +149,105 @@ describe('NotesStore.search', () => {
   });
 });
 
+describe('NotesStore methodology catalog', () => {
+  it('groups inherited chunks, but retains explicitly indexed sections and differing conditions', () => {
+    const store = new NotesStore(tempNotes({
+      'manual.md': '---\ninject: index\nwhen: 整理实验\n---\n# 实验手册\n## 通则\n' + '正文证据。'.repeat(400)
+        + '\n## 补充\n另一段。\n## 标记\n> 注入：目录\n独立规则。\n### 附录\n细节。\n## 特例\n> 何时：实验中断\n重建过程。\n## 事实\n> 注入：自动\n固定参数。',
+      'mixed.md': '# 零散记录\n## 查询规则\n> 注入：目录 · 何时：首次查询\n独立记录。\n## 摘要\n日常记录。',
+      'old.md': '---\ninject: index\nstatus: superseded\n---\n# 过期\n不适用。',
+      'zero.md': '---\ninject: index\nbudget: 0\n---\n# 零预算\n不适用。',
+      'hidden.md': '---\ninject: search-only\n---\n# 归档\n不适用。',
+    }));
+    expect(store.listIndexEntries().map(({ heading, when }) => [heading, when])).toEqual([
+      ['实验手册', '整理实验'], ['实验手册 › 标记', '整理实验'], ['实验手册 › 特例', '实验中断'], ['零散记录 › 查询规则', '首次查询'],
+    ]);
+    const text = store.formatNotesIndex();
+    expect(text).toContain('【方法论目录（按需查正文）】');
+    expect(text).toContain('qqbot_notes(action="search", query="...")');
+    expect(text).toContain('- 实验手册（何时：整理实验）');
+    expect(text).not.toContain('正文证据');
+    const maxChars = text.split('\n').slice(0, 3).join('\n').length;
+    expect(store.listIndexEntries({}, { maxChars })).toHaveLength(1);
+    expect(store.formatNotesIndex({}, { maxChars }).length).toBe(maxChars);
+    expect(store.formatNotesIndex({}, { maxChars: 10 })).toBe('');
+  });
+
+  it('checks chat, project, persona, scene and model scope independently', () => {
+    const store = new NotesStore(tempNotes({
+      'chats/group_A/local.md': '---\ninject: index\n---\n# 本群方法\n适用本群。',
+      'projects/app/workflow.md': '---\ninject: index\n---\n# 项目方法\n适用项目。',
+      'persona.md': '---\ninject: index\npersonas: [DM]\nscenes: [dnd]\nmodels: [mimo]\n---\n# 行团方法\n适用当前主持。',
+    }));
+    const group = { chatKey: 'group_A', scenes: ['group'] as const, allowQueryProjectMatch: false };
+    expect(store.formatNotesIndex()).toBe('');
+    expect(store.formatNotesIndex(group)).toContain('- 本群方法 [仅本会话]');
+    expect(store.listIndexEntries({ ...group, chatKey: 'group_B', unscoped: true })).toEqual([]);
+    expect(store.formatNotesIndex(group)).not.toContain('项目方法');
+    expect(store.formatNotesIndex({ ...group, projects: ['APP'] })).toContain('项目方法 [项目:app]');
+    expect(store.formatNotesIndex({ scenes: ['local'], trustedLocal: true, sharedOnly: true, allowQueryProjectMatch: true })).toContain('项目方法');
+    expect(store.formatNotesIndex({ scenes: ['c2c'], allowQueryProjectMatch: true })).not.toContain('本群方法');
+    const dnd = { ...group, personas: ['dm'], scenes: ['group', 'dnd'] as const };
+    expect(store.formatNotesIndex(dnd)).not.toContain('行团方法');
+    expect(store.formatNotesIndex({ ...dnd, models: ['other'] })).not.toContain('行团方法');
+    expect(store.formatNotesIndex({ ...dnd, models: ['mimo-v3'] })).toContain('行团方法');
+  });
+
+  it('only explicit operations or triggers inject the active index body, including on semantic hits', async () => {
+    const store = new NotesStore(tempNotes({
+      'manual.md': '---\ninject: index\nwhen: 校准雨量仪\ntriggers: [仪表校准口令]\noperations: [calibrate.run]\n---\n# 操作手册\n使用参考读数。',
+      'hidden.md': '---\ninject: search-only\ntriggers: [仪表校准口令]\noperations: [calibrate.run]\n---\n# 归档\n旧读数。',
+      'old.md': '---\ninject: index\nstatus: superseded\noperations: [calibrate.run]\n---\n# 过期\n原始读数。',
+    }));
+    const hits = store.search('校准雨量仪');
+    expect(hits[0]?.file).toBe('manual.md');
+    expect(hits[0]?.distinctiveMatched).toBeGreaterThan(1);
+    expect(selectNotesForInjection(hits, hintOptions)).toEqual([]);
+    expect(selectNotesForInjection(store.search('仪表校准口令'), hintOptions).map((h) => h.file)).toEqual(['manual.md']);
+    expect(selectNotesForInjection(store.search('以前', 5, undefined, { operations: ['CALIBRATE.RUN'] }),
+      { ...hintOptions, query: '以前' }).map((h) => h.file)).toEqual(['manual.md']);
+    const embed = vi.fn<Embedder['embed']>(async (texts) => texts.map((text) => /校准雨量仪|标定设备/.test(text) ? [1, 0] : [0, 1]));
+    store.setSemantic(new EmbeddingCache({ model: 'test', embed }, 1000));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(embed.mock.calls.flat(2)).toContain('操作手册\n校准雨量仪\n使用参考读数。\n仪表校准口令');
+    const semantic = await store.searchHybrid('标定设备');
+    expect(semantic[0]?.similarity).toBeCloseTo(1);
+    expect(selectNotesForInjection(semantic, hintOptions)).toEqual([]);
+  });
+
+  it('retrieves an advertised project index from Chinese search without a project keyword, without weakening other scopes', async () => {
+    const store = new NotesStore(tempNotes({
+      'quant.md': '---\ninject: index\nprojects: [quant]\n---\n# 量化方法\n选股信号需要足够样本量。',
+      'distractor.md': '# 温室台账\n气温变化时及时通风。',
+      'auto.md': '---\nprojects: [quant]\n---\n# 量化参考\n选股信号用另一套参数。',
+      'chats/c2c_OTHER/hidden.md': '---\ninject: index\nprojects: [quant]\n---\n# 量化私档\n选股信号的内部来源。',
+      'dnd.md': '---\ninject: index\nprojects: [quant]\nscenes: [dnd]\n---\n# 量化团规\n选股信号只是剧情。',
+      'persona.md': '---\ninject: index\nprojects: [quant]\npersonas: [other]\n---\n# 量化人设\n选股信号只是演绎。',
+      'models.md': '---\ninject: index\nprojects: [quant]\nmodels: [mimo]\n---\n# 量化模型\n选股信号依赖模型。',
+    }));
+    const query = '量化 选股信号';
+    const trusted = { allowQueryProjectMatch: true, scenes: ['c2c'] as const };
+    const group = { allowQueryProjectMatch: false, scenes: ['group'] as const };
+    expect(store.formatNotesIndex({ ...trusted, chatKey: 'c2c_OWNER' })).toContain('量化方法 [项目:quant]');
+    const visible = store.search(query, 8, 'c2c_OWNER', trusted);
+    expect(visible.map((hit) => hit.file)).toEqual(['quant.md']);
+    expect(selectNotesForInjection(visible, hintOptions)).toEqual([]);
+    expect(store.search(query, 8, 'group_A', group)).toEqual([]);
+    expect(store.search('quant 量化 选股信号', 8, 'group_A', { ...group, unscoped: true })
+      .map((hit) => hit.file)).not.toContain('quant.md');
+    expect(store.search(query, 8, 'group_A', { ...group, projects: ['QUANT'] })
+      .map((hit) => hit.file)).toEqual(expect.arrayContaining(['quant.md', 'auto.md']));
+
+    const embed: Embedder['embed'] = async (texts) => texts.map((text) => /样本量|筛选证券/.test(text) ? [1, 0] : [0, 1]);
+    store.setSemantic(new EmbeddingCache({ model: 'test', embed }, 1000));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.search('筛选证券', 8, 'c2c_OWNER', trusted)).toEqual([]);
+    const semantic = await store.searchHybrid('筛选证券', 8, 'c2c_OWNER', trusted);
+    expect(semantic[0]).toMatchObject({ file: 'quant.md', similarity: 1 });
+    expect(await store.searchHybrid('筛选证券', 8, 'group_A', group)).toEqual([]);
+  });
+});
+
 describe('NotesStore.searchHybrid', () => {
   /** 假向量：按「概念词组」命中与否给分量，模拟同义/换说法 */
   const concepts = [['鱼八股', '套路', '模板'], ['家长会', '开会'], ['哈哈', '笑']];
@@ -195,6 +294,21 @@ describe('NotesStore.searchHybrid', () => {
 });
 
 describe('NotesStore.save', () => {
+  it('新建目录笔记写入 YAML，追加小节用引用行，明确 auto 可以覆盖继承的 index', () => {
+    const root = tempNotes({});
+    const store = new NotesStore(root);
+    const when = '准备复盘：要比较两个方案';
+    const initial = store.save({ title: '复盘规程', content: '比较原始证据。', inject: 'index', when });
+    store.save({ file: initial.file, title: '故障重演', content: '使用隔离环境。', inject: 'index', when: '准备重演 · 原因未明' });
+    store.save({ file: initial.file, title: '截止时间', content: '周四下午。', inject: 'auto' });
+    const text = readFileSync(join(root, initial.file), 'utf8');
+    expect(text).toMatch(/^---\ninject: index\nwhen: /);
+    expect(text).toContain('注入：目录 · 何时：准备重演');
+    expect(store.search('原始证据')[0]?.meta).toMatchObject({ inject: 'index', when });
+    expect(store.search('故障重演')[0]?.meta).toMatchObject({ inject: 'index', when: '准备重演 · 原因未明' });
+    expect(store.search('截止时间')[0]?.meta?.inject).toBe('auto');
+    expect(store.listIndexEntries().map((e) => e.heading)).toEqual(['复盘规程', '复盘规程 › 故障重演']);
+  });
   it('新标题建文件，带记录时间与来源；随后可检索到', () => {
     const root = tempNotes({});
     const store = new NotesStore(root);
@@ -259,6 +373,36 @@ describe('NotesStore.save', () => {
 describe('formatNotesHint', () => {
   const store = new NotesStore(tempNotes());
 
+  it.each([
+    ['具体怎么改呢', '# 扫描仪驱动\n具体配置因设备而异。怎么接线见说明书。'],
+    ['不过3.2好像就是Martin写的hh', '# 排班台账\n不过第 3 组和第 2 组都能轮班。好像就是纸上写的。'],
+  ])('闲聊 %s 可以检索到撞词，但不因此自动注入', (query, note) => {
+    const hits = new NotesStore(tempNotes({ 'unrelated.md': note })).search(query);
+    expect(hits.map((hit) => hit.file)).toEqual(['unrelated.md']);
+    expect(hits[0]).toMatchObject({ hasDistinctiveTerm: false, distinctiveMatched: 0 });
+    expect(formatNotesHint(hits, hintOptions)).toBe('');
+  });
+
+  it('「顺带」不会把一个话题词凑成两词触发', () => {
+    const hits = new NotesStore(tempNotes({ 'duty.md': '# 值班\n顺带帮忙登记水表。' })).search('顺带 说一下 水表');
+    expect(hits[0]).toMatchObject({ matched: 2, distinctiveMatched: 1 });
+    expect(formatNotesHint(hits, hintOptions)).toBe('');
+  });
+
+  it('「那还得顺带整理已有笔记」不自动召回只撞上已有和笔记的唱歌服务', () => {
+    const store = new NotesStore(tempNotes({ 'voice.md': '# 异步唱歌服务\n已有缓存可复用；保存失败时见排查笔记。' }));
+    const hits = store.search('那还得顺带整理已有笔记');
+    expect(hits[0]).toMatchObject({ file: 'voice.md', matched: 2, distinctiveMatched: 1 });
+    expect(store.search('已有')[0]?.file).toBe('voice.md');
+    expect(formatNotesHint(hits, hintOptions)).toBe('');
+  });
+
+  it('笔记整理仍计作话题', () => {
+    const hits = new NotesStore(tempNotes({ 'workflow.md': '# 学习\n笔记应当及时整理。' })).search('笔记整理');
+    expect(hits[0]?.distinctiveMatched).toBe(2);
+    expect(formatNotesHint(hits, hintOptions)).toContain('笔记应当及时整理');
+  });
+
   it('相关问题注入片段', () => {
     const hint = formatNotesHint(store.search('被人类拉黑的三句话是哪三句', 4), hintOptions);
     expect(hint).toContain('[共享笔记 · 可能相关]');
@@ -305,6 +449,60 @@ describe('looksLikeCampaignNote', () => {
 });
 
 describe('范围隔离、新旧冲突、触发依据与注水预算', () => {
+  it('同文件的论文材料和其他参考章节不是互相更新', () => {
+    const store = new NotesStore(tempNotes({
+      // Keep paper terms uncommon enough to qualify as distinctive in the full corpus.
+      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`other-${i}.md`, '# 其他主题\n海岸线地理。'])),
+      'reference.md': '# 私人资料\n## 论文材料\n> date: 2026-09-01\n论文 UKCIP 初稿放资料夹。\n'
+        + '## Overleaf 克隆位置\n> date: 2026-10-01\n论文 UKCIP 项目从镜像克隆。\n'
+        + '## 合作论文对账约定\n> date: 2026-10-02\n论文 UKCIP 成员按账单转款。',
+    }));
+    const hits = store.search('论文材料');
+    expect(hits).toHaveLength(3);
+    expect(hits.find((hit) => hit.heading.endsWith('论文材料'))?.conflicts).toBeUndefined();
+  });
+
+  it('跨文件的 AI、年份和通用元数据不计作更新证据', () => {
+    const store = new NotesStore(tempNotes({
+      'old.md': '---\ndate: 2026-10-01\n---\n# AI 二创观察（2026-10）\n记录、总结、备忘：视频画风变化。',
+      'new.md': '---\ndate: 2026-11-01\n---\n# AI 写作观察（2026-11）\n记录、总结、备忘：限制重复句式。',
+    }));
+    const hits = store.search('AI 2026 观察');
+    expect(hits).toHaveLength(2);
+    expect(hits.find((hit) => hit.file === 'old.md')?.conflicts).toBeUndefined();
+  });
+
+  it('跨文件标题有相同词但全文重叠很少时，不标为更新证据', () => {
+    const store = new NotesStore(tempNotes({
+      'old.md': '---\ndate: 2026-10-01\n---\n# AI 绘画\n语料、像素。镜头赤道辽阔海洋岛屿大陆云层山峰松林火山河流泥土冻原雨季。',
+      'new.md': '---\ndate: 2026-11-01\n---\n# AI 绘画\n语料、像素。乐器鼓点节奏钢琴管风琴弦乐小提琴音乐会音箱演奏指挥交响乐。',
+    }));
+    const hits = store.search('AI 绘画');
+    expect(hits).toHaveLength(2);
+    expect(hits.find((hit) => hit.file === 'old.md')?.conflicts).toBeUndefined();
+  });
+
+  it.each(['方法论', '怎么'])('不把跨文件的泛词「%s」当作更新证据', (generic) => {
+    const store = new NotesStore(tempNotes({
+      'old.md': `---\ndate: 2026-10-01\n---\n# ${generic} · 胶卷冲洗\n具体可以怎么做？暗房要关灯。`,
+      'new.md': `---\ndate: 2026-10-03\n---\n# ${generic} · 室内栽培\n具体可以怎么做？番茄要浇水。`,
+    }));
+    const hits = store.search(generic);
+    expect(hits.map((hit) => hit.file)).toEqual(expect.arrayContaining(['old.md', 'new.md']));
+    expect(hits.find((hit) => hit.file === 'old.md')?.conflicts).toBeUndefined();
+  });
+
+  it('保留标题和正文高度相近的跨文件更新证据，以及同文件的话题更新', () => {
+    const store = new NotesStore(tempNotes({
+      'old.md': '---\ndate: 2026-10-01\n---\n# 雨量仪校准流程\n采集参考数据，旧周期是每十日。',
+      'new.md': '---\ndate: 2026-10-03\n---\n# 雨量仪校准规程\n采集参考数据，新周期是每三日。',
+      'diary.md': '# 日记\n## 潮汐表（旧）\n> date: 2026-10-01\n潮汐表放在抽屉。\n## 潮汐表（新）\n> date: 2026-10-03\n潮汐表已经移到架上。',
+    }));
+    expect(store.search('雨量仪校准').find((hit) => hit.file === 'old.md')?.conflicts)
+      .toContainEqual(expect.objectContaining({ file: 'new.md', relation: 'newer-evidence' }));
+    expect(store.search('潮汐表').find((hit) => hit.heading.endsWith('（旧）'))?.conflicts)
+      .toContainEqual(expect.objectContaining({ heading: '日记 › 潮汐表（新）', relation: 'newer-evidence' }));
+  });
   it('通用教训跨模型跨会话可用；项目笔记只在对应项目或授权点名时命中；角色设定按人设与场景隔离', () => {
     const root = tempNotes({
       '通用工程教训.md': '# 可靠Agent协作\n\n> 记录于 2026-11-13 · 来源：私聊\n\n完成状态必须对应真实证据，禁止用估计值冒充实测。',
@@ -362,6 +560,16 @@ describe('范围隔离、新旧冲突、触发依据与注水预算', () => {
     expect(histHint).toContain('旧whisper方案.md');
     expect(histHint).toContain('⚠️已过期·2026-10-28·私聊');
     expect(histHint).toContain('⚠️ 冲突提醒：已被《新音频链路.md');
+  });
+
+  it('跨文件的删除说明不让仅正文偶然撞词的笔记变过期', () => {
+    const store = new NotesStore(tempNotes({
+      'notes.md': '# 长期记忆方法论\n> date: 2026-10-01\n让笔记保持有效，按主题召回。',
+      'chat.md': '# 每日群聊摘要已删除\n> date: 2026-10-02\n已删除。曾考虑这些摘要是否有效，以及如何召回。',
+    }));
+    const hits = store.search('如果要让笔记有效召回方法论你觉得有什么方法');
+    expect(hits.map((hit) => hit.file).sort()).toEqual(['chat.md', 'notes.md']);
+    expect(hits.find((hit) => hit.file === 'notes.md')?.conflicts).toBeUndefined();
   });
 
   it('未标过期的同主题新旧笔记自动识别 deprecated-by 与 newer-evidence 冲突', () => {
