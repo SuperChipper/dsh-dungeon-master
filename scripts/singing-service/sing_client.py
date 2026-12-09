@@ -26,7 +26,7 @@ def ensure(url, token):
         raise
     except OSError:
         pass
-    if url != 'http://127.0.0.1:8766':
+    if url != 'http://127.0.0.1:18766':
         raise RuntimeError('--ensure only starts the default local service')
     result = subprocess.run(['pwsh', '-NoProfile', '-File',
                              str(Path(__file__).with_name('start-singing.ps1'))],
@@ -59,7 +59,7 @@ def download(url, token, job, output):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--url', default=os.environ.get('SING_SERVICE_URL', 'http://127.0.0.1:8766'))
+    ap.add_argument('--url', default=os.environ.get('SING_SERVICE_URL', 'http://127.0.0.1:18766'))
     ap.add_argument('--ensure', action='store_true', help='Start the default local service if absent')
     sub = ap.add_subparsers(dest='action', required=True)
     sub.add_parser('health')

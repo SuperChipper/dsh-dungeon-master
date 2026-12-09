@@ -184,7 +184,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--root', type=Path, required=True)
     ap.add_argument('--data-dir', type=Path, required=True)
-    ap.add_argument('--port', type=int, default=8767)
+    ap.add_argument('--port', type=int, default=18767)
     a = ap.parse_args()
     token = os.environ.get('SING_WORKER_TOKEN', '')
     if not token:

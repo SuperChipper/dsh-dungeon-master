@@ -113,7 +113,7 @@ class RvcEngine:
 
 
 class Manager:
-    def __init__(self, root, data, *, worker_port=8767, max_queue=32, timeout=1800,
+    def __init__(self, root, data, *, worker_port=18767, max_queue=32, timeout=1800,
                  allowed=None, python=None, pipeline=None, engine=None):
         self.root, self.data = Path(root).resolve(), Path(data).resolve()
         self.data.mkdir(parents=True, exist_ok=True)
@@ -452,8 +452,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--root', type=Path, default=ROOT)
     ap.add_argument('--data-dir', type=Path, default=DEFAULT_DATA)
-    ap.add_argument('--port', type=int, default=8766)
-    ap.add_argument('--worker-port', type=int, default=8767)
+    ap.add_argument('--port', type=int, default=18766)
+    ap.add_argument('--worker-port', type=int, default=18767)
     ap.add_argument('--job-timeout', type=float, default=1800)
     ap.add_argument('--max-queue', type=int, default=32)
     ap.add_argument('--log', type=Path)
