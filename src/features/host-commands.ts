@@ -98,7 +98,7 @@ export interface HostCommandManagerLike {
 export function parseHostSlashInput(text: string): ParsedHostSlashInput | undefined {
   const trimmedStart = text.trimStart();
   if (!trimmedStart.startsWith('/')) return undefined;
-  const match = /^\/([A-Za-z][A-Za-z0-9_-]*|[\u4e00-\u9fff]+)(?=$|[\t\n\r ])/u.exec(trimmedStart);
+  const match = /^\/([A-Za-z][A-Za-z0-9_-]*|[\u4e00-\u9fff]+)(?=$|\s)/u.exec(trimmedStart);
   if (match === null) return undefined;
   const rawToken = match[1];
   if (rawToken === undefined) return undefined;

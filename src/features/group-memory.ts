@@ -35,6 +35,8 @@ export interface GroupMemoryEntry {
 export interface ReadGroupMessagesOptions {
   /** 是否包含 bot 自己的发言（默认 true） */
   includeSelf?: boolean;
+  /** 过滤旧归档中的命令等条目，先过滤再截取历史条数。 */
+  includeEntry?: (entry: GroupMemoryEntry) => boolean;
 }
 
 export interface BotGroupMessageInput {
@@ -265,7 +267,8 @@ export function readGroupMessagesAfter(
   const includeSelf = options?.includeSelf ?? true;
   const excluded = toExcludeSet(excludeMessageId);
   return since
-    .filter((e) => !(excluded?.has(e.messageId) ?? false) && (includeSelf || !isBotMemoryEntry(e)))
+    .filter((e) => !(excluded?.has(e.messageId) ?? false)
+      && (includeSelf || !isBotMemoryEntry(e)) && (options?.includeEntry?.(e) ?? true))
     .slice(-Math.max(0, limit));
 }
 

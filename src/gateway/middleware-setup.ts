@@ -36,7 +36,8 @@ import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { appendGroupMessage } from '../features/group-memory.ts';
 import { makeSenderLabeler, MENTION_MARK, type SenderLabeler } from '../features/message-format.ts';
 import { getSenderAliases } from '../features/sender-alias.ts';
-import { createHostCommandBridgeMiddleware } from '../features/host-commands.ts';
+import { createHostCommandBridgeMiddleware, parseHostSlashInput, resolveHostCommand } from '../features/host-commands.ts';
+import type { HostCommandDescriptor } from '../host-adapter/index.ts';
 import { reactionWindow } from '../dnd/campaign.ts';
 import { classifyReactionReply, recordReactionReply, reactionReplyNote } from '../dnd/pending-attack.ts';
 
@@ -270,6 +271,9 @@ export function setupMiddlewares(
   llm?: JudgeLlm,
   selfSent?: SelfSentIndex,
 ): void {
+  const commands = buildCommandList({ manager, config, logger });
+  const localCommandNames = new Set(commands.flatMap(({ name }) => name).map((name) => name.toLowerCase()));
+
   // 1. 错误兜底（最外层洋葱皮）
   bot.use(errorHandler());
 
@@ -288,9 +292,8 @@ export function setupMiddlewares(
     },
   }));
 
-  // 4. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文
-  //    store 走共享单例（getHistoryStore），groupKey 带 appId 前缀，供回复后清空
-  bot.use(historyBuffer({
+  // 4. 群历史缓冲和持久化记忆在门控之前保存普通聊天（含未 @bot）。命令只走命令路由。
+  const recordHistory = historyBuffer({
     limit: config.historyLimit,
     store: getHistoryStore(),
     recordOnSkip: true,
@@ -299,26 +302,44 @@ export function setupMiddlewares(
       if (ctx.message.kind !== 'group' || !gid) return undefined;
       return historyGroupKey(config.appId, gid);
     },
-  }));
+  });
 
-  // 4.5. 持久化群记忆：所有群消息（含未 @bot）落盘 JSONL，供重启后回灌长期上下文
-  //      图片只记 URL：未 @bot 的消息不会经过附件下载，等被触发读历史时再按需下载
   bot.use(async (ctx, next) => {
     const msg = ctx.message;
-    if (msg.kind === 'group' && msg.groupOpenid) {
-      const images = ((msg as { attachments?: RawAttachment[] }).attachments ?? [])
-        .filter((a) => isImageContentType(a.content_type) && a.url)
-        .map((a) => ({ url: a.url, ...(a.filename ? { filename: a.filename } : {}) }));
-      appendGroupMessage(config.appId, msg.groupOpenid, {
-        messageId: msg.messageId,
-        senderId: msg.senderId,
-        senderName: msg.senderName,
-        content: String(msg.content ?? '').replace(/<@!?\d+>/g, '').trim(),
-        timestamp: Date.now(),
-        ...(images.length > 0 ? { images } : {}),
-      });
+    const groupId = msg.groupOpenid;
+    if (msg.kind !== 'group' || !groupId) {
+      await next();
+      return;
     }
-    await next();
+
+    let hostCommands: readonly HostCommandDescriptor[] | undefined;
+    const isGroupCommand = (content: string): boolean => {
+      const parsed = parseHostSlashInput(content.replace(/<@!?[^>]+>\s*/g, ''));
+      if (parsed === undefined) return false;
+      if (localCommandNames.has(parsed.token)) return true;
+      hostCommands ??= manager.listHostCommands('group', groupId);
+      return resolveHostCommand(parsed.token, hostCommands).kind !== 'none';
+    };
+    ctx.state.isGroupCommand = isGroupCommand;
+    if (isGroupCommand(msg.content ?? '')) {
+      ctx.state.groupCommand = true;
+      await next();
+      return;
+    }
+
+    // 图片只记 URL，回灌上下文时再按需下载。
+    const images = ((msg as { attachments?: RawAttachment[] }).attachments ?? [])
+      .filter((a) => isImageContentType(a.content_type) && a.url)
+      .map((a) => ({ url: a.url, ...(a.filename ? { filename: a.filename } : {}) }));
+    appendGroupMessage(config.appId, groupId, {
+      messageId: msg.messageId,
+      senderId: msg.senderId,
+      senderName: msg.senderName,
+      content: String(msg.content ?? '').replace(/<@!?\d+>/g, '').trim(),
+      timestamp: Date.now(),
+      ...(images.length > 0 ? { images } : {}),
+    });
+    await recordHistory(ctx, next);
   });
 
   // 提前创建并发串行合并句柄，供群聊门控查询该群是否正忙（含队列外活跃回合）
@@ -402,12 +423,21 @@ export function setupMiddlewares(
     // 关闭 autoHelp：help 命令由 qqbot 注册为 /bot-help，
     // 避免 SDK 再自动注册一个无前缀的 /help 造成重复
     autoHelp: false,
-    commands: buildCommandList({ manager, config, logger }),
+    commands,
   });
   bot.use(slash.middleware);
 
   // 8.2. DSH 宿主原生命令桥接（接管未命中本地命令的 `/goal` `/plan` `/permission` 等宿主斜杠命令）
   bot.use(createHostCommandBridgeMiddleware({ manager, config, logger }));
+
+  // SDK 未接管的已知群命令（例如群友漏了 @bot）也不进入问答、排队和模型输入。
+  bot.use(async (ctx, next) => {
+    if (ctx.state.groupCommand === true) {
+      ctx.stop('command:unhandled');
+      return;
+    }
+    await next();
+  });
 
   // 8.5. 待答问题截获（在 concurrencyGuard 之前，答案消息不排队直接作答）
   bot.use(questionAnswer(manager));

@@ -16,7 +16,7 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { DshAgent } from '../session/types.ts';
 import type { RawSessionEvent } from './events.ts';
 
-/** 自动 steer 打断当前思考时写入 turn/end 的 hook 原因标识 */
+/** steer 打断当前思考时写入 turn/end 的 hook 原因标识 */
 export const AUTO_STEER_CANCEL_REASON = 'qqbot:auto-steer';
 
 /** 等待 preparing 阶段进入 streaming 的最大保护时间（毫秒），防止异常宿主卡死提交链 */
@@ -210,16 +210,38 @@ export class TurnSteerTracker {
       return;
     }
 
+    this.submitIntoTurn(targetAgent, message, true);
+    onSubmitted();
+  }
+
+  /** 显式 /steer 只接入仍然活跃的目标；阶段未知或准备超时时，在下一步边界投递。 */
+  public async steerRunningTurn(
+    agent: DshAgent,
+    message: unknown,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ): Promise<boolean> {
+    const sessionId = agent.session.id;
+    const wasPreparing = this.phaseOf(sessionId) === 'preparing';
+    if (wasPreparing) await this.waitOutPreparing(sessionId, signal);
+    if (signal.aborted || agent.status !== 'running' || !isCurrent()) return false;
+
     const phase = this.phaseOf(sessionId);
-    if (phase === 'tools') {
-      submitNextStep(targetAgent, message);
-      onSubmitted();
-      return;
-    }
+    if (phase === 'closing' || (wasPreparing && phase === 'idle')) return false;
+    this.submitIntoTurn(agent, message, phase === 'streaming');
+    return true;
+  }
+
+  private submitIntoTurn(agent: SteerableAgent, message: unknown, canInterrupt: boolean): void {
+    const sessionId = agent.session?.id;
+    const phase = this.phaseOf(sessionId);
     if (phase === 'closing') {
       this.markSubmitting(sessionId);
-      targetAgent.followup(message);
-      onSubmitted();
+      agent.followup(message);
+      return;
+    }
+    if (phase === 'tools' || !canInterrupt) {
+      submitNextStep(agent, message);
       return;
     }
 
@@ -228,9 +250,8 @@ export class TurnSteerTracker {
       this.steeredAborts.add(sessionId);
       this.setPhase(sessionId, 'preparing');
     }
-    targetAgent.cancel({ kind: 'hook', reason: AUTO_STEER_CANCEL_REASON }, { keepInbox: true });
-    targetAgent.followup(message);
-    onSubmitted();
+    agent.cancel({ kind: 'hook', reason: AUTO_STEER_CANCEL_REASON }, { keepInbox: true });
+    agent.followup(message);
   }
 
   private async runFullTurn(

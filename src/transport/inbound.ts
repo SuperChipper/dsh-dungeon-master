@@ -99,6 +99,7 @@ interface MiddlewareState {
   /** 多条排队消息携带不同引用时按顺序保留的全部引用（见 mergeWithSenders） */
   mergedQuotes?: MergedQuoteEntry[];
   history?: HistoryEntry[];
+  isGroupCommand?: (content: string) => boolean;
   envelope?: string;
   mention?: MentionState;
   processedAttachments?: ProcessedAttachment[];
@@ -162,11 +163,14 @@ export async function handleInbound(
     : undefined;
   const excludedMessageIds = [msg.messageId, ...(mwState.mergedMessageIds ?? [])]
     .filter((id): id is string => typeof id === 'string' && id !== '');
+  const includeHistory = (entry: HistoryEntry): boolean =>
+    isBotMemoryEntry(entry) || mwState.isGroupCommand?.(entry.content ?? '') !== true;
   const history: HistoryEntry[] | undefined = isGroupTrigger
     ? readGroupMessagesAfter(config.appId, peerId, config.historyLimit, cursorMessageId, excludedMessageIds, {
       includeSelf: cursorMessageId === undefined,
+      includeEntry: includeHistory,
     })
-    : mwState.history;
+    : mwState.history?.filter(includeHistory);
   const historyImages = isGroupTrigger ? numberHistoryImages(history ?? []) : [];
   if (historyImages.length > 0) {
     try {
@@ -675,10 +679,14 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState): string
 /**
  * Layer 2: 引用消息块（带被引用那条的发送者）
  */
-export function buildQuotePart(quote: ResolvedQuote | undefined, label: SenderLabeler): string {
+export function buildQuotePart(
+  quote: ResolvedQuote | undefined,
+  label: SenderLabeler,
+  excludeContext?: (content: string) => boolean,
+): string {
   if (!quote?.text && !quote?.entry?.content) return '';
 
-  const { quote: quoted, context } = splitQuote(quote.text || quote.entry?.content || 'Original content unavailable');
+  const { quote: quoted, context } = splitQuote(quote.text || quote.entry?.content || 'Original content unavailable', excludeContext);
   // 平台没给原文时，ref 索引里记过的那条（入站或 bot 自己发的）还能补回来
   const rawQuoteText = quoted ?? quote.entry?.content ?? QUOTE_MISSING_NOTE;
   const quoteText = shortenQqMediaUrls(rawQuoteText);
@@ -694,17 +702,17 @@ export function buildQuotePart(quote: ResolvedQuote | undefined, label: SenderLa
 
 /** 多条合并消息携带多条不同引用时，按顺序渲染全部引用块；单条引用退回 buildQuotePart */
 export function buildQuotesPart(
-  state: Pick<MiddlewareState, 'quote' | 'mergedQuotes' | 'senderTagged'>,
+  state: Pick<MiddlewareState, 'quote' | 'mergedQuotes' | 'senderTagged' | 'isGroupCommand'>,
   label: SenderLabeler,
   isGroup: boolean,
 ): string {
   const merged = state.mergedQuotes;
   if (!merged || merged.length <= 1) {
-    return buildQuotePart(state.quote, label);
+    return buildQuotePart(state.quote, label, state.isGroupCommand);
   }
   const blocks: string[] = [];
   for (const item of merged) {
-    const rendered = buildQuotePart(item.quote, label);
+    const rendered = buildQuotePart(item.quote, label, state.isGroupCommand);
     if (!rendered) continue;
     if (isGroup && state.senderTagged === true) {
       blocks.push(`（${label(item.senderId, item.senderName)} 引用）\n${rendered}`);

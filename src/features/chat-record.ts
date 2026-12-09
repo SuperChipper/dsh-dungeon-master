@@ -163,13 +163,14 @@ export function renderChatRecord(text: string): string {
 }
 
 /** 把引用块文本拆成真正被引用的内容和平台附带的上下文 */
-export function splitQuote(text: string): QuoteParts {
+export function splitQuote(text: string, excludeContext?: (content: string) => boolean): QuoteParts {
   const parsed = parseRecord(text);
   if (parsed === undefined) return { quote: text };
   const [first, ...rest] = parsed.items;
   // 第一条是空的「引用消息」：被引用的原文平台没给，后面的是上下文
   if (first !== undefined && first.isQuote && isBlank(first) && first.sender === undefined) {
-    const context = rest.filter((item) => !(isBlank(item) && item.sender === undefined));
+    const context = rest.filter((item) => !(isBlank(item) && item.sender === undefined)
+      && !excludeContext?.(item.content));
     return context.length > 0 ? { context: renderList(context) } : {};
   }
   return { quote: renderChatRecord(text) };
