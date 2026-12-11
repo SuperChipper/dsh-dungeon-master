@@ -240,8 +240,8 @@ export function AdvancedSessionSection({
     }),
     createElement(NumberRow, {
       label: '会话闲置超时（毫秒）', value: form.sessionIdleTimeout ?? 1800000,
-      min: 60000, max: 2592000000, step: 60000,
-      help: '超过该时长未活动会回收会话；86400000 = 24 小时',
+      min: 0, max: 2592000000, step: 60000,
+      help: '超过该时长未活动会回收会话；0 = 不回收，否则需 >= 60000（86400000 = 24 小时）',
       onChange: (v) => { patch('sessionIdleTimeout', v); },
     }),
     createElement(NumberRow, {

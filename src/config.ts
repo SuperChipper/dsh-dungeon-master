@@ -481,7 +481,7 @@ export interface ImQQBotConfig {
   textChunkLimit: number;
   /** 是否启用流式输出（群聊始终不启用） */
   streaming: boolean;
-  /** 每会话最大闲置时长(ms)，超时自动回收 */
+  /** 每会话最大闲置时长(ms)，超时自动回收；<=0 表示不回收 */
   sessionIdleTimeout: number;
   /** 并发队列最大长度 */
   maxQueue: number;
@@ -960,7 +960,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   groupModel: Schema.string().default('').description('群聊默认模型（空=跟随全局）'),
   textChunkLimit: Schema.number().default(4500).description('单条消息最大字符数'),
   streaming: Schema.boolean().default(true).description('是否启用流式输出（群聊始终不启用）'),
-  sessionIdleTimeout: Schema.number().default(30 * 60 * 1000).description('会话闲置超时(ms)'),
+  sessionIdleTimeout: Schema.number().default(30 * 60 * 1000).description('会话闲置超时(ms)，<=0 不回收'),
   maxQueue: Schema.number().default(20).description('并发队列最大长度'),
   steerWindowMs: Schema.number().min(0).max(300000).default(10000)
     .description('短时间内新消息自动打断当前思考并追加(steer)的时间窗(ms)，群聊仅显式@bot生效、私聊连发生效；0=关闭'),

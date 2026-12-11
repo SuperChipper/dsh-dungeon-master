@@ -206,7 +206,17 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
   steerWindowMs: (v) => integerSchema(v, 'steerWindowMs', 0, 300_000),
   processingTimeoutMs: (v) => integerSchema(v, 'processingTimeoutMs', 10_000, 6 * 60 * 60 * 1000),
   askTimeoutMs: (v) => integerSchema(v, 'askTimeoutMs', 10_000, 6 * 60 * 60 * 1000),
-  sessionIdleTimeout: (v) => integerSchema(v, 'sessionIdleTimeout', 60_000, 30 * 24 * 60 * 60 * 1000),
+  sessionIdleTimeout: (v) => {
+    if (v === 0) return 0;
+    if (typeof v !== 'number' || !Number.isInteger(v)) {
+      throw new TypeError('sessionIdleTimeout 必须是整数');
+    }
+    const max = 30 * 24 * 60 * 60 * 1000;
+    if (v < 60_000 || v > max) {
+      throw new TypeError(`sessionIdleTimeout 必须为 0（不回收）或 ${60_000} 到 ${max} 之间的整数`);
+    }
+    return v;
+  },
   tmpDir: stringSchema('tmpDir'),
   tmpTtlHours: (v) => integerSchema(v, 'tmpTtlHours', 0, 24 * 365),
   tmpMaxTotalMB: (v) => integerSchema(v, 'tmpMaxTotalMB', 0, 1_000_000),

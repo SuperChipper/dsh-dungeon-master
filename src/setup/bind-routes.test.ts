@@ -1629,4 +1629,36 @@ describe('bind-routes', () => {
       backupApiKeyEnv: 'LEGACY_BACKUP_KEY',
     });
   });
+
+  it.each([0, 60_000, 30 * 24 * 60 * 60 * 1000])(
+    'POST config：sessionIdleTimeout=%j 通过校验并写入',
+    async (sessionIdleTimeout) => {
+      const updates: Array<Record<string, unknown>> = [];
+      const { routes } = createHarness({ onUpdateConfig: (cfg) => { updates.push(cfg); return true; } });
+      const res = fakeRes();
+      await invoke(
+        routes.get(BIND_CONFIG_PATH),
+        fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({ sessionIdleTimeout })),
+        res,
+      );
+      expect(res.statusCode).toBe(200);
+      expect(updates).toEqual([{ sessionIdleTimeout }]);
+    },
+  );
+
+  it.each([-1, -60_000, 1, 30_000, 59_999, 30 * 24 * 60 * 60 * 1000 + 1, 60_000.5, '0', null])(
+    'POST config：sessionIdleTimeout=%j 非法值被拒绝',
+    async (sessionIdleTimeout) => {
+      const updates: Array<Record<string, unknown>> = [];
+      const { routes } = createHarness({ onUpdateConfig: (cfg) => { updates.push(cfg); return true; } });
+      const res = fakeRes();
+      await invoke(
+        routes.get(BIND_CONFIG_PATH),
+        fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({ sessionIdleTimeout })),
+        res,
+      );
+      expect(res.statusCode).toBe(400);
+      expect(updates).toHaveLength(0);
+    },
+  );
 });

@@ -24,8 +24,9 @@ export class IdleEvictor {
     }
   }
 
-  /** 执行一轮回收检查 */
+  /** 执行一轮回收检查（timeoutMs <= 0 时关闭闲置回收） */
   check(): void {
+    if (this.timeoutMs <= 0) return;
     const now = Date.now();
     for (const [key, record] of this.sessions) {
       if (now - record.lastActivity > this.timeoutMs) {
