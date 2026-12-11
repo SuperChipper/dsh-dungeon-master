@@ -14,8 +14,9 @@
  * 运行时仅依赖 react（dsh 客户端平台种子表提供）；宿主通信走同源 fetch，
  * Desktop 下由壳的 IPC 桥自动附加 Host 认证转发。
  */
-import { createElement, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { createElement, Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react';
 import {
+  BIND_CONFIG_PATH,
   BIND_MANUAL_PATH,
   BIND_REFRESH_PATH,
   BIND_STATE_PATH,
@@ -118,6 +119,32 @@ function usePanelStyles(): void {
 }
 .imqb-scanned-title { margin: 0; font-size: 15px; font-weight: 600; }
 .imqb-scanned-sub { margin: 0; font-size: 12px; opacity: 0.75; line-height: 1.6; }
+/* 私聊开放二次确认弹层 */
+.imqb-modal-backdrop {
+  position: fixed; inset: 0; z-index: 1200;
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  background: rgba(0, 0, 0, 0.48);
+}
+.imqb-modal {
+  box-sizing: border-box; width: min(380px, 100%);
+  display: flex; flex-direction: column; gap: 12px; padding: 18px 20px;
+  border-radius: 12px; text-align: left;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
+  background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-3, #ffffff));
+  color: var(--dsw-alias-label-primary, inherit);
+  box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0, 0, 0, 0.24));
+}
+.imqb-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.imqb-modal-close {
+  border: none; background: transparent; padding: 2px 6px; border-radius: 6px;
+  font: inherit; font-size: 16px; line-height: 1; cursor: pointer;
+  color: var(--dsw-alias-label-tertiary, inherit); opacity: 0.75;
+}
+.imqb-modal-close:hover:not(:disabled) {
+  opacity: 1; background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+.imqb-modal-close:disabled { opacity: 0.4; cursor: default; }
+.imqb-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
     `;
     document.head.appendChild(style);
     return () => { style.remove(); };
@@ -224,10 +251,10 @@ function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: 
   return { state, gone, recheck };
 }
 
-interface ManualResult { ok: boolean; message?: string; error?: string }
+export interface ManualResult { ok: boolean; message?: string; error?: string }
 
 /** 手动提交凭据（填写 / 更换共用） */
-async function submitManualCredentials(appId: string, appSecret: string): Promise<ManualResult> {
+export async function submitManualCredentials(appId: string, appSecret: string): Promise<ManualResult> {
   try {
     const res = await fetch(BIND_MANUAL_PATH, {
       method: 'POST',
@@ -242,21 +269,120 @@ async function submitManualCredentials(appId: string, appSecret: string): Promis
   }
 }
 
+/** 保存后生效的私聊访问模式；读取失败或形态不符时为 unknown */
+export type PrivateChatMode = 'open' | 'allowlist' | 'disabled' | 'unknown';
+
+/** 私聊模式为开放或无法确认时，保存凭据前需二次确认 */
+export function needsOpenPrivateChatConfirm(mode: PrivateChatMode): boolean {
+  return mode === 'open' || mode === 'unknown';
+}
+
+/**
+ * 读取当前私聊访问模式（经 GET BIND_CONFIG_PATH 回显，未绑定与已绑定状态均提供该端点）。
+ * 手动填写不改动访问配置，所以当前模式就是保存后生效的模式。
+ */
+export async function fetchPrivateChatMode(): Promise<PrivateChatMode> {
+  try {
+    const res = await fetch(BIND_CONFIG_PATH, { cache: 'no-store' });
+    if (!res.ok) return 'unknown';
+    const body = (await res.json()) as { config?: { access?: { c2cMode?: unknown } } } | null;
+    const mode = body?.config?.access?.c2cMode;
+    return mode === 'open' || mode === 'allowlist' || mode === 'disabled' ? mode : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * 手动凭据提交前检查私聊模式：
+ * - 开放或无法读取时返回 confirm，由界面弹出二次确认；
+ * - 白名单或禁用时直接提交保存。
+ */
+export async function requestManualCredentialsSave(
+  appId: string,
+  appSecret: string,
+  deps: {
+    fetchMode?: () => Promise<PrivateChatMode>;
+    submitCredentials?: (id: string, secret: string) => Promise<ManualResult>;
+  } = {},
+): Promise<{ status: 'confirm' } | { status: 'saved'; result: ManualResult }> {
+  const mode = await (deps.fetchMode ?? fetchPrivateChatMode)();
+  if (needsOpenPrivateChatConfirm(mode)) {
+    return { status: 'confirm' };
+  }
+  const result = await (deps.submitCredentials ?? submitManualCredentials)(appId, appSecret);
+  return { status: 'saved', result };
+}
+
+/** 私聊开放时的二次确认弹层（纯 .imqb-* 样式，零外部 UI 原语依赖） */
+export function OpenPrivateChatConfirmDialog({
+  open,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}): ReactNode {
+  if (!open) return null;
+  return createElement('div', {
+    className: 'imqb-modal-backdrop',
+    onClick: (event: MouseEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget && !busy) onCancel();
+    },
+  },
+    createElement('div', {
+      className: 'imqb-modal',
+      role: 'dialog',
+      'aria-modal': true,
+      'aria-label': '私聊将对所有人开放',
+    },
+      createElement('div', { className: 'imqb-modal-head' },
+        createElement('p', { className: 'imqb-title' }, '私聊将对所有人开放'),
+        createElement('button', {
+          type: 'button',
+          className: 'imqb-modal-close',
+          'aria-label': '关闭',
+          disabled: busy,
+          onClick: () => { if (!busy) onCancel(); },
+        }, '×'),
+      ),
+      createElement('p', { className: 'imqb-hint' },
+        '保存后，任何 QQ 用户都可以直接私聊这台机器人并使用 Agent。如果只想让自己或指定的人使用，建议改用扫码绑定（会自动将扫码者加入私聊白名单），或在保存后前往设置页，将「私聊权限」切换为「白名单」。'),
+      createElement('div', { className: 'imqb-modal-actions' },
+        createElement('button', {
+          type: 'button',
+          className: 'imqb-btn',
+          disabled: busy,
+          onClick: () => { if (!busy) onCancel(); },
+        }, '取消'),
+        createElement('button', {
+          type: 'button',
+          className: 'imqb-btn imqb-btn--primary',
+          disabled: busy,
+          onClick: () => { if (!busy) onConfirm(); },
+        }, busy ? '正在保存…' : '继续保存'),
+      ),
+    ),
+  );
+}
+
 /**
  * 手动凭据表单（填写 / 更换共用）。
  *
  * appSecret 永不回显（占位符提示），提交成功后展示保存结果；
  * 宿主写入 profile patch 并经 HMR 重载，状态轮询随后收敛为 bound。
  */
-function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNode {
+export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNode {
   const [appId, setAppId] = useState(initialAppId ?? '');
   const [appSecret, setAppSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ManualResult | null>(null);
+  const [confirmOpenPrivateChat, setConfirmOpenPrivateChat] = useState(false);
 
-  const submit = useCallback((event: FormEvent): void => {
-    event.preventDefault();
-    if (busy) return;
+  const save = useCallback((): void => {
     const trimmedId = appId.trim();
     const trimmedSecret = appSecret.trim();
     if (trimmedId.length === 0 || trimmedSecret.length === 0) {
@@ -264,11 +390,46 @@ function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNode {
       return;
     }
     setBusy(true);
-    void submitManualCredentials(trimmedId, trimmedSecret).then((outcome) => {
-      setResult(outcome);
-      setBusy(false);
-    });
-  }, [appId, appSecret, busy]);
+    setResult(null);
+    void submitManualCredentials(trimmedId, trimmedSecret)
+      .then((outcome) => {
+        setResult(outcome);
+        setBusy(false);
+      })
+      .catch((err: unknown) => {
+        setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        setBusy(false);
+      });
+  }, [appId, appSecret]);
+
+  const submit = useCallback((event: FormEvent): void => {
+    event.preventDefault();
+    if (busy || confirmOpenPrivateChat) return;
+    const trimmedId = appId.trim();
+    const trimmedSecret = appSecret.trim();
+    if (trimmedId.length === 0 || trimmedSecret.length === 0) {
+      setResult({ ok: false, error: 'appId 与 appSecret 均为必填' });
+      return;
+    }
+    setBusy(true);
+    setResult(null);
+    // 手动填写不会像扫码那样把操作者写进私聊白名单：私聊为开放模式时先二次提醒。
+    // 读取失败按开放处理（访问模式的默认值就是开放），宁可多提醒一次。
+    void requestManualCredentialsSave(trimmedId, trimmedSecret)
+      .then((step) => {
+        if (step.status === 'confirm') {
+          setConfirmOpenPrivateChat(true);
+          setBusy(false);
+          return;
+        }
+        setResult(step.result);
+        setBusy(false);
+      })
+      .catch((err: unknown) => {
+        setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        setBusy(false);
+      });
+  }, [appId, appSecret, busy, confirmOpenPrivateChat]);
 
   if (result !== null && result.ok) {
     return createElement('div', { className: 'imqb-status' },
@@ -282,29 +443,41 @@ function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNode {
     );
   }
 
-  return createElement('form', { className: 'imqb-form', onSubmit: submit },
-    createElement('label', { className: 'imqb-field' },
-      'AppID',
-      createElement('input', {
-        className: 'imqb-input', value: appId, placeholder: 'QQ 机器人 AppID',
-        onChange: (event) => { setAppId(event.currentTarget.value); },
-        autoComplete: 'off', spellCheck: false,
-      }),
+  return createElement(Fragment, null,
+    createElement('form', { className: 'imqb-form', onSubmit: submit },
+      createElement('label', { className: 'imqb-field' },
+        'AppID',
+        createElement('input', {
+          className: 'imqb-input', value: appId, placeholder: 'QQ 机器人 AppID',
+          onChange: (event) => { setAppId(event.currentTarget.value); },
+          autoComplete: 'off', spellCheck: false, disabled: busy,
+        }),
+      ),
+      createElement('label', { className: 'imqb-field' },
+        'AppSecret',
+        createElement('input', {
+          className: 'imqb-input', type: 'password', value: appSecret,
+          placeholder: initialAppId === undefined ? 'QQ 机器人 AppSecret' : '输入新的 AppSecret（不回显）',
+          onChange: (event) => { setAppSecret(event.currentTarget.value); },
+          autoComplete: 'new-password', disabled: busy,
+        }),
+      ),
+      result !== null && !result.ok
+        ? createElement('p', { className: 'imqb-error' }, result.error)
+        : null,
+      createElement('button', { className: 'imqb-btn imqb-btn--primary', type: 'submit', disabled: busy },
+        busy ? '正在保存…' : '保存'),
     ),
-    createElement('label', { className: 'imqb-field' },
-      'AppSecret',
-      createElement('input', {
-        className: 'imqb-input', type: 'password', value: appSecret,
-        placeholder: initialAppId === undefined ? 'QQ 机器人 AppSecret' : '输入新的 AppSecret（不回显）',
-        onChange: (event) => { setAppSecret(event.currentTarget.value); },
-        autoComplete: 'new-password',
-      }),
-    ),
-    result !== null && !result.ok
-      ? createElement('p', { className: 'imqb-error' }, result.error)
-      : null,
-    createElement('button', { className: 'imqb-btn imqb-btn--primary', type: 'submit', disabled: busy },
-      busy ? '正在保存…' : '保存'),
+    createElement(OpenPrivateChatConfirmDialog, {
+      open: confirmOpenPrivateChat,
+      busy,
+      onCancel: () => { setConfirmOpenPrivateChat(false); },
+      onConfirm: () => {
+        if (busy) return;
+        setConfirmOpenPrivateChat(false);
+        save();
+      },
+    }),
   );
 }
 
