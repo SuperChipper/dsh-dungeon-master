@@ -6,6 +6,31 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.13.1] - 2026-12-12
+
+> 本版本向后兼容 `0.13.0` / `0.12.x` / `0.11.x` / `0.10.x` 团档、角色卡、配置与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存，并刷新浏览器加载新版绑定页与设置页前端。
+
+### 新功能与增强
+
+- **会话归档恢复（`/unarchive`）、写句柄冲突防护与可关闭闲置回收（`sessionIdleTimeout=0`）**：
+  - 通过 `host-adapter` 接入宿主 `workspaceRegistry` 的只读归档探测与 `unarchiveSession`，新增 `/unarchive`（别名 `/restore`）命令：会话在 DSH 端被归档后，QQ 侧不再静默丢消息或只报模糊异常，而是给出带可点击 `<qqbot-cmd-input>` 按钮的明确提示（一键恢复对话或 `/new` 新开），同步识别 `turn/end` 的 `blocked` 原因与 `/compact` 的 `archived` / `in-use` 状态；
+  - `SessionManager` 跟踪空闲回收/临时压缩/同会话替换的写句柄释放过程（最多等待 5 秒）并在 `resume` 遭遇瞬时写句柄占用时自动阶梯重试（`100/250/500ms`），确认被其他窗口长期占用时抛出 `SessionBusyError` 并给出可操作提示（绝不误回退 `create` 或换新 UUID），同会话同种失败 15 秒内去重防刷屏；
+  - `sessionIdleTimeout` 现支持设为 `0`（或配置中 `<= 0`）关闭自动闲置回收，同步放开 `/qqbot/im-qqbot/config` 校验（允许 `0` 或 `>= 60000`）与设置页输入框下限及提示文案。
+- **提问通道 QQ 与宿主（桌面/Web）双端竞态先答先赢（`QuestionChannel`）**：
+  - 重构 `user-questions/request` waterfall 路由：为单次 `ask_user_question` 分配独立 `AbortController`（避免撤卡误杀同轮其他工具），让 QQ 端与桌面/Web 端并行竞态、先答先赢，任意一端作答后自动撤回另一端挂起卡片或 pending 状态。
+- **主动转向命令 `/steer`、共享笔记索引召回增强与手动绑定风险确认**：
+  - 新增 `/steer` 命令支持显式打断当前思考并追加新指令，同时过滤群聊斜杠命令不再污染群聊历史记录；
+  - 共享笔记新增索引类方法论召回，收紧冲突与停用双字词误召回护栏，并抑制日常对话里对图片的过度逐字描述；
+  - 手动填写 QQ 机器人凭据前自动查询当前 `access.c2cMode`，私聊处于开放（`open`）或无法确认（`unknown`）时弹出二次确认框提醒开放私聊风险。
+
+### 修复与加固
+
+- **`/learn` 主人鉴权收紧与工具结果展示修复**：
+  - QQ 入站改为在 `user/message.source.qqbotLearnText` 显式标记原始用户输入区间，`LearnInbox` 与 `wireLearnInbox` 仅信任该区间内的主人文本，防止引用文本、渲染标记或非主人主体误触发 `/learn` 审阅或偏好草稿捕获；
+  - 修复 `tool-presenter` 与 `transport` 工具结果展示：兼容 DSH 扁平 `ContentBlock[]` 与历史嵌套 `tool-result` 块、识别 `message.isError` 错误标记、正确渲染 `read` 行号正文并对 shell 输出截断防超长。
+- **内置人设与运维细节微调**：
+  - 微调内置人设（含 `personas/Gemini.*.md` 及通用人设）的闲聊节奏、自然留白与去模板化表达；本地伴生唱歌服务示例脚本默认端口调整至 `18766/18767`；动图单测补齐双帧 GIF 夹具。
+
 ## [0.13.0] - 2026-12-08
 
 > 本版本向后兼容 `0.12.x` / `0.11.x` / `0.10.x` 团档、角色卡、配置与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存，并刷新浏览器以加载新版前端模型选择器。`modelFailover.primaryApiKeyEnv` / `backupApiKeyEnv` 现已由宿主 `ctx.llm` 流式探测自动复用宿主凭据（标为 `@deprecated`，旧配置保留兼容读取与保存回填）。

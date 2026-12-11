@@ -91,6 +91,18 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ---
 
+### `0.13.0 → 0.13.1` 迁移检查表（向后兼容团档与配置，无数据迁移）
+
+`0.13.1` 完全兼容 `0.13.0` 及更早版本团档、角色卡、配置与共享笔记，无需数据迁移；升级后**重启一次 `dsh` 进程**并刷新浏览器即可，核对以下可选新特性：
+
+1. **会话归档恢复（`/unarchive`）、句柄冲突防误建新会话与 `sessionIdleTimeout=0`**：
+   - 会话在 DSH 端被归档后，QQ 侧会返回带 `/unarchive`、`/new` 快捷点击标签的明确提示，不再静默丢消息；写句柄被另一窗口占用时自动短暂重试并给出清晰提示，不再误创建新 UUID。
+   - 如不希望闲置会话被自动回收，可在设置页「会话、权限与人设进阶」或 profile `cordis.patch.yml` 中将 `sessionIdleTimeout` 设为 `0`（默认仍为 `1800000` ms，即 30 分钟）。
+2. **双端提问竞态、`/steer` 命令、手动绑定私聊确认与 `/learn` 鉴权收紧**：
+   - `ask_user_question` 改为 QQ 与宿主桌面/Web 端并行先答先赢；新增 `/steer` 显式转向命令并过滤群命令不入群历史；手动填写凭据在私聊为 `open` 时弹出二次确认；`/learn` 仅认 QQ 入站标注的主人原话区间；无需修改既有配置。
+
+---
+
 ### `0.12.x → 0.13.0` 迁移检查表（向后兼容团档与配置，无数据迁移）
 
 `0.13.0` 完全兼容既有 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡、配置与共享笔记，无需配置或团档迁移；升级后**重启一次 `dsh` 进程**并刷新一次浏览器页面以加载新版前端模型选择器，核对以下 2 项即可：
@@ -205,13 +217,17 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 - [ ] `~/.dsh/profiles/<profile>/cordis.patch.yml` 可正常解析为 YAML 数组，且 `id: im-qqbot` 的既有凭据、`ownerOpenid` 与白名单完整保留；
 - [ ] `package.json`（profile 侧）不存在 `@tencent-connect/dsh-qqbot` 与 `dsh-dungeon-master` 并存冲突；
-- [ ] 从 `0.12.x` 升级至 `0.13.0` 时，已重启 `dsh` 并刷新浏览器确认新版模型选择器可拉取 `/qqbot/im-qqbot/models`（旧 `modelFailover.*ApiKeyEnv` 无需清理）；从 `0.11.x` 升级至 `0.12.0+` 时，已重启后运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`；从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.13.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
+- [ ] 从 `0.12.x` 升级至 `0.13.x` 时，已重启 `dsh` 并刷新浏览器确认新版模型选择器可拉取 `/qqbot/im-qqbot/models`（旧 `modelFailover.*ApiKeyEnv` 无需清理；`0.13.1+` 如需关闭自动闲置回收可将 `sessionIdleTimeout` 设为 `0`）；从 `0.11.x` 升级至 `0.12.0+` 时，已重启后运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`；从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.13.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
 - [ ] 原跑团存档目录（`<dnd.root>/campaigns/` 或 `<cwd>/dnd/campaigns/`）完好；
 - [ ] 已重启 `dsh` 进程使新版后端生效，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
 
 ---
 
 ## 五、常见升级排障速查
+
+**0.13.1+ 增量说明（会话归档 `/unarchive` 与句柄冲突防护、`sessionIdleTimeout=0`、双端提问竞态、`/steer` 与 `/learn` 鉴权收紧）：** 向后兼容 `0.13.0` 及更早团档与配置，无需数据迁移，升级后请重启一次 `dsh` 进程并刷新浏览器。
+- **会话生命周期可靠性与可关闭闲置回收**：接入宿主 `workspaceRegistry` 归档查询/恢复并新增 `/unarchive`（`/restore`），入站与 `turn/end` `blocked`、`/compact` 均统一给出可操作提示；`SessionManager` 等待同会话句柄释放并对瞬时写句柄占用做阶梯重试，长期占用时返回 `SessionBusyError` 绝不误换 UUID；`sessionIdleTimeout` 支持设为 `0` 关闭自动闲置回收。
+- **互动与安全打磨**：`QuestionChannel` 改为 QQ 与桌面/Web 端并行先答先赢并按单题隔离 `AbortController`；新增 `/steer` 命令并过滤群命令不入聊天历史；手动绑定凭据在私聊为 `open`/`unknown` 时弹二次确认；共享笔记新增索引类方法论召回与误召回护栏；`/learn` 仅信任入站标记的 `qqbotLearnText` 原文区间；修复 `tool-presenter` 对 DSH 扁平 `ContentBlock[]`、`message.isError` 与 `read` 行号的展示。
 
 **0.13.0+ 增量说明（设置页统一模型选择器、`ctx.llm` 故障转移探测、`/dnd switch` 2PC 切档、5e 骑乘战斗与生命周期编排）：** 向后兼容 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程并刷新浏览器页面。
 - **统一宿主模型目录与免凭据故障转移探测**：新增只读 `/qqbot/im-qqbot/models` 接口与 Composer 风格 `ModelPicker`（覆盖默认会话、回复欲望、战斗代理、外部视觉与故障转移备用五大槽位，含推理强度下钻、模糊搜索、缺图告警与缺失路由兜底）；`modelFailover` 对非状态页 Provider 改为走宿主 `ctx.llm.stream()` 流式首 token 探测并自动复用宿主凭据（`primaryApiKeyEnv`/`backupApiKeyEnv` 标为 `@deprecated` 并保留兼容）；接入宿主 `model/selection` 反向同步与存活水位线对账，开放可见 `/stop`（`keepInbox: true` 保留排队消息）并优化 `/status` 未知 preset 显示。

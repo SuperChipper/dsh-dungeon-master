@@ -27,7 +27,7 @@
 
 完整迁移细则见 **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)**（已随 npm 包附带）。
 
-`0.13.0+` 新增设置页统一宿主模型目录选择器（`/qqbot/im-qqbot/models` 与 `ModelPicker`，覆盖默认会话、回复欲望、战斗代理、视觉与故障转移五大槽位）及基于宿主 `ctx.llm` 的免凭据流式故障转移探测；新增 D&D 多团档切换 `/dnd switch` 与磁盘 2PC 事务引擎（独立保留各团回退历史与检查点）、5e 骑乘战斗系统（`dnd_position` `mount`/`dismount` 与战棋联携）及开停团/切档串行生命周期编排；同步强化跨通道模型同步、`/stop`（保留排队消息）与内置人设/生图技能规范；向后兼容 `0.12.x`/`0.11.x`/`0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
+`0.13.1+` 新增归档会话识别与 `/unarchive` 恢复、写句柄冲突阶梯重试与保护（绝不误换 UUID）、`sessionIdleTimeout=0` 关闭闲置回收、QQ 与桌面/Web 双端提问先答先赢、`/steer` 转向命令、手动绑定开放私聊二次确认、共享笔记索引召回增强、`/learn` 原始输入区间鉴权加固与工具结果扁平块/错误态展示修复；延续 `0.13.0` 的统一宿主模型选择器（`/qqbot/im-qqbot/models` / `ModelPicker`）、`ctx.llm` 免凭据故障转移探测、`/dnd switch` 2PC 多团档切换与 5e 骑乘战斗；向后兼容 `0.13.0`/`0.12.x`/`0.11.x`/`0.10.x`/`0.9.x` 团档与 [`/learn` skill](./skills/learn/SKILL.md)，无需数据迁移。
 
 #### 方式二：手动命令行安装
 

@@ -6,6 +6,31 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.13.1] - 2026-12-12
+
+> Backwards-compatible with `0.13.0` / `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle, and refresh the browser to load the updated bind page and Settings panel.
+
+### Added & Enhanced
+
+- **Archived Session Recovery (`/unarchive`), Write-Handle Ownership Guards & Optional Idle Eviction (`sessionIdleTimeout=0`)**:
+  - Wired read-only archive detection and `unarchiveSession` from host `ctx.workspaceRegistry` via `host-adapter`, and added `/unarchive` (alias `/restore`): messages sent to an archived session now return an actionable notice with clickable `<qqbot-cmd-input>` actions (`/unarchive` or `/new`) instead of failing silently or generically, covering both inbound gating, `turn/end` `blocked` reasons, and `/compact` (`archived` / `in-use`);
+  - Tracked in-flight handle disposal in `SessionManager` (waiting up to 5s before reopening the same session) and added bounded ownership retry (`100/250/500ms`) on `resume`; persistent ownership conflicts surface `SessionBusyError` with an actionable notice (never falling back to `create` or rotating the session UUID), with 15s per-session/kind failure-notice deduplication;
+  - Allowed `sessionIdleTimeout = 0` (or `<= 0` in config) to disable automatic idle eviction, aligned across `IdleEvictor`, `ConfigSchema`, `/qqbot/im-qqbot/config` validation (`0` or `>= 60000`), and the Settings UI.
+- **QQ + Host Dual-Client Question Racing (`QuestionChannel`)**:
+  - Updated the `user-questions/request` waterfall router to isolate each `ask_user_question` call behind its own `AbortController` (preventing card dismissal from aborting sibling tools on the turn signal) and race QQ against Desktop/Web host answerers—first answer wins and cleanly dismisses the losing side.
+- **`/steer` Command, Notes Index Recall Tuning & Manual Bind Open-DM Confirmation**:
+  - Added explicit `/steer` command to interrupt and append guidance to an active turn, and filtered group slash commands out of stored group chat history;
+  - Added index-methodology recall to shared notes, tightened conflict/stop-bigram false-recall guards, and curbed unnecessary verbatim image over-description in casual chat;
+  - Added a confirmation modal in manual credential binding when `access.c2cMode` is `open` or cannot be verified (`unknown`).
+
+### Fixed & Hardened
+
+- **Tighter `/learn` Input Attestation & Tool Result Presentation Fixes**:
+  - Stamped host-attested `source.qqbotLearnText` ranges on eligible private-chat QQ `user/message` inputs so `LearnInbox` and `wireLearnInbox` ignore quoted text, rendered markers, and non-owner principals;
+  - Updated `tool-presenter`, `events`, and `outbound` to handle DSH flat `ContentBlock[]` alongside legacy nested `tool-result` blocks, respect `message.isError`, render `read` line numbers, and truncate long shell output.
+- **Built-In Personas & Maintenance Polish**:
+  - Refined built-in persona prompts (including `personas/Gemini.*.md`) for natural silence and less templated phrasing; moved default local singing-service script ports to `18766/18767` and added a two-frame animated GIF test fixture.
+
 ## [0.13.0] - 2026-12-08
 
 > Backwards-compatible with `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle, and refresh the browser to load the new Settings model picker. `modelFailover.primaryApiKeyEnv` and `backupApiKeyEnv` are now `@deprecated` because host `ctx.llm` streaming probes automatically reuse host credentials (legacy fields remain readable and preserved on save).
