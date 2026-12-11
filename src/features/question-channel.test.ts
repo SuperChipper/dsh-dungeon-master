@@ -385,8 +385,8 @@ describe('QuestionChannel.cancelPending', () => {
   });
 });
 
-/** 最小 waterfall：按注册顺序调用监听器，最后落到 fallback（模拟 Web 端 answerer） */
-function fakeWaterfall() {
+/** 最小 waterfall：按注册顺序调用监听器，最后落到 fallback（模拟桌面/Web answerer） */
+function fakeWaterfall(customFallback?: (req: UserQuestionRequest) => Promise<UserQuestionResult>) {
   const listeners: Array<{ handler: (...args: unknown[]) => unknown; options?: { global?: boolean; prepend?: boolean } }> = [];
   const ctx = {
     on: vi.fn((event: string, handler: (...args: unknown[]) => unknown, options?: { global?: boolean; prepend?: boolean }) => {
@@ -400,66 +400,313 @@ function fakeWaterfall() {
       };
     }),
   };
-  const fallback = vi.fn(async () => ({ answers: [] }) as UserQuestionResult);
+  const fallback = vi.fn(customFallback ?? ((req: UserQuestionRequest) => new Promise<UserQuestionResult>((_resolve, reject) => {
+    if (req.signal?.aborted) {
+      reject(Object.assign(new Error('aborted'), { code: 'ASK_ABORTED' }));
+      return;
+    }
+    req.signal?.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { code: 'ASK_ABORTED' }));
+    }, { once: true });
+  })));
   const request = (req: UserQuestionRequest): Promise<UserQuestionResult> => {
     const run = (i: number): Promise<UserQuestionResult> =>
       i < listeners.length
         ? (listeners[i]!.handler(req, () => run(i + 1)) as Promise<UserQuestionResult>)
-        : fallback();
+        : fallback(req);
     return run(0);
   };
   return { ctx, request, fallback, listeners };
 }
 
 describe('QuestionChannel.install routing', () => {
-  function qqChannel() {
+  function qqChannel(opts?: {
+    askTimeoutMs?: number;
+    sendMarkdown?: (target: ReplyTarget, content: string, o?: { keyboard?: unknown }) => Promise<unknown>;
+  }) {
     const sent: SentMessage[] = [];
+    const logger = createLogger();
     const record = makeRecord(sessionKey('c2c', 'u9'));
     (record as { sessionId?: string }).sessionId = 'sess-qq';
     const manager = createManager({ findBySessionId: (id) => (id === 'sess-qq' ? record : undefined) });
-    return new QuestionChannel(manager, createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const sender = opts?.sendMarkdown
+      ? { sendMarkdown: vi.fn(opts.sendMarkdown) }
+      : createSender(sent);
+    const ch = new QuestionChannel(
+      manager,
+      sender,
+      { requireMention: false, askTimeoutMs: opts?.askTimeoutMs ?? 60_000 },
+      logger,
+    );
+    return { ch, sent, logger, key: record.sessionKey };
   }
 
   it('以 global + prepend 注册 user-questions/request answerer', () => {
     const wf = fakeWaterfall();
-    qqChannel().install(wf.ctx);
+    qqChannel().ch.install(wf.ctx);
     expect(wf.ctx.on).toHaveBeenCalledWith('user-questions/request', expect.any(Function), { global: true, prepend: true });
   });
 
-  it('QQ 会话走 QQ 通道，其他会话 next() 交给 Web answerer', async () => {
-    const wf = fakeWaterfall();
-    const ch = qqChannel();
+  it('非 QQ 会话直接 next() 交给 Web answerer，不替换 request.signal', async () => {
+    let seenSignal: AbortSignal | undefined;
+    const wf = fakeWaterfall(async (req) => {
+      seenSignal = req.signal;
+      return { answers: [{ id: 'x', selected: ['Web'] }] };
+    });
+    const { ch, key } = qqChannel();
     ch.install(wf.ctx);
 
-    await wf.request({ questions: [q2('x')], agent: { id: 'sess-web' } });
+    const turnAc = new AbortController();
+    const res = await wf.request({ questions: [q2('x')], agent: { id: 'sess-web' }, signal: turnAc.signal });
+    expect(res).toEqual({ answers: [{ id: 'x', selected: ['Web'] }] });
     expect(wf.fallback).toHaveBeenCalledTimes(1);
+    expect(seenSignal).toBe(turnAc.signal);
+    expect(ch.hasPending(key)).toBe(false);
+  });
 
-    const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
-    await new Promise((r) => setTimeout(r, 10));
+  it('QQ 先答时返回 QQ 答案并 abort 问题级 signal 撤宿主卡片，不误杀外部 turnSignal', async () => {
+    let hostSignal: AbortSignal | undefined;
+    const wf = fakeWaterfall((req) => {
+      hostSignal = req.signal;
+      return new Promise<UserQuestionResult>((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('card dismissed'), { code: 'ASK_ABORTED' }));
+        }, { once: true });
+      });
+    });
+    const { ch, key } = qqChannel();
+    ch.install(wf.ctx);
+
+    const turnAc = new AbortController();
+    const removeSpy = vi.spyOn(turnAc.signal, 'removeEventListener');
+    const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' }, signal: turnAc.signal });
+    await sleep(20);
+    expect(wf.fallback).toHaveBeenCalledTimes(1);
+    expect(hostSignal).toBeDefined();
+    expect(hostSignal).not.toBe(turnAc.signal);
+    expect(hostSignal?.aborted).toBe(false);
+
     expect(ch.tryAnswer('c2c', 'u9', '1')).toBe(true);
     expect(await p).toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
-    expect(wf.fallback).toHaveBeenCalledTimes(1); // QQ 路径未落到 Web
+    expect(hostSignal?.aborted).toBe(true);
+    expect(turnAc.signal.aborted).toBe(false);
+    expect(ch.hasPending(key)).toBe(false);
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('桌面/Web 先答时撤销 QQ pending、清定时器并拒绝迟到 QQ 按钮与文本', async () => {
+    let resolveHost!: (res: UserQuestionResult) => void;
+    let hostSignal: AbortSignal | undefined;
+    const wf = fakeWaterfall((req) => {
+      hostSignal = req.signal;
+      return new Promise<UserQuestionResult>((resolve) => {
+        resolveHost = resolve;
+      });
+    });
+    const { ch, sent, key } = qqChannel({ askTimeoutMs: 40 });
+    ch.install(wf.ctx);
+
+    const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(10);
+    expect(ch.hasPending(key)).toBe(true);
+
+    resolveHost({ answers: [{ id: 'q', selected: ['B'] }] });
+    expect(await p).toEqual({ answers: [{ id: 'q', selected: ['B'] }] });
+    expect(ch.hasPending(key)).toBe(false);
+    expect(hostSignal?.aborted).toBe(false);
+
+    // 迟到的 QQ 按钮与文本输入不再推进
+    expect(ch.handleInteraction({
+      id: 'i-late',
+      type: 1,
+      version: 1,
+      user_openid: 'u9',
+      data: { type: 1, resolved: { button_data: JSON.stringify({ t: 'question', q: 'q', i: 0 }) } },
+    } as InteractionEvent)).toBe(false);
+    expect(ch.tryAnswer('c2c', 'u9', '1')).toBe(false);
+
+    // 等待超过 askTimeoutMs：定时器已清理，不会补发超时提示
+    await sleep(60);
+    expect(sent.some((s) => s.text.includes('超时'))).toBe(false);
+  });
+
+  it('桌面/Web 在 QQ 异步投递完成前先答时，不残留 zombie pending 或泄漏定时器', async () => {
+    let releaseSend!: () => void;
+    let resolveHost!: (res: UserQuestionResult) => void;
+    const wf = fakeWaterfall(() => new Promise<UserQuestionResult>((resolve) => {
+      resolveHost = resolve;
+    }));
+    const { ch, key } = qqChannel({
+      askTimeoutMs: 40,
+      sendMarkdown: async () => new Promise<void>((resolve) => { releaseSend = resolve; }),
+    });
+    ch.install(wf.ctx);
+
+    const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(10);
+    resolveHost({ answers: [{ id: 'q', selected: ['B'] }] });
+    expect(await p).toEqual({ answers: [{ id: 'q', selected: ['B'] }] });
+
+    // 此时 QQ 首题投递才返回，不应重新写入 pending
+    releaseSend();
+    await sleep(20);
+    expect(ch.hasPending(key)).toBe(false);
+  });
+
+  it('外部 turnSignal 取消同步中止双端；pre-aborted 时直接抛 ASK_ABORTED', async () => {
+    let hostSignal: AbortSignal | undefined;
+    const wf = fakeWaterfall((req) => {
+      hostSignal = req.signal;
+      return new Promise<UserQuestionResult>((_resolve, reject) => {
+        req.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { code: 'ASK_ABORTED' }));
+        }, { once: true });
+      });
+    });
+    const { ch, key } = qqChannel();
+    ch.install(wf.ctx);
+
+    const preAborted = new AbortController();
+    preAborted.abort('already-cancelled');
+    await expect(wf.request({ questions: [q2()], agent: { id: 'sess-qq' }, signal: preAborted.signal }))
+      .rejects.toMatchObject({ code: 'ASK_ABORTED' });
+    expect(wf.fallback).not.toHaveBeenCalled();
+
+    const turnAc = new AbortController();
+    const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' }, signal: turnAc.signal });
+    await sleep(15);
+    expect(ch.hasPending(key)).toBe(true);
+
+    turnAc.abort('user-stop');
+    await expect(p).rejects.toMatchObject({ code: 'ASK_ABORTED' });
+    expect(hostSignal?.aborted).toBe(true);
+    expect(ch.hasPending(key)).toBe(false);
+  });
+
+  it('宿主返回 NO_PROVIDER / ASK_ABORTED 时静默等 QQ；其余错误记 warn 但不误杀 QQ', async () => {
+    for (const code of ['NO_PROVIDER', 'ASK_ABORTED'] as const) {
+      const wf = fakeWaterfall(async () => {
+        throw Object.assign(new Error(code), { code });
+      });
+      const { ch, logger } = qqChannel();
+      ch.install(wf.ctx);
+
+      const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+      await sleep(15);
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(ch.tryAnswer('c2c', 'u9', '1')).toBe(true);
+      expect(await p).toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
+    }
+
+    const wfWarn = fakeWaterfall(async () => {
+      throw new Error('web ui crashed');
+    });
+    const { ch: chWarn, logger: warnLogger } = qqChannel();
+    chWarn.install(wfWarn.ctx);
+
+    const pWarn = wfWarn.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(15);
+    expect(warnLogger.warn).toHaveBeenCalledWith(expect.stringContaining('web ui crashed'));
+    expect(chWarn.tryAnswer('c2c', 'u9', '2')).toBe(true);
+    expect(await pWarn).toEqual({ answers: [{ id: 'q', selected: ['B'] }] });
+  });
+
+  it('QQ 投递普通网络错误不输掉 race，桌面仍可作答；双端皆败才穿透失败', async () => {
+    // 1. QQ 失败，桌面先答仍成功
+    let resolveHost!: (res: UserQuestionResult) => void;
+    const wf1 = fakeWaterfall(() => new Promise<UserQuestionResult>((resolve) => {
+      resolveHost = resolve;
+    }));
+    const { ch: ch1 } = qqChannel({
+      sendMarkdown: async () => { throw new Error('qq network down'); },
+    });
+    ch1.install(wf1.ctx);
+
+    const p1 = wf1.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(15);
+    resolveHost({ answers: [{ id: 'q', selected: ['A'] }] });
+    expect(await p1).toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
+
+    // 2. QQ 先失败，随后宿主也失败 → 透传宿主错误
+    let rejectHost!: (err: Error) => void;
+    const wf2 = fakeWaterfall(() => new Promise<UserQuestionResult>((_resolve, reject) => {
+      rejectHost = reject;
+    }));
+    const { ch: ch2 } = qqChannel({
+      sendMarkdown: async () => { throw new Error('qq network down'); },
+    });
+    ch2.install(wf2.ctx);
+
+    const p2 = wf2.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(15);
+    rejectHost(Object.assign(new Error('no web client'), { code: 'NO_PROVIDER' }));
+    await expect(p2).rejects.toMatchObject({ code: 'NO_PROVIDER', message: 'no web client' });
+
+    // 3. 宿主先失败，随后 QQ 也失败 → 透传宿主错误避免双挂起
+    const wf3 = fakeWaterfall(async () => {
+      throw Object.assign(new Error('host unavailable'), { code: 'NO_PROVIDER' });
+    });
+    const { ch: ch3 } = qqChannel({
+      sendMarkdown: async () => {
+        await sleep(15);
+        throw new Error('qq network down');
+      },
+    });
+    ch3.install(wf3.ctx);
+
+    await expect(wf3.request({ questions: [q2()], agent: { id: 'sess-qq' } }))
+      .rejects.toMatchObject({ code: 'NO_PROVIDER', message: 'host unavailable' });
+  });
+
+  it('仲裁撤销（超时 / cancelPending / superseded）穿透 race 以 ASK_ABORTED 失败', async () => {
+    // 1. 超时
+    const wfTimeout = fakeWaterfall();
+    const { ch: chTimeout } = qqChannel({ askTimeoutMs: 20 });
+    chTimeout.install(wfTimeout.ctx);
+    const pTimeout = wfTimeout.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await expect(pTimeout).rejects.toMatchObject({ code: 'ASK_ABORTED' });
+
+    // 2. cancelPending
+    const wfCancel = fakeWaterfall();
+    const { ch: chCancel, key } = qqChannel();
+    chCancel.install(wfCancel.ctx);
+    const pCancel = wfCancel.request({ questions: [q2()], agent: { id: 'sess-qq' } });
+    await sleep(15);
+    chCancel.cancelPending(key);
+    await expect(pCancel).rejects.toMatchObject({ code: 'ASK_ABORTED' });
+
+    // 3. superseded
+    const wfSup = fakeWaterfall();
+    const { ch: chSup } = qqChannel();
+    chSup.install(wfSup.ctx);
+    const pFirst = wfSup.request({ questions: [q2('q1')], agent: { id: 'sess-qq' } });
+    pFirst.catch(() => {});
+    await sleep(15);
+    const pSecond = wfSup.request({ questions: [q2('q2')], agent: { id: 'sess-qq' } });
+    await expect(pFirst).rejects.toMatchObject({ code: 'ASK_ABORTED' });
+    await sleep(15);
+    expect(chSup.tryAnswer('c2c', 'u9', '2')).toBe(true);
+    expect(await pSecond).toEqual({ answers: [{ id: 'q2', selected: ['B'] }] });
   });
 
   it('插件重载：旧实例卸载后新实例接管，QQ 会话仍走 QQ', async () => {
     const wf = fakeWaterfall();
-    const stale = qqChannel();
+    const { ch: stale } = qqChannel();
     stale.install(wf.ctx);
     stale.uninstall();
     expect(wf.listeners).toHaveLength(0);
 
-    const fresh = qqChannel();
+    const { ch: fresh } = qqChannel();
     fresh.install(wf.ctx);
     const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
-    await new Promise((r) => setTimeout(r, 10));
+    await sleep(15);
     expect(fresh.tryAnswer('c2c', 'u9', '1')).toBe(true);
     expect(await p).toEqual({ answers: [{ id: 'q', selected: ['A'] }] });
-    expect(wf.fallback).not.toHaveBeenCalled();
   });
 
   it('重复 install 不会叠加监听器', () => {
     const wf = fakeWaterfall();
-    const ch = qqChannel();
+    const { ch } = qqChannel();
     ch.install(wf.ctx);
     ch.install(wf.ctx);
     expect(wf.listeners).toHaveLength(1);
@@ -467,10 +714,10 @@ describe('QuestionChannel.install routing', () => {
 
   it('uninstall 让待答问题以 ASK_ABORTED 结束', async () => {
     const wf = fakeWaterfall();
-    const ch = qqChannel();
+    const { ch } = qqChannel();
     ch.install(wf.ctx);
     const p = wf.request({ questions: [q2()], agent: { id: 'sess-qq' } });
-    await new Promise((r) => setTimeout(r, 10));
+    await sleep(15);
     ch.uninstall();
     await expect(p).rejects.toMatchObject({ code: 'ASK_ABORTED' });
   });
