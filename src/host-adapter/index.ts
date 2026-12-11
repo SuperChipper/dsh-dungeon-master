@@ -160,6 +160,12 @@ export interface HostScheduleServiceLike {
   catalog?(): Promise<readonly unknown[]>;
 }
 
+/** 宿主 `ctx.workspaceRegistry` 归档查询与恢复最小契约 */
+export interface HostArchiveRegistryLike {
+  readonly archivedSessionIds?: readonly string[];
+  unarchiveSession?(sessionId: string): Promise<void>;
+}
+
 interface HostEffectContextLike {
   effect?(fn: () => (() => Promise<void> | void) | void, name?: string): unknown;
 }
@@ -304,6 +310,54 @@ export function getHostScheduleService(ctx: Context | undefined): HostScheduleSe
   const svc = getHostService<Partial<HostScheduleServiceLike>>(ctx, 'schedule');
   if (svc === undefined || typeof svc.edit !== 'function') return undefined;
   return svc as HostScheduleServiceLike;
+}
+
+function getHostArchiveRegistry(ctx: Context | undefined): HostArchiveRegistryLike | undefined {
+  if (ctx === undefined) return undefined;
+  const registry = getHostService<HostArchiveRegistryLike>(ctx, 'workspaceRegistry');
+  if (registry === undefined) return undefined;
+  return Array.isArray(registry.archivedSessionIds) || typeof registry.unarchiveSession === 'function'
+    ? registry
+    : undefined;
+}
+
+/**
+ * 同步探测会话是否被宿主归档（只读 `workspaceRegistry.archivedSessionIds`）。
+ *
+ * 每次现读（归档是宿主 UI 随时可写的状态，不缓存）；registry 缺失或抛错时优雅降级为 `false`。
+ */
+export function isHostSessionArchived(ctx: Context | undefined, sessionId: string): boolean {
+  if (!sessionId) return false;
+  try {
+    const registry = getHostArchiveRegistry(ctx);
+    if (registry === undefined) return false;
+    const archived = registry.archivedSessionIds;
+    return Array.isArray(archived) && archived.includes(sessionId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 通知宿主把会话从归档集合恢复（调用 `workspaceRegistry.unarchiveSession`）。
+ *
+ * 能力缺失或调用抛错时记录 warn 并返回 `false`，绝不上抛。
+ */
+export async function unarchiveHostSession(
+  ctx: Context | undefined,
+  sessionId: string,
+  logger?: { warn?(msg: string): void },
+): Promise<boolean> {
+  if (!sessionId) return false;
+  try {
+    const registry = getHostArchiveRegistry(ctx);
+    if (typeof registry?.unarchiveSession !== 'function') return false;
+    await registry.unarchiveSession(sessionId);
+    return true;
+  } catch (err) {
+    logger?.warn?.(`host adapter: unarchive failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
 }
 
 /** 尝试读取 Session 事件序列；未暴露任何事件源时返回 `undefined`。 */

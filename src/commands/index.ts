@@ -8,7 +8,7 @@
  *   - qqbot：插件自身特有（ping/version/status/help）
  */
 import type { CommandDeps, CategorizedCommand } from './types.ts';
-import { newCommand, compactCommand } from './session.ts';
+import { newCommand, compactCommand, unarchiveCommand } from './session.ts';
 import { modelCommand } from './model.ts';
 import { effortCommand } from './effort.ts';
 import { dshCommand } from './dsh.ts';
@@ -30,6 +30,7 @@ export function buildCommandList(deps: CommandDeps): CategorizedCommand[] {
   const commands: CategorizedCommand[] = [
     // 通用能力（底层 agent）
     newCommand(deps),
+    unarchiveCommand(deps),
     compactCommand(deps),
     modelCommand(deps),
     effortCommand(deps),

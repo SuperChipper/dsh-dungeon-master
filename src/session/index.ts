@@ -5,6 +5,13 @@
  */
 export { SessionManager, type EndDndSessionOutcome, type NoteTurnSummary } from './session-manager.ts';
 export { IdleEvictor } from './idle-evictor.ts';
+export {
+  SessionArchivedError,
+  SessionBusyError,
+  classifySessionError,
+  isSessionOwnedError,
+  type SessionErrorKind,
+} from './errors.ts';
 export type {
   AgentSetup,
   SessionEventLike,
@@ -15,6 +22,8 @@ export type {
   PresetComposition,
   PresetEntry,
   PresetSwitchOutcome,
+  UnarchiveOutcome,
+  CompactOutcome,
   SessionRecord,
   SessionStatus,
   ReasoningEffortSnapshot,

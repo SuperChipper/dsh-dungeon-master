@@ -24,6 +24,7 @@ import {
   getHostScheduleService,
   getHostService,
   injectHostService,
+  isHostSessionArchived,
   onHostAgentPreStep,
   onHostSystemPromptAssemble,
   onHostToolsExecute,
@@ -33,6 +34,7 @@ import {
   readSessionContentGeneration,
   readSessionEvents,
   tryReadSessionEvents,
+  unarchiveHostSession,
   type HostCommandDescriptor,
   type HostCommandResult,
 } from '../host-adapter/index.ts';
@@ -134,7 +136,30 @@ import type {
   TokenUsageStats,
   CompactionServiceLike,
   CompactOutcome,
+  UnarchiveOutcome,
 } from './types.ts';
+import {
+  SessionArchivedError,
+  SessionBusyError,
+  classifySessionError,
+  isSessionOwnedError,
+} from './errors.ts';
+
+/**
+ * resume 撞上活跃写句柄时的重试间隔（ms）。
+ *
+ * 写句柄的释放发生在 `handle.dispose()` 内部（停循环 → 注销 agent → 释放句柄），
+ * 注销与释放之间的窗口里 `agents.get()` 已查不到、resume 却仍会撞
+ * "already owned by an active write handle"。空闲回收与插件热重载都会经过它，
+ * 通常几十毫秒内释放完，短暂重试即可跨过。
+ */
+const RESUME_OWNERSHIP_RETRY_DELAYS_MS = [100, 250, 500] as const;
+
+/** 等待上一代会话释放写句柄的上限；超时照常往下走，交给 resume 重试与提示兜底。 */
+const DISPOSAL_WAIT_MAX_MS = 5_000;
+
+/** 同一会话同一种失败提示的最短间隔：连续失败只提示一次，避免刷屏。 */
+const FAILURE_NOTICE_REPEAT_MS = 15_000;
 
 /** ManualCompactionError 各 code 的友好提示 */
 const COMPACTION_ERROR_HINTS: Record<string, string> = {
@@ -898,6 +923,18 @@ export class SessionManager {
   /** 正在进行手动/空闲/交接压缩的会话 key（防重入） */
   private activeCompactions?: Set<string> = new Set<string>();
   private disposing = false;
+  /**
+   * 正在释放的会话句柄：key → 释放完成的 Promise（与停机布尔标记 `disposing` 区分）。
+   *
+   * `handle.dispose()` 先注销 agent、后释放写句柄；中间窗口里到达的消息如果直接
+   * resume，会被宿主当成"会话被别人占着"。`openSession` 与 `compact` 先等这里的 Promise。
+   *
+   * 只登记「下一条消息仍会落到同一条会话」的释放（空闲回收、compact 临时句柄、同会话替换）；
+   * `/new` 换到新 sessionId 时不登记——旧句柄释放快慢与新消息无关。
+   */
+  private releasingHandles = new Map<string, Promise<void>>();
+  /** 每个会话最近一次已提示的失败种类与时间（入站错误提示 15s 去重用）。 */
+  private failureNoticeAt = new Map<string, { kind: string; at: number }>();
   /** 由 bootstrap 注入的工具权限（终端白名单） */
   public toolAccess?: ToolAccess;
   /** 由 bootstrap 注入的跑团服务（/dnd 命令 + DM prompt 注入） */
@@ -965,7 +1002,8 @@ export class SessionManager {
         void this.combatAgents?.release(key);
         markLiveSelectionWatermark(record.agent);
         record.agent.cancel({ kind: 'user' });
-        void record.handle.dispose().catch(() => {}).finally(() => {
+        // 下一次消息仍会落回这条会话，登记释放过程让 getOrCreate / compact 等它结束
+        void (this.releaseHandle ?? SessionManager.prototype.releaseHandle).call(this, key, record.handle, () => {
           if (isAgentStillLive(this.agents, record.agent)) {
             this.modelSelections?.delete(record.agent);
             this.modelSelectionDisposers?.delete(record.agent);
@@ -987,6 +1025,145 @@ export class SessionManager {
     this.registerVoiceReplyDelivery();
     this.registerOperationRecall();
     this.registerPreStepNotesRecall();
+  }
+
+  /**
+   * 登记句柄释放：把释放过程挂到 key 上，下一次 `getOrCreate` / `compact` 会等它结束。
+   *
+   * 只用于「下一条消息仍落回同一条会话」的路径（空闲回收、compact 临时句柄、同会话替换）；
+   * `/new` 换到新会话时不登记。
+   */
+  private releaseHandle(key: string, handle: DshAgentHandle, onFinally?: () => void): Promise<void> {
+    const map = (this.releasingHandles ??= new Map());
+    const tracked = handle.dispose().catch(() => {}).finally(() => {
+      try {
+        onFinally?.();
+      } finally {
+        // 同一 key 可能连续释放两代：只删自己的登记，别误删后一代
+        if (map.get(key) === tracked) map.delete(key);
+      }
+    });
+    map.set(key, tracked);
+    return tracked;
+  }
+
+  /** 若该会话有上一代写句柄正在释放，等待其完成（最多 `DISPOSAL_WAIT_MAX_MS`）。 */
+  private async waitForReleasingHandle(key: string): Promise<void> {
+    const releasing = this.releasingHandles?.get(key);
+    if (releasing !== undefined) {
+      await (this.waitAtMost ?? SessionManager.prototype.waitAtMost).call(
+        this,
+        releasing,
+        DISPOSAL_WAIT_MAX_MS,
+        `session release (key=${key})`,
+      );
+    }
+  }
+
+  /**
+   * 等一件可能很久的事，但最多 `ms` 毫秒。
+   *
+   * 无上限等待会把用户消息永久挂起；超时只记一行 warn 就继续，
+   * 真正的占用交给 resume 重试与 `session-busy` 提示兜底。
+   */
+  private async waitAtMost(work: Promise<void>, ms: number, label: string): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        this.logger?.warn?.(`${label} still running after ${ms}ms, proceeding`);
+        resolve();
+      }, ms);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([work, deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 恢复会话；写句柄被瞬时占用时短暂重试。
+   *
+   * 占用窗口来自释放链（先注销 agent、后释放句柄）与插件热重载的双 fiber 窗口，
+   * 通常几十毫秒内自解。重试只跨过这段瞬时占用；确实被其他界面长期持有时，
+   * 转成 {@link SessionBusyError} 让用户收到可操作提示，绝不回退 create 或换 UUID。
+   */
+  private async resumeWithOwnershipRetry(
+    options: Parameters<DshAgentRegistry['resume']>[0],
+  ): Promise<DshAgentHandle> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.agents.resume(options);
+      } catch (err) {
+        if (!isSessionOwnedError(err)) throw err;
+        const delay = RESUME_OWNERSHIP_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined) {
+          this.logger?.warn?.(`resume still blocked by an active write handle after retries: sessionId=${String(options.resumeSessionId)}`);
+          throw new SessionBusyError(String(options.resumeSessionId), { cause: err });
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        this.logger?.warn?.(
+          `resume blocked by an active write handle, retrying in ${delay}ms `
+          + `(attempt ${attempt + 1}/${RESUME_OWNERSHIP_RETRY_DELAYS_MS.length}): ${detail}`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  }
+
+  /**
+   * 会话是否处于宿主的归档集合。
+   *
+   * 同步只读：经 host-adapter 查 workspaceRegistry.archivedSessionIds，缺失时按未归档处理。
+   */
+  isSessionArchived(sessionId: string): boolean {
+    return isHostSessionArchived(this.ctx, sessionId);
+  }
+
+  /**
+   * 本次失败是否应回复用户（同一会话 + 同一失败种类 15s 内只提示一次，避免刷屏）。
+   */
+  shouldNotifyFailure(scope: ChatScope, peerId: string, kind: string): boolean {
+    const key = this.sessionKey(scope, peerId);
+    const now = Date.now();
+    const map = (this.failureNoticeAt ??= new Map());
+    const last = map.get(key);
+    if (last !== undefined && last.kind === kind && now - last.at < FAILURE_NOTICE_REPEAT_MS) return false;
+    map.set(key, { kind, at: now });
+    return true;
+  }
+
+  /**
+   * 取消当前会话的归档（QQ 里唯一的自助入口，对应 `/unarchive`）。
+   *
+   * 只把 id 从宿主的归档集合里摘掉，不动会话内容，也不换 sessionId。
+   */
+  async unarchive(scope: ChatScope, peerId: string): Promise<UnarchiveOutcome> {
+    const key = this.sessionKey(scope, peerId);
+    const isArchived = (sid: string): boolean => (this.isSessionArchived ?? SessionManager.prototype.isSessionArchived).call(this, sid);
+    const explicitId = this.sessions.get(key)?.sessionId ?? this.modelResolver.getSessionId(key);
+    const derivedId = explicitId === undefined ? this.deriveSessionId(key) : undefined;
+    const sessionId = explicitId ?? (derivedId !== undefined && isArchived(derivedId) ? derivedId : undefined);
+    if (sessionId === undefined) return 'no-session';
+    if (!isArchived(sessionId)) return 'not-archived';
+    if (!await unarchiveHostSession(this.ctx, sessionId, this.logger)) {
+      this.logger.warn(`unarchive failed (host capability missing or call failed): sessionId=${sessionId}`);
+      return 'failed';
+    }
+    this.logger.info(`session unarchived from QQ: sessionId=${sessionId}`);
+    return 'ok';
+  }
+
+  /**
+   * 归档会话的 followup 会被宿主的 archived-session-gate 在 `agent/pre-step` 拒绝：
+   * turn 以 `blocked` 结束、本轮消息被丢弃。投递前直接抛 {@link SessionArchivedError}，
+   * 由入站层转成可操作提示，绝不自动反归档。
+   */
+  private assertSessionNotArchived(sessionId: string): void {
+    if (!(this.isSessionArchived ?? SessionManager.prototype.isSessionArchived).call(this, sessionId)) return;
+    this.logger?.warn?.(`session is archived, refusing to deliver: sessionId=${sessionId}`);
+    throw new SessionArchivedError(sessionId);
   }
 
   /** 语音后的文字继续生成，出站层改用独立静态消息，投递队列负责发送间隔。 */
@@ -2772,6 +2949,7 @@ export class SessionManager {
     expectedSessionId: string,
   ): Promise<DshAgent> {
     const key = this.sessionKey(scope, peerId);
+    await (this.waitForReleasingHandle ?? SessionManager.prototype.waitForReleasingHandle).call(this, key);
     const existing = this.sessions.get(key);
     if (existing !== undefined && existing.sessionId === expectedSessionId) {
       existing.lastActivity = Date.now();
@@ -2793,7 +2971,7 @@ export class SessionManager {
       const composed = await this.composePreset(presetId);
       agentPreset = composed.agentPreset;
       const resumeRoute = this.modelResolver.getResumeRoute(key);
-      const resumed = await this.agents.resume({
+      const resumed = await (this.resumeWithOwnershipRetry ?? SessionManager.prototype.resumeWithOwnershipRetry).call(this, {
         resumeSessionId: sessionId,
         ...(resumeRoute ? { agentOptions: resumeRoute } : {}),
         ...(composed.setup ? { setup: composed.setup } : {}),
@@ -2810,7 +2988,7 @@ export class SessionManager {
       if (raced.sessionId === expectedSessionId) {
         raced.lastActivity = Date.now();
         if (handle !== undefined && handle.agent !== raced.agent) {
-          await handle.dispose().catch(() => {});
+          await (this.releaseHandle ?? SessionManager.prototype.releaseHandle).call(this, key, handle);
         }
         return raced.agent;
       }
@@ -3529,8 +3707,17 @@ export class SessionManager {
     replyTarget: ReplyTarget,
   ): Promise<SessionRecord> {
     const key = this.sessionKey(scope, peerId);
+    // 上一代会话还在释放写句柄时先等它结束：`dispose()` 先注销 agent、后释放
+    // 句柄，这中间的窗口里 resume 会撞 "already owned by an active write handle"。
+    await (this.waitForReleasingHandle ?? SessionManager.prototype.waitForReleasingHandle).call(this, key);
     this.ensureDndDiskRecoveredOnce(key);
     const existing = this.sessions.get(key);
+
+    // 归档会话不会跑任何 model step：投递前先判一次，让入站层能给出可操作提示。
+    const candidateId = existing?.sessionId ?? this.currentSessionId?.(key) ?? this.deriveSessionId?.(key);
+    if (candidateId) {
+      (this.assertSessionNotArchived ?? SessionManager.prototype.assertSessionNotArchived).call(this, candidateId);
+    }
 
     if (existing) {
       existing.replyTarget = replyTarget;
@@ -3543,6 +3730,7 @@ export class SessionManager {
     const running = inflight.get(key);
     if (running !== undefined) {
       const record = await running;
+      (this.assertSessionNotArchived ?? SessionManager.prototype.assertSessionNotArchived).call(this, record.sessionId);
       record.replyTarget = replyTarget;
       record.lastActivity = Date.now();
       if (senderId) noteSender(record, senderId);
@@ -3588,7 +3776,7 @@ export class SessionManager {
       agentPreset = composed.agentPreset;
       try {
         const resumeRoute = this.modelResolver.getResumeRoute(key);
-        const resumed = await this.agents.resume({
+        const resumed = await (this.resumeWithOwnershipRetry ?? SessionManager.prototype.resumeWithOwnershipRetry).call(this, {
           resumeSessionId: sessionId,
           ...(resumeRoute ? { agentOptions: resumeRoute } : {}),
           ...(composed.setup ? { setup: composed.setup } : {}),
@@ -3596,7 +3784,9 @@ export class SessionManager {
         agent = resumed.agent;
         handle = resumed;
         this.logger.info(`resumed session: key=${key} preset=${agentPreset ?? 'none'} route=${resumeRoute ? `${resumeRoute.provider}/${resumeRoute.model}` : 'session-own'}`);
-      } catch {
+      } catch (resumeErr) {
+        // 写句柄被占用 = 会话正在被使用，任何情况下都不能回退 create 或换新 UUID
+        if (classifySessionError(resumeErr) === 'session-busy') throw resumeErr;
         try {
           const created = await this.agents.create({
             sessionId,
@@ -3617,7 +3807,7 @@ export class SessionManager {
           const message = createErr instanceof Error ? createErr.message : String(createErr);
           if (!/already exists/i.test(message)) throw createErr;
           try {
-            const retried = await this.agents.resume({
+            const retried = await (this.resumeWithOwnershipRetry ?? SessionManager.prototype.resumeWithOwnershipRetry).call(this, {
               resumeSessionId: sessionId,
               ...(this.modelResolver.getResumeRoute(key) ? { agentOptions: this.modelResolver.getResumeRoute(key) } : {}),
               ...(composed.setup ? { setup: composed.setup } : {}),
@@ -3626,6 +3816,7 @@ export class SessionManager {
             handle = retried;
             this.logger.warn(`session 已存在，改为重新挂载: key=${key} sessionId=${sessionId}`);
           } catch (retryErr) {
+            if (classifySessionError(retryErr) === 'session-busy') throw retryErr;
             const fresh = randomUUID();
             const created = await this.agents.create({
               sessionId: SessionId(fresh),
@@ -4022,7 +4213,12 @@ export class SessionManager {
       if (beforeDispose !== undefined) await beforeDispose(record).catch(() => {});
       record.agent.cancel({ kind: 'user' });
       if (releaseCombat !== undefined) await releaseCombat;
-      await record.handle.dispose().catch(() => {});
+      // 仅当未换新 sessionId 时登记释放；/new 换新会话后旧句柄释放与新消息无关
+      if (oldSessionId === nextSessionId) {
+        await (this.releaseHandle ?? SessionManager.prototype.releaseHandle).call(this, key, record.handle);
+      } else {
+        await record.handle.dispose().catch(() => {});
+      }
       if (isAgentStillLive(this.agents, record.agent)) {
         this.modelSelections?.delete(record.agent);
         this.modelSelectionDisposers?.delete(record.agent);
@@ -4049,10 +4245,17 @@ export class SessionManager {
   async compact(scope: ChatScope, peerId: string): Promise<CompactOutcome> {
     const key = this.sessionKey?.(scope, peerId) ?? `qqbot:${this.config?.appId ?? ''}:${scope}:${peerId}`;
     if (this.personaTransitions?.has(key) || this.dndTransitions?.has(key) || this.dndEndPreparing?.has(key)) return { ok: false, reason: 'busy' };
+
+    // 上一代同会话写句柄还在释放时先等它结束（最多 5s）
+    await (this.waitForReleasingHandle ?? SessionManager.prototype.waitForReleasingHandle).call(this, key);
+
     const record = this.sessions?.get(key);
+    const rawSessionId = record?.sessionId ?? this.currentSessionId?.(key) ?? this.deriveSessionId?.(key);
+    if (rawSessionId && (this.isSessionArchived ?? SessionManager.prototype.isSessionArchived).call(this, rawSessionId)) {
+      return { ok: false, reason: 'archived' };
+    }
     if (record) return this.compactRecord(key, record);
 
-    const rawSessionId = this.currentSessionId?.(key) ?? this.deriveSessionId?.(key);
     if (!rawSessionId || !this.agents) return { ok: false, reason: 'no-session' };
     const sessionId = SessionId(rawSessionId);
 
@@ -4079,12 +4282,15 @@ export class SessionManager {
     const resumeRoute = this.modelResolver?.getResumeRoute?.(key);
     let tempHandle: DshAgentHandle;
     try {
-      tempHandle = await this.agents.resume({
+      tempHandle = await (this.resumeWithOwnershipRetry ?? SessionManager.prototype.resumeWithOwnershipRetry).call(this, {
         resumeSessionId: sessionId,
         ...(resumeRoute ? { agentOptions: resumeRoute } : {}),
         ...(composed.setup ? { setup: composed.setup } : {}),
       });
     } catch (err) {
+      if (classifySessionError(err) === 'session-busy') {
+        return { ok: false, reason: 'in-use' };
+      }
       this.logger?.debug?.(
         `compact resume skipped: key=${key} sessionId=${sessionId} err=${err instanceof Error ? err.message : String(err)}`,
       );
@@ -4107,7 +4313,7 @@ export class SessionManager {
       return await this.compactRecord(key, transient);
     } finally {
       if (this.sessions?.get(key)?.agent !== tempHandle.agent && tempHandle.agent.status === 'idle') {
-        await tempHandle.dispose().catch(() => {});
+        await (this.releaseHandle ?? SessionManager.prototype.releaseHandle).call(this, key, tempHandle);
       }
     }
   }
@@ -4409,6 +4615,8 @@ export class SessionManager {
     }
     await this.combatAgents?.dispose();
     await Promise.allSettled(records.map((r) => r.handle.dispose()));
+    this.releasingHandles?.clear();
+    this.failureNoticeAt?.clear();
     for (const agent of [...(this.modelSelectionDisposers?.keys() ?? [])]) {
       if (isAgentStillLive(this.agents, agent)) {
         this.modelSelections?.delete(agent);

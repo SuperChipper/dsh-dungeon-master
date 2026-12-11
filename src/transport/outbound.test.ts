@@ -8,6 +8,7 @@ import { PeerSendQueue } from './peer-send-queue.ts';
 import { AUTO_STEER_CANCEL_REASON, TurnSteerTracker } from './turn-steer.ts';
 import { getEngagementTracker } from '../features/reply-desire.ts';
 import type { SilentCaptureChannel, SilentCaptureResult } from './index.ts';
+import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
 
 function createLogger(): Logger {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -1116,5 +1117,94 @@ describe('OutboundRouter.routeStreamFrame', () => {
         { reply: '恢复正常群聊回复' },
       );
     });
+  });
+});
+
+describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const sid = { header: { id: 'sess-qq' } };
+  const toolCall = (callId: string, name = 'bash') => ({
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId, name, arguments: '{"command":"ls -l"}' },
+  });
+  const toolResult = (callId: string, text: string, isError = false) => ({
+    type: 'tool/result',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { source: { kind: 'tool', callId }, content: [{ type: 'text', text }], isError },
+    },
+  });
+
+  it('开关打开时把工具结果发到当前会话', async () => {
+    const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
+
+    outbound.routeSessionEvent(sid, toolCall('call-1'));
+    outbound.routeSessionEvent(sid, toolResult('call-1', 'total 0'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '🔧 `bash` 完成\ntotal 0');
+  });
+
+  it('开关关闭时不发成功结果', async () => {
+    const { outbound, bot } = setup();
+
+    outbound.routeSessionEvent(sid, toolCall('call-1'));
+    outbound.routeSessionEvent(sid, toolResult('call-1', 'total 0'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('私聊工具错误（message.isError）始终发送，即使开关关闭', async () => {
+    const { outbound, bot } = setup();
+
+    outbound.routeSessionEvent(sid, toolCall('call-1'));
+    outbound.routeSessionEvent(sid, toolResult('call-1', 'exit code 1', true));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '❌ 工具 `bash` 执行失败\nexit code 1');
+  });
+
+  it('群聊未开 showToolResults 时不刷 isError 工具报错，开启后展示', async () => {
+    const closed = setup({ record: createRecord(groupTarget) });
+    closed.outbound.routeSessionEvent(sid, toolCall('call-g1'));
+    closed.outbound.routeSessionEvent(sid, toolResult('call-g1', 'exit code 1', true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(closed.bot.sendMarkdown).not.toHaveBeenCalled();
+
+    const opened = setup({ record: createRecord(groupTarget), config: createConfig({ showToolResults: true }) });
+    opened.outbound.routeSessionEvent(sid, toolCall('call-g2'));
+    opened.outbound.routeSessionEvent(sid, toolResult('call-g2', 'exit code 1', true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opened.bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '❌ 工具 `bash` 执行失败\nexit code 1');
+  });
+
+  it('未登记过的 callId 不投递（避免重放/迟到结果刷屏）', async () => {
+    const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
+
+    outbound.routeSessionEvent(sid, toolResult('call-x', 'orphan'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('turn/end 为 blocked 且会话已归档时发送 ARCHIVED_SESSION_NOTICE，未归档时发通用友好提示', async () => {
+    const envArchived = setup();
+    Object.assign(envArchived.manager, { isSessionArchived: vi.fn(() => true) });
+    envArchived.outbound.routeSessionEvent(sid, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(envArchived.bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, ARCHIVED_SESSION_NOTICE);
+
+    const envBlocked = setup();
+    Object.assign(envBlocked.manager, { isSessionArchived: vi.fn(() => false) });
+    envBlocked.outbound.routeSessionEvent(sid, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(envBlocked.bot.sendMarkdown).toHaveBeenCalledWith(
+      c2cTarget,
+      '⚠️ 这一轮没有处理成功，请重新发一次。\n如果一直这样，可以在 DSH 里查看这条对话的状态。',
+    );
   });
 });

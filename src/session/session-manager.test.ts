@@ -7,7 +7,9 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../features/persona-store.ts';
-import { handleInbound } from '../transport/inbound.ts';
+import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
+import { handleInbound, sessionFailureReply } from '../transport/inbound.ts';
+import { SessionArchivedError, SessionBusyError } from './errors.ts';
 import { SessionManager } from './session-manager.ts';
 import type { DshAgent, DshAgentRegistry } from './types.ts';
 
@@ -705,5 +707,233 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     });
 
     await manager.disposeAll();
+  });
+});
+
+describe('SessionManager 写句柄保护、归档检测与入站提示去重', () => {
+  it('空闲回收释放句柄期间，新消息先等待释放完成再 resume，绝不撞写句柄或回退 create', async () => {
+    const dir = makeTempDir('sm-evict-wait-');
+    let finishDispose!: () => void;
+    const disposeGate = new Promise<void>((r) => { finishDispose = r; });
+    const dispose = vi.fn(() => disposeGate);
+    const createdAgent = makeFakeAgent('sess-evict');
+    const resumedAgent = makeFakeAgent('sess-evict');
+
+    const agents: DshAgentRegistry = {
+      get: vi.fn(() => undefined),
+      resume: vi.fn()
+        .mockRejectedValueOnce(new Error('not found'))
+        .mockResolvedValueOnce({ agent: resumedAgent, dispose: vi.fn(async () => {}) }),
+      create: vi.fn(async () => ({ agent: createdAgent, dispose })),
+    };
+    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+    const manager = new SessionManager(ctx, agents, makeConfig({ sessionIdleTimeout: 60_000 }), makeLogger(), {
+      prefsPath: join(dir, 'prefs.json'),
+      memoryDir: join(dir, 'memory'),
+    });
+    const persisted = new Map<string, string>();
+    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
+      getSessionId: (k: string) => persisted.get(k),
+      setSessionId: (k: string, id: string) => { persisted.set(k, id); },
+      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
+      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
+      getExplicitRoute: () => undefined,
+      getPreset: () => undefined,
+    };
+
+    const rec1 = await manager.getOrCreate('c2c', 'u-evict', 'u-evict', { scope: 'c2c', targetId: 'u-evict', msgId: 'm1' });
+    rec1.lastActivity = Date.now() - 120_000;
+    // 触发空闲回收（dispose 挂起）
+    (manager as unknown as { evictor: { check(): void } }).evictor.check();
+    expect(dispose).toHaveBeenCalledTimes(1);
+
+    // 回收未完成时到达新消息：必须等待 disposeGate，不提前 resume
+    const p2 = manager.getOrCreate('c2c', 'u-evict', 'u-evict', { scope: 'c2c', targetId: 'u-evict', msgId: 'm2' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(agents.resume).toHaveBeenCalledTimes(1); // 仍只有首次 create 前的那次
+
+    finishDispose();
+    const rec2 = await p2;
+    expect(rec2.agent).toBe(resumedAgent);
+    expect(agents.resume).toHaveBeenCalledTimes(2);
+    expect(agents.create).toHaveBeenCalledTimes(1);
+
+    await manager.disposeAll();
+  });
+
+  it('resume 瞬时撞写句柄占用按 [100, 250, 500] 重试并恢复；耗尽后抛 SessionBusyError 且绝不 create 或换 UUID', async () => {
+    vi.useFakeTimers();
+    try {
+      const dir = makeTempDir('sm-owned-retry-');
+      const ownedErr = Object.assign(new Error('Session is already owned by an active write handle'), {
+        name: 'SessionAlreadyOwnedError',
+      });
+      const recoveredAgent = makeFakeAgent('sess-transient');
+      const resumeTransient = vi.fn()
+        .mockRejectedValueOnce(ownedErr)
+        .mockRejectedValueOnce(ownedErr)
+        .mockResolvedValueOnce({ agent: recoveredAgent, dispose: vi.fn(async () => {}) });
+      const createTransient = vi.fn();
+      const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+      const mgr1 = new SessionManager(
+        ctx,
+        { get: vi.fn(() => undefined), resume: resumeTransient, create: createTransient },
+        makeConfig(),
+        makeLogger(),
+        { prefsPath: join(dir, 'prefs1.json'), memoryDir: join(dir, 'mem1') },
+      );
+      const setSessionId1 = vi.fn();
+      (mgr1 as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
+        getSessionId: () => 'sess-transient',
+        setSessionId: setSessionId1,
+        getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
+        getResumeRoute: () => undefined,
+        getExplicitRoute: () => undefined,
+        getPreset: () => undefined,
+      };
+
+      const pOk = mgr1.getOrCreate('c2c', 'u-ok', 'u-ok', { scope: 'c2c', targetId: 'u-ok', msgId: 'm1' });
+      await vi.advanceTimersByTimeAsync(100 + 250);
+      const rec = await pOk;
+      expect(rec.agent).toBe(recoveredAgent);
+      expect(resumeTransient).toHaveBeenCalledTimes(3);
+      expect(createTransient).not.toHaveBeenCalled();
+
+      // 持续占用：重试 3 次后抛 SessionBusyError，不 create、不换 UUID
+      const resumeBusy = vi.fn(async () => { throw ownedErr; });
+      const createBusy = vi.fn();
+      const setSessionId2 = vi.fn();
+      const mgr2 = new SessionManager(
+        ctx,
+        { get: vi.fn(() => undefined), resume: resumeBusy, create: createBusy },
+        makeConfig(),
+        makeLogger(),
+        { prefsPath: join(dir, 'prefs2.json'), memoryDir: join(dir, 'mem2') },
+      );
+      (mgr2 as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
+        getSessionId: () => 'sess-busy-id',
+        setSessionId: setSessionId2,
+        getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
+        getResumeRoute: () => undefined,
+        getExplicitRoute: () => undefined,
+        getPreset: () => undefined,
+      };
+
+      const pFail = mgr2.getOrCreate('c2c', 'u-busy', 'u-busy', { scope: 'c2c', targetId: 'u-busy', msgId: 'm2' });
+      const captured = pFail.catch((err) => err);
+      await vi.advanceTimersByTimeAsync(100 + 250 + 500);
+      const err = await captured;
+      expect(err).toBeInstanceOf(SessionBusyError);
+      expect(resumeBusy).toHaveBeenCalledTimes(4);
+      expect(createBusy).not.toHaveBeenCalled();
+      expect(setSessionId2).not.toHaveBeenCalled();
+
+      await mgr1.disposeAll();
+      await mgr2.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('归档会话拒绝 getOrCreate 抛 SessionArchivedError，/unarchive 覆盖四态且支持解除后恢复', async () => {
+    const dir = makeTempDir('sm-archived-');
+    const archivedIds = new Set<string>(['sess-arch-1']);
+    const unarchiveSession = vi.fn(async (sid: string) => { archivedIds.delete(sid); });
+    const ctx = {
+      on: vi.fn(() => () => {}),
+      get: vi.fn((name: string) => (name === 'workspaceRegistry'
+        ? { get archivedSessionIds() { return [...archivedIds]; }, unarchiveSession }
+        : undefined)),
+      inject: vi.fn(),
+    } as unknown as Context;
+    const agents: DshAgentRegistry = {
+      get: vi.fn(() => undefined),
+      resume: vi.fn(async ({ resumeSessionId }) => ({ agent: makeFakeAgent(resumeSessionId), dispose: vi.fn(async () => {}) })),
+      create: vi.fn(),
+    };
+    const manager = new SessionManager(ctx, agents, makeConfig(), makeLogger(), {
+      prefsPath: join(dir, 'prefs.json'),
+      memoryDir: join(dir, 'memory'),
+    });
+    const stored = new Map<string, string>([['qqbot:app-test:c2c:u-arch', 'sess-arch-1']]);
+    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
+      getSessionId: (k: string) => stored.get(k),
+      setSessionId: (k: string, id: string) => { stored.set(k, id); },
+      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
+      getResumeRoute: () => undefined,
+      getExplicitRoute: () => undefined,
+      getPreset: () => undefined,
+    };
+
+    // 1. 归档时 getOrCreate 直接抛 SessionArchivedError，不碰 agents.resume/create
+    await expect(
+      manager.getOrCreate('c2c', 'u-arch', 'u-arch', { scope: 'c2c', targetId: 'u-arch', msgId: 'm1' }),
+    ).rejects.toBeInstanceOf(SessionArchivedError);
+    expect(agents.resume).not.toHaveBeenCalled();
+
+    // 2. unarchive 四态：no-session / ok / not-archived / failed
+    expect(await manager.unarchive('c2c', 'u-never')).toBe('no-session');
+    expect(await manager.unarchive('c2c', 'u-arch')).toBe('ok');
+    expect(unarchiveSession).toHaveBeenCalledWith('sess-arch-1');
+    expect(await manager.unarchive('c2c', 'u-arch')).toBe('not-archived');
+
+    // 解除归档后 getOrCreate 恢复正常
+    const rec = await manager.getOrCreate('c2c', 'u-arch', 'u-arch', { scope: 'c2c', targetId: 'u-arch', msgId: 'm2' });
+    expect(rec.sessionId).toBe('sess-arch-1');
+
+    // 宿主恢复抛错时返回 failed
+    archivedIds.add('sess-arch-1');
+    unarchiveSession.mockRejectedValueOnce(new Error('host denied'));
+    expect(await manager.unarchive('c2c', 'u-arch')).toBe('failed');
+
+    await manager.disposeAll();
+  });
+
+  it('shouldNotifyFailure 按 15s 去重并由 disposeAll 清空；handleInbound 按错误类型回复友好文案', async () => {
+    vi.useFakeTimers();
+    try {
+      const dir = makeTempDir('sm-inbound-err-');
+      const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+      const manager = new SessionManager(
+        ctx,
+        { get: vi.fn(), resume: vi.fn(), create: vi.fn() },
+        makeConfig(),
+        makeLogger(),
+        { prefsPath: join(dir, 'prefs.json'), memoryDir: join(dir, 'memory') },
+      );
+
+      expect(sessionFailureReply(new SessionArchivedError('s1'))).toBe(ARCHIVED_SESSION_NOTICE);
+      expect(sessionFailureReply(new SessionBusyError('s2'))).toBe(SESSION_BUSY_NOTICE);
+      expect(sessionFailureReply(new Error('boom'))).toContain('这条消息没有处理成功');
+
+      // 15s 内同 kind 去重，换 kind 允许，满 15s 后允许
+      expect(manager.shouldNotifyFailure('c2c', 'u1', 'session-busy')).toBe(true);
+      expect(manager.shouldNotifyFailure('c2c', 'u1', 'session-busy')).toBe(false);
+      expect(manager.shouldNotifyFailure('c2c', 'u1', 'session-archived')).toBe(true);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(manager.shouldNotifyFailure('c2c', 'u1', 'session-archived')).toBe(true);
+
+      // handleInbound 捕获 SessionBusyError：首次发 SESSION_BUSY_NOTICE，15s 内重复静默
+      const sendMarkdown = vi.fn(async () => {});
+      vi.spyOn(manager, 'getOrCreate').mockRejectedValue(new SessionBusyError('s-busy'));
+      const mwCtx = {
+        signal: new AbortController().signal,
+        message: { kind: 'c2c', senderId: 'u-in', content: '你好', messageId: 'm1', timestamp: '' },
+        state: {},
+        bot: { sendMarkdown },
+      } as unknown as MiddlewareContext;
+
+      await handleInbound(mwCtx, manager, makeConfig(), makeLogger());
+      await handleInbound(mwCtx, manager, makeConfig(), makeLogger());
+      expect(sendMarkdown).toHaveBeenCalledTimes(1);
+      expect(sendMarkdown).toHaveBeenCalledWith(expect.objectContaining({ targetId: 'u-in' }), SESSION_BUSY_NOTICE);
+
+      // disposeAll 清空 failureNoticeAt
+      await manager.disposeAll();
+      expect(manager.shouldNotifyFailure('c2c', 'u-in', 'session-busy')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

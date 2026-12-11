@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
-import { isLearnRequest, LearnInbox, preferenceExcerpt } from '../features/learn-inbox.ts';
+import { isLearnRequest, isOwnerUserSource, LearnInbox, preferenceExcerpt, qqLearnText } from '../features/learn-inbox.ts';
 import { onHostAgentLifecycle, onHostSessionEvent, onHostToolsResult, tryReadSessionEvents } from '../host-adapter/index.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
@@ -21,18 +21,25 @@ interface ReviewEvent { type: string; data?: UserInput }
 /** Read the current human gesture from the host log, including on a hot reload. */
 function hostRequestedReview(events: readonly ReviewEvent[], ownerChat: boolean): boolean {
   let invoked = false;
+  let requested: boolean | undefined;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]!;
-    if (event.type === 'turn/end' || event.type === 'turn/start') break;
-    if (event.type !== 'user/message') continue;
+    if (event.type === 'turn/end') return false;
+    if (event.type === 'turn/start') return requested === true;
+    if (event.type !== 'user/message' || requested !== undefined) continue;
     const source = event.data?.source;
     if (source?.kind === 'skill-invocation' && source.name === 'learn') invoked = true;
     if (source?.kind !== 'user') continue;
-    // The host stamps rpcId on Web/Desktop prompts; share viewers also carry a non-owner principal.
-    if (source.principal !== undefined && source.principal?.kind !== 'owner') return false;
-    if (!ownerChat && !(typeof source.rpcId === 'string' && source.rpcId.length)) return false;
-    return event.data?.content?.some(block => block.type === 'text' && typeof block.text === 'string'
-      && (isLearnRequest(block.text) || (invoked && /(?:请用|使用|运行|执行|调用|启动)\s*\/learn(?=\s|$)/u.test(block.text)))) === true;
+    if (!isOwnerUserSource(source)) return false;
+    // Only Web/Desktop prompts have a host-stamped rpcId. A QQ skill invocation alone
+    // is not proof of a gesture: the host scans the entire text, including quotes.
+    if (typeof source.rpcId === 'string' && source.rpcId.length) {
+      requested = event.data?.content?.some(block => block.type === 'text' && typeof block.text === 'string'
+        && (isLearnRequest(block.text) || (invoked && /^请(?:用|使用|运行|执行|调用|启动)\s*\/learn(?=\s|$)/u.test(block.text.trim())))) === true;
+    } else {
+      const direct = ownerChat && event.data ? qqLearnText(event.data) : undefined;
+      requested = direct !== undefined && isLearnRequest(direct);
+    }
   }
   return false;
 }
@@ -90,17 +97,17 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
       if (!agent?.session?.id) throw new Error('请在主人会话显式发起 /learn。');
       const chat = recordFor(agent);
       if (chat && chat.sessionId !== agent.session.id) throw new Error('请在当前主人会话发起 /learn。');
-      const events = tryReadSessionEvents<ReviewEvent>(agent.session) ?? [];
-      const drafts = inbox.list(chat, args?.limit, hostRequestedReview(events, !!chat && inbox.allows(chat)));
+      const events = tryReadSessionEvents<ReviewEvent>(agent.session);
+      const drafts = inbox.list(chat, args?.limit, events && hostRequestedReview(events, !!chat && inbox.allows(chat)));
       // Existing log content, read only for a specifically identified preference from this active session.
       const pending = new Set(drafts.filter(d => d.kind === 'preference' && d.evidence.sessionId === agent.session.id)
         .map(d => d.evidence.agentMessageId));
       const source = new Map<string, string>();
-      if (pending.size) for (const event of events) {
+      if (pending.size && events) for (const event of events) {
         const data = event.data;
         if (event.type !== 'user/message' || data?.source?.kind !== 'user' || !data.id || !pending.has(data.id)) continue;
-        const text = data.content?.find(block => block.type === 'text')?.text;
-        const excerpt = typeof text === 'string' ? preferenceExcerpt(text) : undefined;
+        const text = qqLearnText(data);
+        const excerpt = text === undefined ? undefined : preferenceExcerpt(text);
         if (excerpt) source.set(data.id, excerpt);
       }
       return { drafts: drafts.map(d => ({ ...d, ...(d.evidence.agentMessageId && source.has(d.evidence.agentMessageId)

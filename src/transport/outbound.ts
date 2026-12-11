@@ -7,6 +7,7 @@
 import type { SessionManager, SessionRecord } from '../session/index.ts';
 import { resolveGroupTriggerPolicy, type ImQQBotConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
+import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
 import { extractBracketToolCalls, extractPseudoStickerCalls, sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
 import { SEND_FILE_TOOL_NAME } from '../media/send-file-tool.ts';
@@ -435,9 +436,11 @@ class OutboundRouter {
     this.toolCalls.delete(event.callId);
     if (call === undefined) return;
 
+    const failed = event.error !== undefined || event.isError;
+
     // caption 已随文件送达：记下来，过滤模型随后对它的复读
     if (
-      event.error === undefined
+      !failed
       && (call.name === SEND_FILE_TOOL_NAME || (call.name === IMAGE_GEN_TOOL_NAME && isTruthySendArg(call.args)))
     ) {
       const caption = captionFromArgs(call.args);
@@ -446,13 +449,13 @@ class OutboundRouter {
       }
     }
 
-    if (event.error === undefined && !this.config.showToolResults) return;
+    if (!failed && !this.config.showToolResults) return;
     // 跑团工具结果里有 DC、怪物数值和 DM 笔记：无论开关都不发到聊天里
     if (call.name.startsWith(DND_TOOL_PREFIX)) return;
     // 群聊不刷工具报错：模型通常会自己换路子（如 web_fetch 被拦后改用 web_search），
     // 报错原文对群友只是噪音；私聊照常展示便于主人排查，开了 showToolResults 时群聊也展示。
-    if (event.error !== undefined && record.replyTarget.scope === 'group' && !this.config.showToolResults) {
-      this.logger.info(`im-qqbot: 群聊工具报错未展示 tool=${call.name} code=${event.error.code}`);
+    if (failed && record.replyTarget.scope === 'group' && !this.config.showToolResults) {
+      this.logger.info(`im-qqbot: 群聊工具报错未展示 tool=${call.name} code=${event.error?.code ?? 'isError'}`);
       return;
     }
 
@@ -554,6 +557,9 @@ class OutboundRouter {
     }
 
     const failure = extractTurnError(event.reason);
+    // 归档门禁拒绝的回合没有 user/message 归属，只有 blocked 一条线索：
+    // 这里再看一次归档集合，把"什么都没发生"变成一句可操作的话。
+    const archived = failure?.code === 'TURN_BLOCKED' && this.sessionArchived(sessionId);
     // 带配文的图已经发出去了，模型没话要补才交了白卷：对群里和笔记结算来说这一轮都是正常结束的
     const saidItInCaption = failure?.code === EMPTY_RESPONSE_CODE && captionSent;
     const ok = failure === undefined || saidItInCaption;
@@ -573,10 +579,15 @@ class OutboundRouter {
     }
     if (saidItInCaption) this.logger.info(`im-qqbot: 配文已发出后的空回复，不报错 sessionId=${sessionId}`);
     if (failure !== undefined && !saidItInCaption && !recoveringCombat && !SILENT_TURN_ERROR_CODES.has(failure.code)) {
-      void this.send(record, `⚠️ 本轮异常结束\n\`${failure.code}\`: ${failure.message}`, 'sendTurnEndError');
+      void this.send(record, turnFailureNotice(failure, archived), 'sendTurnEndError');
     }
 
     this.logger.debug(`im-qqbot: turn/end sessionId=${sessionId}`);
+  }
+
+  /** 会话是否已归档；管理层未提供该能力时按未归档处理 */
+  private sessionArchived(sessionId: string): boolean {
+    return this.manager.isSessionArchived?.(sessionId) === true;
   }
 
   /**
@@ -648,6 +659,22 @@ class OutboundRouter {
     this.manager.addUnsent(record.sessionKey, text);
     this.logger.warn(`im-qqbot: 消息未送达，已挂起到下一次用户消息 session=${record.sessionKey}`);
   }
+}
+
+/**
+ * 回合失败的用户可见文案。
+ *
+ * `blocked` 只有归档门禁这一条成因是确定的，其余仍按通用"未处理成功"表述，
+ * 避免把别的 pre-step 拒绝误说成归档。
+ */
+function turnFailureNotice(failure: { code: string; message: string }, archived: boolean): string {
+  if (failure.code === 'TURN_BLOCKED') {
+    return archived
+      ? ARCHIVED_SESSION_NOTICE
+      : '⚠️ 这一轮没有处理成功，请重新发一次。\n'
+        + '如果一直这样，可以在 DSH 里查看这条对话的状态。';
+  }
+  return `⚠️ 本轮异常结束\n\`${failure.code}\`: ${failure.message}`;
 }
 
 /** 提取静默捕获轮次结束时的失败描述（兼容 error 与非 auto-steer 的 aborted/cancelled/failed） */

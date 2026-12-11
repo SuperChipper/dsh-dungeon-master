@@ -12,7 +12,9 @@ import { inboundOperations } from '../notes/operation-recall.ts';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { readFile, stat } from 'node:fs/promises';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { classifySessionError } from '../session/errors.ts';
 import type { SessionManager } from '../session/index.ts';
+import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import type { ChatScope, Logger, ProcessedAttachment, QuotedAttachment, RawAttachment, ReplyTarget } from '../types.ts';
 import {
@@ -36,7 +38,7 @@ import {
   numberHistoryImages,
   type HistoryImage,
 } from '../media/history-images.ts';
-import { createForwardTagger, type ForwardImage, type TaggedForwardImage } from '../media/forward-images.ts';
+import { createForwardTagger, extractForwardImages, type ForwardImage, type TaggedForwardImage } from '../media/forward-images.ts';
 import { registerMediaRef, shortenQqMediaUrls } from '../media/media-ref-store.ts';
 import { ASR_OFFLINE_HINT } from '../media/asr.ts';
 import { nativeMediaKindForPath, type NativeMediaLimits } from '../media/native-media.ts';
@@ -49,6 +51,13 @@ import { isSelfMention, rememberSelfMentions, renderInboundMentions } from '../f
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { runInboundTurn } from './agent-turn.ts';
 import { getTurnSlot, isSteeredContext } from './turn-steer.ts';
+import type { QqLearnTextRange } from '../features/learn-inbox.ts';
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'qqbot-learn-input': { kind: 'user'; qqbotLearnText: QqLearnTextRange };
+  }
+}
 
 // ── 类型定义 ──
 
@@ -124,6 +133,24 @@ function stateQuotesOf(state: Pick<MiddlewareState, 'quote' | 'mergedQuotes'>): 
 }
 
 // ── 主处理函数 ──
+
+/**
+ * 入站失败时的用户可见提示。
+ *
+ * 归档与占用都要说清"消息没有处理"并给出下一步；其余失败原因未知，
+ * 只说没成功、请重发，不把内部错误文本抛给用户。
+ */
+export function sessionFailureReply(err: unknown): string {
+  switch (classifySessionError(err)) {
+    case 'session-archived':
+      return ARCHIVED_SESSION_NOTICE;
+    case 'session-busy':
+      return SESSION_BUSY_NOTICE;
+    default:
+      return '⚠️ 这条消息没有处理成功，请稍后再发一次。\n'
+        + '如果一直这样，可以在 DSH 里看看服务是否正常。';
+  }
+}
 
 /**
  * 处理 QQ 入站消息（已经过 SDK 中间件链）
@@ -237,9 +264,16 @@ export async function handleInbound(
     record = await manager.routeDndRecord(record);
   } catch (err) {
     logger.error(`ERROR creating session: ${err instanceof Error ? err.message : String(err)}`);
+    // 同一会话同一种原因连续失败时只提示一次：用户刚收到过同样的说明，
+    // 再刷几条只会淹没有效信息（日志仍然逐条记录）。
+    const kind = classifySessionError(err);
+    if (manager.shouldNotifyFailure?.(scope, peerId, kind) === false) {
+      logger.info(`failure notice suppressed (repeated ${kind}): key=${scope}:${peerId}`);
+      return;
+    }
     // 兜底回复：会话创建失败时告知用户，避免静默无响应
     try {
-      await bot.sendMarkdown(replyTarget, '⚠️ 处理消息时出现异常，请稍后重试。');
+      await bot.sendMarkdown(replyTarget, sessionFailureReply(err));
     } catch (sendErr) {
       logger.error(`fallback reply failed: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`);
     }
@@ -256,6 +290,16 @@ export async function handleInbound(
   // ── 构建 UserMessage → followup ──
   const bodyWithMigration = migrationHint ? `${migrationHint}\n${agentBody}` : agentBody;
   let text = steered ? bodyWithMigration : (manager.combatAgents?.decorateInboundText(record, bodyWithMigration) ?? bodyWithMigration);
+  const directText = (msg.content ?? '').trim();
+  // For eligible private input, assembleAgentBody puts the original current text at the end.
+  // Record its range before appending any media hints; never search for rendered delimiters.
+  const learnTextRange = directText && scope === 'c2c' && manager.learnInbox?.allows(record)
+    && !mwState.senderTagged && !msg.attachments?.length
+    && (mwState.mergedMessageIds?.length ?? 0) <= 1 && !manager.dndService?.active(record.sessionKey)
+    // The middleware's forwardImages includes references too; only check the current input.
+    && (!mwState.forwardImages?.length || extractForwardImages(directText).length === 0)
+    && bodyMsg.content.trim() === directText && text === bodyWithMigration && agentBody.endsWith(directText)
+    ? { start: text.length - directText.length, end: text.length } : undefined;
   const header = (record.agent as unknown as {
     session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } };
   }).session?.requestHeader?.()?.config;
@@ -404,7 +448,7 @@ export async function handleInbound(
 
   const message = createUserMessage({
     content,
-    source: { kind: 'user' as const },
+    source: learnTextRange ? { kind: 'user', qqbotLearnText: learnTextRange } : { kind: 'user' },
   });
 
   // 共享笔记自动召回不在 userMessage 正文里拼接：暂存检索条件，由 agent/pre-step
@@ -418,10 +462,8 @@ export async function handleInbound(
   ].filter((value): value is string => typeof value === 'string');
   const operations = inboundOperations(notesQuery, noteMediaTypes);
   if (!ctx.signal.aborted) {
-    // Use only the direct input, not assembled history, quoted text or media transcripts.
-    if (!mwState.senderTagged && !mwState.forwardImages?.length && !msg.attachments?.length
-        && scope === 'c2c' && !manager.dndService?.active(record.sessionKey)) {
-      manager.learnInbox?.stage(record, message.id, msg.messageId, msg.content ?? '');
+    if (learnTextRange) {
+      manager.learnInbox?.stage(record, message.id, msg.messageId, directText);
     }
     manager.stageNoteRecall?.(message.id, {
       query: notesQuery,

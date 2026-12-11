@@ -25,6 +25,7 @@ import {
   getHostScheduleService,
   getHostService,
   installHostCompactionGuard,
+  isHostSessionArchived,
   onHostAgentLifecycle,
   onHostAgentPreStep,
   onHostApprovalRequest,
@@ -41,6 +42,7 @@ import {
   registerHostEffect,
   suppressScopeRuntimeContext,
   tryReadSessionEvents,
+  unarchiveHostSession,
 } from './index.ts';
 
 describe('host-adapter', () => {
@@ -230,6 +232,39 @@ describe('host-adapter', () => {
       reasoningEffort: 'high',
     });
     expect(readHostDefaultModelSelection({ get: () => ({ currentSelection: () => { throw new Error('boom'); } }) } as unknown as Context)).toBeUndefined();
+  });
+
+  it('isHostSessionArchived 与 unarchiveHostSession 现读 workspaceRegistry 并在缺失/异常时优雅降级', async () => {
+    const archivedIds = ['sess-archived'];
+    const unarchiveSession = vi.fn(async (sid: string) => {
+      const idx = archivedIds.indexOf(sid);
+      if (idx >= 0) archivedIds.splice(idx, 1);
+    });
+    const ctx = {
+      get: (name: string) => (name === 'workspaceRegistry'
+        ? { get archivedSessionIds() { return archivedIds; }, unarchiveSession }
+        : undefined),
+    } as unknown as Context;
+
+    expect(isHostSessionArchived(ctx, 'sess-archived')).toBe(true);
+    expect(isHostSessionArchived(ctx, 'sess-active')).toBe(false);
+    expect(isHostSessionArchived(undefined, 'sess-archived')).toBe(false);
+
+    expect(await unarchiveHostSession(ctx, 'sess-archived')).toBe(true);
+    expect(unarchiveSession).toHaveBeenCalledWith('sess-archived');
+    // 每次现读，取消归档后立即变 false
+    expect(isHostSessionArchived(ctx, 'sess-archived')).toBe(false);
+
+    // 能力缺失与抛错时返回 false 且记录 warn
+    expect(await unarchiveHostSession({ get: () => undefined } as unknown as Context, 'sess-x')).toBe(false);
+    const warn = vi.fn();
+    const brokenCtx = {
+      get: (name: string) => (name === 'workspaceRegistry'
+        ? { unarchiveSession: vi.fn(async () => { throw new Error('disk locked'); }) }
+        : undefined),
+    } as unknown as Context;
+    expect(await unarchiveHostSession(brokenCtx, 'sess-y', { warn })).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('disk locked'));
   });
 });
 

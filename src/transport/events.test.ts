@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { contextTokensOf, parseEvent, parseStreamFrame, usageLogLine } from './events.ts';
+import { contextTokensOf, extractTurnError, parseEvent, parseStreamFrame, usageLogLine, type RawSessionEvent } from './events.ts';
 
 /** 构造 agent/assistant-stream 的 payload（帧字段按宿主 AssistantStreamFrame 形态） */
 function payload(frame: unknown, agentId = 'sess-qq'): unknown {
@@ -80,5 +80,48 @@ describe('parseStreamFrame', () => {
     ['空 text-delta', { agent: { id: 'sess-qq' }, frame: { type: 'chunk', attemptId: 'a1', chunk: { type: 'text-delta', text: '' } } }],
   ])('非法输入返回 undefined：%s', (_name, raw) => {
     expect(parseStreamFrame(raw)).toBeUndefined();
+  });
+});
+
+describe('parseEvent: tool/result', () => {
+  const result = (data: unknown): RawSessionEvent => ({ type: 'tool/result', data: data as Record<string, unknown> });
+
+  it('解析 callId 与 message.isError', () => {
+    const raw = result({
+      turn: 1,
+      step: 1,
+      message: { source: { kind: 'tool', callId: 'call-1' }, content: [{ type: 'text', text: 'ok' }], isError: true },
+    });
+
+    expect(parseEvent(raw)).toEqual({
+      type: 'tool/result',
+      callId: 'call-1',
+      isError: true,
+      error: undefined,
+      raw: raw.data,
+    });
+  });
+
+  it('isError 缺省为 false', () => {
+    const event = parseEvent(result({ message: { source: { callId: 'c' }, content: [] } }));
+
+    expect(event?.type === 'tool/result' && event.isError).toBe(false);
+  });
+
+  it('缺 callId 返回 undefined', () => {
+    expect(parseEvent(result({ message: { content: [] } }))).toBeUndefined();
+  });
+});
+
+describe('extractTurnError', () => {
+  it('识别 blocked 为 TURN_BLOCKED', () => {
+    expect(extractTurnError({ kind: 'blocked' })).toEqual({
+      code: 'TURN_BLOCKED',
+      message: '本轮处理被阻止，未完成。',
+    });
+  });
+
+  it('非 error/blocked 返回 undefined', () => {
+    expect(extractTurnError({ kind: 'completed' })).toBeUndefined();
   });
 });

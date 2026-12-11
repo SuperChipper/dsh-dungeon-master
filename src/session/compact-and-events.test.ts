@@ -154,6 +154,65 @@ describe('SessionManager.compact', () => {
     release({ shadowedSeqs: [1, 2], shadowedTokenCount: 500 });
     expect(await p1).toEqual({ ok: true, shadowed: 2, tokens: 500 });
   });
+
+  it('归档会话返回 archived，不触发 compactNow 或 resume', async () => {
+    const resume = vi.fn();
+    const { self, ctxMap } = createHarness({
+      agents: { get: vi.fn(() => undefined), resume },
+    });
+    const sid = (self as unknown as { deriveSessionId(k: string): string }).deriveSessionId('qqbot:app:c2c:u-arch');
+    ctxMap.set('workspaceRegistry', { archivedSessionIds: [sid] });
+
+    expect(await self.compact('c2c', 'u-arch')).toEqual({ ok: false, reason: 'archived' });
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it('resume 持续撞写句柄占用时经重试返回 in-use', async () => {
+    vi.useFakeTimers();
+    try {
+      const ownedErr = Object.assign(new Error('Session is already owned by an active write handle'), {
+        name: 'SessionAlreadyOwnedError',
+      });
+      const resume = vi.fn(async () => { throw ownedErr; });
+      const { self } = createHarness({
+        agents: { get: vi.fn(() => undefined), resume },
+      });
+
+      const pending = self.compact('c2c', 'u-busy');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await pending).toEqual({ ok: false, reason: 'in-use' });
+      // 1 次首次 + [100, 250, 500] 3 次重试 = 4 次
+      expect(resume).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('compact 释放临时句柄登记到 releasingHandles，并发后续 compact 会先等待释放完成', async () => {
+    let finishDispose!: () => void;
+    const disposeGate = new Promise<void>((r) => { finishDispose = r; });
+    const dispose = vi.fn(() => disposeGate);
+    const resumedAgent = makeAgent();
+    const compactNow = vi.fn(async () => ({ shadowedSeqs: [1], shadowedTokenCount: 100 }));
+    const resume = vi.fn(async () => ({ agent: resumedAgent, dispose }));
+    const { self, ctxMap } = createHarness({
+      agents: { get: vi.fn(() => undefined), resume },
+    });
+    ctxMap.set('compaction', { compactNow });
+
+    const first = self.compact('c2c', 'u-release');
+    await vi.waitFor(() => expect(dispose).toHaveBeenCalledTimes(1));
+
+    // 第二次 compact 必须等待第一次临时句柄释放完成，再调 resume
+    const second = self.compact('c2c', 'u-release');
+    await Promise.resolve();
+    expect(resume).toHaveBeenCalledTimes(1);
+
+    finishDispose();
+    expect(await first).toEqual({ ok: true, shadowed: 1, tokens: 100 });
+    expect(await second).toEqual({ ok: true, shadowed: 1, tokens: 100 });
+    expect(resume).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('SessionManager dsh v4 snapshotEvents & autoCompact', () => {

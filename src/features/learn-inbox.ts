@@ -12,9 +12,10 @@ interface LearnDraft {
   createdAt: string;
 }
 type DraftInput = Omit<LearnDraft, 'id' | 'createdAt'>;
-interface StagedInput { sessionId: string; messageId: string; agentMessageId: string; review: boolean; preference: boolean }
+interface StagedInput { sessionId: string; messageId: string; agentMessageId: string; preference: boolean }
 interface LearnTurn {
   number: number;
+  review: boolean;
   user?: StagedInput;
   preferences: StagedInput[];
   revision: number;
@@ -36,6 +37,25 @@ function digest(value: unknown): string {
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export interface QqLearnTextRange { start: number; end: number }
+
+export function isOwnerUserSource(raw: unknown): boolean {
+  const source = object(raw);
+  return source?.kind === 'user' && (source.principal === undefined || object(source.principal)?.kind === 'owner');
+}
+
+/** Only QQ ingress can attest a range in the first text block. Rendered markers are just text. */
+export function qqLearnText(data: { source?: unknown; content?: unknown }): string | undefined {
+  if (!isOwnerUserSource(data.source) || !Array.isArray(data.content)) return undefined;
+  const range = object(object(data.source)?.qqbotLearnText);
+  const block = object(data.content[0]);
+  const { start, end } = range ?? {};
+  if (block?.type !== 'text' || typeof block.text !== 'string'
+      || typeof start !== 'number' || !Number.isSafeInteger(start) || start < 0
+      || typeof end !== 'number' || !Number.isSafeInteger(end) || end <= start || end > block.text.length) return undefined;
+  return block.text.slice(start, end);
 }
 
 /** Return a candidate for review. Only the message pointer is persisted. */
@@ -100,7 +120,7 @@ export class LearnInbox {
   stage(chat: LearnScope, agentId: string, qqMessageId: string, directText: string): void {
     if (!this.allows(chat) || !SAFE_REF.test(agentId) || !SAFE_REF.test(qqMessageId)) return;
     this.staged.set(agentId, {
-      sessionId: chat.sessionId, messageId: qqMessageId, agentMessageId: agentId, review: isLearnRequest(directText),
+      sessionId: chat.sessionId, messageId: qqMessageId, agentMessageId: agentId,
       preference: preferenceExcerpt(directText) !== undefined,
     });
     while (this.staged.size > MAX_PENDING) this.staged.delete(this.staged.keys().next().value!);
@@ -116,19 +136,20 @@ export class LearnInbox {
   observe(chat: LearnScope, event: LearnEvent): void {
     if (!this.allows(chat)) return;
     if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
-      this.turns.set(chat.sessionId, { number: event.data.turn, preferences: [], revision: 0, failed: new Map() });
+      this.turns.set(chat.sessionId, { number: event.data.turn, review: false, preferences: [], revision: 0, failed: new Map() });
       return;
     }
     const turn = this.turns.get(chat.sessionId);
     if (!turn) return;
-    if (event.type === 'user/message' && object(event.data.source)?.kind === 'user' && typeof event.data.id === 'string') {
-      const selected = this.staged.get(event.data.id);
-      // A fresh, unstaged human message must not inherit the previous request's access.
-      if (turn.user?.review) turn.user = undefined;
-      if (selected?.sessionId === chat.sessionId) {
-        turn.user = selected;
-        if (selected.preference && !selected.review) turn.preferences.push(selected);
-        this.staged.delete(event.data.id);
+    if (event.type === 'user/message' && object(event.data.source)?.kind === 'user') {
+      const input = qqLearnText(event.data);
+      const selected = typeof event.data.id === 'string' ? this.staged.get(event.data.id) : undefined;
+      // Authorization belongs to the committed human message, not a best-effort draft pointer.
+      turn.review = input !== undefined && isLearnRequest(input);
+      turn.user = input !== undefined && selected?.sessionId === chat.sessionId ? selected : undefined;
+      if (turn.user) {
+        if (turn.user.preference && !turn.review) turn.preferences.push(turn.user);
+        this.staged.delete(turn.user.agentMessageId);
       }
     }
     if (event.type !== 'turn/end' || event.data.turn !== turn.number) return;
@@ -138,7 +159,7 @@ export class LearnInbox {
       kind: 'preference', summary: '可能适用于后续的偏好或纠正，请核对原消息及范围。',
       evidence: { sessionId: chat.sessionId, messageId: input.messageId, agentMessageId: input.agentMessageId },
     }));
-    if (turn.user && !turn.user.review && turn.verified) drafts.push(turn.verified);
+    if (turn.user && !turn.review && turn.verified) drafts.push(turn.verified);
     for (const draft of drafts) {
       try { this.save(chat, draft); } catch { this.warn(); }
     }
@@ -147,7 +168,7 @@ export class LearnInbox {
   observeTool(chat: LearnScope, exec: LearnExec, result: LearnResult): void {
     if (!this.allows(chat) || result.isError !== false || !SAFE_REF.test(exec.callId)) return;
     const turn = this.turns.get(chat.sessionId);
-    if (!turn?.user || turn.user.review) return;
+    if (!turn?.user || turn.review) return;
     const value = object(result.value);
     const patched = exec.name === 'apply_patch' && value?.cancelled === false && Array.isArray(value.operations)
       && value.operations.length > 0 && value.operations.every(op => object(op)?.status === 'completed');
@@ -177,7 +198,7 @@ export class LearnInbox {
   }
 
   canReview(chat: LearnScope): boolean {
-    return this.allows(chat) && this.turns.get(chat.sessionId)?.user?.review === true;
+    return this.allows(chat) && this.turns.get(chat.sessionId)?.review === true;
   }
 
   private dir(owner: string): string { return join(this.root, digest([this.appId, owner])); }
@@ -210,9 +231,9 @@ export class LearnInbox {
     }
   }
 
-  list(chat: LearnScope | undefined, limit = 8, hostRequest = false): LearnDraft[] {
+  list(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean): LearnDraft[] {
     const owner = this.getOwner()?.trim();
-    if (!owner || (chat && !this.allows(chat)) || (!hostRequest && !(chat && this.canReview(chat)))) {
+    if (!owner || (chat && !this.allows(chat)) || !(hostRequest ?? (chat && this.canReview(chat)))) {
       throw new Error('请在主人私聊或本地主人会话显式发起 /learn 后读取经验草稿。');
     }
     const dir = this.dir(owner);
