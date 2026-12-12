@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from './clipboard.ts';
 import { createElement, useCallback, useEffect, useState, type ChangeEvent, type ReactNode } from 'react';
 import {
   BIND_PERSONAS_OPEN_PATH,
@@ -92,30 +93,7 @@ export function PersonasManager(): ReactNode {
   const handleCopyDir = useCallback(() => {
     const dir = info?.dir;
     if (!dir) return;
-    const copyWithExecCommand = (): boolean => {
-      const textarea = document.createElement('textarea');
-      textarea.value = dir;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        return document.execCommand('copy');
-      } finally {
-        document.body.removeChild(textarea);
-      }
-    };
-    const write = typeof navigator !== 'undefined'
-      && navigator.clipboard
-      && typeof navigator.clipboard.writeText === 'function'
-      ? navigator.clipboard.writeText(dir).catch(() => {
-          if (!copyWithExecCommand()) throw new Error('浏览器拒绝访问剪贴板');
-        })
-      : Promise.resolve().then(() => {
-          if (!copyWithExecCommand()) throw new Error('浏览器不支持复制剪贴板');
-        });
-    void write
+    void copyTextToClipboard(dir)
       .then(() => {
         setFeedback({ ok: true, text: `已复制路径: ${dir}` });
       })

@@ -281,6 +281,16 @@ function walkProductionTsFiles(dir: string): string[] {
   return out;
 }
 
+function walkTestTsFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkTestTsFiles(full));
+    else if (entry.name.endsWith('.test.ts')) out.push(full);
+  }
+  return out;
+}
+
 describe('plugin boundary invariants', () => {
   it('业务代码禁止绕过 host-adapter 直接强转 ctx/scope 或触碰未公开宿主内部符号', () => {
     const srcRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -301,6 +311,27 @@ describe('plugin boundary invariants', () => {
         if (pattern.test(content)) violations.push(`${rel} [${label}]`);
       }
     }
+    expect(violations).toEqual([]);
+  });
+
+  it('生产代码禁止为迁就残缺测试自检 typeof this.*，测试代码禁止手搓 *.prototype.*.call', () => {
+    const srcRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const violations: string[] = [];
+
+    for (const file of walkProductionTsFiles(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, '/');
+      const content = readFileSync(file, 'utf8');
+      if (/\btypeof\s+this\./.test(content)) violations.push(`${rel} [typeof this.*]`);
+    }
+
+    for (const file of walkTestTsFiles(srcRoot)) {
+      const rel = relative(srcRoot, file).replace(/\\/g, '/');
+      if (rel === 'host-adapter/index.test.ts') continue;
+      const content = readFileSync(file, 'utf8');
+      if (/(?<!\bObject)\.prototype\.\w+\.call\(/.test(content)) violations.push(`${rel} [*.prototype.*.call]`);
+      if (/\bSessionManager\.prototype\b/.test(content)) violations.push(`${rel} [SessionManager.prototype]`);
+    }
+
     expect(violations).toEqual([]);
   });
 

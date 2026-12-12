@@ -31,10 +31,11 @@ import {
   parseCreatureSize,
   shiftCreatureSize,
 } from './size.ts';
+import type { BattleMap } from './terrain.ts';
 import { type DndToolDefinition } from './tool-views.ts';
-import { srdMonsterInput } from './tools/shared.ts';
+import { srdMonsterInput } from './tools/srd-data.ts';
 
-const ARENA_MAP = {
+const ARENA_MAP: BattleMap = {
   width: 14,
   height: 14,
   areas: [
@@ -323,7 +324,7 @@ describe('战斗体型端到端：变形术、多格移动、挤压通行、范�
     expect(actorDistanceFeet(t.campaign().initiative!.positions!['战士']!, fighter, pos, mage)).toBe(5);
     expect(attackRangeNote(t.campaign(), fighter, mage, { weapon: fighter.weapons![0] })).toContain('距离 5 尺');
 
-    const grid = battleGridLines(t.campaign()).join('\n');
+    const grid = battleGridLines(t.campaign(), (id) => id)?.join('\n');
     expect(grid).toContain('[巨型3×3]');
     expect(grid).toContain('[大型2×2]');
 
@@ -379,13 +380,13 @@ describe('战斗体型端到端：变形术、多格移动、挤压通行、范�
 
     // 验证「挤压」战斗修正：自己攻击劣势、挨打优势、敏捷豁免劣势
     const atkOut = computeAttackStateMods(t.campaign(), dragonSqueezed, requireCharacter(t.campaign(), '战士'), {
-      distanceFeet: 5,
-      isMelee: true,
+      distanceFt: 5,
+      isRanged: false,
     });
     expect(atkOut.disadvReasons.some((r) => r.includes('挤压'))).toBe(true);
     const atkIn = computeAttackStateMods(t.campaign(), requireCharacter(t.campaign(), '战士'), dragonSqueezed, {
-      distanceFeet: 5,
-      isMelee: true,
+      distanceFt: 5,
+      isRanged: false,
     });
     expect(atkIn.advReasons.some((r) => r.includes('挤压'))).toBe(true);
     const dexSave = computeSaveStateMods(dragonSqueezed, 'dex', { campaign: t.campaign() });

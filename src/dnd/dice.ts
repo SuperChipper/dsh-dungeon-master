@@ -82,6 +82,26 @@ export function rollExpression(expression: string, roller: Roller = cryptoRoller
   return { expression, total, terms, detail: `${formatTerms(terms)} = ${total}` };
 }
 
+/** 「-1d6」「+10」「5」：工具掷骰，正负号决定加还是减 */
+export function signedRoll(expression: string, roller: Roller): { total: number; detail: string } {
+  const m = /^\s*([+-]?)\s*(.+)$/.exec(expression);
+  if (m === null) throw new Error(`看不懂修正值「${expression}」，写成 -1d6 或 +10`);
+  const result = rollExpression(m[2]!, roller);
+  return { total: m[1] === '-' ? -result.total : result.total, detail: `${m[1] === '-' ? '-' : '+'}${result.detail}` };
+}
+
+/** 状态提供的带符号修正骰，按来源顺序逐项掷出并保留明细。 */
+export function rollStateDice(expressions: readonly string[] | undefined, roller: Roller) {
+  let total = 0;
+  const details: string[] = [];
+  for (const expression of expressions ?? []) {
+    const roll = signedRoll(expression, roller);
+    total += roll.total;
+    details.push(roll.detail);
+  }
+  return { total, details };
+}
+
 function formatTerms(terms: readonly DiceTermResult[]): string {
   return terms.map((t, i) => {
     const op = t.sign < 0 ? '- ' : (i === 0 ? '' : '+ ');

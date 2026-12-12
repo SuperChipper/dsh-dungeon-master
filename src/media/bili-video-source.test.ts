@@ -38,6 +38,21 @@ function fakeInfo(overrides: Partial<BiliVideoInfo> = {}): BiliVideoInfo {
   };
 }
 
+describe.each([prepareBiliVideo, readBiliMetadata])('%s 分 P 校验', (read) => {
+  it('显式指定的分 P 优先于短链，按分 P 时长校验起点，失败时不拉流', async () => {
+    const client = {
+      resolveShortUrl: vi.fn(async () => ({ kind: 'bvid', bvid: 'BV1qbn16kEFh', page: 1 })),
+      video: vi.fn(async () => fakeInfo()),
+      playUrl: vi.fn(),
+    } as unknown as BiliClient;
+    const deps = { client, logger: { info: vi.fn(), warn: vi.fn() }, mediaDir: makeDir() };
+    await expect(read(deps, { input: 'https://b23.tv/abc123', page: 2, startSeconds: 60 }))
+      .rejects.toThrow('超过视频总时长 (60s)');
+    await expect(read(deps, { input: 'BV1qbn16kEFh', page: 3 })).rejects.toThrow('没有第 3 P');
+    expect(client.playUrl).not.toHaveBeenCalled();
+  });
+});
+
 describe('prepareBiliVideo', () => {
   it('下载 B 站视频并落盘缓存，后续同片复用本地缓存且按需附带字幕（不读评论）', async () => {
     const mediaDir = makeDir();

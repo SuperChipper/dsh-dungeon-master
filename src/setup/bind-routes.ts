@@ -16,6 +16,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import type { Logger } from '../types.ts';
+import { configForPanel, restoreHiddenFields } from './config-projection.ts';
 import type { BindingService } from './binding-service.ts';
 import {
   persistCredentialsToProfile,
@@ -37,6 +38,7 @@ import {
   IMAGE_GEN_COMPLEXITIES,
   IMAGE_GEN_QUALITIES,
   ImageGenSchema,
+  type ImQQBotConfig,
   MediaSchema,
   ModelFailoverSchema,
   NotesSchema,
@@ -164,22 +166,8 @@ export interface BindRoutesOptions {
   listModelCatalog?: () => Promise<ModelsCatalogResponse> | ModelsCatalogResponse;
 }
 
-/** 可经 UI 编辑的配置键（白名单：只收用户必要的字段，其余走 patch/env） */
-const EDITABLE_CONFIG_KEYS = new Set([
-  'groupTriggerMode', 'requireMention', 'streaming', 'showToolResults', 'debug',
-  'provider', 'model', 'preset',
-  'groupPrompt', 'directPrompt',
-  'groupReplyProbability', 'replyDesire', 'historyLimit', 'sessionIdleTimeout', 'ownerOpenid',
-  'adminOpenids', 'autoCompactTokens', 'autoCompactPrivateRatio', 'autoCompactDeferOnTools',
-  'idleCompactMinutes', 'idleCompactTokens', 'idleCompactProviders', 'textChunkLimit', 'maxQueue',
-  'steerWindowMs', 'processingTimeoutMs', 'askTimeoutMs',
-  'tmpDir', 'tmpTtlHours', 'tmpMaxTotalMB',
-  'access', 'fileAccess', 'stickers', 'personas', 'notes', 'toolAccess', 'modelFailover',
-  'media', 'vision', 'asr', 'video', 'imageGen', 'sendFile', 'speak', 'cleanup', 'reverseImage', 'fanart', 'dnd',
-]);
-
-/** 白名单键的子 Schema（服务端校验：客户端校验仅为体验，安全边界在宿主） */
-const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
+/** 显式注册的校验器同时定义 UI 可编辑范围，不从完整配置推导写权限。 */
+const EDITABLE_CONFIG_SCHEMAS = {
   groupTriggerMode: (v) => {
     if (typeof v !== 'string') throw new TypeError('groupTriggerMode 必须是字符串');
     return GroupTriggerModeSchema(v as never);
@@ -286,7 +274,21 @@ const EDITABLE_CONFIG_SCHEMAS: Record<string, (value: unknown) => unknown> = {
     return DndSchema(v as never);
   },
   replyDesire: (v) => ReplyDesireSchema(v as never),
-};
+} satisfies Partial<Record<keyof ImQQBotConfig, (value: unknown) => unknown>>;
+
+const EDITABLE_CONFIG_KEYS = new Set(Object.keys(EDITABLE_CONFIG_SCHEMAS));
+
+function readOnlyReason(key: string): string {
+  switch (key) {
+    case 'appId':
+    case 'appSecret': return '凭据请使用绑定/更换/解绑功能';
+    case 'cwd': return 'cwd 为只读字段';
+    case 'sing': return 'sing 已从公共包迁出，请改用基于 ctx.qqbot 的独立 Cordis 伴生插件（保存其他设置时会自动清理旧字段）';
+    case 'bili': return 'bili 已合并至 video（qqbot_describe_video），请改用 video 开关';
+    case 'browser': return 'browser（Playwright）已于 0.9.0 下线移除';
+    default: return '不支持的字段';
+  }
+}
 
 function booleanSchema(value: unknown, name: string): boolean {
   if (typeof value !== 'boolean') throw new TypeError(`${name} 必须是布尔值`);
@@ -575,50 +577,7 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
   }
 
   if (req.method === 'GET') {
-    const current = options.currentConfig?.() ?? {};
-    // appSecret / asr.apiKey / asr.chatApiKey / asr.fallback.apiKey / video.apiKey / imageGen.apiKey / speak.apiKey / notes.semantic.apiKey 永不回传；其余（含只读 cwd）原样回显
-    const {
-      appSecret: _s,
-      sing: _sing,
-      asr: asrValue,
-      video: videoValue,
-      imageGen: imageGenValue,
-      speak: speakValue,
-      notes: notesValue,
-      ...safe
-    } = current;
-    const config: Record<string, unknown> = { ...safe };
-    if (asrValue !== undefined) {
-      const asr = asrValue as Record<string, unknown>;
-      const fallback = asr.fallback as Record<string, unknown> | undefined;
-      config.asr = {
-        ...asr,
-        apiKey: '',
-        chatApiKey: '',
-        ...(fallback === undefined ? {} : { fallback: { ...fallback, apiKey: '' } }),
-      };
-    }
-    if (videoValue !== undefined) {
-      config.video = { ...(videoValue as Record<string, unknown>), apiKey: '' };
-    }
-    if (imageGenValue !== undefined) {
-      config.imageGen = { ...(imageGenValue as Record<string, unknown>), apiKey: '' };
-    }
-    if (speakValue !== undefined) {
-      const {
-        elevenlabs: _el,
-        deepseek: _ds,
-        gsvUrl: _gsvUrl,
-        gsvSpeed: _gsvSpeed,
-        ...speakRest
-      } = speakValue as Record<string, unknown>;
-      config.speak = { ...speakRest, apiKey: '' };
-    }
-    if (notesValue !== undefined) {
-      const notes = notesValue as Record<string, unknown>;
-      const semantic = notes.semantic as Record<string, unknown> | undefined;
-      config.notes = semantic === undefined ? notes : { ...notes, semantic: { ...semantic, apiKey: '' } };
-    }
+    const config = configForPanel(options.currentConfig?.() ?? {});
     sendJson(res, 200, { config });
     return;
   }
@@ -639,28 +598,17 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
   // 白名单与凭据/只读字段拦截
   for (const key of Object.keys(submitted)) {
     if (!EDITABLE_CONFIG_KEYS.has(key)) {
-      const reason = key === 'appId' || key === 'appSecret'
-        ? '凭据请使用绑定/更换/解绑功能'
-        : key === 'cwd'
-          ? 'cwd 为只读字段'
-          : key === 'sing'
-            ? 'sing 已从公共包迁出，请改用基于 ctx.qqbot 的独立 Cordis 伴生插件（保存其他设置时会自动清理旧字段）'
-            : key === 'bili'
-              ? 'bili 已合并至 video（qqbot_describe_video），请改用 video 开关'
-              : key === 'browser'
-                ? 'browser（Playwright）已于 0.9.0 下线移除'
-                : '不支持的字段';
+      const reason = readOnlyReason(key);
       sendJson(res, 400, { ok: false, error: `${reason}: ${key}` });
       return;
     }
   }
 
   // 逐键 Schema 校验（非法值拒绝，返回首个错误）
-  let validated: Record<string, unknown> = {};
+  let validated: Record<string, unknown>;
   try {
     validated = Object.fromEntries(Object.entries(submitted).map(([key, value]) => {
-      const check = EDITABLE_CONFIG_SCHEMAS[key];
-      if (check === undefined) throw new TypeError(`不支持的字段: ${key}`);
+      const check = EDITABLE_CONFIG_SCHEMAS[key as keyof typeof EDITABLE_CONFIG_SCHEMAS];
       return [key, check(value)];
     }));
   } catch (err) {
@@ -668,80 +616,10 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
     return;
   }
 
-  // 嵌套组里没有表单控件的字段按当前生效值回填：Schema 默认值会补空，
-  // 直接写回会把已保存的 ASR / 视频 / 生图密钥或自定义清理规则冲掉
-  const current = options.currentConfig?.() ?? {};
-  if (validated.asr !== undefined) {
-    const currentAsr = (current.asr ?? {}) as Record<string, unknown>;
-    const currentFallback = currentAsr.fallback as Record<string, unknown> | undefined;
-    const asr = validated.asr as Record<string, unknown>;
-    const fallback = asr.fallback as Record<string, unknown>;
-    validated.asr = {
-      ...asr,
-      apiKey: (typeof asr.apiKey === 'string' && asr.apiKey !== '' ? asr.apiKey : currentAsr.apiKey) ?? '',
-      chatApiKey: (typeof asr.chatApiKey === 'string' && asr.chatApiKey !== '' ? asr.chatApiKey : currentAsr.chatApiKey) ?? '',
-      fallback: {
-        ...fallback,
-        apiKey: (typeof fallback.apiKey === 'string' && fallback.apiKey !== '' ? fallback.apiKey : currentFallback?.apiKey) ?? '',
-      },
-    };
-  }
-  if (validated.video !== undefined) {
-    const currentVideo = (current.video ?? {}) as Record<string, unknown>;
-    const video = validated.video as Record<string, unknown>;
-    validated.video = {
-      ...video,
-      apiKey: (typeof video.apiKey === 'string' && video.apiKey !== '' ? video.apiKey : currentVideo.apiKey) ?? '',
-    };
-  }
-  if (validated.imageGen !== undefined) {
-    const currentImageGen = (current.imageGen ?? {}) as Record<string, unknown>;
-    const imageGen = validated.imageGen as Record<string, unknown>;
-    validated.imageGen = {
-      ...imageGen,
-      apiKey: (typeof imageGen.apiKey === 'string' && imageGen.apiKey !== '' ? imageGen.apiKey : currentImageGen.apiKey) ?? '',
-    };
-  }
-  if (validated.speak !== undefined) {
-    const currentSpeak = (current.speak ?? {}) as Record<string, unknown>;
-    const {
-      elevenlabs: _el,
-      deepseek: _ds,
-      gsvUrl: _gsvUrl,
-      gsvSpeed: _gsvSpeed,
-      ...speak
-    } = validated.speak as Record<string, unknown>;
-    validated.speak = {
-      ...speak,
-      apiKey: (typeof speak.apiKey === 'string' && speak.apiKey !== '' ? speak.apiKey : currentSpeak.apiKey) ?? '',
-    };
-  }
-  if (validated.notes !== undefined) {
-    const notes = validated.notes as Record<string, unknown>;
-    const currentSemantic = ((current.notes ?? {}) as Record<string, unknown>).semantic as Record<string, unknown> | undefined;
-    notes.semantic = { ...(notes.semantic as Record<string, unknown>), apiKey: currentSemantic?.apiKey ?? '' };
-  }
-  if (validated.cleanup !== undefined) {
-    const currentCleanup = (current.cleanup ?? {}) as Record<string, unknown>;
-    validated.cleanup = { ...(validated.cleanup as Record<string, unknown>), rules: currentCleanup.rules ?? [] };
-  }
-  if (validated.modelFailover !== undefined) {
-    const currentFailover = (current.modelFailover ?? {}) as Record<string, unknown>;
-    const failover = validated.modelFailover as Record<string, unknown>;
-    validated.modelFailover = {
-      ...failover,
-      primaryApiKeyEnv: (typeof failover.primaryApiKeyEnv === 'string' && failover.primaryApiKeyEnv !== ''
-        ? failover.primaryApiKeyEnv
-        : currentFailover.primaryApiKeyEnv) ?? '',
-      backupApiKeyEnv: (typeof failover.backupApiKeyEnv === 'string' && failover.backupApiKeyEnv !== ''
-        ? failover.backupApiKeyEnv
-        : currentFailover.backupApiKeyEnv) ?? '',
-    };
-  }
-
+  const patch = restoreHiddenFields(validated, options.currentConfig?.() ?? {});
   const persisted = options.onUpdateConfig === undefined
-    ? updateProfileConfig(validated, options.profileDir ?? getProfileDir() ?? undefined, undefined)
-    : options.onUpdateConfig(validated);
+    ? updateProfileConfig(patch, options.profileDir ?? getProfileDir() ?? undefined, undefined)
+    : options.onUpdateConfig(patch);
   if (!persisted) {
     sendJson(res, 500, { ok: false, error: '无法定位 profile 目录或写入失败' });
     return;

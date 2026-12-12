@@ -25,13 +25,10 @@ tickClock,
 import { findFaction, formatFaction, updateFaction } from '../factions.ts';
 import { HOOK_TIERS,type HookResponse,addHook,closeHook,hookHint,hookLine,planHook,updateHook,useHook } from '../hooks.ts';
 import { lookupModuleSource } from '../source-lookup.ts';
-import {
-applyClockFlags,
-str,
-int,
-strList,readChronicle,storyAction,
-lookup,npcSceneText,fetchSrd,srdMonsterInput,characterBrief,sheet,type ToolKit
-} from './shared.ts';
+import { characterBrief, sheet } from './character-card.ts';
+import { fetchSrd, srdMonsterInput } from './srd-data.ts';
+import { applyClockFlags, lookup, npcSceneText, readChronicle, storyAction } from './story-lookup.ts';
+import { int, str, strList, type ToolKit } from './shared.ts';
 
 export function registerStoryTools(kit: ToolKit): void {
   const { service, recordOf, mutate, whoOf, register } = kit;

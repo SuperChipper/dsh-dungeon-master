@@ -10,6 +10,7 @@ import {
   REPLY_JUDGE_DEFAULTS,
   type AccessControlWire,
   type CleanupWire,
+  bindFields,
   type ConfigWire,
   type PatchFn,
   type PersonasWire,
@@ -186,6 +187,9 @@ export function AdvancedSessionSection({
     ...(form.directPrompt?.trim() ? ['directPrompt'] : []),
   ];
 
+  const stickersFields = bindFields(stickers, next => patch('stickers', next));
+  const toolAccessFields = bindFields(toolAccess, next => patch('toolAccess', next));
+
   return createElement(Fragment, null,
     createElement('div', { className: 'imqb2-group-title' }, '管理员与文件访问'),
     createElement(AreaRow, {
@@ -201,24 +205,20 @@ export function AdvancedSessionSection({
 
     createElement('div', { className: 'imqb2-group-title' }, '工具权限'),
     createElement(SwitchRow, {
-      label: '按会话限制工具', checked: toolAccess.enabled,
+      label: '按会话限制工具', ...toolAccessFields.toggle('enabled'),
       help: '关闭后所有 QQ 会话都能用终端、读写任意路径',
-      onChange: (v) => { patch('toolAccess', { ...toolAccess, enabled: v }); },
     }),
     createElement(ListRow, {
       label: '可完全访问的群 openid', help: '每行一个；这些群里能用终端、读写任意路径',
-      value: toolAccess.fullAccessGroups, rows: 2,
-      onChange: (v) => { patch('toolAccess', { ...toolAccess, fullAccessGroups: v }); },
+      ...toolAccessFields.value('fullAccessGroups'), rows: 2,
     }),
     createElement(ListRow, {
       label: '可完全访问的用户 openid', help: '每行一个；主人私聊始终可以',
-      value: toolAccess.fullAccessUsers, rows: 2,
-      onChange: (v) => { patch('toolAccess', { ...toolAccess, fullAccessUsers: v }); },
+      ...toolAccessFields.value('fullAccessUsers'), rows: 2,
     }),
     createElement(ListRow, {
       label: '受限会话可读目录', help: '每行一个；media、表情库、临时目录始终允许',
-      value: toolAccess.readRoots, rows: 3,
-      onChange: (v) => { patch('toolAccess', { ...toolAccess, readRoots: v }); },
+      ...toolAccessFields.value('readRoots'), rows: 3,
     }),
 
     createElement('div', { className: 'imqb2-group-title' }, '会话与上下文压缩'),
@@ -317,30 +317,25 @@ export function AdvancedSessionSection({
 
     createElement('div', { className: 'imqb2-group-title' }, '表情收藏'),
     createElement(SwitchRow, {
-      label: '允许 bot 自动收藏表情', checked: stickers.enabled,
+      label: '允许 bot 自动收藏表情', ...stickersFields.toggle('enabled'),
       help: '开启后 bot 可在看到喜欢的图时调用 qqbot_sticker(action="save")；收藏会更新索引并进入后续对话的表情清单',
-      onChange: (v) => { patch('stickers', { ...stickers, enabled: v }); },
     }),
     createElement(FieldRow, {
-      label: '表情包目录', value: stickers.root, placeholder: '留空 = 插件根目录/stickers',
+      label: '表情包目录', ...stickersFields.value('root'), placeholder: '留空 = 插件根目录/stickers',
       help: '存放内置与自动收藏的表情图片及索引文件',
-      onChange: (v) => { patch('stickers', { ...stickers, root: v }); },
     }),
     createElement(ListRow, {
-      label: '额外允许的收藏来源目录', help: '每行一个；media 目录始终允许', value: stickers.extraRoots, rows: 2,
-      onChange: (v) => { patch('stickers', { ...stickers, extraRoots: v }); },
+      label: '额外允许的收藏来源目录', help: '每行一个；media 目录始终允许', ...stickersFields.value('extraRoots'), rows: 2,
     }),
     createElement(NumberRow, {
-      label: '单张表情大小上限（字节）', value: stickers.maxBytes,
+      label: '单张表情大小上限（字节）', ...stickersFields.value('maxBytes'),
       min: 1024, max: 104857600, step: 1048576,
       help: '默认 8388608（8 MB）；超限图片不会自动收藏',
-      onChange: (v) => { patch('stickers', { ...stickers, maxBytes: v }); },
     }),
     createElement(NumberRow, {
-      label: '自动收藏条目上限', value: stickers.maxAutoEntries,
+      label: '自动收藏条目上限', ...stickersFields.value('maxAutoEntries'),
       min: 0, max: 5000, step: 50,
       help: '防止索引无限增长',
-      onChange: (v) => { patch('stickers', { ...stickers, maxAutoEntries: v }); },
     }),
 
     createElement('div', { className: 'imqb2-group-title' }, '模型与人设'),

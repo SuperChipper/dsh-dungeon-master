@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
 import { execFileAsync } from '../shared/exec-file.ts';
-import { probeVideo, type FfmpegBins } from './video-tool.ts';
+import { probeVideo, type FfmpegBins } from './ffmpeg.ts';
 import type { AttachmentStoreLike } from './vision-tool.ts';
 
 export const MAX_EXTRACTED_FRAMES_TOTAL_BYTES = 24 * 1024 * 1024;

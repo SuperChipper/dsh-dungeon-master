@@ -51,15 +51,11 @@ export interface BiliVideoSourceDeps {
   fetchRangeClip?: (params: BiliRangeClipParams) => Promise<void>;
 }
 
-export interface BiliVideoSourceArgs {
+export interface BiliTextReadArgs {
   input: string;
   page?: number;
-  quality?: number;
-  max_mb?: number;
-  /** 仅在理解视频模式下尝试顺带拉取 B 站字幕；抽高清帧模式跳过 */
+  /** 请求字幕，抽高清帧模式跳过 */
   includeSubtitle?: boolean;
-  /** 调用方是否显式要求读取字幕（显式要求时，无字幕或需登录会给出可见提示而非静默省略） */
-  explicitSubtitle?: boolean;
   /** 是否顺带拉取 B 站热门评论（默认 false） */
   includeComments?: boolean;
   /** 拉取热评条数上限（1–30，默认 10） */
@@ -68,20 +64,17 @@ export interface BiliVideoSourceArgs {
   startSeconds?: number;
   /** 请求结束秒数（开区间） */
   endSeconds?: number;
+}
+
+export interface BiliVideoSourceArgs extends BiliTextReadArgs {
+  quality?: number;
+  max_mb?: number;
+  /** 调用方是否显式要求读取字幕（显式要求时，无字幕或需登录会给出可见提示而非静默省略） */
+  explicitSubtitle?: boolean;
   /** 按需拉段时的单次最大时长（默认 300s） */
   maxClipSeconds?: number;
   /** 允许在有 ffmpeg 且满足条件时按需拉段（默认 true） */
   allowRangeClip?: boolean;
-}
-
-export interface BiliTextReadArgs {
-  input: string;
-  page?: number;
-  includeSubtitle?: boolean;
-  includeComments?: boolean;
-  commentsLimit?: number;
-  startSeconds?: number;
-  endSeconds?: number;
 }
 
 export interface PreparedBiliText {
@@ -89,6 +82,7 @@ export interface PreparedBiliText {
   info: BiliVideoInfo;
   pageNo: number;
   pageTitle: string;
+  /** 本分 P 原片总时长（秒） */
   fullDuration: number;
   subtitle?: BiliSubtitle;
   subtitleNote?: string;
@@ -96,21 +90,11 @@ export interface PreparedBiliText {
   commentsNote?: string;
 }
 
-export interface PreparedBiliVideo {
+export interface PreparedBiliVideo extends PreparedBiliText {
   localPath: string;
-  sourceUrl: string;
-  info: BiliVideoInfo;
-  pageNo: number;
-  pageTitle: string;
   quality: number;
   bytes: number;
   cached: boolean;
-  subtitle?: BiliSubtitle;
-  subtitleNote?: string;
-  comments?: BiliComment[];
-  commentsNote?: string;
-  /** 本分 P 原片总时长（秒） */
-  fullDuration: number;
   /** 当只拉取了局部区间片段而非整片时为 true */
   isClip?: boolean;
   /** 局部片段在原片中的起始秒数 */
@@ -217,14 +201,8 @@ async function downloadSegment(
   return written;
 }
 
-/** 解析 B 站输入（支持 BVID/URL/b23短链），短片整片缓存，长片/大体积片按需 Range 拉段，并按需附带字幕 */
-export async function prepareBiliVideo(
-  deps: BiliVideoSourceDeps,
-  args: BiliVideoSourceArgs,
-  signal?: AbortSignal,
-): Promise<PreparedBiliVideo> {
+async function resolveBiliVideoPage(client: BiliClient, args: BiliTextReadArgs, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const { client, logger } = deps;
   const parsed = parseBiliVideoInput(args.input);
   if (parsed === undefined) {
     throw new Error(`qqbot_describe_video: 不是有效的 B 站视频链接或 BV 号：${args.input}`);
@@ -233,9 +211,6 @@ export async function prepareBiliVideo(
   signal?.throwIfAborted();
 
   const pageNo = Math.max(1, Math.trunc(args.page ?? resolved.page ?? 1));
-  const qn = Math.trunc(args.quality ?? 64);
-  const capBytes = Math.max(1, args.max_mb ?? DEFAULT_MAX_MB) * 1024 * 1024;
-
   const info = await client.video(
     resolved.kind === 'bvid' ? { bvid: resolved.bvid } : { aid: resolved.aid },
     signal,
@@ -250,6 +225,22 @@ export async function prepareBiliVideo(
   if (args.startSeconds !== undefined && fullDuration > 0 && args.startSeconds >= fullDuration) {
     throw new Error(`qqbot_describe_video: start_seconds (${args.startSeconds}s) 超过视频总时长 (${fullDuration}s)`);
   }
+
+  const sourceUrl = `https://www.bilibili.com/video/${info.bvid}${pageNo > 1 ? `?p=${pageNo}` : ''}`;
+  return { cid, metadata: { sourceUrl, info, pageNo, pageTitle: page?.part ?? '', fullDuration } };
+}
+
+/** 解析 B 站输入（支持 BVID/URL/b23短链），短片整片缓存，长片/大体积片按需 Range 拉段，并按需附带字幕 */
+export async function prepareBiliVideo(
+  deps: BiliVideoSourceDeps,
+  args: BiliVideoSourceArgs,
+  signal?: AbortSignal,
+): Promise<PreparedBiliVideo> {
+  const { client, logger } = deps;
+  const { cid, metadata } = await resolveBiliVideoPage(client, args, signal);
+  const { info, pageNo, fullDuration } = metadata;
+  const qn = Math.trunc(args.quality ?? 64);
+  const capBytes = Math.max(1, args.max_mb ?? DEFAULT_MAX_MB) * 1024 * 1024;
 
   const dir = deps.mediaDir ?? join(MEDIA_ROOT, 'video');
   await mkdir(dir, { recursive: true });
@@ -410,7 +401,7 @@ export async function prepareBiliVideo(
       ? { startSeconds: args.startSeconds, endSeconds: args.endSeconds }
       : undefined);
 
-  const { subtitle, subtitleNote, comments, commentsNote } = await fetchBiliExtras(
+  const extras = await fetchBiliExtras(
     client,
     logger,
     info,
@@ -425,22 +416,14 @@ export async function prepareBiliVideo(
     signal,
   );
 
-  const sourceUrl = `https://www.bilibili.com/video/${info.bvid}${pageNo > 1 ? `?p=${pageNo}` : ''}`;
   return {
     localPath: target,
-    sourceUrl,
-    info,
-    pageNo,
-    pageTitle: page?.part ?? '',
+    ...metadata,
     quality: actualQuality,
     bytes,
     cached,
-    fullDuration,
     ...(isClip ? { isClip: true, clipStart, clipEnd } : {}),
-    ...(subtitle !== undefined ? { subtitle } : {}),
-    ...(subtitleNote !== undefined ? { subtitleNote } : {}),
-    ...(comments !== undefined ? { comments } : {}),
-    ...(commentsNote !== undefined ? { commentsNote } : {}),
+    ...extras,
   };
 }
 
@@ -512,7 +495,12 @@ async function fetchBiliExtras(
   })();
 
   await Promise.all([subTask, commentsTask]);
-  return { subtitle, subtitleNote, comments, commentsNote };
+  return {
+    ...(subtitle !== undefined ? { subtitle } : {}),
+    ...(subtitleNote !== undefined ? { subtitleNote } : {}),
+    ...(comments !== undefined ? { comments } : {}),
+    ...(commentsNote !== undefined ? { commentsNote } : {}),
+  };
 }
 
 /** 轻量文本模式：只读取 B 站视频元信息以及请求的字幕/热评，不拉取播放直链也不下载视频 */
@@ -521,39 +509,16 @@ export async function readBiliMetadata(
   args: BiliTextReadArgs,
   signal?: AbortSignal,
 ): Promise<PreparedBiliText> {
-  signal?.throwIfAborted();
   const { client, logger } = deps;
-  const parsed = parseBiliVideoInput(args.input);
-  if (parsed === undefined) {
-    throw new Error(`qqbot_describe_video: 不是有效的 B 站视频链接或 BV 号：${args.input}`);
-  }
-  const resolved = parsed.kind === 'short' ? await client.resolveShortUrl(parsed.url, signal) : parsed;
-  signal?.throwIfAborted();
-
-  const pageNo = Math.max(1, Math.trunc(args.page ?? resolved.page ?? 1));
-  const info = await client.video(
-    resolved.kind === 'bvid' ? { bvid: resolved.bvid } : { aid: resolved.aid },
-    signal,
-  );
-  signal?.throwIfAborted();
-
-  const page = info.pages.find((item) => item.page === pageNo) ?? info.pages[pageNo - 1];
-  const cid = page?.cid ?? (pageNo === 1 ? info.cid : 0);
-  if (!cid) throw new Error(`qqbot_describe_video: ${info.bvid} 没有第 ${pageNo} P`);
-
-  const fullDuration = (page?.duration && page.duration > 0) ? page.duration : info.duration;
-  if (args.startSeconds !== undefined && fullDuration > 0 && args.startSeconds >= fullDuration) {
-    throw new Error(`qqbot_describe_video: start_seconds (${args.startSeconds}s) 超过视频总时长 (${fullDuration}s)`);
-  }
-
+  const { cid, metadata } = await resolveBiliVideoPage(client, args, signal);
   const subRange = args.startSeconds !== undefined || args.endSeconds !== undefined
     ? { startSeconds: args.startSeconds, endSeconds: args.endSeconds }
     : undefined;
 
-  const { subtitle, subtitleNote, comments, commentsNote } = await fetchBiliExtras(
+  const extras = await fetchBiliExtras(
     client,
     logger,
-    info,
+    metadata.info,
     cid,
     {
       includeSubtitle: args.includeSubtitle === true,
@@ -565,18 +530,7 @@ export async function readBiliMetadata(
     signal,
   );
 
-  const sourceUrl = `https://www.bilibili.com/video/${info.bvid}${pageNo > 1 ? `?p=${pageNo}` : ''}`;
-  return {
-    sourceUrl,
-    info,
-    pageNo,
-    pageTitle: page?.part ?? '',
-    fullDuration,
-    ...(subtitle !== undefined ? { subtitle } : {}),
-    ...(subtitleNote !== undefined ? { subtitleNote } : {}),
-    ...(comments !== undefined ? { comments } : {}),
-    ...(commentsNote !== undefined ? { commentsNote } : {}),
-  };
+  return { ...metadata, ...extras };
 }
 
 function appendBiliSubtitleAndComments(

@@ -9,6 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  type AttackRoll,
   type Campaign,
   type Character,
   type PendingAttack,
@@ -18,8 +19,12 @@ import {
   type ReactionDef,
   type ReactionWindow,
   type ReactorOption,
-  WEAPON_MASTERY_LABELS,
+} from './campaign.ts';
+import { WEAPON_MASTERY_LABELS } from './rules.ts';
+import {
   armorClass,
+  canReact,
+  cellOf,
   describePending,
   findCharacter,
   hasActiveShield,
@@ -33,9 +38,8 @@ import {
   requireCharacter,
   reactionsOf,
   roomOf,
-} from './campaign.ts';
+} from './combat-state.ts';
 import { hasCondition } from './conditions.ts';
-import { canReact, cellOf } from './battlefield.ts';
 import { gridOf } from './grid.ts';
 import { actorDistanceFeet } from './size.ts';
 
@@ -82,7 +86,7 @@ export function availableSpellSlots(
   return out;
 }
 
-function tracksSpellSlots(ch: Character): boolean {
+export function tracksSpellSlots(ch: Character): boolean {
   return Object.keys(ch.resources ?? {}).some((k) => parseSlotLevel(k) !== undefined);
 }
 
@@ -131,6 +135,22 @@ export interface AttackOutcome {
   damageType?: string;
 }
 
+function eligiblePlayer(c: Campaign, ch: Character, room: string | undefined): boolean {
+  return ch.kind === 'pc' && !isAbsent(ch) && canReact(ch) && roomOf(c, ch) === room
+    && (c.initiative === undefined || inInitiative(c, ch.name));
+}
+
+// 任一方尚未摆位时，保留询问机会。
+function reactionDistance(c: Campaign, ch: Character, source: Character): number | undefined {
+  const mine = cellOf(c, ch), theirs = cellOf(c, source);
+  if (mine === undefined || theirs === undefined) return undefined;
+  return actorDistanceFeet(mine, ch, theirs, source, gridOf(c.battlemaps?.[mine.room]));
+}
+
+function playerOption(ch: Character, reaction: string): ReactorOption {
+  return { character: ch.name, reaction, ...(isDmDelegated(ch) ? { dmManaged: true } : {}) };
+}
+
 /**
  * 此刻能对这次攻击做点什么的 PC。只看绑了玩家的 PC：NPC 和怪物的反应由 DM 决定，
  * 不该为它们停下来等群里的人。天然 1 改不了，重击挡不掉护盾（尖刻言语减伤、时间变幻重掷、受伤后反击仍可触发）。
@@ -146,13 +166,12 @@ export function eligibleReactors(
 ): ReactorOption[] {
   if (outcome.natural === 1) return [];
   const room = roomOf(c, target);
-  const enemyAttack = (attacker.kind === 'monster') !== (target.kind === 'monster');
-  const attackerCell = cellOf(c, attacker);
+  const nonElemental = outcome.damageType?.trim() && !ELEMENTAL_DAMAGE_RE.test(outcome.damageType);
+  const enemyAttack = attacker.kind === 'monster' && target.kind !== 'monster';
   const preDamage: ReactorOption[] = [];
   const postDamage: ReactorOption[] = [];
   for (const ch of c.characters) {
-    if (ch.kind !== 'pc' || isAbsent(ch) || !canReact(ch) || roomOf(c, ch) !== room) continue;
-    if (c.initiative !== undefined && !inInitiative(c, ch.name)) continue;
+    if (!eligiblePlayer(c, ch, room)) continue;
     // 用过反应或受惊：反手一击、挡攻击这类都不行（天赋类「自己攻击时」的不占反应，不受影响）
     const free = reactionBlocked(c, ch.name) === undefined;
     const shieldAlreadyActive = hasActiveShield(c, ch);
@@ -160,40 +179,34 @@ export function eligibleReactors(
     for (const r of reactionsOf(ch)) {
       if (r.enter === true || r.when === 'foe_casts' || isCounterspellReaction(r.name)) continue;
       if (isShieldReaction(r.name) && shieldAlreadyActive) continue;
-      if (isAbsorbElementsReaction(r.name)) {
-        if (absorbAlreadyActive) continue;
-        if (outcome.damageType !== undefined && outcome.damageType.trim() !== '' && !ELEMENTAL_DAMAGE_RE.test(outcome.damageType)) {
-          continue;
-        }
-      }
+      if (isAbsorbElementsReaction(r.name) && (absorbAlreadyActive || nonElemental)) continue;
       if (!hasReactionResource(ch, r)) continue;
       if (r.range !== undefined) {
-        // 没摆位就不按距离筛：宁可多问一句，也别把够得着的人漏掉
-        const mine = cellOf(c, ch);
-        if (mine !== undefined && attackerCell !== undefined && actorDistanceFeet(mine, ch, attackerCell, attacker, gridOf(c.battlemaps?.[mine.room])) > r.range) continue;
+        const distance = reactionDistance(c, ch, attacker);
+        if (distance !== undefined && distance > r.range) continue;
       }
       if (isDamagedReaction(r)) {
-        if (free && ch.name === target.name && outcome.hit) {
-          postDamage.push({ character: ch.name, reaction: r.name, ...(isDmDelegated(ch) ? { dmManaged: true } : {}) });
-        }
+        if (free && ch.name === target.name && outcome.hit) postDamage.push(playerOption(ch, r.name));
         continue;
       }
-      const when = r.when ?? 'foe_attacks';
-      const fits = when === 'attacking'
-        ? ch.name === attacker.name && !outcome.hit
-        : r.counter === true
-          // 哨兵这类「反手一击」：看的是有人对别人出手，不看有没有打中
-          ? free && enemyAttack && attacker.kind === 'monster' && ch.name !== attacker.name && ch.name !== target.name
-          : when === 'enemy_crit'
-            ? free && enemyAttack && attacker.kind === 'monster' && outcome.crit
-            : when === 'attacked'
-              ? free && ch.name === target.name && outcome.hit && !outcome.crit
-              : free && enemyAttack && attacker.kind === 'monster' && outcome.hit;
-      if (fits) preDamage.push({ character: ch.name, reaction: r.name, ...(isDmDelegated(ch) ? { dmManaged: true } : {}) });
+      if (r.when === 'attacking') {
+        if (ch.name === attacker.name && !outcome.hit) preDamage.push(playerOption(ch, r.name));
+        continue;
+      }
+      if (!free) continue;
+      if (r.counter === true) {
+        // 哨兵看的是对别人出手，不要求命中。
+        if (!enemyAttack || ch.name === attacker.name || ch.name === target.name) continue;
+      } else if (r.when === 'attacked') {
+        if (ch.name !== target.name || !outcome.hit || outcome.crit) continue;
+      } else {
+        const triggered = r.when === 'enemy_crit' ? outcome.crit : outcome.hit;
+        if (!enemyAttack || !triggered) continue;
+      }
+      preDamage.push(playerOption(ch, r.name));
     }
   }
-  if (stage === 'damaged') return postDamage;
-  return preDamage.length > 0 ? preDamage : postDamage;
+  return stage === 'initial' && preDamage.length > 0 ? preDamage : postDamage;
 }
 
 /**
@@ -206,32 +219,22 @@ export function eligibleSpellReactors(
 ): ReactorOption[] {
   if (c.initiative === undefined || caster.kind !== 'monster') return [];
   const room = roomOf(c, caster);
-  const casterCell = cellOf(c, caster);
   const isMagicMissile = options.spellName !== undefined && /^(?:魔法飞弹|Magic Missile)$/i.test(options.spellName.trim());
   const out: ReactorOption[] = [];
   const seen = new Set<string>();
-  const pushOption = (character: string, reaction: string, dmManaged: boolean): void => {
-    const k = `${character}·${reaction}`;
-    if (!seen.has(k)) {
-      seen.add(k);
-      out.push({ character, reaction, ...(dmManaged ? { dmManaged: true } : {}) });
-    }
-  };
   for (const ch of c.characters) {
-    if (ch.kind !== 'pc' || isAbsent(ch) || !canReact(ch) || roomOf(c, ch) !== room) continue;
-    if (!inInitiative(c, ch.name)) continue;
+    if (!eligiblePlayer(c, ch, room)) continue;
     if (reactionBlocked(c, ch.name) !== undefined) continue;
-    const dmManaged = isDmDelegated(ch);
     for (const r of reactionsOf(ch)) {
       if (!hasReactionResource(ch, r)) continue;
       if (r.when === 'foe_casts' || isCounterspellReaction(r.name)) {
-        const range = r.range ?? 60;
-        const mine = cellOf(c, ch);
-        if (mine !== undefined && casterCell !== undefined && actorDistanceFeet(mine, ch, casterCell, caster, gridOf(c.battlemaps?.[mine.room])) > range) continue;
-        pushOption(ch.name, r.name, dmManaged);
-      } else if (isMagicMissile && isShieldReaction(r.name) && options.targets?.includes(ch.name) && !hasActiveShield(c, ch)) {
-        pushOption(ch.name, r.name, dmManaged);
-      }
+        const distance = reactionDistance(c, ch, caster);
+        if (distance !== undefined && distance > (r.range ?? 60)) continue;
+      } else if (!isMagicMissile || !isShieldReaction(r.name) || !options.targets?.includes(ch.name) || hasActiveShield(c, ch)) continue;
+      const key = `${ch.name}·${r.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(playerOption(ch, r.name));
     }
   }
   return out;
@@ -255,17 +258,15 @@ export function hostileSpellcasterHints(
 ): string[] {
   if (c.initiative === undefined || actor.kind === 'monster') return [];
   const room = roomOf(c, actor);
-  const actorCell = cellOf(c, actor);
   const hints: string[] = [];
 
   if (context.kind === 'spell') {
     for (const m of c.characters) {
-      if (m.kind !== 'monster' || isOut(m) || !canReact(m) || roomOf(c, m) !== room) continue;
+      if (m.kind !== 'monster' || !canReact(m) || roomOf(c, m) !== room) continue;
       if (!inInitiative(c, m.name) || reactionBlocked(c, m.name) !== undefined) continue;
       const counter = reactionsOf(m).find((r) => (r.when === 'foe_casts' || isCounterspellReaction(r.name)) && hasReactionResource(m, r));
       if (counter === undefined) continue;
-      const mCell = cellOf(c, m);
-      const dist = mCell !== undefined && actorCell !== undefined ? actorDistanceFeet(mCell, m, actorCell, actor, gridOf(c.battlemaps?.[mCell.room])) : undefined;
+      const dist = reactionDistance(c, m, actor);
       if (dist !== undefined && dist > (counter.range ?? 60)) continue;
       const slots = availableSpellSlots(m, 3);
       const slotDesc = slots.length > 0 ? slots.map((s) => `${s.key} ${s.current}/${s.max}`).join('、') : '按角色卡施法能力';
@@ -279,7 +280,7 @@ export function hostileSpellcasterHints(
   }
 
   const target = context.target;
-  if (target === undefined || target.kind !== 'monster' || isOut(target) || !canReact(target)) return [];
+  if (target === undefined || target.kind !== 'monster' || !canReact(target)) return [];
   if (!inInitiative(c, target.name) || reactionBlocked(c, target.name) !== undefined || context.crit === true || hasActiveShield(c, target)) return [];
   const shield = reactionsOf(target).find((r) => isShieldReaction(r.name) && hasReactionResource(target, r));
   if (shield === undefined) return [];
@@ -335,10 +336,15 @@ export function mergeReactors(...lists: ReactorOption[][]): ReactorOption[] {
   return out;
 }
 
-/** 改完数值后现在算不算命中；天然 20 必中、天然 1 必失 */
-export function pendingHit(p: PendingAttack): boolean {
-  if (p.crit) return true;
-  return p.natural !== 1 && p.total + p.attackMod >= p.ac + p.acMod;
+/** 天然重击必中、天然 1 必失，其余看反应修正后的攻击和 AC。 */
+export function pendingHit(p: AttackRoll): boolean {
+  return p.crit || (p.natural !== 1 && p.total + p.attackMod >= p.ac + p.acMod);
+}
+
+/** 近距麻痹等效果只有在命中后才转重击。 */
+export function attackOutcome(p: AttackRoll): AttackOutcome {
+  const hit = pendingHit(p);
+  return { hit, crit: p.crit || (hit && p.autoCritOnHit === true), natural: p.natural, damageType: p.damageType };
 }
 
 /** 豁免/检定的这一骰现在过没过；没给 DC 时不知道 */
@@ -529,6 +535,17 @@ export function chooseReaction(c: Campaign, p: ReactionWindow, senderId: string,
   return grant;
 }
 
+/** 已绑定玩家且非 DM 托管的 PC，反应必须由玩家确认。 */
+export function isPlayerReactor(ch: Character | undefined): ch is Character & { kind: 'pc'; playerId: string } {
+  return ch?.kind === 'pc' && ch.playerId !== undefined && !isDmDelegated(ch);
+}
+
+/** 未指定技能时查找该角色在本窗口的首条有效授权。 */
+export function reactionGrant(p: ReactionWindow, character: string, name?: string): ReactorOption | undefined {
+  return p.claimed.find((r) => r.character === character && typeof r.authorization === 'string' && r.authorization.length > 0
+    && (name === undefined || sameReactionName(r.reaction, name)));
+}
+
 /**
  * 在资源、随机数和反应名额发生变化之前检查，过期/撤回的排队调用不能扣账。
  * - 若调用方显式传了 dmOverride=true：允许 DM 覆盖授权直接结算（适用于托管角色、口语未命中解析、临时改判等，机械规则仍由 findReactor 校验）；
@@ -544,13 +561,10 @@ export function assertReactionAuthorized(
 ): void {
   if (options.dmOverride === true) return;
   if (p.declined.includes(ch.name)) throw new Error(`${ch.name} 本人已选择不用，不能结算反应或扣资源；需要本人重新确认（确需由 DM 覆盖请传 dm_override=true）`);
-  if (ch.kind !== 'pc' || ch.playerId === undefined || isDmDelegated(ch)) return;
-  const activeGrant = p.claimed.find((r) => r.character === ch.name && sameReactionName(r.reaction, name) && typeof r.authorization === 'string' && r.authorization.length > 0);
-  if (typeof authorization === 'string' && authorization.trim() !== '') {
-    if (activeGrant !== undefined && activeGrant.authorization === authorization.trim()) return;
-  } else if (authorization === undefined || authorization === '') {
-    if (activeGrant !== undefined) return;
-  }
+  if (!isPlayerReactor(ch)) return;
+  const grant = reactionGrant(p, ch.name, name);
+  if (grant && (authorization === undefined || authorization === ''
+    || (typeof authorization === 'string' && grant.authorization === authorization.trim()))) return;
   const actorDesc = ch.delegated?.mode === 'player' ? '本人或受托托管玩家' : '本人';
   throw new Error(
     `${ch.name} 的「${name}」没有本次窗口的有效授权。请等${actorDesc}点按钮或直接口头宣告使用；照系统消息传 authorization，declared_by 不能代替同意。`
@@ -817,7 +831,7 @@ export function reactionReplyNote(c: Campaign, reply: ReactionReply): string {
   }
   const otherUnclaimed = waitingOn(p).filter((name) =>
     !reply.characters.includes(name)
-    && !p.claimed.some((r) => r.character === name && typeof r.authorization === 'string' && r.authorization.length > 0),
+    && !reactionGrant(p, name),
   );
   const coexistWarn = otherUnclaimed.length > 0
     ? ` ⚠️ 窗口内还有 ${otherUnclaimed.join('、')} 尚未表态（多个反应如尖刻言语与护盾术可共存叠加）：请先只结算本次反应并播报改后局面，切勿传 settle=true，也严禁替 ${otherUnclaimed.join('、')} 传 decline！`
@@ -877,24 +891,29 @@ export function refreshReactors(c: Campaign, p: PendingAttack): ReactorOption[] 
   if (attacker === undefined || target === undefined) return [];
   const answered = new Set([...p.declined, ...p.used.map((u) => u.by), ...p.claimed.map((o) => o.character)]);
   const keep = p.reactors.filter((r) => r.manual === true || answered.has(r.character));
-  const fresh = eligibleReactors(c, attacker, target, { hit: pendingHit(p), crit: p.crit, natural: p.natural, ...(p.damageType !== undefined ? { damageType: p.damageType } : {}) })
+  const fresh = eligibleReactors(c, attacker, target, attackOutcome(p))
     .filter((r) => !answered.has(r.character) && !keep.some((k) => k.character === r.character && k.reaction === r.reaction));
   const before = new Set(p.reactors.map((r) => `${r.character}·${r.reaction}`));
   p.reactors = [...keep, ...fresh];
   return fresh.filter((r) => !before.has(`${r.character}·${r.reaction}`));
 }
 
+/** 伤害表达式缺失时还需 DM 补掷，不能视为 0 伤害。开放窗口与退还名额共用同一判定。 */
+export function canTriggerDamagedReaction(p: PendingAttack): boolean {
+  return p.countered !== true && pendingHit(p) && (p.rawDamage === undefined || p.rawDamage + p.damageMod > 0);
+}
+
 /**
  * 改命中阶段全部答复后，若最终仍命中且造成伤害，解锁目标的「受伤后反应」（迷雾逃生、炼狱叱喝等）。
  */
 export function unlockDamagedReactors(c: Campaign, p: PendingAttack): ReactorOption[] {
-  if (p.countered === true || !pendingHit(p) || (p.rawDamage !== undefined && Math.max(0, p.rawDamage + p.damageMod) <= 0)) return [];
+  if (!canTriggerDamagedReaction(p)) return [];
   const attacker = findCharacter(c, p.attacker);
   const target = findCharacter(c, p.target);
   if (attacker === undefined || target === undefined) return [];
   const answered = new Set([...p.declined, ...p.used.map((u) => u.by), ...p.claimed.map((o) => o.character)]);
   const existing = new Set(p.reactors.map((r) => `${r.character}·${r.reaction}`));
-  const fresh = eligibleReactors(c, attacker, target, { hit: true, crit: p.crit, natural: p.natural, ...(p.damageType !== undefined ? { damageType: p.damageType } : {}) }, 'damaged')
+  const fresh = eligibleReactors(c, attacker, target, attackOutcome(p), 'damaged')
     .filter((r) => !answered.has(r.character) && !existing.has(`${r.character}·${r.reaction}`));
   if (fresh.length > 0) p.reactors = [...p.reactors, ...fresh];
   return fresh;

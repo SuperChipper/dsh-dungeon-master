@@ -15,7 +15,7 @@ import {
   savePendingScheduleMigrations,
   type ScheduleServiceLike,
 } from './schedule-migration.ts';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { DEFAULT_PERSONA_ID } from '../features/persona-store.ts';
 import type { ChatScope } from '../types.ts';
 
@@ -364,11 +364,9 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
     const cancel = vi.fn();
     const dispose = vi.fn(async () => {});
     const record = { sessionId: oldSession, agent: { status: 'idle', cancel }, handle: { dispose } };
-    const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const manager = createSessionManagerHarness({
       config: { appId: 'app' },
       sessions: new Map(options.live ? [[key, record]] : []),
-      modelSelections: new Map(),
-      pendingScheduleMigrations: new Map(),
       retiredSessionIds: new Map(),
       personaStore: {
         currentId: () => current,
@@ -528,24 +526,17 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
 describe('SessionManager schedule migration', () => {
   const newSession = 'new-session';
   function harness(schedule: ScheduleServiceLike | undefined) {
-    // 只测迁移逻辑：用最小的 this 调用原型方法
-    const proto = SessionManager.prototype as unknown as {
-      captureScheduleMigrations(key: string, oldSessionId: string): void;
-      takeScheduleMigration(scope: string, peerId: string): Promise<string | undefined>;
-      getScheduleService(): ScheduleServiceLike | undefined;
-    };
-    const self = {
-      pendingScheduleMigrations: new Map(),
-      logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-      ctx: { get: (name: string) => (name === 'schedule' ? schedule : undefined) },
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const manager = createSessionManagerHarness({
+      logger,
+      ctx: { get: (name: string) => name === 'schedule' ? schedule : undefined },
       sessionKey: (scope: string, peerId: string) => `${scope}:${peerId}`,
       sessionIdFor: () => newSession,
-      getScheduleService: proto.getScheduleService,
-    };
+    });
     return {
-      capture: (oldSessionId: string) => proto.captureScheduleMigrations.call(self, 'group:g1', oldSessionId),
-      take: () => proto.takeScheduleMigration.call(self, 'group', 'g1'),
-      logger: self.logger,
+      capture: (oldSessionId: string) => manager['schedules'].capture('group:g1', oldSessionId),
+      take: () => manager.takeScheduleMigration('group', 'g1'),
+      logger,
     };
   }
 
@@ -596,6 +587,64 @@ describe('SessionManager schedule migration', () => {
     expect(hint).toContain('早报-schedule-b');
     expect(hint).not.toContain('早报-schedule-a');
     expect(edit).toHaveBeenCalledTimes(2);
+  });
+
+  it('立即改绑等待宿主时再次 /new，保留新增批次，首次入站等待迁移锁', async () => {
+    vi.stubEnv('DSH_HOME', homeWith({
+      'schedule-a': dailyTask('schedule-a', oldSession),
+      'schedule-b': dailyTask('schedule-b', 'middle'),
+    }));
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const edit = vi.fn(async ({ id }: { id: string }) => {
+      if (id === 'schedule-a') await wait;
+      return { id };
+    });
+    const manager = createSessionManagerHarness({
+      sessionKey: () => 'k',
+      sessionIdFor: () => 'latest',
+      ctx: { get: () => ({ edit }) },
+    });
+    const queue = manager['schedules'];
+    queue.capture('k', oldSession);
+    const moving = queue.immediate('k', oldSession, 'middle', {
+      service: () => ({ edit }), currentId: () => 'middle', healthy: async () => true,
+    });
+    await vi.waitFor(() => expect(edit).toHaveBeenCalledOnce());
+    queue.capture('k', 'middle');
+    const taking = manager.takeScheduleMigration('group', 'g1');
+    await Promise.resolve();
+    expect(edit).toHaveBeenCalledOnce();
+    finish();
+    await moving;
+    expect(await taking).toBeUndefined();
+    expect(edit).toHaveBeenCalledTimes(2);
+    expect(edit).toHaveBeenLastCalledWith({
+      id: 'schedule-b', action: 'update', patch: { target: { kind: 'session', sessionId: 'latest' } },
+    });
+  });
+
+  it('改绑期间重新捕获同一来源时只清掉成功的任务，保留失败项、同名新任务和新来源', async () => {
+    const queue = createSessionManagerHarness({})['schedules'];
+    const original = { sourceId: 'a', title: '早报', prompt: '已改绑' };
+    const failed = { sourceId: 'b', title: '早报', prompt: '重试' };
+    queue.capture('k', oldSession, [original, failed]);
+    const edit = vi.fn(async ({ id }: { id: string }) => {
+      if (id === 'b') throw new Error('schedule_conflict');
+      queue.capture('k', oldSession, [
+        { ...original, title: '已改名' }, { ...failed }, { ...original, sourceId: 'c' },
+        { title: '早报', prompt: '缺少 ID' },
+      ]);
+      queue.capture('k', 'middle', [{ ...original }]);
+      return { id };
+    });
+    await queue.immediate('k', oldSession, 'middle', {
+      service: () => ({ edit }), currentId: () => 'middle', healthy: async () => true,
+    });
+    const retry = vi.fn(async ({ id }: { id: string }) => ({ id }));
+    const hint = await queue.take('k', () => ({ edit: retry }), () => newSession);
+    expect(retry.mock.calls.map(([task]) => task.id)).toEqual(['b', 'c', 'a']);
+    expect(hint).toContain('缺少 ID');
   });
 
   it('连续 /new 时不丢前一批', async () => {

@@ -7,7 +7,7 @@ import { Session, SessionId } from '@deepseek-ai/dsh-session';
 import { newCommand } from '../commands/session.ts';
 import { PersonaHandoffStore } from '../features/persona-handoff.ts';
 import { PersonaStore } from '../features/persona-store.ts';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { SessionEventLike, SessionRecord } from './types.ts';
 import type { ChatScope } from '../types.ts';
 
@@ -68,7 +68,7 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
     sessions.set(key, record);
     return record;
   });
-  const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+  const manager = createSessionManagerHarness({
     sessions,
     personaStore: {
       handoffs, currentId: () => current,
@@ -76,7 +76,7 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
       select, sessionFor: (_peer: string, id: string) => remembered.get(id),
     },
     modelResolver: { getSessionId: () => currentSession, setSessionId: (_key: string, id: string) => { currentSession = id; }, getEffectiveRoute: () => ({ provider: 'p', model: 'm' }), setOverride: modelPin },
-    modelSelections: new Map(), pendingScheduleMigrations: new Map(), retiredSessionIds: new Map(),
+    retiredSessionIds: new Map(),
     captureScheduleMigrations: vi.fn(), openSession,
     config: { appId: 'app' },
     ctx: { get: (name: string) => name === 'llm' ? llm : name === 'sessionController' && options.selected ? { agents: { selectionFor: (agent: unknown) => agent === source.agent ? { current: options.selected } : undefined } } : undefined },
@@ -152,7 +152,7 @@ describe('人格交接生命周期', () => {
     const session = Session.create(SessionId('f2e86374-ce41-401b-a241-fd899eebd642'));
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '目标人格自己的历史' }], source: { kind: 'user' } }), { surfaceOp: 'append' });
     const pending: ReturnType<typeof createUserMessage>[] = [];
-    h.target.agent = { ...h.target.agent, session, send: (message) => {
+    h.target.agent = { ...h.target.agent, session: session as SessionRecord['agent']['session'], send: (message) => {
       pending.push(message as ReturnType<typeof createUserMessage>);
       session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] } as never);
     } };
@@ -296,7 +296,7 @@ describe('人格交接生命周期', () => {
 
     const reopened1 = new PersonaStore({ dir: personaDir, statePath });
     let resolvedSessionId = 's0';
-    const mgr1 = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const mgr1 = createSessionManagerHarness({
       personaStore: reopened1,
       modelResolver: { setSessionId: (_k: string, id: string) => { resolvedSessionId = id; } },
       retiredSessionIds: new Map<string, string>(),
@@ -324,7 +324,7 @@ describe('人格交接生命周期', () => {
 
     const reopened2 = new PersonaStore({ dir: personaDir, statePath });
     const setSessionId = vi.fn();
-    const mgr2 = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const mgr2 = createSessionManagerHarness({
       personaStore: reopened2,
       modelResolver: { setSessionId },
       retiredSessionIds: new Map<string, string>(),

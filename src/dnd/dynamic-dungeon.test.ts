@@ -6,6 +6,7 @@ import { type Adventure, AdventureLibrary } from './adventure.ts';
 import {
   CampaignStore,
   armorClass,
+  changeCondition,
   playerStatus,
   requireCharacter,
   summarize,
@@ -134,7 +135,7 @@ function setupTable(rollValue = 10) {
       ac: 16,
       level: 5,
       abilities: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 12 },
-      skills: ['威吓', '游说'],
+      skills: ['intimidation', 'persuasion'],
       weapons: [{ name: '长剑', damage: '1d8', ability: 'str' }],
     });
     upsertCharacter(c, {
@@ -147,7 +148,7 @@ function setupTable(rollValue = 10) {
       ac: 13,
       level: 5,
       abilities: { str: 8, dex: 14, con: 12, int: 16, wis: 12, cha: 14 },
-      skills: ['游说', '洞悉'],
+      skills: ['persuasion', 'insight'],
     });
     upsertCharacter(c, {
       name: '地精哨兵',
@@ -292,7 +293,12 @@ describe('跨房间守卫上下文、轮次提醒与一键增援（alert / reinf
 
     // 玩家视角不泄露轮次提醒
     expect(playerStatus(t.load(), t.adv, 'P1')).not.toContain('东侧营房的熊地精');
-    expect(summarizeCombat(t.load(), t.adv)).toContain('待触发轮次提醒');
+    const campaign = t.load();
+    const reminder = (summary: string) => summary.split('\n').find(line => line.startsWith('待触发轮次提醒'));
+    const dmReminder = reminder(summarize(campaign, t.adv));
+    expect(dmReminder).toContain('东侧营房的熊地精');
+    expect(reminder(summarizeCombat(campaign, t.adv))).toBe(dmReminder);
+    expect(reminder(playerStatus(campaign, t.adv, 'P1'))).toBeUndefined();
 
     // 推进完第 1 轮（3 个参战者：法师/战士/地精哨兵，推进 3 次进入第 2 轮）
     let round2Out = '';
@@ -487,9 +493,10 @@ describe('Boss 场景护盾节点（defense_mod.while_alive）与神话/半血�
         maxHp: 30,
         hp: 30,
         ac: 15,
-        conditions: ['中毒', '束缚'],
         traits: ['符石护盾', '不灭魔核'],
       });
+      changeCondition(c, '黑曜魔像', '中毒', true);
+      changeCondition(c, '黑曜魔像', '束缚', true);
       upsertCharacter(c, { name: '护盾符石1', kind: 'monster', room: 'hall', maxHp: 10, hp: 10, ac: 10 });
       upsertCharacter(c, { name: '护盾符石2', kind: 'monster', room: 'hall', maxHp: 10, hp: 10, ac: 10 });
       upsertCharacter(c, {
@@ -518,6 +525,7 @@ describe('Boss 场景护盾节点（defense_mod.while_alive）与神话/半血�
     expect(armorClass(t.load(), requireCharacter(t.load(), '黑曜魔像'))).toBe(15);
 
     // 4. 一记 43 点超高爆发直接打穿剩余 25 HP：触发神话二阶段（不死、清中毒/束缚、满血 30 + 10 临时 HP、挂炽炎姿态）
+    expect(requireCharacter(t.load(), '黑曜魔像').conditions).toEqual(expect.arrayContaining(['中毒', '束缚']));
     const phaseOut = await t.call('dnd_apply', { target: '黑曜魔像', damage: 43, damage_type: '光耀' });
     expect(phaseOut).toContain('神话转阶段「不灭魔核」');
     expect(phaseOut).toContain('魔核碎裂，熔岩外壳剥落');

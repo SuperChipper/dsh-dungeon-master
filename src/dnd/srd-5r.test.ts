@@ -13,6 +13,7 @@ import {
   type SrdFetcher,
   type SrdFetchResponse,
 } from './srd-lookup.ts';
+import { requireSrdMonsterInput } from './tools/srd-data.ts';
 import { registerSrdTools } from './tools/srd.ts';
 import { createToolKit, type DndToolDeps } from './tools/shared.ts';
 import { dndCommand } from '../commands/dnd.ts';
@@ -75,6 +76,27 @@ function makeDndSetup(defaultRuleset?: '5e' | '5r') {
 }
 
 describe('5R SRD 5.2 查询与 2014 回退', () => {
+  it('2014 建卡只选有明确攻击加值的动作，不把前一段动作说明当成攻击数据', async () => {
+    const monster = {
+      index: 'wolf', armor_class: [{ value: 13 }], speed: { walk: '40 ft.' },
+      actions: [
+        { name: '示例', desc: '+9 to hit, reach 10 ft. (4d6)' },
+        { name: '啃咬', attack_bonus: 4, damage: [{ from: { options: [{ damage_dice: '2d4 + 2' }] } }] },
+      ],
+    };
+    const { input, fallbackFrom5r } = await requireSrdMonsterInput('wolf', '5e', {
+      list: [{ index: 'wolf', name: 'Wolf' }],
+      fetcher: async (url) => {
+        expect(url).toContain('/api/2014/monsters/wolf');
+        return jsonResponse(monster);
+      },
+    });
+    expect(fallbackFrom5r).toBe(false);
+    expect(input).toMatchObject({ srd: 'wolf', ac: 13, speed: 40, reach: 10, attackBonus: 4, damage: '2d4+2', notes: '攻击：啃咬' });
+    const modern = srdMonsterInputFromResult({ kind: 'monsters', ruleset: '5r', source: '2024-open5e', fallbackFrom5r: false, data: monster });
+    expect(modern).toMatchObject({ attackBonus: 9, damage: '4d6', notes: '攻击：示例' });
+  });
+
   it('5e 团直连 2014 SRD 5.1，不请求 Open5e 或 /api/2024', async () => {
     const urls: string[] = [];
     const fetcher: SrdFetcher = async (url) => {
@@ -398,6 +420,7 @@ describe('DndService 5R 守则注入与 /dnd start|new|ruleset、dnd_srd 接线'
 
     const registered: Array<{ name: string; execute: (args: unknown, exec: unknown) => Promise<{ text: string }> }> = [];
     const deps: DndToolDeps = {
+      sendImage: async () => {},
       service: t.service,
       manager: t.manager as never,
       logger: silentLogger,

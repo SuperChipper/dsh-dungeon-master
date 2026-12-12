@@ -252,7 +252,7 @@ function slugFromEntry(item: Record<string, unknown>): string {
   return stripped.trim().toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
 }
 
-async function fetchDnd5eApiList(
+export async function fetchDnd5eApiList(
   apiVersion: '2014' | '2024',
   kind: SrdKind,
   options: SrdLookupOptions,
@@ -283,7 +283,7 @@ async function fetchDnd5eApiList(
   }
 }
 
-async function fetchDnd5eApiDetail(
+export async function fetchDnd5eApiDetail(
   apiVersion: '2014' | '2024',
   kind: SrdKind,
   rawIndex: string,
@@ -465,20 +465,10 @@ export function formatSrdForRuleset(kind: SrdKind, result: SrdLookupForRulesetRe
     );
     if (higher) bodyLines.push(`升环：${higher}`);
   } else {
-    const ac = Array.isArray(data.armor_class)
-      ? (isRecord(data.armor_class[0]) ? data.armor_class[0].value : data.armor_class[0])
-      : (isRecord(data.armor_class) ? data.armor_class.value : data.armor_class);
+    const ac = armorValue(data.armor_class);
     const abilityScores = isRecord(data.ability_scores) ? data.ability_scores : undefined;
-    const abilityKeys = [
-      ['STR', 'strength', 'str'],
-      ['DEX', 'dexterity', 'dex'],
-      ['CON', 'constitution', 'con'],
-      ['INT', 'intelligence', 'int'],
-      ['WIS', 'wisdom', 'wis'],
-      ['CHA', 'charisma', 'cha'],
-    ] as const;
-    const abilitiesLine = abilityKeys
-      .map(([label, longKey, shortKey]) => `${label} ${String(data[longKey] ?? abilityScores?.[shortKey] ?? '?')}`)
+    const abilitiesLine = ABILITIES
+      .map((key) => `${key.toUpperCase()} ${String(data[SRD_ABILITY_KEYS[key]] ?? abilityScores?.[key] ?? '?')}`)
       .join(' ');
     const hitDice = asString(data.hit_points_dice) ?? asString(data.hit_dice) ?? '';
     const traits = formatNamedList(data.special_abilities ?? data.traits, 600);
@@ -496,32 +486,45 @@ export function formatSrdForRuleset(kind: SrdKind, result: SrdLookupForRulesetRe
   return parts.join('\n');
 }
 
+export const SRD_ABILITY_KEYS = {
+  str: 'strength', dex: 'dexterity', con: 'constitution', int: 'intelligence', wis: 'wisdom', cha: 'charisma',
+} as const satisfies Record<Ability, string>;
+
+function armorValue(raw: unknown): unknown {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  return isRecord(first) ? first.value : first;
+}
+
+function firstDamage(damage: Record<string, unknown>): string | undefined {
+  const from = damage.from as { options?: { damage_dice?: unknown }[] } | undefined;
+  const dice = damage.damage_dice ?? from?.options?.[0]?.damage_dice;
+  return typeof dice === 'string' ? dice.replace(/\s+/g, '') : undefined;
+}
+
 const SRD_TRAIT_MAP: Record<string, string> = {
   'Undead Fortitude': '不死坚韧',
   'Pack Tactics': '集群战术',
   'Blood Frenzy': '血腥狂乱',
 };
 
-function parseActionAttack(action: Record<string, unknown>): { attackBonus?: number; damage?: string } {
-  const desc = asString(action.desc) ?? '';
-  let attackBonus = asNumber(action.attack_bonus);
-  if (attackBonus === undefined) {
-    const hitMatch = /([+-]\d+)\s*to\s*hit/i.exec(desc);
-    if (hitMatch !== null) attackBonus = Number(hitMatch[1]);
+function firstAttack(actions: Record<string, unknown>[], inferFromText: boolean) {
+  for (const action of actions) {
+    const desc = inferFromText ? asString(action.desc) ?? '' : '';
+    let attackBonus = asNumber(action.attack_bonus);
+    if (attackBonus === undefined) {
+      const hit = /([+-]\d+)\s*to\s*hit/i.exec(desc);
+      if (!hit) continue;
+      attackBonus = Number(hit[1]);
+    }
+    let damage: string | undefined;
+    if (Array.isArray(action.damage) && isRecord(action.damage[0])) {
+      damage = firstDamage(action.damage[0]);
+    } else if (inferFromText) {
+      const dice = typeof action.damage_dice === 'string' ? action.damage_dice : /\((\d+d\d+(?:\s*[+-]\s*\d+)?)\)/.exec(desc)?.[1];
+      damage = dice?.replace(/\s+/g, '');
+    }
+    return { name: String(inferFromText ? action.name ?? '' : action.name), attackBonus, damage };
   }
-  type SrdDamage = { damage_dice?: unknown; from?: { options?: Array<{ damage_dice?: unknown }> } };
-  let damage: string | undefined;
-  if (Array.isArray(action.damage) && action.damage.length > 0 && isRecord(action.damage[0])) {
-    const first = action.damage[0] as SrdDamage;
-    const rawDice = first.damage_dice ?? first.from?.options?.[0]?.damage_dice;
-    if (typeof rawDice === 'string') damage = rawDice.replace(/\s+/g, '');
-  } else if (typeof action.damage_dice === 'string') {
-    damage = action.damage_dice.replace(/\s+/g, '');
-  } else {
-    const diceMatch = /\((\d+d\d+(?:\s*[+-]\s*\d+)?)\)/.exec(desc);
-    if (diceMatch !== null) damage = diceMatch[1]!.replace(/\s+/g, '');
-  }
-  return { attackBonus, damage };
 }
 
 /** 将 5e / 5R SRD 怪物查询结果转为 `CharacterInput`（缺省字段与 2014 解析完全兼容） */
@@ -530,38 +533,57 @@ export function srdMonsterInputFromResult(result: SrdLookupForRulesetResult): Om
     throw new Error(candidatesText(result.query, result.candidates));
   }
   const data = result.data;
-  const ac = Array.isArray(data.armor_class)
-    ? asNumber(isRecord(data.armor_class[0]) ? data.armor_class[0].value : data.armor_class[0])
-    : (isRecord(data.armor_class) ? asNumber(data.armor_class.value) : asNumber(data.armor_class));
+  const specials = Array.isArray(data.special_abilities) ? data.special_abilities : data.traits;
+  const immune = data.condition_immunities;
+  const immunities = Array.isArray(immune)
+    ? immune.map((item) => isRecord(item) ? asString(item.index) ?? asString(item.name) : asString(item)?.trim()).filter((v) => v !== undefined)
+    : asString(immune)?.split(',').map((s) => s.trim()).filter(Boolean);
+  return monsterInput(data, {
+    srd: slugFromEntry(data) || String(data.index ?? ''), ac: asNumber(armorValue(data.armor_class)),
+    size: isRecord(data.size) ? data.size.name ?? data.size.key : data.size,
+    scores: isRecord(data.ability_scores) ? data.ability_scores : undefined,
+    specials: Array.isArray(specials) ? specials.filter(isRecord).map((s) => String(s.name ?? '')).filter(Boolean) : [],
+    immunities, inferFromText: true,
+  });
+}
 
-  const longKeys: Record<Ability, string> = {
-    str: 'strength', dex: 'dexterity', con: 'constitution', int: 'intelligence', wis: 'wisdom', cha: 'charisma',
-  };
-  const abilityScores = isRecord(data.ability_scores) ? data.ability_scores : undefined;
+/** 直接读 2014 JSON 时保留原 index，只取显式的 attack_bonus 和 damage，不能从描述推断另一招。 */
+export function srdMonsterInput(data: Record<string, unknown>): Omit<CharacterInput, 'name'> {
+  const armor = data.armor_class;
+  const immune = data.condition_immunities;
+  const specials = data.special_abilities;
+  return monsterInput(data, {
+    srd: String(data.index ?? ''), ac: asNumber(Array.isArray(armor) ? armor[0]?.value : armor), size: data.size,
+    specials: Array.isArray(specials) ? specials.filter(isRecord).map((s) => String(s.name)) : [],
+    immunities: Array.isArray(immune) ? immune.flatMap((item) => {
+      const name = typeof item === 'string' ? item : item?.index ?? item?.name;
+      return typeof name === 'string' ? [name] : [];
+    }) : undefined,
+    inferFromText: false,
+  });
+}
+
+interface MonsterFields {
+  srd: string;
+  ac?: number;
+  size: unknown;
+  scores?: Record<string, unknown>;
+  specials: string[];
+  immunities?: string[];
+  inferFromText: boolean;
+}
+
+function monsterInput(data: Record<string, unknown>, fields: MonsterFields): Omit<CharacterInput, 'name'> {
+  const { srd, ac, size, scores, specials, immunities } = fields;
   const abilities: Partial<Record<Ability, number>> = {};
   for (const a of ABILITIES) {
-    const v = asNumber(data[longKeys[a]]) ?? asNumber(abilityScores?.[a]);
+    const v = asNumber(data[SRD_ABILITY_KEYS[a]]) ?? asNumber(scores?.[a]);
     if (v !== undefined) abilities[a] = v;
   }
-
   const actions = Array.isArray(data.actions) ? data.actions.filter(isRecord) : [];
-  let chosenAttack: { name?: unknown; attackBonus: number; damage?: string } | undefined;
-  for (const act of actions) {
-    const parsed = parseActionAttack(act);
-    if (parsed.attackBonus !== undefined) {
-      chosenAttack = { name: act.name, attackBonus: parsed.attackBonus, damage: parsed.damage };
-      break;
-    }
-  }
-
-  const rawSpecials = Array.isArray(data.special_abilities)
-    ? data.special_abilities
-    : (Array.isArray(data.traits) ? data.traits : []);
-  const specials = rawSpecials.filter(isRecord);
-  const traits = specials.map((s) => SRD_TRAIT_MAP[String(s.name)]).filter((t): t is string => t !== undefined);
-
-  const srdSlug = slugFromEntry(data) || String(data.index ?? '');
-  const input: Omit<CharacterInput, 'name'> = { kind: 'monster', abilities, srd: srdSlug };
+  const chosenAttack = firstAttack(actions, fields.inferFromText);
+  const traits = specials.map((name) => SRD_TRAIT_MAP[name]).filter((t) => t !== undefined);
+  const input: Omit<CharacterInput, 'name'> = { kind: 'monster', abilities, srd };
   if (ac !== undefined) input.ac = ac;
   const hp = asNumber(data.hit_points);
   if (hp !== undefined) input.maxHp = hp;
@@ -571,18 +593,7 @@ export function srdMonsterInputFromResult(result: SrdLookupForRulesetResult): Om
   }
   if (traits.length > 0) input.traits = traits;
 
-  if (Array.isArray(data.condition_immunities)) {
-    input.conditionImmunities = data.condition_immunities.flatMap((item) => {
-      if (typeof item === 'string') return item.trim() ? [item.trim()] : [];
-      if (isRecord(item)) {
-        const name = asString(item.index) ?? asString(item.name);
-        return name !== undefined ? [name] : [];
-      }
-      return [];
-    });
-  } else if (typeof data.condition_immunities === 'string' && data.condition_immunities.trim() !== '') {
-    input.conditionImmunities = data.condition_immunities.split(',').map((s) => s.trim()).filter(Boolean);
-  }
+  if (immunities) input.conditionImmunities = immunities;
 
   const speedObj = isRecord(data.speed) ? data.speed : undefined;
   const walk = /(\d+)/.exec(String(speedObj?.walk ?? ''));
@@ -591,26 +602,17 @@ export function srdMonsterInputFromResult(result: SrdLookupForRulesetResult): Om
   if (fly !== null && Number(fly[1]) > 0) input.flySpeed = Number(fly[1]);
   if (speedObj?.hover === true) input.hover = true;
 
-  const rawSize = isRecord(data.size) ? (data.size.name ?? data.size.key) : data.size;
-  const parsedSize = parseCreatureSize(rawSize);
+  const parsedSize = parseCreatureSize(size);
   if (parsedSize !== undefined && parsedSize !== 'medium') input.size = parsedSize;
 
   let maxReach = 5;
   for (const act of actions) {
-    const desc = typeof act.desc === 'string' ? act.desc : '';
-    const rm = /reach\s+(\d+)\s*ft/i.exec(desc);
-    if (rm !== null) {
-      const r = Number(rm[1]);
-      if (Number.isInteger(r) && r > maxReach && r <= 60) maxReach = r;
-    }
+    const reach = Number(/reach\s+(\d+)\s*ft/i.exec(asString(act.desc) ?? '')?.[1]);
+    if (reach > maxReach && reach <= 60) maxReach = reach;
   }
   if (maxReach > 5) input.reach = maxReach;
 
-  const notes = [
-    chosenAttack !== undefined ? `攻击：${String(chosenAttack.name ?? '')}` : '',
-    specials.map((s) => String(s.name ?? '')).filter(Boolean).join('、'),
-  ].filter(Boolean).join('；');
+  const notes = [chosenAttack && `攻击：${chosenAttack.name}`, specials.join('、')].filter(Boolean).join('；');
   if (notes) input.notes = notes;
-
   return input;
 }

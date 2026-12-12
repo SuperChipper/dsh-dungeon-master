@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { CompactOutcome, DshAgent, SessionRecord } from './types.ts';
 
 function makeLogger() {
@@ -10,7 +10,7 @@ function createHarness(overrides: Record<string, unknown> = {}) {
   const logger = makeLogger();
   const sessions = new Map<string, SessionRecord>();
   const ctxMap = new Map<string, unknown>();
-  const self: Record<string, unknown> = {
+  const self = createSessionManagerHarness({
     config: { appId: 'app', autoCompactTokens: 120000, autoCompactPrivateRatio: 0.5, autoCompactDeferOnTools: true },
     logger,
     sessions,
@@ -26,22 +26,10 @@ function createHarness(overrides: Record<string, unknown> = {}) {
     resolvePersistedPreset: vi.fn(async () => undefined),
     getEffectivePresetByKey: vi.fn(() => undefined),
     composePreset: vi.fn(async () => ({})),
-    sessionKey: SessionManager.prototype.sessionKey,
-    currentSessionId: (SessionManager.prototype as unknown as { currentSessionId: unknown }).currentSessionId,
-    deriveSessionId: (SessionManager.prototype as unknown as { deriveSessionId: unknown }).deriveSessionId,
-    getSessionRecord: SessionManager.prototype.getSessionRecord,
-    getStatus: SessionManager.prototype.getStatus,
-    compactRecord: (SessionManager.prototype as unknown as { compactRecord: unknown }).compactRecord,
-    countMessages: (SessionManager.prototype as unknown as { countMessages: unknown }).countMessages,
-    getTokenUsage: SessionManager.prototype.getTokenUsage,
-    exportMarkdown: SessionManager.prototype.exportMarkdown,
-    compact: SessionManager.prototype.compact,
-    maybeAutoCompact: SessionManager.prototype.maybeAutoCompact,
     contextWindowOf: vi.fn(async () => undefined),
     ...overrides,
-  };
-  Object.assign(self, { autoCompact: (SessionManager.prototype as unknown as { autoCompact: unknown }).autoCompact });
-  return { self: self as unknown as SessionManager, logger, sessions, ctxMap };
+  });
+  return { self, logger, sessions, ctxMap };
 }
 
 function makeAgent(overrides: Partial<DshAgent> & { events?: unknown[]; snapshotEvents?: () => unknown[] } = {}): DshAgent {
@@ -135,6 +123,23 @@ describe('SessionManager.compact', () => {
       },
     });
     expect(await selfNoDisk.compact('c2c', 'u2')).toEqual({ ok: false, reason: 'no-session' });
+  });
+
+  it('恢复临时句柄期间切换会话时释放旧句柄，不再提交压缩', async () => {
+    let sessionId = 'old';
+    const dispose = vi.fn(async () => {});
+    const compactNow = vi.fn();
+    const { self, ctxMap } = createHarness({
+      currentSessionId: () => sessionId,
+      agents: { get: vi.fn(), resume: async () => {
+        sessionId = 'new';
+        return { agent: makeAgent(), dispose };
+      } },
+    });
+    ctxMap.set('compaction', { compactNow });
+    expect(await self.compact('group', 'g1')).toEqual({ ok: false, reason: 'busy' });
+    expect(compactNow).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledOnce();
   });
 
   it('复用 agents.get 里的活跃实例且不释放，并发 /compact 返回 busy', async () => {

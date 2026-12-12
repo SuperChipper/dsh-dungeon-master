@@ -1,16 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import { createTempDshHome } from '../../tests/dsh-home.ts';
 import { registerHistorySearchTool } from './history-tool.ts';
-
-// group-memory 的路径来自 node:os 的 homedir；测试里把它指到临时目录
-let fakeHome = '';
-vi.mock('node:os', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:os')>();
-  return { ...actual, homedir: () => fakeHome };
-});
 
 const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
@@ -19,20 +12,11 @@ interface Executed {
   execute(args: unknown, ctx: { agent?: unknown }): Promise<Record<string, unknown>>;
 }
 
-const created: string[] = [];
-afterEach(() => {
-  for (const d of created.splice(0)) rmSync(d, { recursive: true, force: true });
-  fakeHome = '';
-});
-
 function setup(
   entries: Array<{ id: string; senderId?: string; name?: string; role?: 'assistant'; content: string; ts: number }>,
   peerId = 'G1',
 ): Executed {
-  const dir = mkdtempSync(join(tmpdir(), 'hist-'));
-  created.push(dir);
-  fakeHome = dir;
-  const memory = join(dir, '.dsh', 'qqbot-memory');
+  const memory = join(createTempDshHome(), 'qqbot-memory');
   mkdirSync(memory, { recursive: true });
   const lines = entries.map((e) => JSON.stringify({
     messageId: e.id,

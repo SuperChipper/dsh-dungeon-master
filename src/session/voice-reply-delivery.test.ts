@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 
 interface Execution {
   name: string;
@@ -17,12 +17,12 @@ function setup() {
     sessionKey: 'qqbot:group:g', replyTarget: { scope: 'group', targetId: 'g' },
   };
   let handler!: Handler;
-  const manager = {
+  const manager = createSessionManagerHarness({
     ctx: { on: (event: string, callback: Handler) => { expect(event).toBe('tools/execute'); handler = callback; } },
     logger: { info: vi.fn(), warn: vi.fn() },
     findByAgent: (value: unknown) => value === agent ? record : undefined,
-  };
-  (SessionManager.prototype as unknown as { registerVoiceReplyDelivery(): void }).registerVoiceReplyDelivery.call(manager);
+  });
+  manager['registerVoiceReplyDelivery']();
   const exec: Execution = { name: 'qqbot_speak', arguments: { text: '你好' }, agent,
     signal: new AbortController().signal, concludeTurn: vi.fn() };
   return { handler, exec, manager, record };
@@ -117,13 +117,13 @@ describe('SessionManager voice reply delivery', () => {
       const agent = { session: { id: 's1' } };
       const record = { sessionKey: 'qqbot:group:g', scope: 'group', peerId: 'g', agent };
       let assemble!: AssembleHandler;
-      const manager = {
+      const manager = createSessionManagerHarness({
         ctx: { on: (event: string, callback: AssembleHandler) => { expect(event).toBe('system-prompt/assemble'); assemble = callback; } },
         logger: { info: vi.fn(), warn: vi.fn() },
         config: { cwd: '/tmp', speak: { enabled: speakEnabled } },
         findByAgent: (value: unknown) => (value === agent ? record : undefined),
-      };
-      (SessionManager.prototype as unknown as { registerScopePromptInjection(): void }).registerScopePromptInjection.call(manager);
+      });
+      manager['registerScopePromptInjection']();
       return assemble({}, { agent }, async () => ({ sections: [] }));
     };
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { DND_COMBAT_AGENT_DEFAULTS } from '../config.ts';
 import { ContextLockManager } from '../features/compact-policy.ts';
-import { SessionManager } from '../session/session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { dndCommand } from '../commands/dnd.ts';
 import { AdventureLibrary } from './adventure.ts';
@@ -374,7 +374,7 @@ describe('DM 私有备团', () => {
     const sync = vi.fn();
     const sessions = new Map([[key, main]]);
     const contextLocks = new ContextLockManager();
-    const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const manager = createSessionManagerHarness({
       sessions,
       contextLocks,
       dndService: service,
@@ -414,7 +414,7 @@ describe('DM 私有备团', () => {
     // 唤醒失败（无会话且 openSession 抛错）：团档已停妥，锁与 endPrep 清理干净
     service.start(key, undefined, false);
     sessions.clear();
-    const failManager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const failManager = createSessionManagerHarness({
       sessions,
       contextLocks: new ContextLockManager(),
       dndService: service,

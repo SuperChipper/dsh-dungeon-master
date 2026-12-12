@@ -13,10 +13,9 @@ npcsIn,
 pendingTriggers,roomActiveFlags,shopLine
 } from '../story.ts';
 import { hookHint } from '../hooks.ts';
-import {
-rollIds,str,strList,spawnLine,npcSceneText,partySizeHint,
-combatJoinHint,type ToolKit
-} from './shared.ts';
+import { combatJoinHint } from './combat-setup.ts';
+import { npcSceneText, partySizeHint, spawnLine } from './story-lookup.ts';
+import { rollIds, str, strList, type ToolKit } from './shared.ts';
 
 export function registerExploreTools(kit: ToolKit): void {
   const { deps, service, manager, recordOf, mutate, sendersOf, register } = kit;

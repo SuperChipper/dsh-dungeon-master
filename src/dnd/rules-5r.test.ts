@@ -36,7 +36,8 @@ import {
 import { DndService } from './dnd-service.ts';
 import { registerDndTools } from './dnd-tools.ts';
 import { chooseReaction } from './pending-attack.ts';
-import { greatWeaponFloorRoller, requireSrdMonsterInput, rollAttackDamage } from './tools/shared.ts';
+import { greatWeaponFloorRoller, rollAttackDamage } from './tools/shared.ts';
+import { requireSrdMonsterInput } from './tools/srd-data.ts';
 import type { SrdFetcher } from './srd-lookup.ts';
 import { armorClass, reactionBlocked } from './campaign.ts';
 import { canReact } from './battlefield.ts';

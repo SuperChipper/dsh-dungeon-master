@@ -7,83 +7,27 @@
  * - 战斗结束（endInitiative 清空 initiative）时 100% 自动清场，绝不污染永久房间场地图；
  * - 在 /dnd status 战斗图、ASCII 示意图与站位行中直观绘制，并与 move / nextTurn 实时联动结算。
  */
-import { type BattleCell, type Campaign, type Character, type HpChange, applyDamage, pushCombatLedger } from './campaign.ts';
-import { activeEffectDefsFor, computeDefenseStateMod, isIncapacitated } from './conditions.ts';
-import type { AuraHazardSpec, CustomEffectDef } from './custom-effects.ts';
+import type { BattleCell, Campaign, Character, HpChange } from './campaign.ts';
+import { applyDamage } from './combat-effects.ts';
+import { isOut, pushCombatLedger } from './combat-state.ts';
+import { type ActiveState, activeEffectDefsFor, cellOfInCampaign, computeDefenseStateMod, isIncapacitated } from './conditions.ts';
+import type { AuraHazardSpec, AuraHook, CustomEffectDef } from './custom-effects.ts';
 import { type Roller, rollExpression } from './dice.ts';
-import { type GridKind, cellDistanceFeet, gridOf } from './grid.ts';
-import { ABILITY_NAMES, abilityModifier, parseAbility, proficiencyBonus, type Ability } from './rules.ts';
+import type { GridPoint3D } from './grid.ts';
+import { ABILITY_NAMES, abilityModifier, parseAbility, proficiencyBonus } from './rules.ts';
 import { DEFENSE_NAMES, resolveSaveEffect, saveDamage } from './save-effect.ts';
-import { effectiveSpanOf, footprintCells, footprintDistanceFeet } from './size.ts';
+import { effectiveSpanOf, footprintDistanceFeet } from './size.ts';
+import { type BattleZone, type ZoneTheme, roomGrid, zoneCoversFootprint, zonesAtFootprint, zonesInRoom } from './zone-geometry.ts';
 
-function roomGrid(c: Campaign | undefined, room: string): GridKind {
-  return gridOf(c?.battlemaps?.[room]);
-}
+export {
+  type BattleZone, type ZoneTheme, type ZoneTrigger, isCellHeavilyObscured, isFootprintHeavilyObscured,
+  zoneCoversCell, zoneCoversFootprint, zonesAtCell, zonesAtFootprint, zonesInRoom,
+} from './zone-geometry.ts';
 
-export type ZoneTheme = 'darkness' | 'poison' | 'fire' | 'radiant' | 'frost' | 'fog' | 'nature';
-export type ZoneTrigger = 'enter' | 'turn_start' | 'turn_end';
-
-export interface BattleZone {
-  id: string;
-  name: string;
-  room: string;
-  shape: 'sphere' | 'rect';
-  /** sphere：球心格坐标；rect：西北角格坐标 */
-  x: number;
-  y: number;
-  /** sphere 半径（尺，5 的倍数） */
-  radius?: number;
-  /** rect 宽高（格数） */
-  w?: number;
-  h?: number;
-  /** 区域垂直高度（尺，默认球体取 radius、矩形取 20；离地高度 z 超过 height 的飞行单位不受影响） */
-  height?: number;
-  /** 施法者或来源名称 */
-  source?: string;
-  /** 是否依赖 source 专注维持 */
-  concentration?: boolean;
-  /** 剩余持续轮数；到 0 自动移除 */
-  roundsLeft?: number;
-  expires?: 'start_of_source_turn' | 'end_of_source_turn';
-  /** 视线遮蔽：light=轻度遮蔽，heavy=重度遮蔽（云雾术），darkness=魔法黑暗（黑暗术） */
-  obscured?: 'light' | 'heavy' | 'darkness';
-  /** 是否视为难行地形（双倍移动消耗） */
-  difficult?: boolean;
-  /** 触发伤害骰表达式，如 "2d6"、"4d4" */
-  damage?: string;
-  damageType?: string;
-  saveAbility?: Ability;
-  saveDc?: number;
-  onSave?: 'half' | 'none';
-  onFailConditions?: string[];
-  /** 触发时机（带伤害或失败状态时默认 ['enter', 'turn_start']） */
-  triggers?: ZoneTrigger[];
-  /** 是否每在区域内移动 5 尺就触发一次伤害（如荆棘丛生 2d4/5尺） */
-  perStep?: boolean;
-  /** 仅影响敌方/友方/全体（默认 'all'；法术区通常无差别生效） */
-  targetSide?: 'all' | 'enemies' | 'allies';
-  theme?: ZoneTheme;
-}
-
-interface ZonePreset {
-  shape?: 'sphere' | 'rect';
-  radius?: number;
-  w?: number;
-  h?: number;
-  height?: number;
-  concentration?: boolean;
-  roundsLeft?: number;
-  obscured?: 'light' | 'heavy' | 'darkness';
-  difficult?: boolean;
-  damage?: string;
-  damageType?: string;
-  saveAbility?: Ability;
-  onSave?: 'half' | 'none';
-  onFailConditions?: string[];
-  triggers?: ZoneTrigger[];
-  perStep?: boolean;
-  theme: ZoneTheme;
-}
+type ZonePreset = { theme: ZoneTheme } & Partial<Pick<BattleZone,
+  'shape' | 'radius' | 'w' | 'h' | 'height' | 'concentration' | 'roundsLeft' | 'obscured' | 'difficult' |
+  'damage' | 'damageType' | 'saveAbility' | 'onSave' | 'onFailConditions' | 'triggers' | 'perStep'
+>>;
 
 const PRESET_DARKNESS: ZonePreset = { shape: 'sphere', radius: 15, height: 15, concentration: true, roundsLeft: 100, obscured: 'darkness', theme: 'darkness' };
 const PRESET_FOG_CLOUD: ZonePreset = { shape: 'sphere', radius: 20, height: 20, concentration: true, roundsLeft: 600, obscured: 'heavy', theme: 'fog' };
@@ -147,97 +91,23 @@ export function inferZoneTheme(name: string, damageType?: string, obscured?: Bat
   return 'fog';
 }
 
-export function zoneCoversCell(
-  zone: BattleZone,
-  cell: { x: number; y: number; z?: number; room?: string },
-  grid: GridKind = 'square',
-): boolean {
-  if (cell.room !== undefined && cell.room !== zone.room) return false;
-  const maxZ = zone.height ?? zone.radius ?? 20;
-  if ((cell.z ?? 0) > maxZ) return false;
-  if (zone.shape === 'sphere') {
-    const r = zone.radius ?? 15;
-    return cellDistanceFeet({ x: cell.x, y: cell.y }, { x: zone.x, y: zone.y }, grid) <= r;
-  }
-  const w = zone.w ?? 1;
-  const h = zone.h ?? 1;
-  return cell.x >= zone.x && cell.x < zone.x + w && cell.y >= zone.y && cell.y < zone.y + h;
-}
-
-/** 边长为 span 的多格占地只要任一格落入区域即算覆盖（按生物去重，不会重复吃多次伤害） */
-export function zoneCoversFootprint(
-  zone: BattleZone,
-  anchor: { x: number; y: number; z?: number; room?: string },
-  span = 1,
-  grid: GridKind = 'square',
-): boolean {
-  const s = Math.max(1, Math.trunc(span));
-  if (s === 1) return zoneCoversCell(zone, anchor, grid);
-  if (anchor.room !== undefined && anchor.room !== zone.room) return false;
-  const maxZ = zone.height ?? zone.radius ?? 20;
-  if ((anchor.z ?? 0) > maxZ) return false;
-  return footprintCells(anchor, s, grid).some((cell) => zoneCoversCell(zone, { ...cell, z: anchor.z, room: anchor.room }, grid));
-}
-
-export function zonesInRoom(c: Campaign | undefined, room: string): BattleZone[] {
-  return (c?.initiative?.zones ?? []).filter((z) => z.room === room);
-}
-
-export function zonesAtCell(c: Campaign | undefined, room: string, cell: { x: number; y: number; z?: number }): BattleZone[] {
-  const grid = roomGrid(c, room);
-  return zonesInRoom(c, room).filter((z) => zoneCoversCell(z, { ...cell, room }, grid));
-}
-
-export function zonesAtFootprint(
-  c: Campaign | undefined,
-  room: string,
-  anchor: { x: number; y: number; z?: number },
-  span = 1,
-): BattleZone[] {
-  const grid = roomGrid(c, room);
-  return zonesInRoom(c, room).filter((z) => zoneCoversFootprint(z, { ...anchor, room }, span, grid));
+function affectsSide(side: AuraHook['target'], source: Character | undefined, target: Character): boolean {
+  // 无来源的持续区域按玩家一侧判定。
+  const hostile = (source?.kind === 'monster') !== (target.kind === 'monster');
+  return side === 'all' || (side === 'enemies' ? hostile : !hostile);
 }
 
 export function zoneAffectsCharacter(c: Campaign, zone: BattleZone, ch: Character): boolean {
-  const side = zone.targetSide ?? 'all';
-  if (side === 'all') return true;
-  const src = zone.source === undefined ? undefined : c.characters.find((x) => x.name === zone.source);
-  const srcIsMonster = src ? src.kind === 'monster' : false;
-  const chIsMonster = ch.kind === 'monster';
-  const hostile = src !== undefined ? srcIsMonster !== chIsMonster : chIsMonster;
-  return side === 'enemies' ? hostile : !hostile;
+  if (!zone.targetSide || zone.targetSide === 'all') return true;
+  const source = c.characters.find((x) => x.name === zone.source);
+  return affectsSide(zone.targetSide, source, ch);
 }
 
-export type BattleZoneInput = Omit<Parameters<typeof createBattleZoneInput>[0], 'room'> & { room?: string };
+export type BattleZoneInput = Pick<BattleZone, 'name' | 'x' | 'y'> &
+  Partial<Omit<BattleZone, 'saveAbility' | 'roundsLeft' | 'theme'>> & { saveAbility?: string; rounds?: number };
 
 export function createBattleZoneInput(
-  raw: {
-    id?: string;
-    name: string;
-    room: string;
-    shape?: 'sphere' | 'rect';
-    x: number;
-    y: number;
-    radius?: number;
-    w?: number;
-    h?: number;
-    height?: number;
-    source?: string;
-    concentration?: boolean;
-    rounds?: number;
-    expires?: 'start_of_source_turn' | 'end_of_source_turn';
-    obscured?: 'light' | 'heavy' | 'darkness';
-    difficult?: boolean;
-    damage?: string;
-    damageType?: string;
-    saveAbility?: string;
-    saveDc?: number;
-    onSave?: 'half' | 'none';
-    onFailConditions?: string[];
-    triggers?: ZoneTrigger[];
-    perStep?: boolean;
-    targetSide?: 'all' | 'enemies' | 'allies';
-  },
+  raw: BattleZoneInput & { room: string },
   seqHint = 1,
 ): BattleZone {
   const name = raw.name.trim();
@@ -299,7 +169,8 @@ export function createBattleZoneInput(
   };
 }
 
-export function formatZoneSummary(z: BattleZone): string {
+/** 区域判定保留精确 DC。例行输出仅允许展示来源明确的友方角色施法难度。 */
+export function formatZoneSummary(z: BattleZone, c?: Campaign): string {
   const geom = z.shape === 'sphere'
     ? `(${z.x},${z.y})半径${z.radius ?? 15}尺`
     : `(${z.x}-${z.x + (z.w ?? 1) - 1},${z.y}-${z.y + (z.h ?? 1) - 1})`;
@@ -308,12 +179,13 @@ export function formatZoneSummary(z: BattleZone): string {
   else if (z.obscured === 'heavy') tags.push('重度遮蔽');
   else if (z.obscured === 'light') tags.push('轻度遮蔽');
   if (z.difficult) tags.push('难行');
+  const source = z.source && c?.characters.find((ch) => ch.name === z.source);
+  const dc = source && source.kind !== 'monster' ? `DC${z.saveDc}` : '';
+  const save = z.saveAbility && z.saveDc !== undefined ? `${dc}${ABILITY_NAMES[z.saveAbility]}豁免` : '';
   if (z.damage) {
-    const savePart = z.saveAbility && z.saveDc !== undefined ? `DC${z.saveDc}${ABILITY_NAMES[z.saveAbility]}豁免` : '';
-    tags.push(`${savePart ? `${savePart}·` : ''}${z.damage}${z.damageType ?? ''}${z.perStep ? '/5尺' : ''}`);
+    tags.push(`${save ? save + '·' : ''}${z.damage}${z.damageType ?? ''}${z.perStep ? '/5尺' : ''}`);
   } else if (z.onFailConditions?.length) {
-    const savePart = z.saveAbility && z.saveDc !== undefined ? `DC${z.saveDc}${ABILITY_NAMES[z.saveAbility]}豁免失败` : '';
-    tags.push(`${savePart}→${z.onFailConditions.join('+')}`);
+    tags.push(`${save ? save + '失败' : ''}→${z.onFailConditions.join('+')}`);
   }
   if (z.roundsLeft !== undefined) tags.push(`剩${z.roundsLeft}轮`);
   if (z.concentration && z.source) tags.push(`${z.source}专注`);
@@ -330,29 +202,6 @@ export function formatZonePlayerLegend(z: BattleZone): string {
   else if (z.damage) tags.push('危险区');
   if (z.roundsLeft !== undefined && z.roundsLeft <= 20) tags.push(`剩${z.roundsLeft}轮`);
   return `${z.name}${tags.length > 0 ? `(${tags.join('·')})` : ''}`;
-}
-
-export function isCellHeavilyObscured(c: Campaign | undefined, cell: BattleCell | undefined): BattleZone | undefined {
-  if (c === undefined || cell === undefined) return undefined;
-  return zonesAtCell(c, cell.room, cell).find((z) => z.obscured === 'darkness' || z.obscured === 'heavy');
-}
-
-export function isFootprintHeavilyObscured(c: Campaign | undefined, cell: BattleCell | undefined, span = 1): BattleZone | undefined {
-  if (c === undefined || cell === undefined) return undefined;
-  return zonesAtFootprint(c, cell.room, cell, span).find((z) => z.obscured === 'darkness' || z.obscured === 'heavy');
-}
-
-function charRoomOf(c: Campaign, ch: Character): string | undefined {
-  return ch.kind === 'monster' ? ch.room : (ch.room ?? c.currentRoom);
-}
-
-function cellOfChar(c: Campaign, ch: Character): BattleCell | undefined {
-  const pos = c.initiative?.positions?.[ch.name];
-  return pos !== undefined && pos.room === charRoomOf(c, ch) ? pos : undefined;
-}
-
-function isHostilePair(a: Character, b: Character): boolean {
-  return (a.kind === 'monster') !== (b.kind === 'monster');
 }
 
 export function inferSpellSaveDc(caster: Character): number {
@@ -396,7 +245,7 @@ function applyZoneToCharacter(
   globalEffects?: Record<string, CustomEffectDef>,
   stepMultiplier = 1,
 ): string | undefined {
-  if (target.conditions.includes('死亡') || !zoneAffectsCharacter(c, zone, target)) return undefined;
+  if (isOut(target) || !zoneAffectsCharacter(c, zone, target)) return undefined;
   const hasDamage = zone.damage !== undefined;
   const hasCond = (zone.onFailConditions?.length ?? 0) > 0;
   if (!hasDamage && !hasCond) return undefined;
@@ -445,21 +294,68 @@ function applyZoneToCharacter(
   return undefined;
 }
 
+function canEmitAura(ch: Character): boolean {
+  return ch.hp > 0 && !isOut(ch) && !isIncapacitated(ch);
+}
+
+interface DomainAura {
+  caster: Character;
+  name: string;
+  aura: AuraHook;
+  radius: number;
+  state?: ActiveState;
+}
+
+/** 只枚举影响移动或造成伤害的领域。豁免加值型光环由条件模块结算。 */
+function* domainsOf(c: Campaign, caster: Character, globalEffects?: Record<string, CustomEffectDef>): Generator<DomainAura> {
+  for (const { def, state } of activeEffectDefsFor(caster, c.customEffects, globalEffects)) {
+    const aura = def.aura;
+    if (aura?.hazard === undefined && aura?.slowFactor === undefined) continue;
+    const radius = caster.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
+    yield { caster, name: def.name, aura, radius, state };
+  }
+}
+
+/** 逐个读取施法者，避免前一个效果改变战局后仍使用提前收集的光环快照。 */
+function* roomAuras(
+  c: Campaign, room: string, globalEffects?: Record<string, CustomEffectDef>,
+  target?: Character, include?: (ch: Character) => boolean,
+) {
+  for (const caster of c.characters) {
+    if (caster.name === target?.name || !canEmitAura(caster) || include?.(caster) === false) continue;
+    const cell = cellOfInCampaign(c, caster);
+    if (cell?.room !== room) continue;
+    const span = effectiveSpanOf(caster);
+    for (const effect of domainsOf(c, caster, globalEffects)) {
+      if (target && !affectsSide(effect.aura.target, caster, target)) continue;
+      yield { effect, cell, span };
+    }
+  }
+}
+
+function* aurasAt(
+  c: Campaign, target: Character, room: string, at: GridPoint3D, targetSpan: number,
+  globalEffects?: Record<string, CustomEffectDef>, prev?: GridPoint3D,
+) {
+  const grid = roomGrid(c, room);
+  for (const { effect, cell, span } of roomAuras(c, room, globalEffects, target)) {
+    if (prev && footprintDistanceFeet(prev, targetSpan, cell, span, grid) <= effect.radius) continue;
+    if (footprintDistanceFeet(at, targetSpan, cell, span, grid) <= effect.radius) yield effect;
+  }
+}
+
 function applyHazardAuraToCharacter(
   c: Campaign,
-  caster: Character,
-  auraName: string,
-  hazard: AuraHazardSpec,
-  slotLevel: number | undefined,
-  saveDc: number | undefined,
+  effect: DomainAura,
   target: Character,
   timingLabel: string,
   roller: Roller,
   globalEffects?: Record<string, CustomEffectDef>,
 ): string | undefined {
-  if (target.conditions.includes('死亡')) return undefined;
-  const dc = saveDc ?? inferSpellSaveDc(caster);
-  const expr = buildAuraDamageExpr(hazard, slotLevel);
+  const { caster, name: auraName, aura: { hazard }, state } = effect;
+  if (hazard === undefined || isOut(target)) return undefined;
+  const dc = state?.saveDc ?? inferSpellSaveDc(caster);
+  const expr = buildAuraDamageExpr(hazard, state?.slotLevel);
   const res = resolveSaveEffect(c, {
     targets: [{ name: target.name }],
     ability: hazard.saveAbility,
@@ -485,124 +381,59 @@ function applyHazardAuraToCharacter(
 export function extraCellCostMultiplier(
   c: Campaign,
   mover: Character,
-  at: { x: number; y: number; z?: number },
+  at: GridPoint3D,
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
   moverSpan = effectiveSpanOf(mover),
 ): number {
-  const grid = roomGrid(c, room);
-  let mult = 1;
-  for (const z of zonesAtFootprint(c, room, at, moverSpan)) {
-    if (z.difficult && zoneAffectsCharacter(c, z, mover)) mult = Math.max(mult, 2);
-  }
-  for (const other of c.characters) {
-    if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
-    const otherCell = cellOfChar(c, other);
-    if (otherCell === undefined || otherCell.room !== room) continue;
-    const otherSpan = effectiveSpanOf(other);
-    for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
-      const aura = def.aura;
-      if (aura?.slowFactor === undefined) continue;
-      const hostile = isHostilePair(mover, other);
-      if (aura.target === 'enemies' && !hostile) continue;
-      if (aura.target === 'allies' && hostile) continue;
-      const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (footprintDistanceFeet(at, moverSpan, otherCell, otherSpan, grid) <= radius) {
-        mult = Math.max(mult, Math.max(2, Math.round(1 / aura.slowFactor)));
-      }
-    }
+  let mult = zonesAtFootprint(c, room, at, moverSpan).some((z) => z.difficult && zoneAffectsCharacter(c, z, mover)) ? 2 : 1;
+  for (const { aura } of aurasAt(c, mover, room, at, moverSpan, globalEffects)) {
+    if (aura.slowFactor !== undefined) mult = Math.max(mult, 2, Math.round(1 / aura.slowFactor));
   }
   return mult;
 }
 
-/**
- * 纯几何查询（零掷骰、零副作用）：从 prev 踏入 next 这一步会新触发或踩中哪些危害型领域/区域/光环
- * （如火墙术、荆棘丛生、蛛网术、毒雾、月华之光、敌方灵体卫士等）。
- * 供寻路自动绕行与拆分移动提醒使用：若起点已在非 perStep 区域内，往外走不会误判为再次踏入。
- */
+/** 寻路与拆分移动的纯查询。只有每步生效的区域会在起点已处于其中时重复提示。 */
 export function stepHazardNamesAt(
   c: Campaign,
   mover: Character,
-  prev: { x: number; y: number; z?: number },
-  next: { x: number; y: number; z?: number },
+  prev: GridPoint3D,
+  next: GridPoint3D,
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
   moverSpan = effectiveSpanOf(mover),
 ): string[] {
   const grid = roomGrid(c, room);
-  const names: string[] = [];
-  const pushUnique = (n: string): void => {
-    if (!names.includes(n)) names.push(n);
-  };
+  const names = new Set<string>();
   for (const zone of zonesInRoom(c, room)) {
+    if (zone.damage === undefined && !zone.onFailConditions?.length) continue;
     if (!zoneAffectsCharacter(c, zone, mover)) continue;
-    const hasHarm = zone.damage !== undefined || (zone.onFailConditions?.length ?? 0) > 0;
-    if (!hasHarm) continue;
-    if (zone.perStep === true) {
-      if (zoneCoversFootprint(zone, next, moverSpan, grid)) pushUnique(zone.name);
-      continue;
-    }
-    if (!zoneCoversFootprint(zone, prev, moverSpan, grid) && zoneCoversFootprint(zone, next, moverSpan, grid)) {
-      pushUnique(zone.name);
-    }
+    if (!zone.perStep && zoneCoversFootprint(zone, prev, moverSpan, grid)) continue;
+    if (zoneCoversFootprint(zone, next, moverSpan, grid)) names.add(zone.name);
   }
-  for (const other of c.characters) {
-    if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
-    const otherCell = cellOfChar(c, other);
-    if (otherCell === undefined || otherCell.room !== room) continue;
-    const otherSpan = effectiveSpanOf(other);
-    for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
-      const aura = def.aura;
-      if (aura?.hazard === undefined) continue;
-      const hostile = isHostilePair(mover, other);
-      if (aura.target === 'enemies' && !hostile) continue;
-      if (aura.target === 'allies' && hostile) continue;
-      const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (footprintDistanceFeet(prev, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(next, moverSpan, otherCell, otherSpan, grid) <= radius) {
-        pushUnique(`${other.name}的${def.name}`);
-      }
-    }
+  for (const { caster, name, aura } of aurasAt(c, mover, room, next, moverSpan, globalEffects, prev)) {
+    if (aura.hazard) names.add(`${caster.name}的${name}`);
   }
-  return names;
+  return [...names];
 }
 
-/**
- * 纯几何查询（零副作用）：某一格（或多格占地）上覆盖 mover 的所有领域/区域/光环技能名（含遮蔽/难行/伤害型区域与光环）。
- */
+/** 覆盖目标占地的所有区域和领域，包括遮蔽、难行及危害。 */
 export function domainNamesAtCell(
   c: Campaign,
   mover: Character,
-  at: { x: number; y: number; z?: number },
+  at: GridPoint3D,
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
   moverSpan = effectiveSpanOf(mover),
 ): string[] {
-  const grid = roomGrid(c, room);
-  const names: string[] = [];
-  const pushUnique = (n: string): void => {
-    if (!names.includes(n)) names.push(n);
-  };
-  for (const z of zonesAtFootprint(c, room, at, moverSpan)) {
-    if (zoneAffectsCharacter(c, z, mover)) pushUnique(z.name);
+  const names = new Set<string>();
+  for (const zone of zonesAtFootprint(c, room, at, moverSpan)) {
+    if (zoneAffectsCharacter(c, zone, mover)) names.add(zone.name);
   }
-  for (const other of c.characters) {
-    if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
-    const otherCell = cellOfChar(c, other);
-    if (otherCell === undefined || otherCell.room !== room) continue;
-    const otherSpan = effectiveSpanOf(other);
-    for (const { def } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
-      const aura = def.aura;
-      if (aura?.hazard === undefined && aura?.slowFactor === undefined) continue;
-      const hostile = isHostilePair(mover, other);
-      if (aura.target === 'enemies' && !hostile) continue;
-      if (aura.target === 'allies' && hostile) continue;
-      const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      if (footprintDistanceFeet(at, moverSpan, otherCell, otherSpan, grid) <= radius) {
-        pushUnique(`${other.name}的${def.name}`);
-      }
-    }
+  for (const { caster, name } of aurasAt(c, mover, room, at, moverSpan, globalEffects)) {
+    names.add(`${caster.name}的${name}`);
   }
-  return names;
+  return [...names];
 }
 
 /** 当前房间是否存在持续战场区域或角色领域光环 */
@@ -611,14 +442,16 @@ export function hasActiveDomainsInRoom(
   room: string,
   globalEffects?: Record<string, CustomEffectDef>,
 ): boolean {
-  if (zonesInRoom(c, room).length > 0) return true;
-  for (const ch of c.characters) {
-    if (ch.hp <= 0 || ch.conditions.includes('死亡') || isIncapacitated(ch)) continue;
-    const cell = cellOfChar(c, ch);
-    if (cell === undefined || cell.room !== room) continue;
-    for (const { def } of activeEffectDefsFor(ch, c.customEffects, globalEffects)) {
-      if (def.aura?.hazard !== undefined || def.aura?.slowFactor !== undefined) return true;
-    }
+  return zonesInRoom(c, room).length > 0 || !roomAuras(c, room, globalEffects).next().done;
+}
+
+/** 区域与光环都只计从外到内的跨越。逐格检查一次，包含中途离开又进入的情况。 */
+function enters(path: readonly BattleCell[], covers: (cell: BattleCell) => boolean): boolean {
+  let inside = covers(path[0]!);
+  for (let i = 1; i < path.length; i++) {
+    const next = covers(path[i]!);
+    if (!inside && next) return true;
+    inside = next;
   }
   return false;
 }
@@ -641,9 +474,10 @@ export function settleMovementHazards(
   // 1. 持续战场区域（BattleZone）
   for (const zone of zonesInRoom(c, room)) {
     if (!zone.triggers?.includes('enter')) continue;
-    if (mover.conditions.includes('死亡')) break;
+    if (isOut(mover)) break;
+    const covers = (step: BattleCell) => zoneCoversFootprint(zone, step, moverSpan, grid);
     if (zone.perStep === true) {
-      const stepsIn = path.slice(1).filter((step) => zoneCoversFootprint(zone, step, moverSpan, grid)).length;
+      const stepsIn = path.slice(1).filter(covers).length;
       if (stepsIn > 0) {
         const line = applyZoneToCharacter(c, zone, mover, '移动穿行', roller, globalEffects, stepsIn);
         if (line !== undefined) logs.push(line);
@@ -651,66 +485,41 @@ export function settleMovementHazards(
       continue;
     }
     const key = `${zone.id}->${mover.name}`;
-    if (state.zoneTriggered?.includes(key)) continue;
-    const entered = path.some((step, i) => i > 0 && !zoneCoversFootprint(zone, path[i - 1]!, moverSpan, grid) && zoneCoversFootprint(zone, step, moverSpan, grid));
-    if (entered) {
-      (state.zoneTriggered ??= []).push(key);
-      const line = applyZoneToCharacter(c, zone, mover, '踏入区域', roller, globalEffects);
-      if (line !== undefined) logs.push(line);
-    }
+    if (state.zoneTriggered?.includes(key) || !enters(path, covers)) continue;
+    (state.zoneTriggered ??= []).push(key);
+    const line = applyZoneToCharacter(c, zone, mover, '踏入区域', roller, globalEffects);
+    if (line !== undefined) logs.push(line);
   }
 
-  // 2a. 移动者踏入敌方施法者的危害光环（如敌人走进牧师的灵体卫士）
-  for (const other of c.characters) {
-    if (mover.conditions.includes('死亡')) break;
-    if (other.name === mover.name || other.hp <= 0 || other.conditions.includes('死亡') || isIncapacitated(other)) continue;
-    const otherCell = cellOfChar(c, other);
-    if (otherCell === undefined || otherCell.room !== room) continue;
-    const otherSpan = effectiveSpanOf(other);
-    for (const { def, state: st } of activeEffectDefsFor(other, c.customEffects, globalEffects)) {
-      const aura = def.aura;
-      if (aura?.hazard === undefined) continue;
-      const hostile = isHostilePair(mover, other);
-      if (aura.target === 'enemies' && !hostile) continue;
-      if (aura.target === 'allies' && hostile) continue;
-      const radius = other.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      const key = `${other.name}:${def.name}->${mover.name}`;
-      if (state.auraTriggered?.includes(key)) continue;
-      const entered = path.some((step, i) => i > 0 && footprintDistanceFeet(path[i - 1]!, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(step, moverSpan, otherCell, otherSpan, grid) <= radius);
-      if (entered) {
-        (state.auraTriggered ??= []).push(key);
-        const line = applyHazardAuraToCharacter(c, other, def.name, aura.hazard, st?.slotLevel, st?.saveDc, mover, '踏入光环', roller, globalEffects);
-        if (line !== undefined) logs.push(line);
-      }
-    }
+  // 两种移动共用同一条触发记录。无论谁在走，都按移动者的逐步占地与静止一方的距离判定。
+  function crossAura(effect: DomainAura, target: Character, cell: BattleCell, span: number): void {
+    if (!effect.aura.hazard) return;
+    const key = `${effect.caster.name}:${effect.name}->${target.name}`;
+    if (state.auraTriggered?.includes(key)) return;
+    if (!enters(path, (step) => footprintDistanceFeet(step, moverSpan, cell, span, grid) <= effect.radius)) return;
+    (state.auraTriggered ??= []).push(key);
+    const timing = target === mover ? '踏入光环' : '光环扫过';
+    const line = applyHazardAuraToCharacter(c, effect, target, timing, roller, globalEffects);
+    if (line !== undefined) logs.push(line);
   }
 
-  // 2b. 移动者自身携带危害光环（如牧师开着灵体卫士主动走上前扫过敌人；同一回合每目标至多 1 次防反复横跳刷伤）
-  if (!mover.conditions.includes('死亡') && mover.hp > 0 && !isIncapacitated(mover)) {
-    for (const { def, state: st } of activeEffectDefsFor(mover, c.customEffects, globalEffects)) {
-      const aura = def.aura;
-      if (aura?.hazard === undefined) continue;
-      const radius = mover.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-      for (const other of c.characters) {
-        if (other.name === mover.name || other.conditions.includes('死亡')) continue;
-        const hostile = isHostilePair(mover, other);
-        if (aura.target === 'enemies' && !hostile) continue;
-        if (aura.target === 'allies' && hostile) continue;
-        const otherCell = cellOfChar(c, other);
-        if (otherCell === undefined || otherCell.room !== room) continue;
-        const otherSpan = effectiveSpanOf(other);
-        const key = `${mover.name}:${def.name}->${other.name}`;
-        if (state.auraTriggered?.includes(key)) continue;
-        const swept = path.some((step, i) => i > 0 && footprintDistanceFeet(path[i - 1]!, moverSpan, otherCell, otherSpan, grid) > radius && footprintDistanceFeet(step, moverSpan, otherCell, otherSpan, grid) <= radius);
-        if (swept) {
-          (state.auraTriggered ??= []).push(key);
-          const line = applyHazardAuraToCharacter(c, mover, def.name, aura.hazard, st?.slotLevel, st?.saveDc, other, '光环扫过', roller, globalEffects);
-          if (line !== undefined) logs.push(line);
-        }
-      }
-    }
+  // 2a. 先结算移动者踏入其他人的危害光环。
+  for (const { effect, cell, span } of roomAuras(c, room, globalEffects, mover)) {
+    if (isOut(mover)) break;
+    crossAura(effect, mover, cell, span);
   }
 
+  // 2b. 仍能维持光环时，才结算移动者扫过的目标。倒地但未死的目标仍可能受伤。
+  if (!canEmitAura(mover)) return logs;
+  for (const effect of domainsOf(c, mover, globalEffects)) {
+    if (!effect.aura.hazard) continue;
+    for (const target of c.characters) {
+      if (target.name === mover.name || isOut(target)) continue;
+      if (!affectsSide(effect.aura.target, mover, target)) continue;
+      const cell = cellOfInCampaign(c, target);
+      if (cell?.room === room) crossAura(effect, target, cell, effectiveSpanOf(target));
+    }
+  }
   return logs;
 }
 
@@ -725,51 +534,31 @@ export function settleTurnBoundaryHazards(
   if (c.initiative === undefined) return [];
   const logs: string[] = [];
 
-  if (prevActor !== undefined && prevActor !== nextActor) {
-    const prevCh = c.characters.find((x) => x.name === prevActor);
-    const prevCell = prevCh === undefined ? undefined : cellOfChar(c, prevCh);
-    if (prevCh !== undefined && prevCell !== undefined && !prevCh.conditions.includes('死亡')) {
-      for (const zone of zonesAtFootprint(c, prevCell.room, prevCell, effectiveSpanOf(prevCh))) {
-        if (!zone.triggers?.includes('turn_end')) continue;
-        const line = applyZoneToCharacter(c, zone, prevCh, '回合结束', roller, globalEffects);
-        if (line !== undefined) logs.push(line);
-      }
-    }
-  }
-
-  const nextCh = c.characters.find((x) => x.name === nextActor);
-  const nextCell = nextCh === undefined ? undefined : cellOfChar(c, nextCh);
-  if (nextCh !== undefined && nextCell !== undefined && !nextCh.conditions.includes('死亡')) {
-    const nextSpan = effectiveSpanOf(nextCh);
-    const nextGrid = roomGrid(c, nextCell.room);
-    for (const zone of zonesAtFootprint(c, nextCell.room, nextCell, nextSpan)) {
-      if (!zone.triggers?.includes('turn_start')) continue;
-      if (nextCh.conditions.includes('死亡')) break;
-      const line = applyZoneToCharacter(c, zone, nextCh, '回合开始', roller, globalEffects);
+  function applyZones(name: string, timing: 'turn_end' | 'turn_start') {
+    const ch = c.characters.find((x) => x.name === name);
+    if (!ch || isOut(ch)) return;
+    const cell = cellOfInCampaign(c, ch);
+    if (!cell) return;
+    const span = effectiveSpanOf(ch);
+    for (const zone of zonesAtFootprint(c, cell.room, cell, span)) {
+      if (isOut(ch)) break;
+      if (!zone.triggers?.includes(timing)) continue;
+      const label = timing === 'turn_end' ? '回合结束' : '回合开始';
+      const line = applyZoneToCharacter(c, zone, ch, label, roller, globalEffects);
       if (line !== undefined) logs.push(line);
     }
-
-    for (const caster of c.characters) {
-      if (nextCh.conditions.includes('死亡')) break;
-      if (caster.name === nextCh.name || caster.hp <= 0 || caster.conditions.includes('死亡') || isIncapacitated(caster)) continue;
-      const casterCell = cellOfChar(c, caster);
-      if (casterCell === undefined || casterCell.room !== nextCell.room) continue;
-      const casterSpan = effectiveSpanOf(caster);
-      for (const { def, state: st } of activeEffectDefsFor(caster, c.customEffects, globalEffects)) {
-        const aura = def.aura;
-        if (aura?.hazard === undefined) continue;
-        const hostile = isHostilePair(nextCh, caster);
-        if (aura.target === 'enemies' && !hostile) continue;
-        if (aura.target === 'allies' && hostile) continue;
-        const radius = caster.level >= 18 && aura.radiusAt18 !== undefined ? aura.radiusAt18 : aura.radius;
-        if (footprintDistanceFeet(nextCell, nextSpan, casterCell, casterSpan, nextGrid) <= radius) {
-          const line = applyHazardAuraToCharacter(c, caster, def.name, aura.hazard, st?.slotLevel, st?.saveDc, nextCh, '回合开始', roller, globalEffects);
-          if (line !== undefined) logs.push(line);
-        }
-      }
-    }
+    return { ch, cell, span };
   }
 
+  if (prevActor !== undefined && prevActor !== nextActor) applyZones(prevActor, 'turn_end');
+  const next = applyZones(nextActor, 'turn_start');
+  if (!next) return logs;
+  const { ch, cell, span } = next;
+  for (const effect of aurasAt(c, ch, cell.room, cell, span, globalEffects)) {
+    if (isOut(ch)) break;
+    const line = applyHazardAuraToCharacter(c, effect, ch, '回合开始', roller, globalEffects);
+    if (line !== undefined) logs.push(line);
+  }
   return logs;
 }
 
@@ -792,25 +581,13 @@ export function activeVisualAurasInRoom(
   globalEffects?: Record<string, CustomEffectDef>,
 ): VisualAuraRing[] {
   const rings: VisualAuraRing[] = [];
-  for (const ch of c.characters) {
-    if (ch.hp <= 0 || ch.conditions.includes('死亡') || isIncapacitated(ch) || !visible(ch)) continue;
-    const cell = cellOfChar(c, ch);
-    if (cell === undefined || cell.room !== room) continue;
-    const span = effectiveSpanOf(ch);
-    for (const { def } of activeEffectDefsFor(ch, c.customEffects, globalEffects)) {
-      if (def.aura?.hazard === undefined) continue;
-      const radius = ch.level >= 18 && def.aura.radiusAt18 !== undefined ? def.aura.radiusAt18 : def.aura.radius;
-      rings.push({
-        caster: ch.name,
-        name: def.name,
-        x: cell.x,
-        y: cell.y,
-        ...(span > 1 ? { span } : {}),
-        radius,
-        theme: inferZoneTheme(def.name, def.aura.hazard.damageType),
-      });
-    }
+  for (const { effect, cell, span } of roomAuras(c, room, globalEffects, undefined, visible)) {
+    const { caster, name, radius, aura } = effect;
+    if (!aura.hazard) continue;
+    rings.push({
+      caster: caster.name, name, x: cell.x, y: cell.y, ...(span > 1 ? { span } : {}), radius,
+      theme: inferZoneTheme(name, aura.hazard.damageType),
+    });
   }
   return rings;
 }
-

@@ -1,10 +1,12 @@
-import { describe, it, expect, vi } from 'vitest';
+import { assert, describe, it, expect, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { wireHostSessionEvents } from '../gateway/bootstrap.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
-import { SessionManager } from './session-manager.ts';
+import type { SessionModelSelection } from './session-model-selection.ts';
+import type { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { statusCommand } from '../commands/status.ts';
 import type { SessionRecord } from './types.ts';
 
@@ -47,14 +49,15 @@ function harness() {
     lastActivity: Date.now(),
   } as unknown as SessionRecord;
 
-  const self: Record<string, unknown> = {
-    modelSelections: new Map(),
-    modelSelectionDisposers: new Map(),
-    applyingModelSelectionDepth: new Map<string, number>(),
+  // 用例会替换部分私有依赖，公开方法仍沿用 SessionManager 的签名。
+  const self = createSessionManagerHarness({
     sessions,
     sessionKey: () => 'qqbot:1:c2c:p',
     ensureDndDiskRecoveredOnce: vi.fn(),
     modelResolver: {
+      getSessionId: vi.fn(),
+      setSessionId: vi.fn(),
+      isFollowingHostDefault: () => false,
       setOverride: vi.fn(),
       getOverride: vi.fn(() => undefined as { provider: string; model: string; reasoningEffort?: string } | undefined),
       clearOverride: vi.fn(() => true),
@@ -66,23 +69,16 @@ function harness() {
       getExplicitRoute: vi.fn(() => undefined as { provider: string; model: string } | undefined),
     },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-  };
-  const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-  self.applyModelSelection = proto.applyModelSelection;
-  self.releaseFallbackModelSelection = proto.releaseFallbackModelSelection;
-  self.syncExplicitRoute = proto.syncExplicitRoute;
-  // getOrCreate 现在委托给会话打开与人设交接方法，沿用真实实现以保留这条复用路径的覆盖。
-  for (const method of ['waitForPersonaSwitch', 'openSession', 'receivePersonaHandoff']) self[method] = proto[method];
-  return { self, record, sessions, agent, installedEvents, appended, setHeader: (h) => { header = h; } };
+  }) as unknown as Record<string, unknown> & Pick<SessionManager, keyof SessionManager> & { modelSelection: SessionModelSelection; ctx: Context };
+  return { self, record, sessions, agent, installedEvents, appended, setHeader: (h: typeof header) => { header = h; } };
 }
 
 describe('SessionManager 换模型', () => {
   it('applyModelSelection 只装一次监听，之后只改 current 并写 model/selection 事件', () => {
     const { self, record, installedEvents, appended } = harness();
-    const apply = self.applyModelSelection as (r: SessionRecord, route: { provider: string; model: string }) => void;
 
-    apply.call(self, record, { provider: 'deepseek-max', model: 'deepseek-flash' });
-    apply.call(self, record, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
+    self.modelSelection.apply(self.ctx, record.agent, { provider: 'deepseek-max', model: 'deepseek-flash' });
+    self.modelSelection.apply(self.ctx, record.agent, { provider: 'opencode-go', model: 'deepseek-v4.1-flash' });
 
     // 两次切换只装一次 selection（两个 waterfall 监听）
     expect(installedEvents).toEqual(['system-prompt/assemble', 'agent/request']);
@@ -97,9 +93,8 @@ describe('SessionManager 换模型', () => {
     const shared = { current: { provider: 'argon', model: 'gemini-4-argon' }, assembled: undefined };
     const selectionFor = vi.fn(() => shared);
     const selectModel = vi.fn();
-    self.ctx = { get: vi.fn(() => ({ agents: { selectionFor }, selectModel })) };
-    (self.applyModelSelection as (r: SessionRecord, route: unknown) => void)
-      .call(self, record, { provider: 'hapi', model: 'gpt-6.1-sol' });
+    self.ctx = { get: vi.fn(() => ({ agents: { selectionFor }, selectModel })) } as unknown as Context;
+    self.modelSelection.apply(self.ctx, record.agent, { provider: 'hapi', model: 'gpt-6.1-sol' });
     expect(shared.current).toEqual({ provider: 'hapi', model: 'gpt-6.1-sol' });
     expect(selectionFor).toHaveBeenCalledWith(record.agent);
     expect(installedEvents).toEqual([]);
@@ -113,9 +108,7 @@ describe('SessionManager 换模型', () => {
     self.currentSessionId = () => 's';
     const sync = vi.fn();
     self.syncExplicitRoute = sync;
-    const result = await SessionManager.prototype.getOrCreate.call(
-      self as unknown as SessionManager, 'c2c', 'p', 'p', record.replyTarget,
-    );
+    const result = await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(result.agent).toBe(agent);
     expect(sync).not.toHaveBeenCalled();
     expect(appended).toEqual([]);
@@ -131,16 +124,15 @@ describe('SessionManager 换模型', () => {
     self.getEffectivePresetByKey = () => undefined;
     self.composePreset = async () => ({});
     self.syncExplicitRoute = vi.fn();
-    const setSessionId = vi.fn();
-    Object.assign(self.modelResolver as object, { getResumeRoute: () => undefined, setSessionId });
+    let storedId = 'broken-session';
+    const setSessionId = vi.fn((_key: string, id: string) => { storedId = id; });
+    Object.assign(self.modelResolver as object, { getResumeRoute: () => undefined, getSessionId: () => storedId, setSessionId });
     self.agents = {
       get: vi.fn(() => undefined),
       resume: vi.fn(async () => { throw new Error('stored log is corrupt'); }),
       create: vi.fn().mockRejectedValueOnce(new Error('already exists')).mockResolvedValueOnce(created),
     };
-    const result = await SessionManager.prototype.getOrCreate.call(
-      self as unknown as SessionManager, 'c2c', 'p', 'p', record.replyTarget,
-    );
+    const result = await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(result.sessionId).toBe('fresh-session');
     expect(result.agent.session.id).toBe(result.sessionId);
     expect(setSessionId).toHaveBeenCalledOnce();
@@ -149,26 +141,36 @@ describe('SessionManager 换模型', () => {
 
   it('setModelOverride 写偏好并就地换路由，不抛错也不需要空闲', async () => {
     const { self, record, sessions } = harness();
-    const setModelOverride = (SessionManager.prototype as unknown as {
-      setModelOverride: (scope: string, peerId: string, route: { provider: string; model: string }) => Promise<boolean>;
-    }).setModelOverride;
 
     sessions.set(record.sessionKey, record);
     record.agent = { ...record.agent, status: 'running' } as SessionRecord['agent'];
 
-    await expect(setModelOverride.call(self, 'c2c', 'p', { provider: 'a', model: 'b' })).resolves.toBe(true);
+    await expect(self.setModelOverride('c2c', 'p', { provider: 'a', model: 'b' })).resolves.toBe(true);
     expect((self.modelResolver as { setOverride: unknown }).setOverride).toHaveBeenCalledWith('qqbot:1:c2c:p', { provider: 'a', model: 'b' });
-    expect((self.modelSelections as Map<unknown, { current?: unknown }>).size).toBe(1);
+    expect([...self.modelSelection.trackedAgents()].length).toBe(1);
+  });
+
+  it('主会话缺少路由时只读一次历史和偏好，子代理仍优先使用自身路由', () => {
+    const { self, record, sessions } = harness();
+    sessions.set(record.sessionKey, record);
+    const snapshotEvents = vi.fn(() => []);
+    Object.assign(record.agent.session, { snapshotEvents });
+    expect(self.getEffectiveSessionRoute(record)).toEqual({ provider: 'd', model: 'm', reasoningEffort: null });
+    expect(snapshotEvents).toHaveBeenCalledOnce();
+    expect((self.modelResolver as ModelResolver).getEffectiveRoute).toHaveBeenCalledOnce();
+
+    const child = { ...record, agent: { ...record.agent, session: {
+      ...record.agent.session, id: 'child', requestHeader: () => ({ config: { provider: 'child', model: 'other' } }),
+    } } };
+    expect(self.getEffectiveSessionRoute(child)?.provider).toBe('child');
+    expect((self.modelResolver as ModelResolver).getEffectiveRoute).toHaveBeenCalledOnce();
   });
 
   it('没有活动会话时只留偏好，不碰 agent', async () => {
     const { self } = harness();
-    const setModelOverride = (SessionManager.prototype as unknown as {
-      setModelOverride: (scope: string, peerId: string, route: { provider: string; model: string }) => Promise<boolean>;
-    }).setModelOverride;
 
-    await expect(setModelOverride.call(self, 'c2c', 'p', { provider: 'a', model: 'b' })).resolves.toBe(true);
-    expect((self.modelSelections as Map<unknown, unknown>).size).toBe(0);
+    await expect(self.setModelOverride('c2c', 'p', { provider: 'a', model: 'b' })).resolves.toBe(true);
+    expect([...self.modelSelection.trackedAgents()].length).toBe(0);
   });
 
   /**
@@ -221,8 +223,7 @@ describe('SessionManager 换模型', () => {
       },
     } as SessionRecord['agent'];
 
-    const apply = self.applyModelSelection as (r: SessionRecord, route: { provider: string; model: string; reasoningEffort?: string }) => void;
-    apply.call(self, record, { provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
+    self.modelSelection.apply(self.ctx, record.agent, { provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
 
     expect(select).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
     expect(installedEvents).toEqual([]);
@@ -274,13 +275,8 @@ describe('SessionManager 换模型', () => {
       })),
       validateCallConfig: vi.fn(async () => ({ ok: true })),
     });
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    for (const m of ['resolveCurrentRoute', 'personaModelRoute', 'validateModelEffort', 'setReasoningEffort', 'inspectReasoningEffort']) {
-      self[m] = proto[m];
-    }
 
-    const resOk = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; effort?: string }>)
-      .call(self, 'c2c', 'p', 'HIGH');
+    const resOk = await self.setReasoningEffort('c2c', 'p', 'HIGH');
     expect(resOk).toMatchObject({ ok: true, effort: 'high' });
     expect(setOverride).toHaveBeenCalledWith('qqbot:1:c2c:p', {
       provider: 'deepseek-official',
@@ -293,13 +289,11 @@ describe('SessionManager 换模型', () => {
       reasoningEffort: 'high',
     });
 
-    const resInvalid = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; reason?: string }>)
-      .call(self, 'c2c', 'p', 'extreme');
+    const resInvalid = await self.setReasoningEffort('c2c', 'p', 'extreme');
     expect(resInvalid).toMatchObject({ ok: false, reason: 'invalid' });
 
-    const resReset = await (self.setReasoningEffort as (s: string, p: string, e: string | undefined) => Promise<{ ok: boolean; effort?: string }>)
-      .call(self, 'c2c', 'p', undefined);
-    expect(resReset).toMatchObject({ ok: true });
+    const resReset = await self.setReasoningEffort('c2c', 'p', undefined);
+    assert.isTrue(resReset.ok);
     expect(resReset.effort).toBeUndefined();
     expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', {
       provider: 'deepseek-official',
@@ -328,19 +322,6 @@ describe('SessionManager 换模型', () => {
     // sessions Map 为空（模拟插件重载后还没发过消息），仅宿主 agents 注册表存活
     self.agents = { get: vi.fn((id: string) => (id === 's' ? liveAgent : undefined)) };
     self.currentSessionId = () => 's';
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    for (const m of [
-      'sessionIdFor',
-      'getEffectiveModel',
-      'setModelOverride',
-      'resolveCurrentRoute',
-      'validateModelEffort',
-      'setReasoningEffort',
-      'inspectReasoningEffort',
-      'clearModelOverride',
-    ]) {
-      self[m] = proto[m];
-    }
     Object.assign(self.modelResolver as object, {
       hasOverride: vi.fn(() => true),
       resolveModelInfo: vi.fn(async () => ({
@@ -355,25 +336,23 @@ describe('SessionManager 换模型', () => {
     });
 
     // 1. /model 查看优先读宿主活 agent 当前值（Web UI 切过的 carbon）
-    expect((self.getEffectiveModel as (s: string, p: string) => unknown).call(self, 'c2c', 'p')).toEqual({
+    expect(self.getEffectiveModel('c2c', 'p')).toEqual({
       provider: 'agy-agent',
       model: 'gemini-4-carbon',
       reasoningEffort: 'high',
     });
     // 空 peerId（/bot-version）不走活 agent 查询，回退默认配置
-    expect((self.getEffectiveModel as (s: string, p: string) => unknown).call(self, 'c2c', '')).toEqual({
+    expect(self.getEffectiveModel('c2c', '')).toEqual({
       provider: 'd',
       model: 'm',
     });
 
     // 2. /model 切换立即作用于宿主活 agent，不掉进 no active session
-    await (self.setModelOverride as (s: string, p: string, r: unknown) => Promise<boolean>)
-      .call(self, 'c2c', 'p', { provider: 'agy-agent', model: 'gemini-4-neon' });
+    await self.setModelOverride('c2c', 'p', { provider: 'agy-agent', model: 'gemini-4-neon' });
     expect(select).toHaveBeenLastCalledWith({ provider: 'agy-agent', model: 'gemini-4-neon' });
 
     // 3. 紧接着 /effort xhigh 立即命中同一活 agent，activeSession=true
-    const effortRes = await (self.setReasoningEffort as (s: string, p: string, e: string) => Promise<{ ok: boolean; activeSession?: boolean }>)
-      .call(self, 'c2c', 'p', 'xhigh');
+    const effortRes = await self.setReasoningEffort('c2c', 'p', 'xhigh');
     expect(effortRes).toMatchObject({ ok: true, activeSession: true });
     expect(select).toHaveBeenLastCalledWith({
       provider: 'agy-agent',
@@ -382,7 +361,7 @@ describe('SessionManager 换模型', () => {
     });
 
     // 4. /model reset 立即把活 agent 切回默认路由
-    await (self.clearModelOverride as (s: string, p: string) => Promise<unknown>).call(self, 'c2c', 'p');
+    await self.clearModelOverride('c2c', 'p');
     expect(select).toHaveBeenLastCalledWith({ provider: 'd', model: 'm' });
   });
 
@@ -399,11 +378,8 @@ describe('SessionManager 换模型', () => {
     self.agents = { get: vi.fn((id: string) => (id === 's' ? liveAgent : undefined)) };
     self.currentSessionId = () => 's';
     (self.modelResolver as { clearOverride: ReturnType<typeof vi.fn> }).clearOverride.mockReturnValue(false);
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    self.sessionIdFor = proto.sessionIdFor;
-    self.clearModelOverride = proto.clearModelOverride;
 
-    await (self.clearModelOverride as (s: string, p: string) => Promise<unknown>).call(self, 'c2c', 'p');
+    await self.clearModelOverride('c2c', 'p');
     expect(select).toHaveBeenCalledWith({ provider: 'd', model: 'm' });
   });
 
@@ -414,15 +390,10 @@ describe('SessionManager 换模型', () => {
     const findById = (self.modelResolver as { findSessionKeyBySessionId: ReturnType<typeof vi.fn> }).findSessionKeyBySessionId;
     self.config = { appId: '1' };
     self.currentSessionId = (k: string) => (k === 'qqbot:1:c2c:p' ? 's' : 'other');
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    self.syncHostModelSelection = proto.syncHostModelSelection;
-    self.clearModelOverride = proto.clearModelOverride;
-    self.sessionIdFor = proto.sessionIdFor;
 
     // 1. 未挂载到 sessions 时通过持久化 sessionId 反查并回写 override
     findById.mockImplementation((id: string, prefix?: string) => (id === 's' && prefix === 'qqbot:1:' ? 'qqbot:1:c2c:p' : undefined));
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'agy-agent', model: 'gemini-4-neon', reasoningEffort: 'xhigh' })).toBe(true);
+    expect(self.syncHostModelSelection('s', { provider: 'agy-agent', model: 'gemini-4-neon', reasoningEffort: 'xhigh' })).toBe(true);
     expect(setOverride).toHaveBeenCalledWith('qqbot:1:c2c:p', {
       provider: 'agy-agent',
       model: 'gemini-4-neon',
@@ -431,8 +402,7 @@ describe('SessionManager 换模型', () => {
 
     // 2. 与已有 override 完全一致时不再重复落盘
     getOverride.mockReturnValue({ provider: 'agy-agent', model: 'gemini-4-neon', reasoningEffort: 'xhigh' });
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'agy-agent', model: 'gemini-4-neon', reasoningEffort: 'xhigh' })).toBe(false);
+    expect(self.syncHostModelSelection('s', { provider: 'agy-agent', model: 'gemini-4-neon', reasoningEffort: 'xhigh' })).toBe(false);
     expect(setOverride).toHaveBeenCalledTimes(1);
 
     // 3. 自身 applyModelSelection（如 clearModelOverride）同步触发的 model/selection 不得反写回 override
@@ -443,20 +413,18 @@ describe('SessionManager 换模型', () => {
         current: () => ({ provider: 'agy-agent', model: 'gemini-4-neon' }),
         select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
           // 模拟宿主 session.append 同步广播 session/event
-          (self.syncHostModelSelection as (sid: string, data: unknown) => boolean).call(self, 's', sel);
+          self.syncHostModelSelection('s', sel);
         },
       },
     } as SessionRecord['agent'];
     sessions.set(record.sessionKey, record);
-    await (self.clearModelOverride as (s: string, p: string) => Promise<unknown>).call(self, 'c2c', 'p');
+    await self.clearModelOverride('c2c', 'p');
     expect(setOverride).toHaveBeenCalledTimes(1);
 
     // 4. 非 QQ 会话或已切换人设的旧会话被忽略
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 'unknown-web-session', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(false);
+    expect(self.syncHostModelSelection('unknown-web-session', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(false);
     findById.mockReturnValueOnce('qqbot:1:c2c:other');
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 'stale-persona-session', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(false);
+    expect(self.syncHostModelSelection('stale-persona-session', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(false);
   });
 
   it('0.1.x 热重载后替换旧 fallback 选择器，最终 agent/request 路由走新模型而非被旧监听覆盖', async () => {
@@ -496,18 +464,12 @@ describe('SessionManager 换模型', () => {
     const s2 = harness();
     s1.self.agents = { get: vi.fn(() => sharedAgent) };
     s1.self.currentSessionId = () => 's-legacy';
-    s1.self.sessionIdFor = SessionManager.prototype.sessionIdFor;
-    s1.self.setModelOverride = SessionManager.prototype.setModelOverride;
     s2.self.agents = { get: vi.fn(() => sharedAgent) };
     s2.self.currentSessionId = () => 's-legacy';
-    s2.self.sessionIdFor = SessionManager.prototype.sessionIdFor;
-    s2.self.setModelOverride = SessionManager.prototype.setModelOverride;
 
     // 实例 1 先切到旧模型 A，模拟插件重载后新实例 2 切到新模型 B
-    await (s1.self.setModelOverride as (sc: string, p: string, r: unknown) => Promise<boolean>)
-      .call(s1.self, 'c2c', 'p', { provider: 'old-p', model: 'old-m' });
-    await (s2.self.setModelOverride as (sc: string, p: string, r: unknown) => Promise<boolean>)
-      .call(s2.self, 'c2c', 'p', { provider: 'new-p', model: 'new-m' });
+    await s1.self.setModelOverride('c2c', 'p', { provider: 'old-p', model: 'old-m' });
+    await s2.self.setModelOverride('c2c', 'p', { provider: 'new-p', model: 'new-m' });
 
     await runWaterfall('system-prompt/assemble', [{ variables: {} }, {}], async () => ({ variables: {} }));
     const reqResult = await runWaterfall('agent/request', [{}], async () => ({ provider: 'base', model: 'base' }));
@@ -515,7 +477,7 @@ describe('SessionManager 换模型', () => {
     expect(handlers.get('agent/request')?.length).toBe(1);
     expect(typeof installModelSelection).toBe('function');
 
-    (s2.self.releaseFallbackModelSelection as (a: SessionRecord['agent']) => void).call(s2.self, sharedAgent);
+    s2.self.modelSelection.release(sharedAgent);
     expect(handlers.get('agent/request')?.length).toBe(0);
   });
 
@@ -528,22 +490,17 @@ describe('SessionManager 换模型', () => {
     self.config = { appId: '1' };
     self.currentSessionId = (k: string) => (k === 'qqbot:1:c2c:p' ? 'derived-sid-1' : 'other-sid');
     listKnown.mockReturnValue(['qqbot:1:c2c:p']);
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    self.syncHostModelSelection = proto.syncHostModelSelection;
 
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 'derived-sid-1', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(true);
+    expect(self.syncHostModelSelection('derived-sid-1', { provider: 'agy-agent', model: 'gemini-4-carbon' })).toBe(true);
     expect(setOverride).toHaveBeenCalledWith('qqbot:1:c2c:p', { provider: 'agy-agent', model: 'gemini-4-carbon' });
 
     clearOverride.mockReturnValue(true);
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 'derived-sid-1', { provider: 'd', model: 'm' })).toBe(true);
+    expect(self.syncHostModelSelection('derived-sid-1', { provider: 'd', model: 'm' })).toBe(true);
     expect(clearOverride).toHaveBeenCalledWith('qqbot:1:c2c:p');
     expect(setOverride).toHaveBeenCalledTimes(1);
 
     getFailover.mockReturnValue({ provider: 'backup', model: 'fallback-m' });
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 'derived-sid-1', { provider: 'd', model: 'm' })).toBe(true);
+    expect(self.syncHostModelSelection('derived-sid-1', { provider: 'd', model: 'm' })).toBe(true);
     expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', { provider: 'd', model: 'm' });
   });
 
@@ -568,10 +525,6 @@ describe('SessionManager 换模型', () => {
     } as SessionRecord['agent'];
     self.agents = { get: vi.fn((id: string) => (id === 's' ? liveAgent : undefined)) };
     self.currentSessionId = () => 's';
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    for (const m of ['sessionIdFor', 'resolveCurrentRoute', 'validateModelEffort', 'setReasoningEffort']) {
-      self[m] = proto[m];
-    }
     let releaseInfo!: () => void;
     Object.assign(self.modelResolver as object, {
       hasOverride: vi.fn(() => true),
@@ -580,8 +533,7 @@ describe('SessionManager 换模型', () => {
       })),
     });
 
-    const pendingReset = (self.setReasoningEffort as (s: string, p: string, e: undefined) => Promise<{ ok: boolean; reason?: string }>)
-      .call(self, 'c2c', 'p', undefined);
+    const pendingReset = self.setReasoningEffort('c2c', 'p', undefined);
     currentSel = { provider: 'p-b', model: 'model-b' };
     releaseInfo();
 
@@ -611,17 +563,11 @@ describe('SessionManager 换模型', () => {
     self.currentSessionId = () => 's';
     self.personaRoutes = new Map([['qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' }]]);
     (self.modelResolver as { findSessionKeyBySessionId: ReturnType<typeof vi.fn> }).findSessionKeyBySessionId.mockReturnValue('qqbot:1:c2c:p');
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    self.syncHostModelSelection = proto.syncHostModelSelection;
-    self.personaModelRoute = proto.personaModelRoute;
 
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'p-b', model: 'model-b' })).toBe(true);
+    expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
     expect((self.personaRoutes as Map<string, unknown>).has('qqbot:1:c2c:p')).toBe(false);
 
-    await SessionManager.prototype.getOrCreate.call(
-      self as unknown as SessionManager, 'c2c', 'p', 'p', record.replyTarget,
-    );
+    await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(select).not.toHaveBeenCalled();
     expect(currentSel).toEqual({ provider: 'p-b', model: 'model-b' });
   });
@@ -644,10 +590,6 @@ describe('SessionManager 换模型', () => {
     self.agents = { get: vi.fn((id: string) => (id === '43768f2f-12bf-4ceb-9f42-1db3df48106e' ? liveAgent : undefined)) };
     self.currentSessionId = () => '43768f2f-12bf-4ceb-9f42-1db3df48106e';
     self.getEffectivePreset = vi.fn(() => 'P2');
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    for (const m of ['sessionIdFor', 'getSessionRecord', 'getEffectiveModel', 'getStatus', 'countMessages']) {
-      self[m] = proto[m];
-    }
     const cmd = statusCommand({ manager: self as unknown as SessionManager, config: {} as never });
     const output = cmd.handler({
       message: { messageType: 'c2c', senderId: 'p', messageId: 'm1' },
@@ -685,17 +627,13 @@ describe('SessionManager 换模型', () => {
       const session = store.create(SessionId('s'));
       const { self, record, sessions } = harness();
       const setOverride = (self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
-      const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-      self.syncHostModelSelection = proto.syncHostModelSelection;
-      self.clearModelOverride = proto.clearModelOverride;
-      self.sessionIdFor = proto.sessionIdFor;
       record.agent = {
         ...record.agent,
         session,
         model: {
           current: () => ({ provider: 'agy-agent', model: 'gemini-4-neon' }),
           select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-            session.append('model/selection', sel);
+            record.agent.session.append!('model/selection', sel);
           },
         },
       } as unknown as SessionRecord['agent'];
@@ -707,12 +645,12 @@ describe('SessionManager 换模型', () => {
       });
 
       // 外部（Web UI）通过真实 SessionStore.append 广播 session/event -> 生产接线同步到 model-prefs
-      session.append('model/selection', { provider: 'agy-agent', model: 'gemini-4-neon' });
+      record.agent.session.append!('model/selection', { provider: 'agy-agent', model: 'gemini-4-neon' });
       expect(setOverride).toHaveBeenCalledTimes(1);
       expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', { provider: 'agy-agent', model: 'gemini-4-neon' });
 
       // 自身 clearModelOverride 调用 agent.model.select -> 真实 SessionStore.append 同步触发 session/event -> 被重入守卫拦截
-      await (self.clearModelOverride as (s: string, p: string) => Promise<unknown>).call(self, 'c2c', 'p');
+      await self.clearModelOverride('c2c', 'p');
       expect(setOverride).toHaveBeenCalledTimes(1);
     } finally {
       await root.fiber.dispose();
@@ -740,15 +678,10 @@ describe('SessionManager 换模型', () => {
       cancel: vi.fn(),
     } as unknown as SessionRecord['agent'];
 
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
     const makeInstance = (defaultRoute: { provider: string; model: string }) => {
       const h = harness();
       h.self.agents = { get: vi.fn((id: string) => (id === 's-reset' ? liveAgent : undefined)) };
       h.self.currentSessionId = () => 's-reset';
-      h.self.sessionIdFor = proto.sessionIdFor;
-      h.self.clearModelOverride = proto.clearModelOverride;
-      h.self.syncHostModelSelection = proto.syncHostModelSelection;
-      h.self.disposeAll = proto.disposeAll;
       h.self.evictor = { dispose: vi.fn() };
       h.self.stagedNoteRecalls = new Map();
       (h.self.modelResolver as Record<string, unknown>).resolveDefault = vi.fn(() => defaultRoute);
@@ -758,24 +691,20 @@ describe('SessionManager 换模型', () => {
     };
 
     const inst1 = makeInstance({ provider: 'p-d', model: 'model-d' });
-    await (inst1.self.clearModelOverride as (s: string, p: string) => Promise<unknown>).call(inst1.self, 'c2c', 'p');
-    await (inst1.self.disposeAll as () => Promise<void>).call(inst1.self);
+    await inst1.self.clearModelOverride('c2c', 'p');
+    await inst1.self.disposeAll();
 
     const inst2 = makeInstance({ provider: 'p-c', model: 'model-c' });
     const setOverride2 = (inst2.self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
-    await SessionManager.prototype.getOrCreate.call(
-      inst2.self as unknown as SessionManager, 'c2c', 'p', 'p', inst2.record.replyTarget,
-    );
+    await inst2.self.getOrCreate('c2c', 'p', 'p', inst2.record.replyTarget);
     expect(setOverride2).not.toHaveBeenCalled();
 
     // 2. 重载窗口期间 Web UI 真的写入了严格晚于水位的 model/selection (seq 递增) -> 挂回时对账同步
-    await (inst2.self.disposeAll as () => Promise<void>).call(inst2.self);
+    await inst2.self.disposeAll();
     liveAgent.model!.select({ provider: 'p-web', model: 'model-web' });
     const inst3 = makeInstance({ provider: 'p-c', model: 'model-c' });
     const setOverride3 = (inst3.self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
-    await SessionManager.prototype.getOrCreate.call(
-      inst3.self as unknown as SessionManager, 'c2c', 'p', 'p', inst3.record.replyTarget,
-    );
+    await inst3.self.getOrCreate('c2c', 'p', 'p', inst3.record.replyTarget);
     expect(setOverride3).toHaveBeenCalledWith('qqbot:1:c2c:p', { provider: 'p-web', model: 'model-web' });
 
     // 3. 人设交接已决定携带 A，目标存活会话有交接前历史选择 B：首次挂回不得反写 B 或取消交接，而是应用 A
@@ -794,14 +723,10 @@ describe('SessionManager 换模型', () => {
     const h = harness();
     h.self.agents = { get: vi.fn((id: string) => (id === 's-handoff' ? targetLiveAgent : undefined)) };
     h.self.currentSessionId = () => 's-handoff';
-    h.self.syncHostModelSelection = proto.syncHostModelSelection;
-    h.self.personaModelRoute = proto.personaModelRoute;
     h.self.personaRoutes = new Map([['qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' }]]);
     const setOverrideHandoff = (h.self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
 
-    await SessionManager.prototype.getOrCreate.call(
-      h.self as unknown as SessionManager, 'c2c', 'p', 'p', h.record.replyTarget,
-    );
+    await h.self.getOrCreate('c2c', 'p', 'p', h.record.replyTarget);
     expect(setOverrideHandoff).not.toHaveBeenCalled();
     expect(handoffSelect).toHaveBeenCalledWith({ provider: 'p-a', model: 'model-a' });
     expect(handoffSel).toEqual({ provider: 'p-a', model: 'model-a' });
@@ -847,15 +772,10 @@ describe('SessionManager 换模型', () => {
     } as unknown as SessionRecord['agent'];
 
     let agentAlive = true;
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
     const makeInstance = () => {
       const h = harness();
       h.self.agents = { get: vi.fn((id: string) => (agentAlive && id === 's-01x-reload' ? sharedAgent : undefined)) };
       h.self.currentSessionId = () => 's-01x-reload';
-      h.self.sessionIdFor = proto.sessionIdFor;
-      h.self.setModelOverride = proto.setModelOverride;
-      h.self.getEffectiveModel = proto.getEffectiveModel;
-      h.self.disposeAll = proto.disposeAll;
       h.self.evictor = { dispose: vi.fn() };
       h.self.stagedNoteRecalls = new Map();
       return h;
@@ -863,20 +783,17 @@ describe('SessionManager 换模型', () => {
 
     // 实例 1 选模型 B，并卸载插件（但宿主保留存活 agent）
     const inst1 = makeInstance();
-    await (inst1.self.setModelOverride as (sc: string, p: string, r: unknown) => Promise<boolean>)
-      .call(inst1.self, 'c2c', 'p', { provider: 'p-b', model: 'model-b' });
+    await inst1.self.setModelOverride('c2c', 'p', { provider: 'p-b', model: 'model-b' });
     await runWaterfall('system-prompt/assemble', [{ variables: {} }, {}], async () => ({ variables: {} }));
     expect(await runWaterfall('agent/request', [{}], async () => ({ provider: 'p-d', model: 'model-d' })))
       .toEqual({ provider: 'p-b', model: 'model-b' });
 
-    await (inst1.self.disposeAll as () => Promise<void>).call(inst1.self);
+    await inst1.self.disposeAll();
 
     // 实例 2 挂回同一存活 agent，不重新执行 /model，直接发消息 -> 仍走 B 且仅有 1 份监听
     const inst2 = makeInstance();
-    await SessionManager.prototype.getOrCreate.call(
-      inst2.self as unknown as SessionManager, 'c2c', 'p', 'p', inst2.record.replyTarget,
-    );
-    expect((inst2.self.getEffectiveModel as (s: string, p: string) => unknown).call(inst2.self, 'c2c', 'p'))
+    await inst2.self.getOrCreate('c2c', 'p', 'p', inst2.record.replyTarget);
+    expect(inst2.self.getEffectiveModel('c2c', 'p'))
       .toEqual({ provider: 'p-b', model: 'model-b' });
     await runWaterfall('system-prompt/assemble', [{ variables: {} }, {}], async () => ({ variables: {} }));
     expect(await runWaterfall('agent/request', [{}], async () => ({ provider: 'p-d', model: 'model-d' })))
@@ -885,7 +802,7 @@ describe('SessionManager 换模型', () => {
 
     // 当宿主真正销毁 agent 后卸载 -> 监听彻底清理
     agentAlive = false;
-    await (inst2.self.disposeAll as () => Promise<void>).call(inst2.self);
+    await inst2.self.disposeAll();
     expect(handlers.get('agent/request')?.length).toBe(0);
   });
 
@@ -917,15 +834,12 @@ describe('SessionManager 换模型', () => {
     const { self, record, sessions } = harness();
     self.config = { appId: '1' };
     self.modelResolver = realResolver;
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
-    self.syncHostModelSelection = proto.syncHostModelSelection;
     sessions.set(record.sessionKey, record);
 
     expect(realResolver.isFollowingHostDefault('c2c')).toBe(true);
 
     // 模拟宿主 commands.ts:179-180：先同步发 model/selection=B（此时 hostDefault 仍是旧值 D），随后异步保存全局默认 B
-    (self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'p-b', model: 'model-b' });
+    self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' });
     expect(overrides.has('qqbot:1:c2c:p')).toBe(false);
 
     await Promise.resolve().then(() => { hostDefault = { provider: 'p-b', model: 'model-b' }; });
@@ -937,14 +851,12 @@ describe('SessionManager 换模型', () => {
 
     // 曾有旧 per-peer override A 时，Web 换模到 B（事件先于保存）应清掉旧 override A 而非钉死 B
     overrides.set('qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' });
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'p-b', model: 'model-b' })).toBe(true);
+    expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
     expect(overrides.has('qqbot:1:c2c:p')).toBe(false);
 
     // 全局故障转移开启时仍应写入 override，避免 failover 覆盖 Web 显式选择
     failover = { provider: 'backup', model: 'fb' };
-    expect((self.syncHostModelSelection as (sid: string, data: unknown) => boolean)
-      .call(self, 's', { provider: 'p-b', model: 'model-b' })).toBe(true);
+    expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
     expect(overrides.get('qqbot:1:c2c:p')).toEqual({ provider: 'p-b', model: 'model-b' });
   });
 });

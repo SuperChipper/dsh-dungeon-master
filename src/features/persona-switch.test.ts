@@ -3,7 +3,7 @@ import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.ts';
 import { personaCommand } from '../commands/persona.ts';
 import { meCommand } from '../commands/misc.ts';
-import { SessionManager } from '../session/session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { DEFAULT_PERSONA_ID, type Persona, type PersonaStore } from './persona-store.ts';
 import { buildPersonaKeyboard, canManagePersona, PersonaSwitch, type SwitchPersonaOutcome } from './persona-switch.ts';
@@ -202,7 +202,7 @@ describe('SessionManager.switchPersona', () => {
     };
     const record = options.status === undefined ? undefined : { sessionId: 'old', agent: { status: options.status } };
     const remove = vi.fn(async () => {});
-    const self = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const self = createSessionManagerHarness({
       personaStore: store,
       dndService: { active: () => (options.dnd === true ? {} : undefined) },
       sessions: new Map(record === undefined ? [] : [[`qqbot:app:${options.scope ?? 'group'}:g1`, record]]),

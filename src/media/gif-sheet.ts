@@ -7,7 +7,7 @@
 import { dirname, extname, join } from 'node:path';
 import { basename } from 'node:path';
 import { execFileAsync } from '../shared/exec-file.ts';
-import { resolveFfmpegBins } from './video-tool.ts';
+import { resolveFfmpegBins } from './ffmpeg.ts';
 
 const FFMPEG_TIMEOUT_MS = 60_000;
 /** 宫格最多几帧：3x3 已经够看懂一个表情包了，再多每格就糊 */

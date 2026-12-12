@@ -1,16 +1,8 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-// 群记忆写在 ~/.dsh 下：把 homedir 指到临时目录，测试不碰真实数据
-const fakeHome = { dir: '' };
-vi.mock('node:os', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:os')>();
-  return { ...actual, homedir: () => fakeHome.dir };
-});
-
-const {
+import { describe, it, expect, beforeEach } from 'vitest';
+import { createTempDshHome } from '../../tests/dsh-home.ts';
+import {
   appendGroupMessage,
   appendBotGroupMessage,
   clearGroupMemoryCache,
@@ -23,7 +15,7 @@ const {
   readHistoryCursor,
   writeHistoryCursor,
   resolveBotSenderName,
-} = await import('./group-memory.ts');
+} from './group-memory.ts';
 
 function seed(n: number): void {
   for (let i = 1; i <= n; i++) {
@@ -32,9 +24,10 @@ function seed(n: number): void {
 }
 
 describe('group memory history cursor', () => {
+  let memoryDir: string;
   beforeEach(() => {
     clearGroupMemoryCache();
-    fakeHome.dir = mkdtempSync(join(tmpdir(), 'gm-home-'));
+    memoryDir = join(createTempDshHome(), 'qqbot-memory');
   });
 
   it('readRecentGroupMessages 保持原行为：最近 N 条、排除当前', () => {
@@ -168,13 +161,13 @@ describe('group memory history cursor', () => {
     expect(readAllGroupMessages('app', 'g1').map((e) => e.messageId)).toEqual(['m1', 'm2', 'm3']);
 
     // 外部覆盖文件内容时（大小改变），下次读取失效并重新解析
-    const memFile = join(fakeHome.dir, '.dsh', 'qqbot-memory', 'app-g1.jsonl');
+    const memFile = join(memoryDir, 'app-g1.jsonl');
     writeFileSync(memFile, `${JSON.stringify({ messageId: 'ext-1', senderId: 'u', content: 'external replacement line', timestamp: 10 })}\n`, 'utf8');
     expect(readAllGroupMessages('app', 'g1').map((e) => e.messageId)).toEqual(['ext-1']);
 
     // 游标原子写入不残留临时文件
     writeHistoryCursor('app', 'g1', { sessionId: 's1', messageId: 'ext-1' });
-    const files = readdirSync(join(fakeHome.dir, '.dsh', 'qqbot-memory'));
+    const files = readdirSync(memoryDir);
     expect(files.filter((f) => f.includes('.tmp'))).toEqual([]);
 
     // 删除底层文件后读取返回空

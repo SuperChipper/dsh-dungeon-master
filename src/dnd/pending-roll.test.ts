@@ -211,7 +211,55 @@ describe('hold 在掷骰前校验', () => {
   });
 });
 
+describe('提前使用的受伤后反应', () => {
+  it.each([
+    { mod: { attack_mod: '-6' }, hp: 18, refund: true },
+    { mod: { damage_mod: '-7' }, hp: 18, refund: true },
+    { mod: { damage_mod: '-6' }, hp: 17, refund: false },
+  ])('最终判定 $mod，按实际伤害决定是否退回名额与资源', async ({ mod, hp, refund }) => {
+    const t = setup();
+    const target = '奇塔露';
+    const escape = { by: target, name: '迷雾逃生' };
+    t.service.store.update(t.key, (c) => {
+      const ch = findCharacter(c, target)!;
+      ch.reactions = [{ name: escape.name, when: 'damaged', resource: escape.name }];
+      ch.resources![escape.name] = { current: 1, max: 1, reset: 'short' };
+    });
+    // 10 + 6 命中，3 + 4 伤害。手动点名让受伤反应先于尖刻言语结算。
+    t.rolls.push(10, 3);
+    await t.call('dnd_check', { type: 'attack', character: '狼', target, hold_for: [escape] });
+    t.consent(target, escape.name);
+    await t.call('dnd_apply', { target, reaction: escape });
+    expect(t.ch(target).resources![escape.name]!.current).toBe(0);
+    expect(t.campaign().initiative!.reacted).toContain(target);
+    t.consent('Kriv', '尖刻言语');
+    const text = await t.call('dnd_apply', { target, reaction: { by: 'Kriv', name: '尖刻言语', ...mod }, settle: true });
+    expect(text.includes('已自动退回')).toBe(refund);
+    expect(t.ch(target).hp).toBe(hp);
+    expect(t.ch(target).resources![escape.name]!.current).toBe(refund ? 1 : 0);
+    expect(t.campaign().initiative!.reacted).toEqual(refund ? ['Kriv'] : [target, 'Kriv']);
+    expect(t.ch('Kriv').resources!.诗人激励!.current).toBe(2);
+  });
+});
+
 describe('攻击重掷', () => {
+  it('重掷命中近距麻痹目标时，反应名单和伤害骰都按自动重击处理', async () => {
+    const t = setup();
+    t.service.store.update(t.key, (c) => {
+      findCharacter(c, 'Kriv')!.conditions = ['麻痹'];
+      upsertCharacter(c, { name: '守卫', playerId: 'P3', reactions: [{ name: '干预', when: 'enemy_crit' }] });
+      c.initiative!.order.push({ name: '守卫', init: 3 });
+    });
+    t.rolls.push(1, 1, 12, 14, 2, 3); // 两次优势，命中后掷 2d6+4。
+    await t.call('dnd_check', { type: 'attack', character: '狼', target: 'Kriv', hold_for: CHRONAL });
+    const text = await t.chronal('Kriv');
+    expect(text).toContain('守卫·干预 也能反应了');
+    expect(text).toContain('现在命中（重击），伤害 2d6[2,3] + 4 = 9');
+    expect(t.ch('Kriv').hp).toBe(20);
+    await t.call('dnd_apply', { target: 'Kriv', decline: ['守卫'], settle: true });
+    expect(t.ch('Kriv').hp).toBe(11);
+  });
+
   it('重击被重掷成没中：旧伤害作废，没回话的尖刻言语从名单上拿掉，落账不扣血', async () => {
     const t = setup();
     t.rolls.push(20, 3, 4);

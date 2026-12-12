@@ -17,27 +17,11 @@ import { registerSrdTools } from './tools/srd.ts';
 import { registerRuleTools } from './tools/rules.ts';
 import { createToolKit, type DndToolDeps } from './tools/shared.ts';
 
-export {
-  DND_TOOL_PREFIX,
-  characterBrief,
-  combatJoinHint,
-  combatTurnPrompt,
-  critExpression,
-  diceCount,
-  fetchSrd,
-  formatSrd,
-  greatWeaponRoller,
-  lookup,
-  lookupSrd,
-  partySizeHint,
-  srdMonsterInput,
-  storyAction,
-  turnPrompt,
-  type DndToolDeps,
-  type MemberIds,
-  type SrdLookup,
-  type TurnPromptOptions,
-} from './tools/shared.ts';
+export { DND_TOOL_PREFIX, critExpression, diceCount, greatWeaponRoller, type DndToolDeps, type MemberIds } from './tools/shared.ts';
+export { characterBrief } from './tools/character-card.ts';
+export { combatJoinHint, combatTurnPrompt, turnPrompt, type TurnPromptOptions } from './tools/combat-setup.ts';
+export { fetchSrd, formatSrd, lookupSrd, srdMonsterInput, type SrdLookup } from './tools/srd-data.ts';
+export { lookup, partySizeHint, storyAction } from './tools/story-lookup.ts';
 
 /** 注册全部 dnd_* 工具，返回注册上的工具名（tools 服务不可用时为空） */
 export function registerDndTools(ctx: Context, deps: DndToolDeps): string[] {

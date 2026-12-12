@@ -1,22 +1,13 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const fakeHome = { dir: '' };
-vi.mock('node:os', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:os')>();
-  return { ...actual, homedir: () => fakeHome.dir };
-});
-
-const { clearGroupMemoryCache, readAllGroupMessages } = await import('../features/group-memory.ts');
-const { SelfSentIndex } = await import('../transport/self-sent.ts');
-const { createGatewaySenders } = await import('./senders.ts');
+import { createTempDshHome } from '../../tests/dsh-home.ts';
+import { clearGroupMemoryCache, readAllGroupMessages } from '../features/group-memory.ts';
+import { SelfSentIndex } from '../transport/self-sent.ts';
+import { createGatewaySenders } from './senders.ts';
 
 describe('gateway/senders', () => {
   beforeEach(() => {
     clearGroupMemoryCache();
-    fakeHome.dir = mkdtempSync(join(tmpdir(), 'gw-senders-'));
+    createTempDshHome();
   });
 
   afterEach(() => {

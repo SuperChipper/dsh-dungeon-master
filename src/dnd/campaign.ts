@@ -1,7 +1,7 @@
 /**
  * 跑团权威状态 — 每个群（或私聊）一份 campaign JSON。
  *
- * 角色卡、HP、状态、先攻、当前房间、已揭示房间都只在这里改，模型通过工具读写；
+ * 战役数据结构和操作入口。战场查询与伤害结算由 combat-state 和 combat-effects 提供，模型通过工具读写。
  * 每回合只把 summarize() 的精简摘要注入 prompt，不注入整份 JSON。
  * 剧情状态（flag、线索、任务、NPC）的读写在 story.ts，这里只存字段。
  * 写法参考 sticker-store：先写 .tmp 再 rename，避免写一半崩掉留下坏文件。
@@ -27,8 +27,7 @@ import { rollD20, rollExpression, type Roller, cryptoRoller } from './dice.ts';
 import { type CampaignClock, clockSummaryLines, syncAdventureClocks } from './clocks.ts';
 import { type FactionState, factionSummaryLines, syncAdventureFactions } from './factions.ts';
 import type { ChronicleEntry } from './chronicle.ts';
-import { buildFormulaContext, evalIntFormula } from './formula.ts';
-import type { CardSpell } from './spell-links.ts';
+import { type CardSpell, cardResources } from './spell-links.ts';
 import type { BackstoryHook } from './hooks.ts';
 import { type Adventure, type QuestStatus, type Site, findSite, isHub, roomGraph, siteOfRoom } from './adventure.ts';
 import {
@@ -36,6 +35,7 @@ import {
   type DungeonMonster,
   type ExitCheck,
   type DungeonRoom,
+  type RoomGraph,
   exitBetween,
   exitKey,
   exitsOf,
@@ -62,49 +62,54 @@ import {
   rulesetLabel,
   rulesetOf,
 } from './rules.ts';
-import { gridOf } from './grid.ts';
-import { type CreatureSize, actorDistanceFeet } from './size.ts';
-import { type MoveRequest, battleGridLines, battleLines, canReact, cellOf, distancesFrom, hiddenFromPlayers } from './battlefield.ts';
+import type { CreatureSize } from './size.ts';
+import { type MoveRequest, battleGridLines, battleLines, distancesFrom, hiddenFromPlayers } from './battlefield.ts';
 import {
   type ActiveState,
-  type ActiveOngoingEffect,
   type PreparedOngoingEffect,
   type ConcentrationRecord,
   type TurnActionState,
-  INCAPACITATING_CONDITIONS,
-  ZERO_SPEED_CONDITIONS,
   actionRestriction,
-  activeEffectDefsFor,
   breakConcentration,
-  computeDefenseStateMod,
   concentratingOn,
-  concentratingSpellNames,
   effectiveMaxHp,
-  effectiveStates,
   exhaustionLevel,
   externalConcentrationTags,
   hasCondition,
-  immuneToCondition,
   isIncapacitated,
   isInvisibleState,
-  movementSpeedInfo,
   normalizeCondition,
   notifyConcentrationTargetDown,
   ongoingEffects,
   removeActiveState,
-  removeOngoingEffect,
-  stateAcBonus,
   syncConcentrationAfterRemoval,
   tickActiveStatesOnTurnChange,
   upsertActiveState,
 } from './conditions.ts';
 import type { CustomEffectDef } from './custom-effects.ts';
 import { pendingSummaryLine } from './pending-attack.ts';
-import { DEFENSE_NAMES, settleOngoingSaves } from './save-effect.ts';
+import { settleOngoingSaves } from './save-effect.ts';
+import {
+  armorClass, assertNoPending, canReact, cellOf, checkModifier, describePending, effectiveControllerId, findCharacter,
+  inInitiative, isAbsent, isBloodied, isControlledBy, isDmDelegated, isOut, isRangedWeapon, pushLog, reactionBlocked,
+  reactionWindow, requireCharacter, requireInitiative, roomOf, woundLabel,
+} from './combat-state.ts';
+import { checkAllAirborneCrashes, clearMountLinks } from './combat-effects.ts';
 import type { BattleMap } from './terrain.ts';
 import { type NpcState, afterChange, describeCondition, evalCondition, locationKnown, roomView, storySummaryLines } from './story.ts';
 import { type BattleZone, type BattleZoneInput, settleTurnBoundaryHazards } from './zones.ts';
 
+export {
+  type CheckKind, armorClass, assertNoPending, checkModifier, describePending, effectiveControllerId, findCharacter,
+  hasActiveShield, inInitiative, isAbsent, isBloodied, isControlledBy, isDelegated, isDmDelegated, isOut, isRangedWeapon,
+  isSurprised, pushCombatLedger, pushLog, reactionBlocked, reactionWindow, reactionsOf, requireCharacter, requireInitiative,
+  roomOf, woundLabel,
+} from './combat-state.ts';
+export {
+  type ChangeConditionOptions, type DamageOptions, type DeathSaveResult, type HpChange, UNDEAD_FORTITUDE, applyDamage,
+  applyEffectConditions, changeCondition, checkAirborneCrash, checkAllAirborneCrashes, clearMountLinks, deathSave,
+  grantTempHp, heal, hexbladeKillHeal, recordDeathFailures, wakeFromEffect,
+} from './combat-effects.ts';
 export type { ActiveState, ConcentrationRecord, TurnActionState, DndRuleset, WeaponMastery };
 export { DEFAULT_RULESET, WEAPON_MASTERIES, WEAPON_MASTERY_LABELS, is5r, parseRuleset, parseWeaponMastery, rulesetLabel, rulesetOf };
 
@@ -231,6 +236,8 @@ export interface InitiativeEntry {
   init: number;
 }
 
+export const REACTION_TIMINGS = ['foe_attacks', 'attacked', 'attacking', 'damaged', 'enemy_crit', 'foe_casts'] as const;
+
 /**
  * foe_attacks：敌人打队友时（尖刻言语）；attacked：自己被命中且非重击时（护盾术）；
  * attacking：自己攻击没中时（导引打击）；damaged：自己确认受伤害后（迷雾逃生、炼狱叱喝）；
@@ -238,7 +245,7 @@ export interface InitiativeEntry {
  */
 export interface ReactionDef {
   name: string;
-  when?: 'foe_attacks' | 'attacked' | 'attacking' | 'damaged' | 'enemy_crit' | 'foe_casts';
+  when?: typeof REACTION_TIMINGS[number];
   /** 用掉的资源；卡上这项不够 cost 就不问他 */
   resource?: string;
   /** 每次使用消耗的资源点数（缺省 1；如防御法杖施放护盾术为 2） */
@@ -255,60 +262,6 @@ export interface ReactionDef {
    * 这时 range 当那把武器的触及用，不填按 5 尺。
    */
   enter?: boolean;
-}
-
-/**
- * 从角色卡 reactions / spells / notes 识别常见反应能力；显式传空数组 `reactions: []` 表示明确禁用自动推断。
- */
-const INFERRED_REACTIONS: Array<{ pattern: RegExp; def: ReactionDef }> = [
-  { pattern: /尖刻言语|Cutting Words/i, def: { name: '尖刻言语', when: 'foe_attacks', resource: '诗人激励', range: 60 } },
-  { pattern: /护盾术|(?<!Fire\s)\bShield\b(?!\s+of\b)/i, def: { name: '护盾术', when: 'attacked' } },
-  { pattern: /法术反制|反制法术|Counterspell/i, def: { name: '法术反制', when: 'foe_casts', range: 60 } },
-  { pattern: /导引打击|Guided Strike/i, def: { name: '导引打击', when: 'attacking', resource: '引导神力' } },
-  // 时间变幻平时不每刀都弹，敌人重击时自动挂起防秒杀；普通检定/豁免仍由 DM 用 hold_for 挂起
-  { pattern: /时间变幻|Chronal Shift/i, def: { name: '时间变幻', when: 'enemy_crit', resource: '时间变幻', range: 30 } },
-  { pattern: /迷雾逃生|Misty Escape/i, def: { name: '迷雾逃生', when: 'damaged', resource: '迷雾逃生' } },
-  { pattern: /炼狱叱喝|Hellish Rebuke/i, def: { name: '炼狱叱喝', when: 'damaged', range: 60 } },
-  { pattern: /吸收元素|Absorb Elements/i, def: { name: '吸收元素', when: 'damaged' } },
-  { pattern: /直觉闪避|Uncanny Dodge/i, def: { name: '直觉闪避', when: 'damaged' } },
-  // 哨兵：5 尺内有人打别人时反打一记。是不算命中与否的新攻击，所以不看 hit
-  { pattern: /哨兵|Sentinel/i, def: { name: '哨兵', when: 'foe_attacks', range: 5, counter: true } },
-  // 长柄大师：拿着长柄武器时，敌人「进入」触及范围就借机（不是离开）
-  { pattern: /长柄大师|Polearm Master/i, def: { name: '长柄大师', when: 'foe_attacks', enter: true, range: 10 } },
-];
-
-function hasPositiveReactionMention(notes: string, pattern: RegExp): boolean {
-  const cleanPattern = new RegExp(pattern.source, pattern.flags.replace('g', ''));
-  for (const sub of notes.split(/[，,。\n；;！!]+/)) {
-    const m = cleanPattern.exec(sub);
-    if (m === null) continue;
-    const pre = sub.slice(0, m.index);
-    const post = sub.slice(m.index + m[0].length);
-    if (/(?:移除|取消|失去|没有|不含|未学|作废|放弃|删去)|(?:^|[^不])无\s*$/.test(pre)) continue;
-    if (/^原/.test(pre.trim()) && /(?:移除|取消|失去|作废|洗点|重修|改为)/.test(sub)) continue;
-    if (/^[^（(]*?(?:已移除|被移除|移除|已取消|取消|已失去|失去|作废|已删)/.test(post)) continue;
-    return true;
-  }
-  return false;
-}
-
-export function reactionsOf(ch: Character): ReactionDef[] {
-  if (ch.reactions !== undefined && ch.reactions.length === 0) return [];
-  const out: ReactionDef[] = ch.reactions !== undefined ? [...ch.reactions] : [];
-  const pushUnique = (def: ReactionDef): void => {
-    if (!out.some((x) => x.name === def.name)) out.push(def);
-  };
-  for (const s of ch.spells ?? []) {
-    for (const { pattern, def } of INFERRED_REACTIONS) {
-      if (pattern.test(s.name)) pushUnique(def);
-    }
-  }
-  if (ch.reactions === undefined && ch.notes) {
-    for (const { pattern, def } of INFERRED_REACTIONS) {
-      if (hasPositiveReactionMention(ch.notes, pattern)) pushUnique(def);
-    }
-  }
-  return out;
 }
 
 export interface ReactorOption {
@@ -357,9 +310,8 @@ export interface PendingRider {
   critOnly?: boolean;
 }
 
-/** 掷完骰、还没落账的一次攻击 */
-export interface PendingAttack extends PendingBase {
-  kind: 'attack';
+/** 当场结算和等待反应共用同一击。只有挂起时才附加窗口信息。 */
+export interface AttackRoll extends Pick<PendingBase, 'seq' | 'attacker' | 'target' | 'casterSpentSlot'> {
   weapon?: string;
   /** 额外伤害表达式；未命中转命中时落账才掷，要留着 */
   extraDamage?: string;
@@ -384,19 +336,24 @@ export interface PendingAttack extends PendingBase {
   rawDamage?: number;
   damageDetail?: string;
   damageType?: string;
+  /** 本击已判定的防御，擦伤也沿用；空值表示不调整伤害。 */
   defense?: 'resistant' | 'immune' | 'vulnerable';
   attackMod: number;
   acMod: number;
   damageMod: number;
   spellName?: string;
   spellLevel?: number;
-  countered?: boolean;
-  counteredBy?: string;
-  /** 5R 武器精通待落账上下文（反应窗口全部结束后按最终命中/未命中触发） */
+  /** 5R 武器精通按最终命中/未命中触发。 */
   mastery?: WeaponMastery;
   masteryAbility?: Ability;
   skipMastery?: boolean;
   cleaveStrike?: boolean;
+}
+
+export interface PendingAttack extends AttackRoll, PendingBase {
+  kind: 'attack';
+  countered?: boolean;
+  counteredBy?: string;
 }
 
 /** 玩家预先授权的命中追加；防守方反应全部结束后才掷骰和扣资源。 */
@@ -497,10 +454,6 @@ export interface PendingMovement extends PendingBase {
 
 export type ReactionWindow = PendingRoll | PendingMovement;
 
-export function reactionWindow(c: Campaign | undefined): ReactionWindow | undefined {
-  return c?.initiative?.pending ?? c?.initiative?.movement ?? c?.pending;
-}
-
 /** 写入待结算窗口：战斗中挂在先攻上，战斗外仅允许挂起检定/豁免（kind=roll）。 */
 export function setPendingRoll(c: Campaign, pending: PendingRoll): void {
   if (c.initiative !== undefined) {
@@ -532,20 +485,6 @@ export function companionStatusTag(ch: Character): string | undefined {
   if (ch.companionStatus === 'stationed') return '留守';
   if (ch.companionStatus === 'retired') return '已退队';
   return undefined;
-}
-
-/** 这笔是什么，给提示和报错用 */
-export function describePending(p: ReactionWindow): string {
-  if (p.kind === 'move') return p.swapWith !== undefined ? `${p.target} 请求与 ${p.swapWith} 交换站位` : `${p.target} 的移动（借机）`;
-  if (p.kind === 'spell') return `${p.attacker} 施放的「${p.spellName}」`;
-  if (p.kind === 'attack') {
-    return p.spellName !== undefined
-      ? `${p.attacker}→${p.target} 的「${p.spellName}」攻击`
-      : `${p.attacker}→${p.target} 的攻击`;
-  }
-  const who = p.rolls.map((r) => r.name).join('、');
-  if (p.spellName !== undefined) return `${p.attacker} 施放的「${p.spellName}」（${who} ${p.label}）`;
-  return p.attacker === who ? `${who} 的${p.label}` : `${p.attacker} 的效果（${who} ${p.label}）`;
 }
 
 /** 战斗内坐标（一格 5 尺）。带上房间，角色换房间后旧坐标自动作废 */
@@ -777,8 +716,6 @@ export interface Campaign {
   lastCombat?: LastCombatSummary;
 }
 
-const MAX_LOG = 30;
-const MAX_COMBAT_LEDGER = 200;
 const MAX_SNAPSHOTS = 40;
 const MAX_CHECKPOINTS = 20;
 const MAX_SUMMARIES = 10;
@@ -1108,76 +1045,20 @@ export function parseCampaign(json: string): Campaign | undefined {
   };
 }
 
-export function pushCombatLedger(c: Campaign, text: string, seq?: number): void {
-  if (c.initiative === undefined) return;
-  const ledger = (c.initiative.ledger ??= []);
-  ledger.push({ round: c.initiative.round, ...(seq !== undefined ? { seq } : {}), text });
-  if (ledger.length > MAX_COMBAT_LEDGER) ledger.splice(0, ledger.length - MAX_COMBAT_LEDGER);
-}
+// 可原样覆盖的角色卡字段。需裁剪、去重或合并的字段在 upsertCharacter 分别处理。
+const CARD_FIELDS = [
+  'player', 'playerId', 'className', 'damage', 'reactions', 'weapons', 'spells', 'notes', 'srd', 'room', 'hitDie', 'npcId',
+] as const;
 
-export function pushLog(c: Campaign, line: string): void {
-  c.log.push(line);
-  if (c.log.length > MAX_LOG) c.log.splice(0, c.log.length - MAX_LOG);
-  pushCombatLedger(c, line);
-}
+type CardField = typeof CARD_FIELDS[number];
 
-export function findCharacter(c: Campaign, name: string): Character | undefined {
-  const q = name.trim();
-  const lower = q.toLowerCase();
-  if (lower.length === 0) return undefined;
-  const exact = c.characters.find((ch) => ch.name === q)
-    ?? c.characters.find((ch) => ch.player === q && ch.kind === 'pc')
-    ?? c.characters.find((ch) => ch.name.toLowerCase() === lower || ch.player?.trim().toLowerCase() === lower);
-  if (exact !== undefined) return exact;
-  // 「刻德温」能找到「刻德温 Kodwin」：按空格拆出的名字片段匹配，唯一命中才算
-  const partial = c.characters.filter((ch) => ch.name.toLowerCase().split(/\s+/).includes(lower));
-  return partial.length === 1 ? partial[0] : undefined;
-}
-
-export function requireCharacter(c: Campaign, name: string): Character {
-  const found = findCharacter(c, name);
-  if (found === undefined) {
-    const names = c.characters.map((ch) => ch.name).join('、') || '（还没有角色）';
-    throw new Error(`找不到角色「${name}」。现有：${names}`);
-  }
-  return found;
-}
-
-export interface CharacterInput {
+export interface CharacterInput extends Partial<Pick<Character,
+  CardField | 'kind' | 'companionStatus' | 'level' | 'skills' | 'expertise' | 'saves' | 'conditionImmunities'
+  | 'maxHp' | 'hp' | 'ac' | 'attackBonus' | 'initBonus' | 'speed' | 'flySpeed' | 'hover' | 'size' | 'footprint'
+  | 'reach' | 'traits' | 'resources'
+>> {
   name: string;
-  kind?: CharacterKind;
-  player?: string;
-  playerId?: string;
-  companionStatus?: CompanionStatus;
-  className?: string;
-  level?: number;
-  abilities?: Partial<Record<Ability, number>>;
-  skills?: Skill[];
-  expertise?: Skill[];
-  saves?: Ability[];
-  conditionImmunities?: string[];
-  maxHp?: number;
-  hp?: number;
-  ac?: number;
-  attackBonus?: number;
-  damage?: string;
-  initBonus?: number;
-  speed?: number;
-  flySpeed?: number;
-  hover?: boolean;
-  size?: CreatureSize;
-  footprint?: number;
-  reach?: number;
-  reactions?: ReactionDef[];
-  weapons?: Weapon[];
-  spells?: CardSpell[];
-  notes?: string;
-  traits?: string[];
-  srd?: string;
-  room?: string;
-  hitDie?: string;
-  npcId?: string;
-  resources?: Record<string, Resource>;
+  abilities?: Partial<Character['abilities']>;
 }
 
 /** 新建或更新角色卡；只覆盖传入的字段 */
@@ -1199,9 +1080,11 @@ export function upsertCharacter(c: Campaign, input: CharacterInput): { character
     conditions: [],
   };
   const next: Character = { ...base, abilities: { ...base.abilities } };
+  const copyField = <K extends CardField>(key: K, value: Character[K]): void => {
+    if (value !== undefined) next[key] = value;
+  };
+  for (const key of CARD_FIELDS) copyField(key, input[key]);
   if (input.kind !== undefined) next.kind = input.kind;
-  if (input.player !== undefined) next.player = input.player;
-  if (input.playerId !== undefined) next.playerId = input.playerId;
   if (input.companionStatus !== undefined) {
     if (next.kind !== 'npc') throw new Error('companion_status 只用于 NPC 盟友；PC 暂离请用 absent');
     if (input.companionStatus === 'following') delete next.companionStatus;
@@ -1209,7 +1092,6 @@ export function upsertCharacter(c: Campaign, input: CharacterInput): { character
   } else if (next.kind !== 'npc' && next.companionStatus !== undefined) {
     delete next.companionStatus;
   }
-  if (input.className !== undefined) next.className = input.className;
   if (input.level !== undefined) next.level = clampInt(input.level, 1, 20);
   for (const ability of ABILITIES) {
     const score = input.abilities?.[ability];
@@ -1232,13 +1114,14 @@ export function upsertCharacter(c: Campaign, input: CharacterInput): { character
   }
   if (input.hp !== undefined) next.hp = clampInt(input.hp, 0, next.maxHp);
   if (input.attackBonus !== undefined) next.attackBonus = Math.trunc(input.attackBonus);
-  if (input.damage !== undefined) next.damage = input.damage;
   if (input.initBonus !== undefined) next.initBonus = Math.trunc(input.initBonus);
   if (input.speed !== undefined) next.speed = clampInt(input.speed, 0, 300);
-  if (input.flySpeed !== undefined) {
-    const fs = clampInt(input.flySpeed, 0, 300);
-    if (fs > 0) next.flySpeed = fs;
-    else delete next.flySpeed;
+  // 默认值在团档中省略，显式传回默认值可清除旧覆盖。
+  for (const [key, min, max] of [['flySpeed', 0, 300], ['footprint', 1, 8], ['reach', 5, 60]] as const) {
+    if (input[key] === undefined) continue;
+    const value = clampInt(input[key], min, max);
+    if (value > min) next[key] = value;
+    else delete next[key];
   }
   if (input.hover !== undefined) {
     if (input.hover) next.hover = true;
@@ -1248,25 +1131,7 @@ export function upsertCharacter(c: Campaign, input: CharacterInput): { character
     if (input.size === 'medium') delete next.size;
     else next.size = input.size;
   }
-  if (input.footprint !== undefined) {
-    const fp = clampInt(input.footprint, 1, 8);
-    if (fp > 1) next.footprint = fp;
-    else delete next.footprint;
-  }
-  if (input.reach !== undefined) {
-    const rc = clampInt(input.reach, 5, 60);
-    if (rc > 5) next.reach = rc;
-    else delete next.reach;
-  }
-  if (input.reactions !== undefined) next.reactions = input.reactions;
-  if (input.weapons !== undefined) next.weapons = input.weapons;
-  if (input.spells !== undefined) next.spells = input.spells;
-  if (input.notes !== undefined) next.notes = input.notes;
   if (input.traits !== undefined) next.traits = [...new Set(input.traits.map(normalizeTrait))];
-  if (input.srd !== undefined) next.srd = input.srd;
-  if (input.room !== undefined) next.room = input.room;
-  if (input.hitDie !== undefined) next.hitDie = input.hitDie;
-  if (input.npcId !== undefined) next.npcId = input.npcId;
   if (input.resources !== undefined) {
     next.resources = { ...next.resources };
     for (const [k, r] of Object.entries(input.resources)) {
@@ -1299,579 +1164,7 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
-function setCondition(ch: Character, condition: string, on: boolean): boolean {
-  const has = ch.conditions.includes(condition);
-  if (on && !has) ch.conditions.push(condition);
-  if (!on && has) ch.conditions = ch.conditions.filter((x) => x !== condition);
-  return has !== on;
-}
-
-export interface HpChange {
-  name: string;
-  before: number;
-  after: number;
-  maxHp: number;
-  tempHp: number;
-  /** 伤害被临时 HP 吸收的部分 */
-  absorbed: number;
-  /** 新增的状态，如 昏迷、死亡 */
-  events: string[];
-  /** 受击后仍在维持专注时，这次伤害要求的豁免；不写入角色或团档。 */
-  concentrationDc?: number;
-  /** 怪物/NPC：给玩家听的伤势描述（不报数字） */
-  wound?: string;
-  /** 5R 重伤（Bloodied）：0 < hp <= floor(effMax / 2) */
-  bloodied?: boolean;
-}
-
-/** 5R 重伤判定：0 < hp <= floor(effMax / 2)；5e 恒返回 false */
-export function isBloodied(ch: Character, c?: Campaign): boolean {
-  if (!is5r(c)) return false;
-  if (ch.hp <= 0 || ch.conditions.includes('死亡')) return false;
-  const effMax = effectiveMaxHp(ch, c);
-  return ch.hp <= Math.floor(effMax / 2);
-}
-
-/** 怪物伤势的口头描述：DM 只说这个，不报 HP 数字 */
-export function woundLabel(ch: Character, c?: Campaign): string {
-  if (ch.conditions.includes('死亡')) return '死了';
-  if (ch.hp === 0) return '倒下';
-  if (is5r(c)) {
-    const effMax = effectiveMaxHp(ch, c);
-    if (ch.hp >= effMax) return '毫发无伤';
-    if (ch.hp > Math.floor(effMax / 2)) return '受了点伤';
-    if (ch.hp / effMax > 0.25) return '重伤（Bloodied）';
-    return '摇摇欲坠（重伤/Bloodied）';
-  }
-  const ratio = ch.hp / ch.maxHp;
-  if (ratio >= 1) return '毫发无伤';
-  if (ratio > 0.5) return '受了点伤';
-  if (ratio > 0.25) return '伤得不轻';
-  return '摇摇欲坠';
-}
-
-function woundOf(ch: Character, c?: Campaign): { wound?: string } {
-  return ch.kind === 'pc' ? {} : { wound: woundLabel(ch, c) };
-}
-
-export interface DamageOptions {
-  /** 重击：不死坚韧不生效 */
-  crit?: boolean;
-  /** 伤害类型，如 光耀 */
-  damageType?: string;
-  roller?: Roller;
-  /** 全局扩展规则表（用于检查全局注册的 Boss 神话/转阶段 phaseShift 钩子） */
-  globalEffects?: Record<string, CustomEffectDef>;
-}
-
-export const UNDEAD_FORTITUDE = '不死坚韧';
-
-const PHASE_CLEAR_DEBUFFS: ReadonlySet<string> = new Set([
-  '倒地', '束缚', '擒抱', '麻痹', '中毒', '目盲', '耳聋', '恐慌', '魅惑', '石化', '震慑', '迟缓术', '失能', '昏迷', '妖火', '灾祸术',
-]);
-
-function applyPhaseShiftCleanup(c: Campaign, ch: Character): void {
-  for (const eff of ongoingEffects(ch)) {
-    removeOngoingEffect(c, ch, eff.id);
-  }
-  if (ch.activeStates !== undefined) {
-    const kept = ch.activeStates.filter((s) => s.source === ch.name && !PHASE_CLEAR_DEBUFFS.has(normalizeCondition(s.name)));
-    if (kept.length > 0) ch.activeStates = kept;
-    else delete ch.activeStates;
-  }
-  const activeNames = new Set((ch.activeStates ?? []).map((s) => normalizeCondition(s.name)));
-  ch.conditions = ch.conditions.filter((cond) => !PHASE_CLEAR_DEBUFFS.has(normalizeCondition(cond)) || activeNames.has(normalizeCondition(cond)));
-}
-
-/**
- * 伤害：先扣临时 HP；怪物到 0 死亡，PC 到 0 昏迷，溢出伤害 ≥ 最大 HP 即死。
- * 有「不死坚韧」的怪物被打到 0 时（非光耀、非重击）自动过体质豁免 DC 5+伤害，成功留 1 HP。
- * 若挂载了 dnd_rule 的 phaseShift（神话二阶段/半血转阶段），按配置触发并记次。
- */
-export function applyDamage(c: Campaign, name: string, amount: number, options: DamageOptions = {}): HpChange {
-  const ch = requireCharacter(c, name);
-  if (ch.conditions.includes('死亡')) throw new Error(`${ch.name} 已经死亡`);
-  const dmg = Math.max(0, Math.trunc(amount));
-  const before = ch.hp;
-  const absorbed = Math.min(ch.tempHp, dmg);
-  ch.tempHp -= absorbed;
-  const rest = dmg - absorbed;
-  const overflow = rest - ch.hp;
-  ch.hp = Math.max(0, ch.hp - rest);
-  const events: string[] = [];
-  if (dmg > 0) {
-    for (const effect of ongoingEffects(ch)) {
-      if (!effect.endOnDamage) continue;
-      removeOngoingEffect(c, ch, effect.id);
-      events.push(`受伤解除「${effect.name}」`);
-    }
-  }
-  // Boss 神话特性 / 半血转阶段钩子（zero_hp 在死亡与不死坚韧前拦截，half_hp 在首次跨过半血时触发，不吞伤害）
-  if (rest > 0 && before > 0) {
-    const effHalf = Math.floor(effectiveMaxHp(ch, c) / 2);
-    for (const { def } of activeEffectDefsFor(ch, c.customEffects, options.globalEffects)) {
-      const ps = def.phaseShift;
-      if (ps === undefined) continue;
-      const used = ch.phaseTriggers?.[def.name] ?? 0;
-      const maxUses = ps.uses ?? 1;
-      if (used >= maxUses) continue;
-      const trigger = ps.trigger ?? 'zero_hp';
-      const hitZero = trigger === 'zero_hp' && ch.hp === 0;
-      const hitHalf = trigger === 'half_hp' && before > effHalf && ch.hp <= effHalf && ch.hp > 0;
-      if (!hitZero && !hitHalf) continue;
-
-      (ch.phaseTriggers ??= {})[def.name] = used + 1;
-      const ctx = buildFormulaContext(ch);
-      const phaseParts: string[] = [];
-      const shouldClear = ps.clearConditions ?? (trigger === 'zero_hp');
-      if (shouldClear) {
-        applyPhaseShiftCleanup(c, ch);
-        phaseParts.push('清除负面状态');
-      }
-      if (hitZero) {
-        const nextHp = Math.max(1, evalIntFormula(ps.restoreHpFormula ?? 'max_hp', ctx));
-        if (nextHp > ch.maxHp) ch.maxHp = nextHp;
-        ch.hp = nextHp;
-        phaseParts.push('二阶段觉醒');
-      } else if (ps.restoreHpFormula !== undefined) {
-        const nextHp = Math.max(1, evalIntFormula(ps.restoreHpFormula, ctx));
-        if (nextHp > ch.maxHp) ch.maxHp = nextHp;
-        if (nextHp > ch.hp) {
-          ch.hp = nextHp;
-          phaseParts.push('恢复生命');
-        }
-      }
-      if (ps.tempHpFormula !== undefined) {
-        const tempGain = Math.max(0, evalIntFormula(ps.tempHpFormula, ctx));
-        if (tempGain > 0) {
-          ch.tempHp = Math.max(ch.tempHp, tempGain);
-          phaseParts.push(`获得临时护盾`);
-        }
-      }
-      if (ps.addStates !== undefined && ps.addStates.length > 0) {
-        for (const stName of ps.addStates) {
-          upsertActiveState(c, ch, { name: stName, source: ch.name }, { replaceConcentration: false, globalEffects: options.globalEffects });
-        }
-        phaseParts.push(`挂载[${ps.addStates.join('、')}]`);
-      }
-      const label = trigger === 'zero_hp' ? `神话转阶段「${def.name}」` : `半血转阶段「${def.name}」`;
-      const detail = phaseParts.length > 0 ? `（${phaseParts.join('、')}）` : '';
-      const note = ps.note ? `：${ps.note}` : '';
-      events.push(`${label}${detail}${note}`);
-      if (hitZero) break;
-    }
-  }
-  if (ch.hp === 0 && before > 0 && rest > 0 && ch.kind !== 'pc' && ch.traits?.includes(UNDEAD_FORTITUDE)
-    && options.crit !== true && !/光耀|radiant/i.test(options.damageType ?? '')) {
-    const dc = 5 + rest;
-    const save = rollD20(abilityModifier(ch.abilities.con), 'none', options.roller ?? cryptoRoller);
-    if (save.total >= dc) {
-      ch.hp = 1;
-      events.push(`${UNDEAD_FORTITUDE}：体质豁免 ${save.detail} 成功，撑住了`);
-    } else {
-      events.push(`${UNDEAD_FORTITUDE}：体质豁免 ${save.detail} 失败`);
-    }
-  }
-  if (ch.hp === 0 && rest > 0) {
-    const effMax = effectiveMaxHp(ch, c);
-    if (ch.kind !== 'pc' || overflow >= effMax) {
-      if (setCondition(ch, '死亡', true)) events.push('死亡');
-    } else if (before > 0) {
-      if (setCondition(ch, '昏迷', true)) events.push('昏迷');
-      setCondition(ch, '倒地', true);
-      setCondition(ch, '稳定', false);
-    } else {
-      // 已经昏迷的 PC 再受伤：记一次死亡豁免失败（重击由调用方再记一次）
-      events.push(...addDeathFailures(ch, 1));
-    }
-  }
-  const bloodied = isBloodied(ch, c);
-  if (bloodied && before > Math.floor(effectiveMaxHp(ch, c) / 2)) {
-    events.push('进入重伤（Bloodied）');
-  }
-  let concentrationDc: number | undefined;
-  if (dmg > 0) {
-    if (ch.hp === 0 || isIncapacitated(ch)) {
-      events.push(...breakConcentration(c, ch.name, '失去行动能力'));
-    } else {
-      const spells = concentratingSpellNames(c, ch.name);
-      if (spells.length > 0) {
-        concentrationDc = Math.max(10, Math.floor(dmg / 2));
-        events.push(`专注受击（${spells.join('、')}）：需过体质专注豁免 DC ${concentrationDc}`);
-      }
-    }
-  }
-  if (ch.hp === 0 && before > 0) {
-    events.push(...notifyConcentrationTargetDown(c, ch));
-    const detachedRiders = clearMountLinks(c.initiative, ch.name);
-    if (detachedRiders.length > 0) {
-      events.push(`骑手 ${detachedRiders.join('、')} 从倒下的 ${ch.name} 背上脱离（5e：坐骑倒下时骑手可用反应落在 5 尺内不倒地，否则倒地）`);
-    }
-  }
-  pushLog(c, `${ch.name} 受到 ${dmg} 点伤害（${hpTrail(ch, before, c)}）${events.length > 0 ? `，${events.join('、')}` : ''}`);
-  if (ch.hp === 0 || isIncapacitated(ch)) {
-    const crashLines = checkAllAirborneCrashes(c, options.roller ?? cryptoRoller);
-    events.push(...crashLines);
-  }
-  if (events.includes('死亡') && c.hexbladeCurses !== undefined) {
-    const triggered = c.hexbladeCurses.filter((x) => x.target === ch.name);
-    c.hexbladeCurses = c.hexbladeCurses.filter((x) => x.target !== ch.name);
-    if (c.hexbladeCurses.length === 0) delete c.hexbladeCurses;
-    for (const curse of triggered) {
-      const caster = findCharacter(c, curse.caster);
-      if (caster !== undefined && !isOut(caster) && caster.hp > 0 && canReact(caster)) {
-        const healed = heal(c, caster.name, hexbladeKillHeal(caster));
-        const gained = healed.after - healed.before;
-        events.push(gained > 0 ? `咒剑诅咒：${caster.name} 恢复 ${gained} HP` : `咒剑诅咒触发（${caster.name} HP 已满）`);
-      }
-    }
-  }
-  return { name: ch.name, before, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed, events,
-    ...(concentrationDc === undefined ? {} : { concentrationDc }), ...(bloodied ? { bloodied: true } : {}), ...woundOf(ch, c) };
-}
-
-/** 日志里的血量变化：日志会进团况的「最近」，怪物只写伤势词，免得数字被说出去 */
-function hpTrail(ch: Character, before: number, c?: Campaign): string {
-  return ch.kind === 'monster' ? woundLabel(ch, c) : `${before}→${ch.hp}/${ch.maxHp}`;
-}
-
-/** 治疗：不超过有效最大 HP（5e 力竭 4 级减半）；从 0 恢复时清掉昏迷/稳定 */
-export function heal(c: Campaign, name: string, amount: number): HpChange {
-  const ch = requireCharacter(c, name);
-  if (ch.conditions.includes('死亡')) throw new Error(`${ch.name} 已经死亡，普通治疗无效`);
-  const before = ch.hp;
-  const effMax = effectiveMaxHp(ch, c);
-  ch.hp = Math.min(effMax, ch.hp + Math.max(0, Math.trunc(amount)));
-  const events: string[] = [];
-  if (before === 0 && ch.hp > 0) {
-    removeActiveState(ch, '昏迷');
-    removeActiveState(ch, '稳定');
-    delete ch.deathSaves;
-    events.push('苏醒');
-  }
-  const bloodied = isBloodied(ch, c);
-  pushLog(c, `${ch.name} 恢复 ${ch.hp - before} 点 HP（${hpTrail(ch, before, c)}）`);
-  return { name: ch.name, before, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed: 0, events, ...(bloodied ? { bloodied: true } : {}), ...woundOf(ch, c) };
-}
-
-/** 临时 HP 不叠加，取较大值 */
-export function grantTempHp(c: Campaign, name: string, amount: number): HpChange {
-  const ch = requireCharacter(c, name);
-  ch.tempHp = Math.max(ch.tempHp, Math.max(0, Math.trunc(amount)));
-  return { name: ch.name, before: ch.hp, after: ch.hp, maxHp: ch.maxHp, tempHp: ch.tempHp, absorbed: 0, events: [] };
-}
-
-/** 清理与某角色相关的骑乘绑定（既清理其作为骑手的记录，也解绑骑在它身上的全部骑手，返回被解绑的骑手名列表） */
-export function clearMountLinks(state: InitiativeState | undefined, name: string): string[] {
-  const mounts = state?.mounts;
-  if (mounts === undefined) return [];
-  delete mounts[name];
-  const detached: string[] = [];
-  for (const [rider, mount] of Object.entries(mounts)) {
-    if (mount === name) {
-      delete mounts[rider];
-      detached.push(rider);
-    }
-  }
-  if (Object.keys(mounts).length === 0) delete state!.mounts;
-  return detached;
-}
-
-function isSupportedByMount(c: Campaign, ch: Character, cell: BattleCell): boolean {
-  const mountName = c.initiative?.mounts?.[ch.name];
-  if (mountName === undefined) return false;
-  const mount = findCharacter(c, mountName);
-  if (mount === undefined || isOut(mount) || mount.hp <= 0) return false;
-  const mountCell = c.initiative?.positions?.[mount.name];
-  if (mountCell === undefined || mountCell.room !== cell.room) return false;
-  return (mountCell.z ?? 0) === (cell.z ?? 0) && (mountCell.z ?? 0) > 0;
-}
-
-/**
- * 检查单个处于高空（z > 0）的角色是否因陷入倒地/失能/速度归 0 或失去飞行能力而坠机（PHB 高空坠落规则）：
- * - 若具备 `hover: true`、仍维持未死亡的 `飞行术`，或正骑乘同高度存活飞行坐骑，可免于自动坠落；
- * - 否则 `z` 归 0，每 10 尺掷 1d6（上限 20d6）钝击伤害，若受到至少 1 点坠落伤害则陷入「倒地」。
- */
-export function checkAirborneCrash(
-  c: Campaign,
-  ch: Character,
-  roller: Roller = cryptoRoller,
-  globalEffects?: Record<string, CustomEffectDef>,
-): string[] {
-  const state = c.initiative;
-  if (state === undefined) return [];
-  const cell = state.positions?.[ch.name];
-  if (cell === undefined || cell.room !== roomOf(c, ch) || (cell.z ?? 0) <= 0) return [];
-
-  const fallFeet = cell.z!;
-  if (ch.conditions.includes('死亡')) {
-    delete cell.z;
-    clearMountLinks(state, ch.name);
-    const msg = `${ch.name} 从 ${fallFeet} 尺高空坠落地面`;
-    pushLog(c, msg);
-    return [msg];
-  }
-
-  const magicalAloft = hasCondition(ch, '飞行术');
-  const canHover = ch.hover === true || magicalAloft;
-  if (canHover) return [];
-
-  const supportedByMount = isSupportedByMount(c, ch, cell);
-  if (supportedByMount) return [];
-
-  const lostFlight = (ch.flySpeed ?? 0) <= 0;
-  const incapacitatedOrPinned = hasCondition(ch, '倒地')
-    || effectiveStates(ch).some((s) => ZERO_SPEED_CONDITIONS.has(s.name) || INCAPACITATING_CONDITIONS.has(s.name))
-    || ongoingEffects(ch).some((effect) => effect.zeroSpeed)
-    || (!is5r(c) && exhaustionLevel(ch) >= 5)
-    || (is5r(c) && movementSpeedInfo(ch, 30, ch.flySpeed, c).zeroSpeed);
-  if (!lostFlight && !incapacitatedOrPinned) return [];
-
-  // 先落地归 0，防止后续 applyDamage 再次触发递归坠机
-  delete cell.z;
-  clearMountLinks(state, ch.name);
-  const diceCount = Math.min(20, Math.floor(fallFeet / 10));
-  if (diceCount <= 0) {
-    const msg = `【高空坠落】${ch.name} 从 ${fallFeet} 尺高度坠地（未满 10 尺无坠落伤害）`;
-    pushLog(c, msg);
-    return [msg];
-  }
-
-  const rolled = rollExpression(`${diceCount}d6`, roller);
-  const defMod = computeDefenseStateMod(ch, '钝击', undefined, c, globalEffects);
-  let finalDmg = rolled.total;
-  if (defMod.defense === 'immune') finalDmg = 0;
-  else if (defMod.defense === 'resistant') finalDmg = Math.floor(finalDmg / 2);
-  else if (defMod.defense === 'vulnerable') finalDmg *= 2;
-
-  let dmgTail = `${rolled.detail}${defMod.defense !== undefined ? `（${DEFENSE_NAMES[defMod.defense]}→${finalDmg}）` : ''} 钝击`;
-  if (finalDmg > 0) {
-    const change = applyDamage(c, ch.name, finalDmg, { damageType: '钝击', roller, globalEffects });
-    const trail = ch.kind === 'monster' ? (change.wound ?? woundLabel(ch, c)) : `HP ${change.before}→${change.after}/${change.maxHp}`;
-    dmgTail += `（${trail}）`;
-    if (!ch.conditions.includes('死亡') && !hasCondition(ch, '倒地')) {
-      upsertActiveState(c, ch, { name: '倒地' });
-      dmgTail += '，摔成倒地';
-    }
-  }
-  const msg = `【高空坠落】${ch.name} 从 ${fallFeet} 尺高空坠落地面：${dmgTail}`;
-  pushCombatLedger(c, msg);
-  return [msg];
-}
-
-export function checkAllAirborneCrashes(
-  c: Campaign,
-  roller: Roller = cryptoRoller,
-  globalEffects?: Record<string, CustomEffectDef>,
-): string[] {
-  if (c.initiative?.positions === undefined) return [];
-  const mounts = c.initiative.mounts;
-  // 先判非骑手（含坐骑），再判骑手：若飞行坐骑先坠地，骑在背上的无飞行骑手将同步触发坠落
-  const names = Object.keys(c.initiative.positions).sort(
-    (a, b) => Number(mounts?.[a] !== undefined) - Number(mounts?.[b] !== undefined),
-  );
-  const out: string[] = [];
-  for (const name of names) {
-    const ch = findCharacter(c, name);
-    if (ch !== undefined) out.push(...checkAirborneCrash(c, ch, roller, globalEffects));
-  }
-  return out;
-}
-
-export interface ChangeConditionOptions extends Pick<ActiveState, 'saveDc' | 'slotLevel' | 'acBonus' | 'hitBonus' | 'overrideSize' | 'overrideFootprint' | 'sizeDelta'> {
-  source?: string;
-  concentration?: boolean;
-  replaceConcentration?: boolean;
-  roundsLeft?: number;
-  expires?: ActiveState['expires'];
-  ongoing?: ActiveOngoingEffect;
-  roller?: Roller;
-  globalEffects?: Record<string, CustomEffectDef>;
-}
-
-export function changeCondition(
-  c: Campaign,
-  name: string,
-  condition: string,
-  on: boolean,
-  options: ChangeConditionOptions = {},
-): Character {
-  const ch = requireCharacter(c, name);
-  const norm = normalizeCondition(condition);
-  if (norm.length === 0) throw new Error('状态名不能为空');
-  if (!on && norm === '死亡' && ch.conditions.includes('死亡')) {
-    throw new Error('不能手动解除「死亡」。判错了要回滚用 dnd_undo；不死坚韧之类的特性工具会自动处理');
-  }
-  if (on) {
-    const had = ch.conditions.some((x) => normalizeCondition(x) === norm);
-    const { broken, immune } = upsertActiveState(
-      c,
-      ch,
-      {
-        name: condition,
-        ...(norm === '闪避' ? { source: ch.name, expires: 'start_of_source_turn' as const } : {}),
-        ...(options.source !== undefined ? { source: options.source } : {}),
-        ...(options.concentration !== undefined ? { concentration: options.concentration } : {}),
-        ...(options.roundsLeft !== undefined ? { roundsLeft: options.roundsLeft } : {}),
-        ...(options.expires !== undefined ? { expires: options.expires } : {}),
-        ...(options.ongoing !== undefined ? { ongoing: options.ongoing } : {}),
-        ...(options.saveDc !== undefined ? { saveDc: options.saveDc } : {}),
-        ...(options.slotLevel !== undefined ? { slotLevel: options.slotLevel } : {}),
-        ...(options.acBonus !== undefined ? { acBonus: options.acBonus } : {}),
-        ...(options.hitBonus !== undefined ? { hitBonus: options.hitBonus } : {}),
-        ...(options.overrideSize !== undefined ? { overrideSize: options.overrideSize } : {}),
-        ...(options.overrideFootprint !== undefined ? { overrideFootprint: options.overrideFootprint } : {}),
-        ...(options.sizeDelta !== undefined ? { sizeDelta: options.sizeDelta } : {}),
-      },
-      { replaceConcentration: options.replaceConcentration, globalEffects: options.globalEffects },
-    );
-    if (immune) return ch;
-    if (!had) pushLog(c, `${ch.name} 获得状态「${norm}」`);
-    for (const line of broken) pushLog(c, line);
-    checkAllAirborneCrashes(c, options.roller ?? cryptoRoller, options.globalEffects);
-  } else {
-    for (const effect of ongoingEffects(ch)) {
-      if (normalizeCondition(effect.name) !== norm) continue;
-      removeOngoingEffect(c, ch, effect.id);
-      pushLog(c, `${ch.name} 解除「${effect.name}」`);
-    }
-    const removed = removeActiveState(ch, condition);
-    syncConcentrationAfterRemoval(c, ch, removed);
-    if (
-      removed.length === 0
-      && (norm === '专注' || norm.toLowerCase() === 'concentration' || (ch.concentrationState !== undefined && normalizeCondition(ch.concentrationState.name) === norm))
-    ) {
-      for (const line of breakConcentration(c, ch.name, '主动解除专注')) pushLog(c, line);
-    }
-    for (const r of removed) pushLog(c, `${ch.name} 解除状态「${r}」`);
-    checkAllAirborneCrashes(c, options.roller ?? cryptoRoller, options.globalEffects);
-  }
-  return ch;
-}
-
-export function applyEffectConditions(
-  c: Campaign, ch: Character, conditions: readonly string[],
-  options: Omit<ChangeConditionOptions, 'ongoing'> & { ongoing?: PreparedOngoingEffect },
-): { applied: string[]; immune: string[] } {
-  const unique = [...new Map(conditions.map((name) => [normalizeCondition(name), name])).values()];
-  const { ongoing, ...stateOptions } = options;
-  const immune = unique.filter((name) => immuneToCondition(ch, name));
-  if (ongoing?.requiresCondition !== undefined && immuneToCondition(ch, ongoing.requiresCondition)) {
-    return { applied: [], immune };
-  }
-  const applied = unique.filter((name) => !immune.includes(name));
-  const instance = ongoing === undefined ? undefined : {
-    id: randomUUID(), name: ongoing.name, repeatSave: ongoing.repeatSave, endOnDamage: ongoing.endOnDamage,
-    wakeAsAction: ongoing.wakeAsAction, zeroSpeed: ongoing.zeroSpeed,
-  };
-  for (const name of applied) {
-    changeCondition(c, ch.name, name, true, { ...stateOptions, ongoing: instance });
-  }
-  return { applied, immune };
-}
-
-export function wakeFromEffect(c: Campaign, actor: Character, target: Character, effectName?: string): string {
-  assertNoPending(c, '唤醒');
-  if (actor === target || actor.hp <= 0 || roomOf(c, actor) !== roomOf(c, target)) throw new Error('必须由同场的另一名生物唤醒');
-  const from = cellOf(c, actor), to = cellOf(c, target);
-  if (from !== undefined && to !== undefined && actorDistanceFeet(from, actor, to, target, gridOf(c.battlemaps?.[from.room])) > 5) {
-    throw new Error('必须进入目标 5 尺内才能唤醒');
-  }
-  const matches = ongoingEffects(target).filter((effect) => effect.wakeAsAction
-    && (effectName === undefined || normalizeCondition(effect.name) === normalizeCondition(effectName)));
-  if (matches.length !== 1) throw new Error(matches.length === 0 ? '目标没有可用动作唤醒的效果' : '目标有多个可唤醒效果，请指定效果名');
-  const effect = matches[0]!;
-  removeOngoingEffect(c, target, effect.id);
-  const line = `${actor.name} 用主动作唤醒 ${target.name}，解除「${effect.name}」`;
-  pushLog(c, line);
-  return line;
-}
-
-// ── 死亡豁免 ──
-
-function addDeathFailures(ch: Character, n: number): string[] {
-  const saves = ch.deathSaves ?? { successes: 0, failures: 0 };
-  saves.failures = Math.min(3, saves.failures + n);
-  ch.deathSaves = saves;
-  setCondition(ch, '稳定', false);
-  if (saves.failures >= 3) {
-    setCondition(ch, '死亡', true);
-    return [`死亡豁免失败 ${saves.failures}/3，死亡`];
-  }
-  return [`死亡豁免失败 ${saves.failures}/3`];
-}
-
-/** 额外记死亡豁免失败（如倒地时被重击） */
-export function recordDeathFailures(c: Campaign, name: string, n: number): string[] {
-  const ch = requireCharacter(c, name);
-  const events = addDeathFailures(ch, n);
-  pushLog(c, `${ch.name} ${events.join('，')}`);
-  return events;
-}
-
-export interface DeathSaveResult {
-  name: string;
-  detail: string;
-  successes: number;
-  failures: number;
-  outcome: 'success' | 'failure' | 'stable' | 'dead' | 'revived';
-}
-
-/** 0 HP 的 PC 掷死亡豁免：≥10 成功，天然 1 记两次失败，天然 20 回到 1 HP；5R 计入力竭 -2*level 罚值 */
-export function deathSave(c: Campaign, name: string, roller: Roller = cryptoRoller): DeathSaveResult {
-  const ch = requireCharacter(c, name);
-  if (ch.kind !== 'pc' || ch.hp > 0) throw new Error(`${ch.name} 不需要死亡豁免（只有 0 HP 的 PC 才掷）`);
-  if (ch.conditions.includes('死亡')) throw new Error(`${ch.name} 已经死亡`);
-  if (ch.conditions.includes('稳定')) throw new Error(`${ch.name} 已经稳定，不再掷死亡豁免`);
-  const exh = is5r(c) ? exhaustionLevel(ch) : 0;
-  const mod = exh > 0 ? -2 * exh : 0;
-  const roll = rollD20(mod, 'none', roller);
-  const saves = ch.deathSaves ?? { successes: 0, failures: 0 };
-  ch.deathSaves = saves;
-  let outcome: DeathSaveResult['outcome'];
-  if (roll.natural === 20) {
-    ch.hp = 1;
-    setCondition(ch, '昏迷', false);
-    setCondition(ch, '倒地', true);
-    delete ch.deathSaves;
-    outcome = 'revived';
-  } else if (roll.natural === 1) {
-    addDeathFailures(ch, 2);
-    outcome = ch.conditions.includes('死亡') ? 'dead' : 'failure';
-  } else if (roll.total >= 10) {
-    saves.successes++;
-    if (saves.successes >= 3) {
-      setCondition(ch, '稳定', true);
-      delete ch.deathSaves;
-      outcome = 'stable';
-    } else {
-      outcome = 'success';
-    }
-  } else {
-    addDeathFailures(ch, 1);
-    outcome = ch.conditions.includes('死亡') ? 'dead' : 'failure';
-  }
-  const label = { success: '成功', failure: '失败', stable: '三次成功，稳定', dead: '死亡', revived: '天然 20，恢复 1 HP 醒来' }[outcome];
-  const detail = exh > 0 ? `${roll.detail}（5R 力竭:${exh} -${exh * 2}）` : roll.detail;
-  pushLog(c, `${ch.name} 死亡豁免 ${exh > 0 ? detail : roll.natural}：${label}`);
-  return {
-    name: ch.name,
-    detail,
-    successes: ch.deathSaves?.successes ?? (outcome === 'stable' ? 3 : 0),
-    failures: ch.deathSaves?.failures ?? (outcome === 'dead' ? 3 : 0),
-    outcome,
-  };
-}
-
 // ── 先攻 ──
-
-export function isOut(ch: Character): boolean {
-  return ch.conditions.includes('死亡');
-}
-
-export function isAbsent(ch: Character): boolean {
-  return ch.kind === 'pc' && ch.absent === true;
-}
 
 /**
  * 暂时移出队伍或归队（仅 PC）。
@@ -1984,28 +1277,6 @@ export function restoreAllAbsent(c: Campaign): string[] {
     }
   }
   return restored;
-}
-
-export function isDmDelegated(ch: Character): boolean {
-  return ch.kind === 'pc' && ch.delegated?.mode === 'dm';
-}
-
-/** 该 PC 当前是否处于任意托管状态（托管给其他玩家或托管给 DM） */
-export function isDelegated(ch: Character): boolean {
-  return ch.kind === 'pc' && ch.delegated !== undefined;
-}
-
-export function effectiveControllerId(ch: Character): string | undefined {
-  if (ch.kind !== 'pc' || isDmDelegated(ch)) return undefined;
-  if (ch.delegated?.mode === 'player' && ch.delegated.playerId !== undefined) return ch.delegated.playerId;
-  return ch.playerId;
-}
-
-/** 该角色此刻是否允许由指定 openid 操作：原绑定玩家本人与受托托管玩家都认 */
-export function isControlledBy(ch: Character, senderId: string | undefined): boolean {
-  if (ch.kind !== 'pc' || senderId === undefined) return false;
-  if (ch.delegated?.mode === 'player' && ch.delegated.playerId === senderId) return true;
-  return ch.playerId !== undefined && ch.playerId === senderId;
 }
 
 export function delegationTag(ch: Character): string | undefined {
@@ -2163,12 +1434,6 @@ function recordNpcDeath(c: Campaign, ch: Character): void {
   c.npcs[ch.npcId] = { ...c.npcs[ch.npcId], alive: false };
 }
 
-/** 角色所在房间：暂离队伍的 PC 不在任何房间；怪物看自己的 room；PC/NPC 没单独移动过时跟着队伍主位置 */
-export function roomOf(c: Campaign, ch: Character): string | undefined {
-  if (isAbsent(ch)) return undefined;
-  return ch.kind === 'monster' ? ch.room : (ch.room ?? c.currentRoom);
-}
-
 /** 某房间里参与战斗的角色（默认队伍主位置）：在场活着的 PC/NPC + 本房间活着的怪物 */
 export function combatants(c: Campaign, room = c.currentRoom): Character[] {
   return c.characters.filter((ch) => !isOut(ch) && !isAbsent(ch) && roomOf(c, ch) === room);
@@ -2313,20 +1578,6 @@ export function startInitiative(
   return rolls.map(({ name, init, detail }) => ({ name, init, detail }));
 }
 
-export function isSurprised(c: Campaign, name: string): boolean {
-  if (is5r(c)) return false;
-  return c.initiative?.surprised?.includes(name) ?? false;
-}
-
-/** 此刻为什么不能反应；能反应时返回 undefined */
-export function reactionBlocked(c: Campaign, name: string): string | undefined {
-  if (isSurprised(c, name)) return `${name} 受惊，自己第一个回合过去之前不能反应`;
-  const ch = findCharacter(c, name);
-  if (ch !== undefined && hasCondition(ch, '迟缓术')) return `${name} 受迟缓术影响，无法执行反应`;
-  if (c.initiative?.reacted?.includes(name) === true) return `${name} 的反应已经用过了，要到他下个回合开始才恢复`;
-  return undefined;
-}
-
 export function spendReaction(c: Campaign, name: string): void {
   const ch = requireCharacter(c, name);
   const blocked = reactionBlocked(c, ch.name);
@@ -2347,11 +1598,6 @@ export function restoreReaction(c: Campaign, name: string): boolean {
     if (c.initiative.reacted.length === 0) delete c.initiative.reacted;
   }
   return had;
-}
-
-/** 角色当前是否处于「护盾术」生效期（+5 AC 且免疫魔法飞弹，持续至自己下回合开始） */
-export function hasActiveShield(c: Campaign | undefined, ch: Character): boolean {
-  return c?.initiative?.shielded?.includes(ch.name) === true || hasCondition(ch, '护盾术');
 }
 
 /** 激活「护盾术」生命周期（战斗中同步写入 initiative.shielded，持续至施法者下回合开始；战外回退结构化状态） */
@@ -2379,14 +1625,6 @@ export function clearShield(c: Campaign, ch: Character): boolean {
   return had;
 }
 
-export function armorClass(
-  c: Campaign | undefined,
-  ch: Character,
-  globalEffects?: Record<string, CustomEffectDef>,
-): number {
-  return ch.ac + (hasActiveShield(c, ch) ? 5 : 0) + stateAcBonus(ch, c, globalEffects);
-}
-
 /** 指针往后挪一格；回到表头算新一轮。新一轮开始时突袭已经结束 */
 function stepTurn(state: InitiativeState): boolean {
   state.turn++;
@@ -2403,12 +1641,7 @@ function stepTurn(state: InitiativeState): boolean {
  */
 export function skipSurprised(c: Campaign): { skipped: string[]; newRound: boolean } {
   const state = requireInitiative(c);
-  if (is5r(c)) {
-    delete state.surprised;
-    const active = state.order[state.turn]?.name;
-    if (active !== undefined) state.turnState = { actor: active, attacks: 0 };
-    return { skipped: [], newRound: false };
-  }
+  if (is5r(c)) delete state.surprised;
   const skipped: string[] = [];
   let newRound = false;
   while (state.surprised !== undefined) {
@@ -2560,11 +1793,6 @@ export function outsideRooms(c: Campaign, names: readonly string[], rooms: Reado
   });
 }
 
-/** 已在先攻表里的角色名 */
-export function inInitiative(c: Campaign, name: string): boolean {
-  return c.initiative?.order.some((e) => e.name === name) ?? false;
-}
-
 /**
  * 移出先攻表。移走的是当前或之前的人时指针退一格，下一次 nextTurn 正好落到原来排在他后面的人；
  * 原来只在 idx < turn 时退格，当前行动者在自己回合倒下/被移走时 next 会跳过下一个人。
@@ -2578,11 +1806,6 @@ function removeFromInitiative(state: InitiativeState, name: string): boolean {
   if (idx <= state.turn) state.turn--;
   if (state.turn >= state.order.length) state.turn = state.order.length - 1;
   return true;
-}
-
-export function requireInitiative(c: Campaign): InitiativeState {
-  if (c.initiative === undefined) throw new Error('当前不在战斗中，先用 dnd_initiative start');
-  return c.initiative;
 }
 
 /** 战中暂停进入交涉/人质对峙态：保留先攻顺序、站位、持续区域与状态，释放非攻击类检定锁并暂停回合按钮 */
@@ -2664,13 +1887,6 @@ export function removeRoundAlert(c: Campaign, id: number): boolean {
   if (next.length === 0) delete state.roundAlerts;
   else state.roundAlerts = next;
   return true;
-}
-
-/** 有待结算的骰子时拒绝往下走：只靠提醒拦不住，模型常把一只怪的回合一口气结算完 */
-export function assertNoPending(c: Campaign, what: string): void {
-  const p = reactionWindow(c);
-  if (p === undefined) return;
-  throw new Error(`还有一笔待结算（${describePending(p)}），先不能${what}。玩家回应后 dnd_apply target=${p.target} settle=true 落账；判错了才用 cancel=true。`);
 }
 
 /** 新的一骰：编号只增不减（见 Campaign.rollSeq） */
@@ -3447,18 +2663,6 @@ export function gotoTurn(c: Campaign, name: string, round?: number): InitiativeE
 
 // ── 检定 ──
 
-export type CheckKind = 'skill' | 'ability' | 'save';
-
-/** 角色在某检定上的修正值（属性调整 + 熟练） */
-export function checkModifier(ch: Character, kind: CheckKind, ability: Ability, skill?: Skill): number {
-  const base = abilityModifier(ch.abilities[ability]);
-  const prof = proficiencyBonus(ch.level);
-  if (kind === 'skill' && skill !== undefined && ch.expertise?.includes(skill)) return base + prof * 2;
-  if (kind === 'skill' && skill !== undefined && ch.skills.includes(skill)) return base + prof;
-  if (kind === 'save' && ch.saves.includes(ability)) return base + prof;
-  return base;
-}
-
 export function findWeapon(ch: Character, name: string): Weapon {
   const q = name.trim();
   const weapon = ch.weapons?.find((w) => w.name === q) ?? ch.weapons?.find((w) => w.name.includes(q) || q.includes(w.name));
@@ -3555,18 +2759,6 @@ export function setHexbladeCurse(c: Campaign, caster: string, target: string): H
 
 export function hexbladeCurseOn(c: Campaign | undefined, caster: string, target: string): HexbladeCurse | undefined {
   return c?.hexbladeCurses?.find((x) => x.caster === caster && x.target === target);
-}
-
-/** 咒剑诅咒目标死亡时的治疗量：邪术师等级 + 魅力调整值（至少 1） */
-export function hexbladeKillHeal(caster: Character): number {
-  const match = /邪术师(?:[（(][^）)]*[）)])?\s*(\d+)/.exec(caster.className ?? '')
-    ?? /邪术师\s*(\d+)\s*级/.exec(caster.notes ?? '');
-  const warlockLevel = match !== null ? Number(match[1]) : caster.level;
-  return Math.max(1, warlockLevel + abilityModifier(caster.abilities.cha));
-}
-
-export function isRangedWeapon(weapon: Weapon): boolean {
-  return weapon.ranged ?? /弓|弩|bow/i.test(weapon.name);
 }
 
 export function isTwoHandedWeapon(weapon: Weapon): boolean {
@@ -3819,25 +3011,15 @@ export function resourceTag(ch: Character, c?: Campaign, options: ResourceTagOpt
   const spentOnly = options.spentOnly === true;
   const includeReaction = options.includeReaction !== false;
   const includeHitDice = options.includeHitDice !== false;
-  const entries = Object.entries(ch.resources ?? {}).filter(([, r]) => r.max > 0);
-  const hitDiceKeys = entries.map(([k]) => k).filter((k) => k.startsWith('生命骰'));
-  const preferredHitDieKey = hitDiceKeys.length > 1
-    ? (hitDiceKeys.find((k) => k.length > '生命骰'.length) ?? hitDiceKeys.at(-1))
-    : undefined;
+  const entries = cardResources(Object.entries(ch.resources ?? {}).filter(([, r]) => r.max > 0));
   const parts = entries
-    .filter(([k]) => {
-      if (k.startsWith('生命骰')) {
-        if (!includeHitDice) return false;
-        if (preferredHitDieKey !== undefined && k !== preferredHitDieKey) return false;
-      }
-      return true;
-    })
+    .filter(([key]) => includeHitDice || !key.startsWith('生命骰'))
     .filter(([, r]) => !spentOnly || r.current < r.max)
     .map(([k, r]) => (/\d$/.test(k) ? `${k} ${r.current}/${r.max}` : `${k}${r.current}/${r.max}`));
   if (includeReaction && c?.initiative !== undefined && inInitiative(c, ch.name)) {
     parts.push(`反应${reactionBlocked(c, ch.name) === undefined && canReact(ch) ? 1 : 0}/1`);
   }
-  const hasHitDieResource = hitDiceKeys.length > 0;
+  const hasHitDieResource = entries.some(([key]) => key.startsWith('生命骰'));
   if (includeHitDice && ch.hitDie !== undefined && !hasHitDieResource && ch.level > 0) {
     const cur = ch.level - (ch.hitDiceUsed ?? 0);
     if (!spentOnly || cur < ch.level) parts.push(`生命骰${cur}/${ch.level}`);
@@ -3967,8 +3149,19 @@ export function summarize(c: Campaign, adv: Adventure): string {
     }
   }
 
-  if (c.initiative !== undefined) {
-    const s = c.initiative;
+  lines.push(...combatStateLines(c, graph));
+  lines.push(...clockSummaryLines(c));
+  lines.push(...factionSummaryLines(c));
+  lines.push(...storySummaryLines(c, adv, occupied));
+  if (c.log.length > 0) lines.push(`最近：${c.log.slice(-SUMMARY_LOG_LINES).join('；')}`);
+  return lines.join('\n');
+}
+
+/** 主 DM 与战斗代理共享的战斗状态，含 DM 私有提醒，不用于玩家团况。 */
+function combatStateLines(c: Campaign, graph: RoomGraph): string[] {
+  const lines: string[] = [];
+  const s = c.initiative;
+  if (s !== undefined) {
     const order = s.order.map((e, i) => (i === s.turn ? `▶${e.name}(${e.init})` : `${e.name}(${e.init})`)).join(' > ');
     lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}${s.paused !== undefined ? `【交涉暂歇：${s.paused.reason}（保留站位与顺位；恢复先攻用 resume，收场用 end）】` : ''}战斗第 ${s.round} 轮：${order}`);
     lines.push(...battleLines(c, (id) => findRoom(graph, id)?.name ?? id));
@@ -4000,11 +3193,7 @@ export function summarize(c: Campaign, adv: Adventure): string {
   } else if (c.pending !== undefined) {
     lines.push(pendingSummaryLine(c.pending));
   }
-  lines.push(...clockSummaryLines(c));
-  lines.push(...factionSummaryLines(c));
-  lines.push(...storySummaryLines(c, adv, occupied));
-  if (c.log.length > 0) lines.push(`最近：${c.log.slice(-SUMMARY_LOG_LINES).join('；')}`);
-  return lines.join('\n');
+  return lines;
 }
 
 /** 专用战斗子代理的精简动态战况：只含当前战场、参战生物血量/状态/资源、先攻站位区域与待结算窗口，不含全图出口、场外角色全资源和主线剧情线索。 */
@@ -4053,38 +3242,7 @@ export function summarizeCombat(
     lines.push(`敌方：${foes.map((ch) => `${ch.name}${!inInitiative(c, ch.name) ? '(未入先攻)' : ''}${ch.conditions.length > 0 ? ` [${ch.conditions.join(',')}]` : ''} ${woundLabel(ch, c)}`).join('；')}`);
   }
 
-  if (s !== undefined) {
-    const order = s.order.map((e, i) => (i === s.turn ? `▶${e.name}(${e.init})` : `${e.name}(${e.init})`)).join(' > ');
-    lines.push(`${s.rehearsal === true ? '【演练模式·战后自动还原状态与场地图】' : ''}${s.paused !== undefined ? `【交涉暂歇：${s.paused.reason}（保留站位与顺位；恢复先攻用 resume，收场用 end）】` : ''}战斗第 ${s.round} 轮：${order}`);
-    lines.push(...battleLines(c, (id) => findRoom(graph, id)?.name ?? id));
-    lines.push(...ongoingSummary(c));
-    if (s.readied?.length) {
-      lines.push(`预备动作（DM）：${s.readied.map((r) => `${r.actor}（当「${r.trigger}」→ ${r.action}）`).join('；')}`);
-    }
-    const pendingAlerts = (s.roundAlerts ?? []).filter((a) => a.fired !== true);
-    if (pendingAlerts.length > 0) {
-      lines.push(`待触发轮次提醒（DM）：${pendingAlerts.map((a) => `#${a.id}[第${a.atRound}轮] ${a.text}`).join('；')}`);
-    }
-    if (s.reacted?.length) lines.push(`已用反应：${s.reacted.join('、')}`);
-    if (s.fightingSpirit?.length) lines.push(`战斗英姿生效：${s.fightingSpirit.join('、')}（本回合武器攻击自动具优势）`);
-    if (c.hexbladeCurses?.length) {
-      lines.push(`咒剑诅咒生效：${c.hexbladeCurses.map((x) => {
-        const caster = findCharacter(c, x.caster);
-        const bonus = caster === undefined ? 0 : proficiencyBonus(caster.level);
-        return `${x.caster}→${x.target}（19-20 重击，伤害自动 +${bonus}，勿在 damage 重复填常数）`;
-      }).join('；')}`);
-    }
-    if (s.shielded?.length) lines.push(`护盾术生效：${s.shielded.join('、')}（到各自下回合开始）`);
-    if (s.disengaged?.length) lines.push(`本回合已撤离：${s.disengaged.join('、')}`);
-    if (s.counterAttacks?.length) lines.push(`待还击（反应已扣）：${s.counterAttacks.map((r) => `${r.by}→${r.target}·${r.name}`).join('、')}，原攻击落账后 dnd_check attack reaction=true；不再另扣反应。`);
-    if (s.moved && Object.keys(s.moved).length) lines.push(`本回合已移动：${Object.entries(s.moved).map(([name, feet]) => `${name} ${feet}尺`).join('、')}`);
-    if (s.dashed?.length) lines.push(`本回合已冲刺：${s.dashed.join('、')}`);
-    if (s.surprised?.length) lines.push(`受惊：${s.surprised.join('、')}`);
-    if (s.pending !== undefined) lines.push(pendingSummaryLine(s.pending));
-    if (s.movement !== undefined) lines.push(pendingSummaryLine(s.movement));
-  } else if (c.pending !== undefined) {
-    lines.push(pendingSummaryLine(c.pending));
-  }
+  lines.push(...combatStateLines(c, graph));
   return lines.filter((l) => l.length > 0).join('\n');
 }
 

@@ -4,35 +4,15 @@
  * 以前一发火球打五只怪要 dnd_check save ×5 + dnd_roll + dnd_apply ×5，模型还得自己算减半和抗性；
  * 这里一次给出每个目标的豁免、伤害和 HP 变化，减半/抗性/免疫/易伤按 5e 顺序算（先减半再抗性，都向下取整）。
  */
-import { type Advantage, type DiceResult, type Roller, rollD20, rollExpression } from './dice.ts';
-import { type Campaign, type HpChange, applyDamage, applyEffectConditions, checkModifier, findCharacter, pushLog, requireCharacter } from './campaign.ts';
+import { type Advantage, type DiceResult, type Roller, rollD20, rollExpression, rollStateDice } from './dice.ts';
+import type { Campaign } from './campaign.ts';
+import { type Defense, type HpChange, applyDamage, applyEffectConditions, parseDefense, saveDamage } from './combat-effects.ts';
+import { checkModifier, findCharacter, pushLog, requireCharacter } from './combat-state.ts';
 import { computeDefenseStateMod, computeSaveStateMods, formatStateModSummary, ongoingEffects, removeOngoingEffect, type PreparedOngoingEffect } from './conditions.ts';
 import type { CustomEffectDef } from './custom-effects.ts';
 import { ABILITY_NAMES, type Ability } from './rules.ts';
 
-export type Defense = 'resistant' | 'immune' | 'vulnerable';
-
-const DEFENSE_ALIASES: Record<string, Defense> = {
-  resistant: 'resistant', resistance: 'resistant', 抗性: 'resistant', 抗: 'resistant',
-  immune: 'immune', immunity: 'immune', 免疫: 'immune',
-  vulnerable: 'vulnerable', vulnerability: 'vulnerable', 易伤: 'vulnerable',
-};
-
-export const DEFENSE_NAMES: Record<Defense, string> = { resistant: '抗性', immune: '免疫', vulnerable: '易伤' };
-
-export function parseDefense(value: unknown): Defense | undefined {
-  return typeof value === 'string' ? DEFENSE_ALIASES[value.trim().toLowerCase()] : undefined;
-}
-
-/** 豁免成功减半（或无伤），再按抗性/免疫/易伤调整 */
-export function saveDamage(total: number, saved: boolean, onSave: 'half' | 'none', defense?: Defense): number {
-  let dmg = Math.max(0, Math.trunc(total));
-  if (saved) dmg = onSave === 'none' ? 0 : Math.floor(dmg / 2);
-  if (defense === 'immune') return 0;
-  if (defense === 'resistant') return Math.floor(dmg / 2);
-  if (defense === 'vulnerable') return dmg * 2;
-  return dmg;
-}
+export { DEFENSE_NAMES, type Defense, parseDefense, saveDamage } from './combat-effects.ts';
 
 export interface SaveTarget {
   name: string;
@@ -159,11 +139,9 @@ export function rollSaveEffect(c: Campaign, input: SaveEffectInput): RolledSaveE
     const saveMods = input.ignoreStateMods === true
       ? undefined
       : computeSaveStateMods(ch, input.ability, {
-        ...(t.advantage !== undefined || input.advantage !== undefined ? { explicitAdvantage: t.advantage ?? input.advantage } : {}),
-        ...(bonusDice !== undefined ? { explicitBonusDice: bonusDice } : {}),
-        vsTags,
-        campaign: c,
-        ...(input.globalEffects !== undefined ? { globalEffects: input.globalEffects } : {}),
+        explicitAdvantage: t.advantage ?? input.advantage,
+        explicitBonusDice: bonusDice,
+        vsTags, campaign: c, globalEffects: input.globalEffects,
       });
     if (saveMods?.autoFail === true) {
       const reason = saveMods.autoFailReason ?? '状态限制';
@@ -179,19 +157,12 @@ export function rollSaveEffect(c: Campaign, input: SaveEffectInput): RolledSaveE
       };
     }
     const extra = bonusDice === undefined || bonusDice.length === 0 ? undefined : rollExpression(bonusDice, input.roller);
-    let autoDiceTotal = 0;
-    const autoDiceDetails: string[] = [];
-    for (const expr of saveMods?.autoDice ?? []) {
-      const m = /^([+-])(.+)$/.exec(expr)!;
-      const r = rollExpression(m[2]!, input.roller);
-      autoDiceTotal += m[1] === '-' ? -r.total : r.total;
-      autoDiceDetails.push(`${m[1]}${r.detail}`);
-    }
+    const stateDice = rollStateDice(saveMods?.autoDice, input.roller);
     const flatBonus = saveMods?.flatBonus ?? 0;
-    const modifier = checkModifier(ch, 'save', input.ability) + (t.bonus ?? input.bonus ?? 0) + (extra?.total ?? 0) + autoDiceTotal + flatBonus;
+    const modifier = checkModifier(ch, 'save', input.ability) + (t.bonus ?? input.bonus ?? 0) + (extra?.total ?? 0) + stateDice.total + flatBonus;
     const advantage = saveMods !== undefined ? saveMods.advantage : (t.advantage ?? input.advantage ?? 'none');
     const roll = rollD20(modifier, advantage, input.roller);
-    const modExtras: string[] = [...(saveMods?.flatBonusReasons ?? []), ...autoDiceDetails];
+    const modExtras: string[] = [...(saveMods?.flatBonusReasons ?? []), ...stateDice.details];
     if (defenseMod.reason !== undefined) modExtras.push(defenseMod.reason);
     const stateSummary = saveMods !== undefined
       ? formatStateModSummary(saveMods.advReasons, saveMods.disadvReasons, advantage, modExtras)
@@ -206,19 +177,11 @@ export function rollSaveEffect(c: Campaign, input: SaveEffectInput): RolledSaveE
   return damageRoll === undefined ? { saves } : { damageRoll, saves };
 }
 
-export interface ApplySaveInput {
-  dc?: number;
+export interface ApplySaveInput extends Pick<SaveEffectInput,
+  'dc' | 'damageType' | 'onSave' | 'onFail' | 'concentrationSource' | 'effectSource' | 'ongoing' | 'globalEffects' | 'failRounds' | 'roller'
+> {
   /** 已经掷好的伤害总数（反应改过的） */
   damage?: number;
-  damageType?: string;
-  onSave?: 'half' | 'none';
-  onFail?: string[];
-  concentrationSource?: string;
-  effectSource?: string;
-  ongoing?: PreparedOngoingEffect;
-  globalEffects?: Record<string, CustomEffectDef>;
-  failRounds?: number;
-  roller: Roller;
 }
 
 /** 按掷好的骰子判成败、扣血、加状态 */
@@ -256,19 +219,7 @@ export function applySaveEffect(c: Campaign, saves: readonly RolledSave[], input
 /** 掷完立刻结算：没有人要反应时走这里 */
 export function resolveSaveEffect(c: Campaign, input: SaveEffectInput): SaveEffectResult {
   const rolled = rollSaveEffect(c, input);
-  const outcomes = applySaveEffect(c, rolled.saves, {
-    ...(input.dc !== undefined ? { dc: input.dc } : {}),
-    ...(rolled.damageRoll !== undefined ? { damage: rolled.damageRoll.total } : {}),
-    ...(input.damageType !== undefined ? { damageType: input.damageType } : {}),
-    ...(input.onSave !== undefined ? { onSave: input.onSave } : {}),
-    ...(input.onFail !== undefined ? { onFail: input.onFail } : {}),
-    ...(input.concentrationSource !== undefined ? { concentrationSource: input.concentrationSource } : {}),
-    effectSource: input.effectSource,
-    ongoing: input.ongoing,
-    globalEffects: input.globalEffects,
-    ...(input.failRounds !== undefined ? { failRounds: input.failRounds } : {}),
-    roller: input.roller,
-  });
+  const outcomes = applySaveEffect(c, rolled.saves, { ...input, damage: rolled.damageRoll?.total });
   return rolled.damageRoll === undefined ? { outcomes } : { damageRoll: rolled.damageRoll, outcomes };
 }
 

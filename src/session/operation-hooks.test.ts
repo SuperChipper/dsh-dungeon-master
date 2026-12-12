@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RecallTurnState } from '../notes/operation-recall.ts';
 import { createNotesRecallMessage, isNotesRecallSource, summarizeNotesHint } from '../shared/message-source.ts';
-import { SessionManager, type StagedNoteRecall } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import type { StagedNoteRecall } from './session-manager.ts';
 
 interface Exec {
   name: string;
@@ -21,15 +22,14 @@ function setup() {
   const state = new RecallTurnState('当前问题', []);
   const recallAtOperation = vi.fn(async (..._args: unknown[]) => '[共享笔记 · 可能相关]\n历史参考');
   const observe = vi.fn();
-  const stub = {
+  const stub = createSessionManagerHarness({
     ctx: { on },
     findByAgent: vi.fn((candidate: unknown) => candidate === agent ? record : undefined),
     operationRecalls: new Map([[record.sessionKey, state]]),
     mediaReview: { observe },
     recallAtOperation,
-  };
-  const prototype = SessionManager.prototype as unknown as { registerOperationRecall(this: unknown): void };
-  prototype.registerOperationRecall.call(stub);
+  });
+  stub['registerOperationRecall']();
   const controller = new AbortController();
   const exec: Exec = { name: 'qqbot_describe_video', callId: 'call-1', agent, signal: controller.signal };
   return { handler, on, stub, state, record, agent, exec, controller, recallAtOperation, observe };
@@ -147,17 +147,15 @@ describe('SessionManager pre-step notes recall hook', () => {
     const agent = {};
     const record = { sessionKey: 'qqbot:app:group:G', scope: 'group' as const, peerId: 'G', agent };
     const notesHint = vi.fn(async (..._args: unknown[]) => '[共享笔记 · 可能相关]\n- foo.md › 约定（适用:跨会话通用）\n  记得提前检查');
-    const stub = {
+    const stub = createSessionManagerHarness({
       ctx: { on },
       findByAgent: vi.fn((candidate: unknown) => candidate === agent ? record : undefined),
       notesHint,
       stagedNoteRecalls: new Map<string, StagedNoteRecall & { stagedAt: number }>(),
-      ensureStagedNoteRecalls: (SessionManager.prototype as unknown as { ensureStagedNoteRecalls: () => Map<string, StagedNoteRecall & { stagedAt: number }> }).ensureStagedNoteRecalls,
-    };
-    const prototype = SessionManager.prototype as unknown as { registerPreStepNotesRecall(this: unknown): void };
-    prototype.registerPreStepNotesRecall.call(stub);
-    const stage = (id: string, spec: StagedNoteRecall) => SessionManager.prototype.stageNoteRecall.call(stub as never, id, spec);
-    const unstage = (id: string) => SessionManager.prototype.unstageNoteRecall.call(stub as never, id);
+    });
+    stub['registerPreStepNotesRecall']();
+    const stage = (id: string, spec: StagedNoteRecall) => stub.stageNoteRecall(id, spec);
+    const unstage = (id: string) => stub.unstageNoteRecall(id);
     const controller = new AbortController();
     return { handler, on, agent, stub, notesHint, stage, unstage, controller };
   }

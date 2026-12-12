@@ -387,12 +387,12 @@ describe('bind-routes', () => {
     expect(json(res)).toMatchObject({ ok: false, error: expect.stringContaining('只读') });
   });
 
-  it('POST config：未知字段不在白名单被拒绝', async () => {
+  it.each(['unknownKey', 'constructor', 'toString', '__proto__'])('POST config：白名单拒绝 %s', async (key) => {
     const { routes } = createHarness();
     const res = fakeRes();
     await invoke(
       routes.get(BIND_CONFIG_PATH),
-      fakeReq('POST', { host: '127.0.0.1:3080' }, '{"unknownKey":50}'),
+      fakeReq('POST', { host: '127.0.0.1:3080' }, JSON.stringify({ [key]: 50 })),
       res,
     );
     expect(res.statusCode).toBe(400);

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { PromptLatch } from '../features/prompt-latch.ts';
 import { NotesStore } from '../notes/notes-store.ts';
 import type { ChatScope } from '../types.ts';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 
 type Prompt = { sections: Array<{ name: string; text: string }> };
 type Assemble = (assembly: unknown, context: { agent: unknown }, next: () => Promise<Prompt>) => Promise<Prompt>;
@@ -15,13 +15,13 @@ describe('人设提示词注入', () => {
     const agent = { session: { id: 's1' } };
     const current = vi.fn((_peer: string, _scope: ChatScope): { prompt: string } | undefined => ({ prompt: '女仆正文' }));
     let assemble!: Assemble;
-    const manager = {
+    const manager = createSessionManagerHarness({
       ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
       config: { groupPrompt: '群聊默认', directPrompt: '私聊默认' },
       personaStore: { current },
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
-    };
-    (SessionManager.prototype as unknown as { registerScopePromptInjection(): void }).registerScopePromptInjection.call(manager);
+    });
+    manager['registerScopePromptInjection']();
     const next = async (): Promise<Prompt> => ({ sections: [{ name: 'host', text: '宿主提示词' }] });
     const first = await assemble(undefined, { agent }, next);
     expect(current).toHaveBeenLastCalledWith('peer', scope);
@@ -41,13 +41,14 @@ describe('人设提示词注入', () => {
   it.each(['group', 'c2c'] as const)('%s 分别注入正式笔记和观察日记的记录条件', async (scope) => {
     const agent = { session: { id: 's1' } };
     let assemble!: Assemble;
-    const manager = {
+    const manager = createSessionManagerHarness({
       ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
       config: {},
-      notesStore: {},
+      notesStore: { formatNotesIndex: () => '' },
+      getEffectiveModel: () => undefined,
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
-    };
-    (SessionManager.prototype as unknown as { registerScopePromptInjection(): void }).registerScopePromptInjection.call(manager);
+    });
+    manager['registerScopePromptInjection']();
     const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
     const memory = sections.filter((s) => s.name === 'qqbot:shared-notes');
     expect(memory).toHaveLength(1);
@@ -76,7 +77,7 @@ describe('人设提示词注入', () => {
       const child = { session: { id: 'child' } };
       let campaign = false;
       let assemble!: Assemble;
-      const manager = Object.assign(Object.create(SessionManager.prototype), {
+      const manager = createSessionManagerHarness({
         ctx: { on: (_: unknown, cb: Assemble) => { assemble = cb; } },
         config: { ownerOpenid: 'OWNER' },
         notesStore,
@@ -88,7 +89,7 @@ describe('人设提示词注入', () => {
         sessionKey: (scope: string, peer: string) => `${scope}:${peer}`,
         getEffectiveModel: () => undefined,
       });
-      manager.registerScopePromptInjection();
+      manager['registerScopePromptInjection']();
       const next = async () => ({ sections: [] });
       const sections = (agent: unknown) => assemble(undefined, { agent }, next).then((p) => p.sections);
       const catalog = (items: Prompt['sections']) => items.find((s) => s.name === 'qqbot:notes-index');
@@ -123,12 +124,12 @@ describe('人设提示词注入', () => {
   it.each(['group', 'c2c'] as const)('%s 图片路由约束纯发图不逐项描述画面细节', async (scope) => {
     const agent = { session: { id: 's1' } };
     let assemble!: Assemble;
-    const manager = {
+    const manager = createSessionManagerHarness({
       ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
       config: {},
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
-    };
-    (SessionManager.prototype as unknown as { registerScopePromptInjection(): void }).registerScopePromptInjection.call(manager);
+    });
+    manager['registerScopePromptInjection']();
     const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
     const imageRouting = sections.find((s) => s.name === 'qqbot:image-routing');
     expect(imageRouting).toBeDefined();

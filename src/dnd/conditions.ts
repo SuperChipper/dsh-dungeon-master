@@ -19,7 +19,7 @@ import { type Ability, type DndRuleset, is5r } from './rules.ts';
 import type { Defense } from './save-effect.ts';
 import { gridOf } from './grid.ts';
 import { type CreatureSize, SIZE_NAMES, actorDistanceFeet, effectiveSpanOf } from './size.ts';
-import { isFootprintHeavilyObscured } from './zones.ts';
+import { isFootprintHeavilyObscured } from './zone-geometry.ts';
 
 export interface StateRiderSpec {
   damageDice?: string;
@@ -849,6 +849,21 @@ export function breakConcentration(c: Campaign, casterName: string, reason?: str
   return lines;
 }
 
+const STATE_FIELDS = [
+  'source', 'target', 'expires', 'roundsLeft', 'hitBonus', 'acBonus', 'slotLevel', 'saveDc',
+  'ongoing', 'overrideSize', 'overrideFootprint',
+] as const;
+
+/** 保存施法时的环阶和剩余轮数，旧目标记录缺项时沿用施法者的记录。 */
+function concentrationDuration(state: ActiveState, fallback?: ConcentrationRecord) {
+  const slotLevel = state.slotLevel ?? fallback?.slotLevel;
+  const roundsLeft = state.roundsLeft ?? fallback?.roundsLeft;
+  return {
+    ...(slotLevel !== undefined ? { slotLevel } : {}),
+    ...(roundsLeft !== undefined ? { roundsLeft } : {}),
+  };
+}
+
 /**
  * 给角色挂载或更新一条结构化状态，并同步 `ch.conditions`。
  * 注意：若新状态带 `concentration: true`，调用方若一次给多人挂同一法术，应先调一次 `breakConcentration` 或传 `replaceConcentration: false`。
@@ -880,37 +895,24 @@ export function upsertActiveState(
     }
   }
   // 力竭等级互斥：新力竭等级替换旧力竭等级；力竭:6 直接转死亡
-  if (/^力竭:[1-6]$/.test(name)) {
+  const isExhaustionState = /^力竭:[1-6]$/.test(name);
+  if (isExhaustionState) {
     ch.conditions = ch.conditions.filter((cond) => !/^力竭:[1-6]$/.test(normalizeCondition(cond)));
     if (ch.activeStates !== undefined) {
       ch.activeStates = ch.activeStates.filter((s) => !/^力竭:[1-6]$/.test(normalizeCondition(s.name)));
     }
   }
-  const isExhaustionState = /^力竭:[1-6]$/.test(name);
-  const clean: ActiveState = {
-    name,
-    ...(input.source !== undefined ? { source: input.source } : {}),
-    ...(input.target !== undefined ? { target: input.target } : {}),
-    ...(input.concentration === true ? { concentration: true } : {}),
-    ...(input.expires !== undefined ? { expires: input.expires } : {}),
-    ...(input.roundsLeft !== undefined ? { roundsLeft: input.roundsLeft } : {}),
-    ...(input.hitBonus !== undefined ? { hitBonus: input.hitBonus } : {}),
-    ...(input.acBonus !== undefined ? { acBonus: input.acBonus } : {}),
-    ...(input.slotLevel !== undefined ? { slotLevel: input.slotLevel } : {}),
-    ...(input.saveDc !== undefined ? { saveDc: input.saveDc } : {}),
-    ...(input.ongoing !== undefined ? { ongoing: input.ongoing } : {}),
-    ...(input.riders !== undefined && input.riders.length > 0 ? { riders: input.riders } : {}),
-    ...(input.overrideSize !== undefined ? { overrideSize: input.overrideSize } : {}),
-    ...(input.overrideFootprint !== undefined ? { overrideFootprint: input.overrideFootprint } : {}),
-    ...(input.sizeDelta !== undefined && input.sizeDelta !== 0 ? { sizeDelta: input.sizeDelta } : {}),
-    ...(isExhaustionState && is5r(c) ? { ruleset: '5r' as const } : {}),
+  const clean: ActiveState = { name };
+  const copy = <K extends keyof ActiveState>(key: K) => {
+    if (input[key] !== undefined) clean[key] = input[key];
   };
-  const hasMetadata = clean.source !== undefined || clean.target !== undefined || clean.concentration === true
-    || clean.expires !== undefined || clean.roundsLeft !== undefined || clean.hitBonus !== undefined
-    || clean.acBonus !== undefined || clean.slotLevel !== undefined || clean.saveDc !== undefined || clean.riders !== undefined
-    || clean.overrideSize !== undefined || clean.overrideFootprint !== undefined || clean.sizeDelta !== undefined
-    || clean.ruleset !== undefined || clean.ongoing !== undefined;
-
+  for (const key of STATE_FIELDS) copy(key);
+  if (input.concentration === true) clean.concentration = true;
+  if (input.riders?.length) clean.riders = input.riders;
+  if (input.sizeDelta !== undefined && input.sizeDelta !== 0) clean.sizeDelta = input.sizeDelta;
+  if (isExhaustionState && is5r(c)) clean.ruleset = '5r';
+  // 只有名称的状态可以只存 conditions，旧卡已有结构化列表时仍同步更新。
+  const hasMetadata = Object.keys(clean).length > 1;
   if (hasMetadata || ch.activeStates !== undefined) {
     // 不同施法者对同一目标施加的专注状态（如双术士同时对首领挂脆弱诅咒）按 (name, source) 独立共存，互不覆盖
     const previous = ch.activeStates ?? [];
@@ -939,8 +941,7 @@ export function upsertActiveState(
     if (caster !== undefined) {
       caster.concentrationState = {
         name,
-        ...(clean.slotLevel !== undefined ? { slotLevel: clean.slotLevel } : {}),
-        ...(clean.roundsLeft !== undefined ? { roundsLeft: clean.roundsLeft } : {}),
+        ...concentrationDuration(clean),
         ...(transferable
           ? { transferable: true, currentTarget: ch.name, canTransfer: false }
           : (ch.name !== caster.name ? { currentTarget: ch.name } : {})),
@@ -1030,6 +1031,10 @@ export function removeActiveState(ch: Character, rawName: string, bySource?: str
   return [...removed];
 }
 
+function readyToTransfer(name: string, state: ActiveState, fallback?: ConcentrationRecord): ConcentrationRecord {
+  return { name, ...concentrationDuration(state, fallback), transferable: true, canTransfer: true };
+}
+
 /** 受术目标身上的状态被手动移除后，同步核对施法者 concentrationState（可转移专注在受术者移除后保留待转移） */
 export function syncConcentrationAfterRemoval(
   c: Campaign,
@@ -1045,13 +1050,7 @@ export function syncConcentrationAfterRemoval(
     const stillOnZone = concentratingZoneNames(c, caster.name).some((z) => normalizeCondition(z) === normalizeCondition(cs.name));
     if (stillOnTarget || stillOnZone) continue;
     if (cs.transferable === true && removedFrom.name !== caster.name) {
-      caster.concentrationState = {
-        name: cs.name,
-        ...(cs.slotLevel !== undefined ? { slotLevel: cs.slotLevel } : {}),
-        ...(cs.roundsLeft !== undefined ? { roundsLeft: cs.roundsLeft } : {}),
-        transferable: true,
-        canTransfer: true,
-      };
+      caster.concentrationState = readyToTransfer(cs.name, cs);
     } else {
       delete caster.concentrationState;
     }
@@ -1065,36 +1064,23 @@ export function notifyConcentrationTargetDown(
   globalEffects?: Record<string, CustomEffectDef>,
 ): string[] {
   const notes: string[] = [];
-  const handled = new Set<string>();
+  function retain(caster: Character, spell: string, state: ActiveState) {
+    if (caster.hp <= 0 || caster.conditions.includes('死亡')) return;
+    // 清除 currentTarget 后，下面的旧档补查不会再次命中同一条专注。
+    caster.concentrationState = readyToTransfer(spell, state, caster.concentrationState);
+    notes.push(`${caster.name} 维持的「${spell}」保留专注（后续可用附赠动作免费转移给新目标）`);
+  }
   for (const s of fallen.activeStates ?? []) {
     if (s.concentration !== true || s.source === undefined) continue;
     const spell = normalizeCondition(s.name);
     if (!isTransferableState(c, spell, globalEffects)) continue;
     const caster = c.characters.find((x) => x.name === s.source);
-    if (caster === undefined || caster.hp <= 0 || caster.conditions.includes('死亡')) continue;
-    caster.concentrationState = {
-      name: spell,
-      ...(s.slotLevel !== undefined ? { slotLevel: s.slotLevel } : (caster.concentrationState?.slotLevel !== undefined ? { slotLevel: caster.concentrationState.slotLevel } : {})),
-      ...(s.roundsLeft !== undefined ? { roundsLeft: s.roundsLeft } : (caster.concentrationState?.roundsLeft !== undefined ? { roundsLeft: caster.concentrationState.roundsLeft } : {})),
-      transferable: true,
-      canTransfer: true,
-    };
-    handled.add(`${caster.name}:${spell}`);
-    notes.push(`${caster.name} 维持的「${spell}」保留专注（后续可用附赠动作免费转移给新目标）`);
+    if (caster) retain(caster, spell, s);
   }
   for (const caster of c.characters) {
     const cs = caster.concentrationState;
     if (cs === undefined || cs.transferable !== true || cs.currentTarget !== fallen.name) continue;
-    const key = `${caster.name}:${cs.name}`;
-    if (handled.has(key) || caster.hp <= 0 || caster.conditions.includes('死亡')) continue;
-    caster.concentrationState = {
-      name: cs.name,
-      ...(cs.slotLevel !== undefined ? { slotLevel: cs.slotLevel } : {}),
-      ...(cs.roundsLeft !== undefined ? { roundsLeft: cs.roundsLeft } : {}),
-      transferable: true,
-      canTransfer: true,
-    };
-    notes.push(`${caster.name} 维持的「${cs.name}」保留专注（后续可用附赠动作免费转移给新目标）`);
+    retain(caster, cs.name, cs);
   }
   return notes;
 }
@@ -1120,8 +1106,7 @@ export function transferConcentration(
     if (legacy !== undefined) {
       cs = {
         name: normalizeCondition(legacy.state.name),
-        ...(legacy.state.slotLevel !== undefined ? { slotLevel: legacy.state.slotLevel } : {}),
-        ...(legacy.state.roundsLeft !== undefined ? { roundsLeft: legacy.state.roundsLeft } : {}),
+        ...concentrationDuration(legacy.state),
         transferable: true,
         currentTarget: legacy.owner.name,
         canTransfer: legacy.owner.hp <= 0 || legacy.owner.conditions.includes('死亡'),
@@ -1422,7 +1407,8 @@ function hasDiceAlready(explicitBonusDice: string | undefined, expr: string, neg
     : new RegExp(`(?:^|[+\\s])${escaped}\\b`, 'i').test(explicitBonusDice);
 }
 
-function cellOfInCampaign(c: Campaign | undefined, ch: Character): BattleCell | undefined {
+/** 持续效果按团档房间核对旧坐标，保留暂离角色的效果来源。 */
+export function cellOfInCampaign(c: Campaign | undefined, ch: Character): BattleCell | undefined {
   const pos = c?.initiative?.positions?.[ch.name];
   if (pos === undefined || c === undefined) return undefined;
   return pos.room === charRoom(c, ch) ? pos : undefined;

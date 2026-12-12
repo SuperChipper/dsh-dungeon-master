@@ -25,7 +25,8 @@ import {
   roomGraph,
   siteOfRoom,
 } from './adventure.ts';
-import { type Campaign, type Character, type CharacterInput, woundLabel } from './campaign.ts';
+import type { Campaign, Character, CharacterInput } from './campaign.ts';
+import { woundLabel } from './combat-state.ts';
 import { clockCurrent, clockMode, findClock } from './clocks.ts';
 import { type DungeonMonster, type DungeonRoom, exitsOf, findRoom, normalizeMonsterResources } from './dungeon.ts';
 import { FACTION_STATUS_NAMES, findFaction } from './factions.ts';

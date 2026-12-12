@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
 import type { AsrConfig, VideoConfig, VisionConfig } from '../config.ts';
 import type { BiliClient } from '../bili/client.ts';
-import { locateFfmpeg, registerDescribeVideoTool, type FfmpegBins } from './video-tool.ts';
+import { locateFfmpeg, registerDescribeVideoTool, type DescribeVideoToolOptions, type FfmpegBins } from './video-tool.ts';
 
 const hooks = vi.hoisted(() => ({ launched: undefined as ((args: string[], child: ChildProcess) => void) | undefined }));
 vi.mock('node:child_process', async importOriginal => {
@@ -68,9 +68,7 @@ function run(args: string[]): void { execFileSync(bins.ffmpeg, ['-v', 'error', '
 async function register(options: {
   maxBytes?: number;
   save?: (input: { data: Uint8Array }) => Promise<Attachment>;
-  biliClient?: BiliClient;
-  biliMediaDir?: string;
-} = {}) {
+} & DescribeVideoToolOptions = {}) {
   let tool!: Tool;
   const saved: Uint8Array[] = [];
   const saveImage = vi.fn(async (input: { data: Uint8Array }) => {
@@ -100,7 +98,7 @@ async function register(options: {
     asr,
     logger,
     work,
-    { biliClient: options.biliClient, biliMediaDir: options.biliMediaDir },
+    options,
   );
   return { tool, saved, saveImage };
 }
@@ -193,6 +191,30 @@ describe('qqbot_describe_video frame-inspect mode (timestamps/crop)', () => {
     expect(result.title).toBe('三色测试片');
     expect(result.video).toContain('BV1qbn16kEFh-p1-q64.mp4');
     expect(result.extractedFrames).toHaveLength(2);
+    expectClean();
+  });
+
+  it('长视频按时间聚类拉段，返回帧保持原始请求顺序并去重', async () => {
+    const clips: number[] = [];
+    const biliClient = {
+      video: async () => ({
+        bvid: 'BV1qbn16kEFh', cid: 10, title: '长视频', duration: 900,
+        pages: [{ cid: 10, page: 1, part: 'P1', duration: 900 }],
+      }),
+      playUrl: async () => ({ quality: 64, segments: [{ url: 'https://upos.bilivideo.com/colors.mp4', size: 1 }] }),
+      getRequestCookie: async () => undefined,
+    } as unknown as BiliClient;
+    const { tool } = await register({
+      biliClient, biliMediaDir: join(dir, 'cluster-cache'),
+      biliFetchRangeClip: async ({ startSeconds, outPath }) => {
+        clips.push(startSeconds);
+        writeFileSync(outPath, readFileSync(clip));
+      },
+    });
+    const result = await execute(tool, { video: 'BV1qbn16kEFh', timestamps: [500.2, 0.2, 500.2, 1.2] });
+    expect(clips).toEqual([0, 498]);
+    expect(result.duration).toBe(900);
+    expect(result.extractedFrames.map(frame => frame.timestamp)).toEqual([500.2, 0.2, 1.2]);
     expectClean();
   });
 
@@ -317,7 +339,7 @@ describe('qqbot_describe_video frame-inspect mode (timestamps/crop)', () => {
     } });
     await expect(execute(tool, { video: clip, timestamps: [0, 1] }, controller.signal)).rejects.toThrow('abort save');
     expect(saveImage).toHaveBeenCalledTimes(1);
-    release({ attachmentId: 'sha256:late', mediaType: 'image/jpeg', bytes: 1, width: 1, height: 1 });
+    release({ attachmentId: 'sha256:late' as Attachment['attachmentId'], mediaType: 'image/jpeg', bytes: 1, width: 1, height: 1 });
     expectClean();
   });
 

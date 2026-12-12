@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ContextLockManager } from '../features/compact-policy.ts';
-import { SessionManager } from './session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { SessionRecord } from './types.ts';
 import type { CompactOutcome } from './types.ts';
 
@@ -11,7 +11,9 @@ function harness(
   opts: { privateRatio?: number; deferOnTools?: boolean; contextWindow?: number } = {},
 ) {
   const compact = vi.fn(async () => outcome);
-  const self = {
+  const sessions = new Map<string, SessionRecord>();
+  const self = createSessionManagerHarness({
+    sessions,
     config: {
       autoCompactTokens: threshold,
       autoCompactPrivateRatio: opts.privateRatio ?? 0.5,
@@ -20,9 +22,11 @@ function harness(
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     compact,
     contextWindowOf: vi.fn(async () => opts.contextWindow),
+  });
+  const run = (record: SessionRecord) => {
+    sessions.set(record.sessionKey, record);
+    self.maybeAutoCompact(record);
   };
-  Object.assign(self, { autoCompact: (SessionManager.prototype as unknown as { autoCompact: unknown }).autoCompact });
-  const run = (record: SessionRecord) => SessionManager.prototype.maybeAutoCompact.call(self as never, record);
   return { run, compact };
 }
 
@@ -102,6 +106,21 @@ describe('SessionManager.maybeAutoCompact', () => {
     expect(compact).toHaveBeenCalledTimes(1);
   });
 
+  it('查询模型窗口时会话被 /new 替换，旧记录不能触发新会话的压缩', async () => {
+    const old = record();
+    const sessions = new Map([[old.sessionKey, old]]);
+    const compact = vi.fn();
+    const manager = createSessionManagerHarness({
+      sessions, compact, config: { autoCompactTokens: 100_000 },
+      contextWindowOf: async () => 200_000,
+    });
+    manager.maybeAutoCompact(old);
+    sessions.set(old.sessionKey, record({ sessionId: 'new' }));
+    await vi.waitFor(() => expect(old.compacting).toBe(false));
+    expect(compact).not.toHaveBeenCalled();
+    expect(old.contextTokens).toBe(130_000);
+  });
+
   it('查窗口期间开始了新一轮 → 放弃这次压缩', async () => {
     const { run, compact } = harness(120000);
     const agent = { status: 'idle', session: { events: QUIET_TURN } };
@@ -126,15 +145,15 @@ describe('SessionManager.checkIdleCompact', () => {
     const compact = vi.fn(async () => outcome);
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const sessions = new Map<string, SessionRecord>();
-    const self = {
+    const self = createSessionManagerHarness({
       config: { idleCompactMinutes: 20, idleCompactTokens: 100000, idleCompactProviders: 'google', ...config },
       logger,
       sessions,
       compact,
       routeOf: () => ({ provider, model }),
-    };
-    const add = (r: SessionRecord) => { sessions.set(`${r.scope}:${r.peerId}`, r); return r; };
-    const run = (now = NOW) => SessionManager.prototype.checkIdleCompact.call(self as never, now);
+    });
+    const add = (r: SessionRecord) => { sessions.set(r.sessionKey, r); return r; };
+    const run = (now = NOW) => self.checkIdleCompact(now);
     return { add, run, compact, logger };
   }
 
@@ -196,7 +215,7 @@ describe('SessionManager.checkIdleCompact', () => {
     const compact = vi.fn(async () => ({ ok: true, shadowed: 10, tokens: 50000 } as CompactOutcome));
     const sessions = new Map<string, SessionRecord>();
     const pendingQuestions = new Set<string>();
-    const self = {
+    const self = createSessionManagerHarness({
       config: {
         appId: 'app',
         autoCompactTokens: 120000,
@@ -213,22 +232,16 @@ describe('SessionManager.checkIdleCompact', () => {
       questionChannel: { hasPending: (k: string) => pendingQuestions.has(k) },
       contextWindowOf: vi.fn(async () => undefined),
       routeOf: () => ({ provider: 'google', model: 'gemini' }),
-    };
-    Object.assign(self, {
-      autoCompact: (SessionManager.prototype as unknown as { autoCompact: unknown }).autoCompact,
-      getContextLockStatus: SessionManager.prototype.getContextLockStatus,
-      getPersonaSwitchState: SessionManager.prototype.getPersonaSwitchState,
     });
-
     // 1. 显式事务租约期间：130k 不压缩（< 180k 硬上限），idleCompact 也跳过且不记录 triedAt
     const release = contextLocks.acquire('k', 'multi-step', 60_000);
     const r = record({ contextTokens: 130000, lastActivity: NOW - 30 * MIN });
     sessions.set('k', r);
-    SessionManager.prototype.maybeAutoCompact.call(self as never, r);
+    self.maybeAutoCompact(r);
     await vi.waitFor(() => expect(r.compacting).toBe(false));
     expect(compact).not.toHaveBeenCalled();
 
-    SessionManager.prototype.checkIdleCompact.call(self as never, NOW);
+    self.checkIdleCompact(NOW);
     expect(compact).not.toHaveBeenCalled();
     expect(r.idleCompactTriedAt).toBeUndefined();
 
@@ -240,16 +253,16 @@ describe('SessionManager.checkIdleCompact', () => {
       events: [...QUIET_TURN, { type: 'job/registered', data: { jobId: 'job-1' } }],
     });
     sessions.set('k', jobRecord);
-    SessionManager.prototype.checkIdleCompact.call(self as never, NOW);
+    self.checkIdleCompact(NOW);
     expect(compact).not.toHaveBeenCalled();
 
     // 3. 后台任务结算且待答问题关闭后，idleCompact 放行
     (jobRecord.agent.session.events as unknown[]).push({ type: 'job/settled', data: { jobId: 'job-1' } });
     pendingQuestions.add('k');
-    SessionManager.prototype.checkIdleCompact.call(self as never, NOW);
+    self.checkIdleCompact(NOW);
     expect(compact).not.toHaveBeenCalled();
     pendingQuestions.delete('k');
-    SessionManager.prototype.checkIdleCompact.call(self as never, NOW);
+    self.checkIdleCompact(NOW);
     await vi.waitFor(() => expect(jobRecord.compacting).toBe(false));
     expect(compact).toHaveBeenCalledTimes(1);
 
@@ -257,7 +270,7 @@ describe('SessionManager.checkIdleCompact', () => {
     const keepLock = contextLocks.acquire('k', 'multi-step', 60_000);
     const overflow = record({ contextTokens: 180000 });
     sessions.set('k', overflow);
-    SessionManager.prototype.maybeAutoCompact.call(self as never, overflow);
+    self.maybeAutoCompact(overflow);
     await vi.waitFor(() => expect(overflow.compacting).toBe(false));
     expect(compact).toHaveBeenCalledTimes(2);
     keepLock();
@@ -280,7 +293,6 @@ describe('SessionManager.checkIdleCompact', () => {
   it('checkIdleCompact 复用 personaModelRoute，识别就地切到 opencode/gemini-4-argon 后的路由', async () => {
     const compact = vi.fn(async () => ({ ok: true, shadowed: 12, tokens: 60_000 } as CompactOutcome));
     const sessions = new Map<string, SessionRecord>();
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
     const agent = {
       status: 'idle',
       session: {
@@ -297,23 +309,20 @@ describe('SessionManager.checkIdleCompact', () => {
       agent: agent as never,
     });
     sessions.set('k', rec);
-    const self = {
+    const self = createSessionManagerHarness({
       config: { idleCompactMinutes: 20, idleCompactTokens: 100_000, idleCompactProviders: 'google, */*gemini*' },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       sessions,
       compact,
-      routeOf: proto.routeOf,
-      personaModelRoute: proto.personaModelRoute,
       getEffectiveModel: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }),
-    };
+    });
 
-    SessionManager.prototype.checkIdleCompact.call(self as never, NOW);
+    self.checkIdleCompact(NOW);
     await vi.waitFor(() => expect(rec.compacting).toBe(false));
     expect(compact).toHaveBeenCalledTimes(1);
   });
 
   it('openSession 复用/恢复已有历史会话时回填最近一次 assistant/message 的 contextTokens', async () => {
-    const proto = SessionManager.prototype as unknown as Record<string, unknown>;
     const liveAgent = {
       status: 'idle',
       session: {
@@ -330,18 +339,16 @@ describe('SessionManager.checkIdleCompact', () => {
         ],
       },
     };
-    const self: Record<string, unknown> = {
+    const self = createSessionManagerHarness({
       sessions: new Map(),
       agents: { get: vi.fn(() => liveAgent) },
       sessionKey: () => 'qqbot:app:group:g1',
       ensureDndDiskRecoveredOnce: vi.fn(),
       currentSessionId: () => 'sess-resumed',
-      modelResolver: { getEffectiveRoute: () => ({ provider: 'opencode', model: 'gemini-4-argon' }) },
+      modelResolver: { getSessionId: () => 'sess-resumed', getFailover: vi.fn(), getEffectiveRoute: () => ({ provider: 'opencode', model: 'gemini-4-argon' }) },
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-    };
-    const rec = await (proto.openSession as (
-      scope: 'group', peerId: string, senderId: string, target: { scope: 'group'; targetId: string },
-    ) => Promise<SessionRecord>).call(self, 'group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+    });
+    const rec = await self.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
     expect(rec.contextTokens).toBe(116_200);
   });
 });

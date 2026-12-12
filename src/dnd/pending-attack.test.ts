@@ -8,8 +8,8 @@ import { type Campaign, CampaignStore, campaignState, findCharacter, playerStatu
 import { DndService } from './dnd-service.ts';
 import { registerDndTools } from './dnd-tools.ts';
 import { chooseReaction, classifyReactionReply, eligibleReactors, eligibleSpellReactors, hostileSpellcasterHints, recordReactionReply, reactionReplyNote, reactionsOf } from './pending-attack.ts';
-import { ACK, DndTurnButtons, buildReactionKeyboard, reactionOptionKey } from './turn-buttons.ts';
-import { encodeButtonData } from '../features/button-utils.ts';
+import { ACK, DndTurnButtons, type TurnButtonSender, buildReactionKeyboard, reactionOptionKey } from './turn-buttons.ts';
+import { type DndButtonData, encodeButtonData } from '../features/button-utils.ts';
 import { pendingReactionReply } from '../gateway/middleware-setup.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
@@ -42,7 +42,7 @@ function setup() {
     agent: { followup, whenIdle: () => Promise.resolve() },
   };
   const manager = { sessionKey: (_s: string, gid: string) => `group:${gid}`, getSessionRecord: () => record, findByAgent: () => record, dndService: service };
-  const sender = { sendMarkdown: vi.fn(() => Promise.resolve()) };
+  const sender = { sendMarkdown: vi.fn<TurnButtonSender['sendMarkdown']>().mockResolvedValue(undefined) };
   const buttons = new DndTurnButtons(service, manager as never, sender, logger as never);
   const tools = new Map<string, Tool>();
   const ctx = { get: () => ({ register: (d: Tool) => tools.set(d.name, d) }) };
@@ -58,7 +58,7 @@ function setup() {
   const hp = (name: string): number => findCharacter(campaign(), name)!.hp;
   const biteKriv = (): Promise<string> => call('dnd_check', { type: 'attack', character: '狼', target: 'Kriv' });
   let eventId = 0;
-  const press = (data: { a?: string; i?: number }, clicker: string): number | undefined => {
+  const press = (data: Omit<DndButtonData, 't'>, clicker: string): number | undefined => {
     const option = (campaign().initiative?.pending ?? campaign().initiative?.movement)?.reactors[data.i ?? -1];
     return buttons.handleInteraction({
       id: `e${++eventId}`, type: 11, version: 1, group_openid: 'G1', group_member_openid: clicker,
@@ -231,7 +231,8 @@ describe('反应改数值', () => {
     const first = await t.call('dnd_check', { type: 'attack', character: '刻德温', target: '狼', weapon: '银锤', declared_by: 'P4' });
     expect(first).toContain('未命中');
     expect(first).toContain('待结算');
-    expect(t.campaign().initiative!.pending!.rawDamage).toBeUndefined();
+    expect(t.campaign().initiative!.pending?.kind).toBe('attack');
+    expect(t.campaign().initiative!.pending).not.toHaveProperty('rawDamage');
     t.rolls.push(5);
     const text = await t.call('dnd_apply', { target: '狼', declared_by: 'P4', reaction: { by: '刻德温', name: '导引打击', authorization: t.consent('刻德温', '导引打击'), attack_mod: '+10', spend: '引导神力' } });
     expect(text).toContain('现在命中');
@@ -350,7 +351,7 @@ describe('压缩和玩家视角', () => {
     expect(snapshot).toContain('【待结算 #R1】狼→Kriv');
     expect(snapshot).toContain('伤害 7，还没扣血');
     expect(snapshot).toContain('还在等：Kriv');
-    expect(new CampaignStore(t.service.store.root).load(t.key)!.initiative!.pending!.rawDamage).toBe(7);
+    expect(new CampaignStore(t.service.store.root).load(t.key)?.initiative?.pending).toMatchObject({ kind: 'attack', rawDamage: 7 });
   });
 
   it('落账后团况不再提', async () => {
@@ -651,6 +652,7 @@ describe('服务器反应授权', () => {
   it('遗漏的手动反应可以补询问，保持原骰子和窗口，仍须本人重新确认', async () => {
     const t = await pending();
     const before = t.campaign().initiative!.pending!;
+    if (before.kind !== 'attack') throw new Error('预期已挂起狼的攻击');
     expect(reply(t, '我用时间变幻', 'm1', 'P3')?.note).toContain('没有新的使用授权');
     const ask = { target: 'Kriv', ask_reactions: [{ by: '卡厄斯', name: '时间变幻' }] };
     expect(await t.call('dnd_apply', ask)).toContain('原骰子保持不变');
@@ -745,7 +747,7 @@ describe('哨兵：别人挨打时反手一记', () => {
     expect(text).toContain('dnd_check character=刻德温');
     expect(t.hp('Kriv')).toBe(20); // 这笔还没落账
     const pendingAttack = t.campaign().initiative!.pending!;
-    expect(pendingAttack.attackMod).toBe(0);
+    expect(pendingAttack).toMatchObject({ kind: 'attack', attackMod: 0 });
     expect(pendingAttack.used.at(-1)?.name).toBe('哨兵');
   });
 });
@@ -1418,10 +1420,17 @@ describe('2026-11-15 角斗场反应与回滚加固', () => {
 
     // 跳过反制 -> 落账后火墙术成功生效
     t.service.store.update(t.key, (c) => { delete c.initiative!.reacted; });
-    await t.call('dnd_position', { action: 'zone', name: '火墙术', caster: '敌方牧师', x: 3, y: 3, spend: '4环法术位' });
+    await t.call('dnd_position', {
+      action: 'zone', name: '火墙术', caster: '敌方牧师', x: 3, y: 3, spend: '4环法术位',
+      save_ability: 'dex', save_dc: 17, damage: '5d8',
+    });
     const zSettled = await t.call('dnd_apply', { target: '敌方牧师', decline: ['奇塔露'], settle: true });
     expect(zSettled).toContain('已放置持续区域：火墙术');
-    expect(t.campaign().initiative!.zones?.some((z) => z.name === '火墙术')).toBe(true);
+    expect(zSettled).toContain('敏捷豁免');
+    expect(zSettled).not.toMatch(/DC\s*17/);
+    const settled = t.campaign().initiative!;
+    expect(settled.zones?.find((z) => z.name === '火墙术')?.saveDc).toBe(17);
+    expect(settled.ledger?.map((item) => item.text).join('\n')).not.toMatch(/DC\s*17/);
 
     // 2) 敌方施放 3 环灵体卫士：反制成功后不挂载状态，但法术位不退回
     t.service.store.update(t.key, (c) => { delete c.initiative!.reacted; });

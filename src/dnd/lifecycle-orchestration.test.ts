@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DND_COMBAT_AGENT_DEFAULTS } from '../config.ts';
 import { ContextLockManager } from '../features/compact-policy.ts';
-import { SessionManager } from '../session/session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, startInitiative, upsertCharacter } from './campaign.ts';
@@ -16,7 +16,7 @@ import { DndTurnButtons } from './turn-buttons.ts';
 interface ControllableAgent {
   agent: DshAgent;
   setRunning(): () => void;
-  dispose: ReturnType<typeof vi.fn>;
+  dispose: ReturnType<typeof vi.fn<() => Promise<void>>>;
 }
 
 function makeControllableAgent(id: string, cwd: string): ControllableAgent {
@@ -131,7 +131,7 @@ function createHarness(options?: { withSecondAdventure?: boolean }) {
   const sessions = new Map([[key, main]]);
   const contextLocks = new ContextLockManager();
   const sender = { sendMarkdown: vi.fn(async () => {}) };
-  const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+  const manager = createSessionManagerHarness({
     sessions,
     agents: agentsRegistry,
     contextLocks,
@@ -491,7 +491,7 @@ describe('D&D 生命周期统一编排与并发互斥', () => {
     expect(h.service.lifecyclePhase(h.key)).toBe('preparing');
 
     // 模拟重启后的全新 SessionManager（无内存 dndEndPreparing）
-    const restarted = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const restarted = createSessionManagerHarness({
       sessions: new Map([[h.key, h.main]]),
       contextLocks: new ContextLockManager(),
       dndService: h.service,
@@ -513,7 +513,7 @@ describe('D&D 生命周期统一编排与并发互斥', () => {
     h.service.stop(h.key, undefined, { endPrepId: 'orphan-prep-2' });
     expect(h.service.lifecyclePhase(h.key)).toBe('preparing');
 
-    const coldManager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+    const coldManager = createSessionManagerHarness({
       sessions: new Map(),
       contextLocks: new ContextLockManager(),
       dndService: h.service,

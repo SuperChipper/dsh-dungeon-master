@@ -1,206 +1,83 @@
-import type { DndRulesetConfig, GroupTriggerMode, ImageGenComplexity, ImageGenQuality, SpeakMode } from '../../config.ts';
+import type * as Config from '../../config.ts';
 
-/** 访问控制配置（与 src/config.ts 的 AccessControlConfig 对应的局部投影） */
-export interface AccessControlWire {
-  c2cMode: 'open' | 'allowlist' | 'disabled';
-  c2cAllow: string[];
-  groupMode: 'open' | 'allowlist' | 'disabled';
-  groupAllow: string[];
-}
-
+// 表单只显式选取可见字段。嵌套配置单独投影，保留旧配置可能缺组的兼容性。
+export type AccessControlWire = Pick<Config.AccessControlConfig,
+  'c2cMode' | 'c2cAllow' | 'groupMode' | 'groupAllow'
+>;
 export type AccessMode = AccessControlWire['c2cMode'];
 
-/** 文件访问白名单（与 src/config.ts 的 FileAccessConfig 对应） */
-export interface FileAccessWire {
-  sensitivePaths: string[];
-}
+export type FileAccessWire = Pick<Config.FileAccessConfig, 'sensitivePaths'>;
+export type StickersWire = Pick<Config.StickersConfig,
+  'enabled' | 'root' | 'extraRoots' | 'maxBytes' | 'maxAutoEntries'
+>;
+export type PersonasWire = Pick<Config.PersonasConfig, 'root'>;
+export type MediaWire = Required<Pick<Config.MediaConfig, 'enabled' | 'maxMB' | 'ttlHours' | 'maxTotalMB'>>;
 
-/** 表情收藏配置（与 src/config.ts 的 StickersConfig 对应的局部投影） */
-export interface StickersWire {
-  enabled: boolean;
-  root: string;
-  extraRoots: string[];
-  maxBytes: number;
-  maxAutoEntries: number;
-}
+export type VisionWire = Pick<Config.VisionConfig,
+  'enabled' | 'native' | 'provider' | 'model' | 'defaultPrompt'
+  | 'maxBytes' | 'maxTokens' | 'timeoutMs'
+>;
 
-/** 外置聊天人设配置（与 src/config.ts 的 PersonasConfig 对应） */
-export interface PersonasWire {
-  root: string;
-}
-
-/** 富媒体理解（与 src/config.ts 的 MediaConfig 对应） */
-export interface MediaWire {
-  enabled: boolean;
-  maxMB: number;
-  ttlHours: number;
-  maxTotalMB: number;
-}
-
-/** 视觉理解（与 src/config.ts 的 VisionConfig 对应；apiKey 不涉及） */
-export interface VisionWire {
-  enabled: boolean;
-  native: boolean;
-  provider: string;
-  model: string;
-  defaultPrompt: string;
-  maxBytes: number;
-  maxTokens: number;
-  timeoutMs: number;
-}
-
-/** 语音识别备用接口（与 src/config.ts 的 AsrFallbackConfig 对应，不含 apiKey） */
-export interface AsrFallbackWire {
-  enabled: boolean;
-  baseUrl: string;
-  apiKeyEnv?: string;
-  model: string;
-  timeoutMs: number;
-}
-
-/** 在线语音识别（与 src/config.ts 的 AsrConfig 对应；apiKey/chatApiKey 走环境变量/patch，不进表单） */
-export interface AsrWire {
-  enabled: boolean;
-  /** 'chat' = chat/completions + input_audio，'openai' = /audio/transcriptions */
+export type AsrFallbackWire = Pick<Config.AsrFallbackConfig,
+  'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'timeoutMs'
+>;
+export type AsrWire = Pick<Config.AsrConfig,
+  'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'chatBaseUrl' | 'chatModel' | 'chatApiKeyEnv'
+  | 'chatReasoningEffort' | 'preferQQ' | 'timeoutMs'
+> & {
+  /** 允许旧配置中未识别的模式原样回显。 */
   mode: string;
-  baseUrl: string;
-  apiKeyEnv?: string;
-  model: string;
-  chatBaseUrl?: string;
-  chatModel?: string;
-  chatApiKeyEnv?: string;
-  chatReasoningEffort?: string;
-  preferQQ: boolean;
-  timeoutMs: number;
   fallback?: AsrFallbackWire;
-}
+};
 
-/** 视频理解（与 src/config.ts 的 VideoConfig 对应，不含 apiKey） */
-export interface VideoWire {
-  enabled: boolean;
-  ffmpegPath: string;
-  maxFrames: number;
-  maxSeconds: number;
-  directEnabled?: boolean;
-  baseUrl?: string;
-  model?: string;
-  apiKeyEnv?: string;
-  reasoningEffort?: string;
-}
+export type VideoWire = Pick<Config.VideoConfig,
+  'enabled' | 'ffmpegPath' | 'maxFrames' | 'maxSeconds' | 'directEnabled' | 'baseUrl' | 'model'
+  | 'apiKeyEnv' | 'reasoningEffort'
+>;
+export type ImageGenWire = Pick<Config.ImageGenConfig,
+  'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'standardModel' | 'defaultQuality'
+  | 'defaultSize' | 'defaultComplexity' | 'timeoutMs' | 'allowAllGroups' | 'allowedGroups'
+>;
+export type SendFileWire = Pick<Config.SendFileConfig, 'restrictPaths' | 'extraRoots'>;
+export type SpeakWire = Pick<Config.SpeakConfig,
+  'enabled' | 'mode' | 'endpoint' | 'apiKeyEnv' | 'model' | 'defaultVoice' | 'roleVoices'
+  | 'speed' | 'timeoutMs' | 'fallbackToEdge' | 'voice' | 'rate' | 'maxChars' | 'command'
+>;
 
-/** 生图与参考图编辑（与 src/config.ts 的 ImageGenConfig 对应，不含 apiKey） */
-export interface ImageGenWire {
-  enabled: boolean;
-  baseUrl: string;
-  apiKeyEnv: string;
-  model: string;
-  standardModel: string;
-  defaultQuality: ImageGenQuality;
-  defaultSize: string;
-  defaultComplexity: ImageGenComplexity;
-  timeoutMs: number;
-  allowAllGroups: boolean;
-  allowedGroups: string[];
-}
-
-/** 附件发送（与 src/config.ts 的 SendFileConfig 对应） */
-export interface SendFileWire {
-  restrictPaths: boolean;
-  extraRoots: string[];
-}
-
-/** 语音合成（与 src/config.ts 的 SpeakConfig 对应，不含 apiKey） */
-export interface SpeakWire {
-  enabled: boolean;
-  mode: SpeakMode;
-  endpoint: string;
-  apiKeyEnv: string;
-  model: string;
-  defaultVoice: string;
-  roleVoices: Record<string, string>;
-  speed: number;
-  timeoutMs: number;
-  fallbackToEdge: boolean;
-  voice: string;
-  rate: string;
-  maxChars: number;
-  command: string;
-}
-
-/** 笔记注入相关性打分（与 src/config.ts 的 NoteJudgeConfig 对应） */
-export interface NoteJudgeWire {
-  enabled: boolean;
-  timeoutMs: number;
-  sampleRate: number;
-  minSamples: number;
-  muteBelow: number;
-}
-
-/** 笔记语义检索（与 src/config.ts 的 NotesSemanticConfig 对应，不含 apiKey） */
-export interface NotesSemanticWire {
-  enabled: boolean;
-  baseUrl: string;
-  model: string;
-  minSimilarity: number;
-  minMargin: number;
-  timeoutMs: number;
-}
-
-/** 共享笔记库（与 src/config.ts 的 NotesConfig 对应） */
-export interface NotesWire {
-  enabled: boolean;
-  root: string;
-  autoInject: boolean;
-  injectTopK: number;
-  injectMaxChars: number;
-  injectPerNoteChars?: number;
-  groupInjectMaxChars?: number;
-  injectMinCoverage: number;
-  /** 密钥不上表单（GET 回显为空，POST 由服务端回填） */
+export type NoteJudgeWire = Pick<Config.NoteJudgeConfig,
+  'enabled' | 'timeoutMs' | 'sampleRate' | 'minSamples' | 'muteBelow'
+>;
+export type NotesSemanticWire = Pick<Config.NotesSemanticConfig,
+  'enabled' | 'baseUrl' | 'model' | 'minSimilarity' | 'minMargin' | 'timeoutMs'
+>;
+export type NotesWire = Pick<Config.NotesConfig,
+  'enabled' | 'root' | 'autoInject' | 'injectTopK' | 'injectMaxChars' | 'injectPerNoteChars'
+  | 'groupInjectMaxChars' | 'injectMinCoverage'
+> & {
   semantic?: NotesSemanticWire;
   judge?: NoteJudgeWire;
-}
+};
 
-/** 工具权限（与 src/config.ts 的 ToolAccessConfig 对应） */
-export interface ToolAccessWire {
-  enabled: boolean;
-  fullAccessGroups: string[];
-  fullAccessUsers: string[];
-  readRoots: string[];
-}
+export type ToolAccessWire = Pick<Config.ToolAccessConfig,
+  'enabled' | 'fullAccessGroups' | 'fullAccessUsers' | 'readRoots'
+>;
+export type ModelFailoverWire = Pick<Config.ModelFailoverConfig,
+  'enabled' | 'intervalMinutes' | 'failThreshold' | 'recoverThreshold' | 'primaryProvider'
+  | 'primaryModel' | 'primaryApiKeyEnv' | 'backupProvider' | 'backupModel' | 'backupApiKeyEnv'
+  | 'ttftThresholdMs' | 'notify'
+>;
 
-/** 上游监测与主备切换（与 src/config.ts 的 ModelFailoverConfig 对应） */
-export interface ModelFailoverWire {
-  enabled: boolean;
-  intervalMinutes: number;
-  failThreshold: number;
-  recoverThreshold: number;
-  primaryProvider: string;
-  primaryModel: string;
-  primaryApiKeyEnv: string;
-  backupProvider: string;
-  backupModel: string;
-  backupApiKeyEnv: string;
-  ttftThresholdMs: number;
-  notify: boolean;
-}
+export type CleanupWire = Pick<Config.CleanupConfig, 'dryRun'>;
+export type ReverseImageWire = Pick<Config.ReverseImageConfig, 'enabled'>;
+export type FanartWire = Pick<Config.FanartConfig, 'enabled' | 'proxy' | 'poolDir'>;
 
-/** 定期清理（rules 不在表单上，保存时由服务端保留旧值） */
-export interface CleanupWire {
-  dryRun: boolean;
-}
-
-/** 以图搜图工具（与 src/config.ts 的 ReverseImageConfig 对应） */
-export interface ReverseImageWire {
-  enabled: boolean;
-}
-
-/** 搜图（与 src/config.ts 的 FanartConfig 对应） */
-export interface FanartWire {
-  enabled: boolean;
-  proxy: string;
-  poolDir: string;
-}
+export type ReplyJudgeWire = Pick<Config.ReplyJudgeConfig,
+  'enabled' | 'provider' | 'model' | 'reasoningEffort' | 'debounceMs' | 'maxWaitMs'
+  | 'contextMessages' | 'timeoutMs'
+>;
+export type ReplyDesireWire = Pick<Config.ReplyDesireConfig,
+  'enabled' | 'threshold' | 'names' | 'engagedMs' | 'engagedMaxTurns'
+> & { judge: ReplyJudgeWire };
 
 /** 跑团（与 src/config.ts 的 DndConfig 对应） */
 export type CombatPersonaMode = 'default' | 'inherit' | 'none' | 'standalone';
@@ -220,74 +97,28 @@ export function combatPersonaModeOf(persona: string | undefined): CombatPersonaM
   return 'standalone';
 }
 
-export const DND_RULESET_OPTIONS: Array<{ value: DndRulesetConfig; label: string }> = [
+export const DND_RULESET_OPTIONS: Array<{ value: Config.DndRulesetConfig; label: string }> = [
   { value: '5e', label: 'D&D 5e（2014 经典版 · 默认）' },
   { value: '5r', label: 'D&D 5R（2024 修订版）' },
 ];
 
-export interface DndWire {
-  enabled: boolean;
-  root: string;
-  turnButtons: boolean;
-  interjections: boolean;
-  defaultRuleset?: DndRulesetConfig;
-  snapshotIntervalTurns?: number;
-  combatAgent?: { enabled: boolean; provider: string; model: string; reasoningEffort: string; contextChars: number; persona?: string };
-}
-
-/** 回复欲望的模型打分（与 src/config.ts 的 ReplyJudgeConfig 对应） */
-export interface ReplyJudgeWire {
-  enabled: boolean;
-  provider: string;
-  model: string;
-  reasoningEffort: string;
-  debounceMs: number;
-  maxWaitMs: number;
-  contextMessages: number;
-  timeoutMs: number;
-}
-
-/** 回复欲望门控（与 src/config.ts 的 ReplyDesireConfig 对应） */
-export interface ReplyDesireWire {
-  enabled: boolean;
-  threshold: number;
-  names: string[];
-  engagedMs: number;
-  engagedMaxTurns: number;
-  judge: ReplyJudgeWire;
-}
+export type DndWire = Pick<Config.DndConfig,
+  'enabled' | 'root' | 'turnButtons' | 'interjections' | 'defaultRuleset' | 'snapshotIntervalTurns'
+> & {
+  combatAgent?: Pick<Config.DndCombatAgentConfig,
+    'enabled' | 'provider' | 'model' | 'reasoningEffort' | 'contextChars'
+  > & { persona?: string };
+};
 
 /** GET 回显的生效配置（appSecret / asr.apiKey 已剔除） */
-export type ConfigWire = {
-  groupTriggerMode?: GroupTriggerMode;
-  requireMention?: boolean;
-  streaming?: boolean;
-  showToolResults?: boolean;
-  debug?: boolean;
-  provider?: string;
-  model?: string;
-  preset?: string;
-  groupPrompt?: string;
-  directPrompt?: string;
-  groupReplyProbability?: number;
-  historyLimit?: number;
-  sessionIdleTimeout?: number;
-  textChunkLimit?: number;
-  maxQueue?: number;
-  steerWindowMs?: number;
-  processingTimeoutMs?: number;
-  askTimeoutMs?: number;
-  autoCompactTokens?: number;
-  autoCompactPrivateRatio?: number;
-  autoCompactDeferOnTools?: boolean;
-  idleCompactMinutes?: number;
-  idleCompactTokens?: number;
-  idleCompactProviders?: string;
-  tmpDir?: string;
-  tmpTtlHours?: number;
-  tmpMaxTotalMB?: number;
-  ownerOpenid?: string;
-  adminOpenids?: string[];
+export type ConfigWire = Partial<Pick<Config.ImQQBotConfig,
+  'groupTriggerMode' | 'requireMention' | 'streaming' | 'showToolResults' | 'debug'
+  | 'provider' | 'model' | 'preset' | 'groupPrompt' | 'directPrompt' | 'groupReplyProbability'
+  | 'historyLimit' | 'sessionIdleTimeout' | 'textChunkLimit' | 'maxQueue' | 'steerWindowMs'
+  | 'processingTimeoutMs' | 'askTimeoutMs' | 'autoCompactTokens' | 'autoCompactPrivateRatio'
+  | 'autoCompactDeferOnTools' | 'idleCompactMinutes' | 'idleCompactTokens' | 'idleCompactProviders'
+  | 'tmpDir' | 'tmpTtlHours' | 'tmpMaxTotalMB' | 'ownerOpenid' | 'adminOpenids' | 'cwd'
+>> & {
   access?: AccessControlWire;
   fileAccess?: FileAccessWire;
   stickers?: StickersWire;
@@ -307,10 +138,18 @@ export type ConfigWire = {
   fanart?: FanartWire;
   dnd?: DndWire;
   replyDesire?: ReplyDesireWire;
-  cwd?: string;
 };
 
 export type PatchFn = <K extends keyof ConfigWire>(key: K, value: ConfigWire[K]) => void;
+
+/** 让控件读写同一字段。需要换算单位、清理文本或联动其他字段时仍显式传 onChange。 */
+export function bindFields<T extends object>(group: T, update: (next: T) => void) {
+  const set = <K extends keyof T>(key: K) => (next: T[K]) => update({ ...group, [key]: next });
+  return {
+    value: <K extends keyof T>(key: K) => ({ value: group[key], onChange: set(key) }),
+    toggle: <K extends keyof T>(key: K) => ({ checked: group[key], onChange: set(key) }),
+  };
+}
 
 export const SPEAK_WIRE_DEFAULTS: SpeakWire = {
   enabled: true,
@@ -329,7 +168,7 @@ export const SPEAK_WIRE_DEFAULTS: SpeakWire = {
   command: '',
 };
 
-export const SPEAK_MODE_OPTIONS: Array<{ value: SpeakMode; label: string }> = [
+export const SPEAK_MODE_OPTIONS: Array<{ value: Config.SpeakMode; label: string }> = [
   { value: 'edge', label: '内置免费（edge-tts）' },
   { value: 'openai', label: 'OpenAI 兼容接口（/audio/speech）' },
   { value: 'webhook', label: '通用 HTTP Webhook（tts/v1）' },
@@ -346,7 +185,7 @@ export const MODE_OPTIONS: ReadonlyArray<{ value: AccessMode; label: string }> =
   { value: 'disabled', label: '禁用' },
 ];
 
-export const GROUP_TRIGGER_OPTIONS: Array<{ value: GroupTriggerMode; label: string }> = [
+export const GROUP_TRIGGER_OPTIONS: Array<{ value: Config.GroupTriggerMode; label: string }> = [
   { value: 'mention', label: '仅 @ 回复（mention）' },
   { value: 'probability', label: '随机概率接话（probability）' },
   { value: 'desire', label: '回复欲望打分（desire）' },

@@ -6,6 +6,9 @@ import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
+import { planAnalysisRange } from './video-analysis.ts';
+import type { NativeMediaLlmLike } from './native-media.ts';
+import { parseVideoRequest } from './video-request.ts';
 import type { BiliClient } from '../bili/client.ts';
 import {
   buildFramePrompt,
@@ -16,6 +19,7 @@ import {
   planFrames,
   planVideoSegments,
   registerDescribeVideoTool,
+  type DescribeVideoToolOptions,
   resolveFfmpegBins,
 } from './video-tool.ts';
 import type { AsrConfig, VideoConfig, VisionConfig } from '../config.ts';
@@ -28,6 +32,55 @@ async function closedPortUrl(): Promise<string> {
   await new Promise<void>(resolve => server.close(() => resolve()));
   return `http://127.0.0.1:${port}/v1`;
 }
+
+describe('视频模式与原片时间映射', () => {
+  it('B 站纯文本模式只在未请求评论时默认读取字幕，显式开关优先', () => {
+    const args = { video: 'BV1qbn16kEFh', skip_video: true };
+    expect(parseVideoRequest(args)).toMatchObject({ mode: 'text', source: { includeSubtitle: true, includeComments: false } });
+    expect(parseVideoRequest({ ...args, comments_limit: 3 })).toMatchObject({
+      mode: 'text', source: { includeComments: true, includeSubtitle: false, commentsLimit: 3 },
+    });
+    expect(parseVideoRequest({ ...args, include_comments: true, include_subtitle: true }))
+      .toMatchObject({ source: { includeComments: true, includeSubtitle: true } });
+  });
+
+  it.each([NaN, Infinity, -1, 0, 1.5, 31])('拒绝无效评论数量 %s', comments_limit => {
+    expect(() => parseVideoRequest({ video: 'BV1qbn16kEFh', comments_limit })).toThrow('comments_limit');
+  });
+
+  it.each([
+    { video: 'BV1qbn16kEFh', skip_video: true },
+    { video: 'BV1qbn16kEFh' },
+    { video: join(tmpdir(), 'missing.mp4') },
+  ])('读取前拒绝无效时间范围并标出工具名 %j', (source) => {
+    for (const start_seconds of [-1, NaN, Infinity]) {
+      expect(() => parseVideoRequest({ ...source, start_seconds })).toThrow(/^qqbot_describe_video: start_seconds/);
+    }
+    for (const end_seconds of [0, 2, NaN, Infinity]) {
+      expect(() => parseVideoRequest({ ...source, start_seconds: 2, end_seconds })).toThrow(/^qqbot_describe_video: end_seconds/);
+    }
+    expect(() => parseVideoRequest({ ...source, end_seconds: 0 })).toThrow(/^qqbot_describe_video: end_seconds/);
+    expect(() => parseVideoRequest({ ...source, start_seconds: 0, end_seconds: 0.5 })).not.toThrow();
+  });
+
+  it('Range 拉段的本地时间与原片时间分离，原生和分段共用续看位置', () => {
+    const plan = planAnalysisRange(298.8, 150, { startSeconds: 3600, endSeconds: 4300 }, {
+      isClip: true, clipStart: 3600, clipEnd: 3900, fullDuration: 7200,
+    });
+    expect(plan.requestedEnd).toBe(4300);
+    expect(plan.native).toEqual({ localStart: 0, localEnd: 298.8, start: 3600, end: 3900 });
+    expect(plan.jobs.map(j => [j.local.start, j.local.end, j.original.start, j.original.end]))
+      .toEqual([[0, 150, 3600, 3750], [150, 298.8, 3750, 3900]]);
+  });
+
+  it('原生整片策略保留显式范围和时长上限', () => {
+    expect(planAnalysisRange(600, 300, {}).native.end).toBe(600);
+    expect(planAnalysisRange(601, 300, {}).native.end).toBe(300);
+    const range = planAnalysisRange(600, 300, { startSeconds: 30, endSeconds: 570 });
+    expect(range.native).toMatchObject({ start: 30, end: 330 });
+    expect(range.jobs.at(-1)?.original.end).toBe(570);
+  });
+});
 
 describe('planFrames', () => {
   it('takes about one frame per 2s, capped by maxFrames and maxSeconds', () => {
@@ -162,7 +215,7 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
   };
   const video: VideoConfig = { enabled: true, ffmpegPath: '', maxFrames: 8, maxSeconds: 300 };
   const asr: AsrConfig = {
-    enabled: true, baseUrl: 'https://asr.example.com/v1', apiKey: 'k',
+    enabled: true, mode: 'openai', baseUrl: 'https://asr.example.com/v1', apiKey: 'k',
     model: 'm', preferQQ: true, timeoutMs: 1000,
   };
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -171,14 +224,10 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     asrConfig: AsrConfig = asr,
     videoConfig: VideoConfig = video,
     failVisionCall = -1,
-    extra: {
-      biliClient?: BiliClient;
-      biliMediaDir?: string;
-      timeBudgetMs?: number;
-      biliFetchRangeClip?: Parameters<typeof registerDescribeVideoTool>[6] extends { biliFetchRangeClip?: infer T } ? T : never;
+    extra: DescribeVideoToolOptions & {
       visionConfig?: VisionConfig;
       resolveModelInfo?: (provider: string, model: string) => Promise<{ inputModalities?: readonly string[] }>;
-      nativeMediaLimits?: (provider: string, model: string) => { inlineMaxBytes: number; maxBytes: number; supportsFilesApi: boolean } | undefined;
+      nativeMediaLimits?: NativeMediaLlmLike['nativeMediaLimits'];
       withFileStore?: boolean;
     } = {},
   ) {
@@ -218,7 +267,7 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
         ...(extra.resolveModelInfo ? { resolveModelInfo: extra.resolveModelInfo } : {}),
         ...(extra.nativeMediaLimits ? { nativeMediaLimits: extra.nativeMediaLimits } : {}),
         async *stream(options: { messages: Array<{ content: Array<{ type: string; text?: string }> }> }) {
-          prompts.push(options.messages[0].content.find(b => b.type === 'text')?.text ?? '');
+          prompts.push(options.messages[0]!.content.find(b => b.type === 'text')?.text ?? '');
           if (prompts.length === failVisionCall) throw new Error('test vision failure');
           const chunks: StreamChunk[] = [
             { type: 'block-start', index: 0, blockType: 'text' },
@@ -244,8 +293,8 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     const out = await tool!.execute({ video: clip }, { signal: new AbortController().signal });
     expect(out).toMatchObject({ frames: 3, transcribed: true });
     expect(out.duration as number).toBeCloseTo(6, 0);
-    expect(saved[0].mediaType).toBe('image/jpeg');
-    expect(saved[0].data.subarray(0, 3)).toEqual(new Uint8Array([0xff, 0xd8, 0xff]));
+    expect(saved[0]!.mediaType).toBe('image/jpeg');
+    expect(saved[0]!.data.subarray(0, 3)).toEqual(new Uint8Array([0xff, 0xd8, 0xff]));
     expect(prompts[0]).toContain('3x1 grid of 3 frames');
     const form = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as FormData;
     const audio = form.get('file') as File;

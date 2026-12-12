@@ -1,3 +1,4 @@
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,7 +6,7 @@ import { Context, Service } from '@deepseek-ai/cordis';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { describe, expect, it, vi } from 'vitest';
 import { DND_COMBAT_AGENT_DEFAULTS } from '../config.ts';
-import { SessionManager, dndStateText } from '../session/session-manager.ts';
+import { dndStateText } from '../session/session-manager.ts';
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import type { SilentCaptureChannel, SilentCaptureResult } from '../transport/outbound.ts';
 import { AUTO_STEER_CANCEL_REASON } from '../transport/turn-steer.ts';
@@ -47,7 +48,7 @@ function harness() {
   const contexts: Array<{ text: string; interpolate: boolean }> = [];
   const guards: Array<(exec: { name: string; arguments?: unknown }) => string | undefined> = [];
   const children: Array<{ agent: DshAgent; dispose: ReturnType<typeof vi.fn> }> = [];
-  const make = async (options: { sessionId?: string; resumeSessionId?: string; setup?: (scope: unknown) => void }) => {
+  const make = async (options: { sessionId?: string; resumeSessionId?: string; setup?: (scope: { get(name: string): unknown }) => void }) => {
     const id = options.sessionId ?? options.resumeSessionId!;
     const scope = { get: (name: string) => name === 'tools' ? {
       restrict: (filter: unknown) => { restrictions.push(filter); return vi.fn(); },
@@ -413,9 +414,9 @@ it('按真实 v4 日志读取玩家临战约定，兼容旧包装并过滤宿主
 
 it('SessionManager 的玩家和按钮入口都直接路由子级', async () => {
   const h = harness();
-  const manager = Object.assign(Object.create(SessionManager.prototype), {
+  const manager = createSessionManagerHarness({
     sessions: new Map([[h.key, h.main]]), combatAgents: h.router,
-  }) as SessionManager;
+  });
   const child = await manager.routeDndRecord(h.main);
   expect(manager.findByAgent(child.agent)).toBe(child);
   expect(manager.findBySessionId(child.sessionId)).toBe(child);
@@ -481,7 +482,7 @@ it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前�
   const h = harness();
   const suppressRuntimeContext = vi.fn();
   const baseImpl = h.agents.create.getMockImplementation()!;
-  h.agents.create.mockImplementation(async (options: { sessionId?: string; resumeSessionId?: string; setup?: (scope: unknown) => void }) => {
+  h.agents.create.mockImplementation(async options => {
     const wrappedSetup = async (scope: { get(name: string): unknown }) => {
       const sp = {
         ...(scope.get('systemPrompt') as Record<string, unknown>),
@@ -550,9 +551,9 @@ it('无论宿主是否提供 suppressRuntimeContext，仅在回合变化时前�
   expect(nextTurn).toContain('[玩家 #U1] (@you) 我砍它一剑');
 
   // 无新变化时 sendDndFollowup 不重复注入；再扣血则注入一次
-  const manager = Object.assign(Object.create(SessionManager.prototype), {
+  const manager = createSessionManagerHarness({
     sessions: new Map([[h.key, h.main]]), combatAgents: h.router,
-  }) as SessionManager;
+  });
   await manager.sendDndFollowup(h.main, createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 战士结束了回合' }], source: { kind: 'user' } }));
   expect((vi.mocked(child.agent.followup).mock.calls.at(-1)![0] as { content: Array<{ text?: string }> }).content[0]!.text).toBe('[系统 · 按钮] 战士结束了回合');
 
@@ -597,12 +598,12 @@ it('SessionManager.sessionIdFor 在战斗接管和备用通道切换期间始终
   const h = harness();
   h.setFallback({ backup: { provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash' } });
   const resolver = { getSessionId: () => undefined };
-  const manager = Object.assign(Object.create(SessionManager.prototype), {
+  const manager = createSessionManagerHarness({
     config: { appId: 'app' },
     sessions: new Map([[h.key, h.main]]),
     modelResolver: resolver,
     combatAgents: h.router,
-  }) as SessionManager;
+  });
 
   expect(manager.sessionIdFor('group', 'G1')).toBe('main');
   const child1 = await manager.routeDndRecord(h.main);
@@ -631,7 +632,7 @@ it('未开启 modelFailover 时，子代理提供商失败自动回退复用主�
   (h.main.agent.session as { requestHeader?: () => unknown }).requestHeader = () => ({
     config: { provider: 'opencode-argon-native', model: 'gemini-4-argon' },
   });
-  const fakeManager = Object.create(SessionManager.prototype) as SessionManager;
+  const fakeManager = createSessionManagerHarness({});
   const mainRoute = fakeManager.getEffectiveSessionRoute(h.main);
   expect(mainRoute).toEqual({ provider: 'opencode-argon-native', model: 'gemini-4-argon', reasoningEffort: null });
 
@@ -731,7 +732,7 @@ it('三级回退链（独立源 -> modelFailover 备用源 -> 主会话路由 ->
 
 it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动压缩，dispose 后恢复原宿主方法', async () => {
   const h = harness();
-  const innerCompact = vi.fn(async () => ({ shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 100 }));
+  const innerCompact = vi.fn(async (_agent: DshAgent, _trigger: string) => ({ shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 100 }));
   let stepTrigger!: (agent: DshAgent, trigger: string) => Promise<unknown>;
   class FakeCompaction extends Service {
     constructor(c: Context) {
@@ -743,7 +744,7 @@ it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动
     }
   }
   const cordisCtx = new Context();
-  cordisCtx.plugin(FakeCompaction as never);
+  cordisCtx.plugin(FakeCompaction, undefined);
   await new Promise((resolve) => setTimeout(resolve, 20));
   h.router.installCompactionGuard(cordisCtx);
 
@@ -763,14 +764,14 @@ it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动
 
   // 插件侧 maybeAutoCompact 对子代理（含结束刚移出 active 后的尾轮竞争窗口）同样静默
   const compact = vi.fn();
-  const fakeManager = {
+  const fakeManager = createSessionManagerHarness({
     config: { autoCompactTokens: 1000, autoCompactPrivateRatio: 0.5, autoCompactDeferOnTools: false },
     sessions: new Map([[h.key, h.main]]),
     combatAgents: h.router,
     compact,
-  };
+  });
   const childRec = { ...child, contextTokens: 500_000 } as SessionRecord;
-  SessionManager.prototype.maybeAutoCompact.call(fakeManager as never, childRec);
+  fakeManager.maybeAutoCompact(childRec);
   expect(compact).not.toHaveBeenCalled();
 
   h.service.store.update(h.key, (c) => endInitiative(c));
@@ -778,7 +779,7 @@ it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动
   await vi.waitFor(() => expect(h.main.agent.followup).toHaveBeenCalledOnce());
   expect(h.router.isCombatAgent(child.agent)).toBe(true);
   expect(await stepTrigger(child.agent, 'pressure')).toBeNull();
-  SessionManager.prototype.maybeAutoCompact.call(fakeManager as never, childRec);
+  fakeManager.maybeAutoCompact(childRec);
   expect(compact).not.toHaveBeenCalled();
 
   // dispose 后完整撤销对宿主 compaction 实例的方法包装
@@ -1007,17 +1008,15 @@ it('sendDndFollowup 在子代理忙碌时等待空闲后再校验有效性并拼
   (child.agent as { status: string }).status = 'running';
   (child.agent.whenIdle as ReturnType<typeof vi.fn>).mockImplementationOnce(() => idleGate);
 
-  const fakeManager = {
+  const fakeManager = createSessionManagerHarness({
     sessions: new Map([[h.key, h.main]]),
     combatAgents: h.router,
     logger: h.logger,
-    routeDndRecord: async (rec: SessionRecord) => h.router.select(rec),
-  };
+  });
 
   // 情形 1：等待期间原反应已落账（isStillValid 返回 false），过期按钮直接跳过且不入队
   let pendingSeq: number | undefined = 1259;
-  const stalePromise = SessionManager.prototype.sendDndFollowup.call(
-    fakeManager as never,
+  const stalePromise = fakeManager.sendDndFollowup(
     h.main,
     createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 反应都答复了（#R1259），不用。' }], source: { kind: 'user' } }),
     () => pendingSeq === 1259,
@@ -1036,8 +1035,7 @@ it('sendDndFollowup 在子代理忙碌时等待空闲后再校验有效性并拼
   (child.agent as { status: string }).status = 'running';
   (child.agent.whenIdle as ReturnType<typeof vi.fn>).mockImplementationOnce(() => idleGate2);
   pendingSeq = 1261;
-  const freshPromise = SessionManager.prototype.sendDndFollowup.call(
-    fakeManager as never,
+  const freshPromise = fakeManager.sendDndFollowup(
     h.main,
     createUserMessage({ content: [{ type: 'text', text: '[系统 · 按钮] 反应都答复了（#R1261），不用。' }], source: { kind: 'user' } }),
     () => pendingSeq === 1261,
@@ -1058,8 +1056,8 @@ describe('Slice 4: dnd_consult_dm（战斗子代理私下只读请示主 DM）',
     const pending = new Map<string, { resolve: (res: SilentCaptureResult) => void }>();
     const channel: SilentCaptureChannel & {
       resolve(sessionId: string, result: SilentCaptureResult): void;
-      armSpy: ReturnType<typeof vi.fn>;
-      clearSpy: ReturnType<typeof vi.fn>;
+      armSpy: ReturnType<typeof vi.fn<(id: string) => void>>;
+      clearSpy: ReturnType<typeof vi.fn<(id: string) => void>>;
     } = {
       armSpy: vi.fn(),
       clearSpy: vi.fn(),

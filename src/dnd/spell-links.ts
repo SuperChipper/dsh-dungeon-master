@@ -8,8 +8,10 @@
  */
 import type { ReactionDef, Resource } from './campaign.ts';
 
-export type CardEntryKind = 'spell' | 'feature' | 'item';
-export type AbilityActionKind = 'action' | 'bonus' | 'reaction' | 'free' | 'passive';
+export const ENTRY_KINDS = ['spell', 'feature', 'item'] as const;
+export const ACTION_KINDS = ['action', 'bonus', 'reaction', 'free', 'passive'] as const;
+export type CardEntryKind = typeof ENTRY_KINDS[number];
+export type AbilityActionKind = typeof ACTION_KINDS[number];
 
 export interface CardSpell {
   name: string;
@@ -193,6 +195,13 @@ const ACTION_LABELS: Record<AbilityActionKind, string> = {
   passive: '常驻',
 };
 
+/** 旧卡可能同时有「生命骰」和「生命骰 d8」。显示时优先保留第一个带骰型的资源。 */
+export function cardResources(entries: [string, Resource][]): [string, Resource][] {
+  const preferred = entries.find(([key]) => key.startsWith('生命骰') && key !== '生命骰');
+  if (!preferred) return entries;
+  return entries.filter(([key]) => !key.startsWith('生命骰') || key === preferred[0]);
+}
+
 const RESET_LABELS: Record<Resource['reset'], string> = {
   short: '短休回',
   long: '长休回',
@@ -275,12 +284,7 @@ export function spellListText(
       const res = resourceBadge(query, r.cost, resources);
       abilityLines.push(`· ${r.name} [反应]${res}　[中](${huijiSearchUrl(r.name)})`);
     }
-    const hitDiceKeys = Object.keys(resources).filter((k) => k.startsWith('生命骰'));
-    const preferredHitDieKey = hitDiceKeys.length > 1
-      ? (hitDiceKeys.find((k) => k.length > '生命骰'.length) ?? hitDiceKeys.at(-1))
-      : undefined;
-    for (const [k, res] of Object.entries(resources)) {
-      if (preferredHitDieKey !== undefined && k.startsWith('生命骰') && k !== preferredHitDieKey) continue;
+    for (const [k, res] of cardResources(Object.entries(resources))) {
       if (res.max <= 0 || parseSlotLevel(k) !== undefined || coveredResources.has(k)) continue;
       coveredResources.add(k);
       abilityLines.push(`· ${k}（${res.current}/${res.max}，${RESET_LABELS[res.reset]}）　[中](${huijiSearchUrl(k)})`);

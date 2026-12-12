@@ -197,6 +197,66 @@ describe('普通批量结算', () => {
   });
 });
 
+describe('同一击立即结算与挂起后结算', () => {
+  it('擦伤也计入连击伤害，触发专注豁免时停止后续攻击', async () => {
+    const t = table();
+    t.service.store.update(t.key, (c) => {
+      c.ruleset = '5r';
+      requireCharacter(c, '甲').weapons![0]!.mastery = 'graze';
+      requireCharacter(c, '狼').activeStates = [{ name: '祝福术', source: '狼', concentration: true }];
+    });
+    t.rolls.push(1, 20);
+    const text = await multiattack(t, [{}, {}], { weapon: '大剑' });
+    expect(text).toContain('已结 1/2 击，命中 0 击，伤害合计 4');
+    expect(text).toContain('先结算本击触发的专注豁免；后续 1 击未掷');
+    expect(t.char('狼').hp).toBe(96);
+    expect(t.rolls).toEqual([20]);
+  });
+
+  it.each([
+    { args: {}, damage: 2 },
+    { args: { ignore_state_mods: true }, damage: 4 },
+    { args: { ignore_state_mods: true, defense: 'vulnerable' }, damage: 8 },
+  ])('狂暴目标的擦伤沿用攻击的防御判定 $args', async ({ args, damage }) => {
+    for (const hold of [false, true]) {
+      const t = table();
+      t.service.store.update(t.key, (c) => {
+        c.ruleset = '5r';
+        requireCharacter(c, '甲').weapons![0]!.mastery = 'graze';
+        requireCharacter(c, '狼').conditions = ['狂暴'];
+      });
+      t.rolls.push(1);
+      const first = await t.attack({ damage_type: '挥砍', hold, ...args });
+      if (hold) expect(t.char('狼').hp).toBe(100);
+      const result = hold ? await t.call('dnd_apply', { target: '狼', settle: true }) : first;
+      expect(result.match(/擦伤\(Graze\)/g)).toHaveLength(1);
+      expect(t.char('狼').hp).toBe(100 - damage);
+      expect(t.char().resources!['1环法术位']!.current).toBe(3);
+      expect(t.roller).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it.each([false, true])('武器、附伤、命中追加各结算一次，hold=%s', async (hold) => {
+    const t = table();
+    t.service.store.update(t.key, (c) => {
+      requireCharacter(c, '甲').weapons![0]!.riders = [{ damage: '1d4', damageType: '火焰' }];
+    });
+    t.rolls.push(12, 3, 4, 2, 5, 6);
+    await t.attack({ hold, defense: 'resistant' });
+    if (hold) {
+      expect(t.char('狼').hp).toBe(100);
+      expect(t.char().resources!['1环法术位']!.current).toBe(3);
+      expect(t.roller.mock.calls.flat()).toEqual([20, 6, 6, 4]);
+      await t.call('dnd_apply', { target: '狼', settle: true });
+      await expect(t.call('dnd_apply', { target: '狼', settle: true })).rejects.toThrow(/没有待结算/);
+    }
+    expect(t.roller.mock.calls.flat()).toEqual([20, 6, 6, 4, 8, 8]);
+    expect(t.char('狼').hp).toBe(82); // 武器 11 减半后 5，火焰 2，光耀 11。
+    expect(t.char().resources!['1环法术位']!.current).toBe(2);
+    expect(t.campaign().initiative?.pending).toBeUndefined();
+  });
+});
+
 describe('最终命中才追加并消耗', () => {
   it('未命中不扣资源、不掷伤害；普通命中扣一次，伤害各过抗性后合并一次扣血', async () => {
     const t = table();

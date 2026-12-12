@@ -13,6 +13,7 @@ import {
 } from '../client/config-panel/model-catalog.ts';
 import type { ModelsCatalogResponse } from '../shared/bind-protocol.ts';
 import {
+  bindFields,
   cleanRoleVoicesMap,
   combatPersonaModeOf,
   formatRoleVoices,
@@ -27,6 +28,23 @@ import {
 } from '../client/config-panel/types.ts';
 
 describe('config-panel helpers', () => {
+  it('字段绑定读写同一键，更新不修改原对象或相邻字段', () => {
+    const initial = { enabled: true, maxMB: 200, paths: ['A'] };
+    Object.freeze(initial);
+    const update = vi.fn();
+    const fields = bindFields(initial, update);
+    expect(fields.toggle('enabled').checked).toBe(true);
+    expect(fields.value('maxMB').value).toBe(200);
+    fields.toggle('enabled').onChange(false);
+    fields.value('maxMB').onChange(0);
+    fields.value('paths').onChange(['B']);
+    expect(update.mock.calls).toEqual([
+      [{ ...initial, enabled: false }],
+      [{ ...initial, maxMB: 0 }],
+      [{ ...initial, paths: ['B'] }],
+    ]);
+  });
+
   it('shallowEqual 与 normalizeChangedConfig 只提取并清洗变更键', () => {
     const initial: ConfigWire = {
       streaming: true,

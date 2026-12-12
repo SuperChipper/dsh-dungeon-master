@@ -7,7 +7,7 @@ import { NoteMetricsStore } from './note-metrics.ts';
 import { NOTES_MANAGE_TOOL_NAME, NOTES_TOOL_NAME, registerNotesTools } from './notes-tools.ts';
 import { pickNoteStats, renderNoteStats } from '../features/note-stats.ts';
 import { notesCommand, parseNotesArgs } from '../commands/notes.ts';
-import { SessionManager } from '../session/session-manager.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 
 const DIARY = [
   '# 观察日记',
@@ -50,7 +50,7 @@ function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', pe
   const tools = new Map<string, Tool>();
   const ctx = { get: () => ({ register: (d: Tool) => tools.set(d.name, d) }) };
   const notes = { autoInject: true, injectTopK: 2, injectMaxChars: 600, judge: { enabled: true, muteBelow: 0.4 } };
-  const manager = Object.assign(Object.create(SessionManager.prototype) as SessionManager, {
+  const manager = createSessionManagerHarness({
     findByAgent: () => record, noteMetrics: metrics, notesStore: store, config: { notes },
     getEffectiveModel: () => undefined,
   });
