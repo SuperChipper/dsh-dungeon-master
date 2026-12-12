@@ -402,6 +402,7 @@ export async function handleInbound(
     const getAudioLimits = () => (audioLimitsPromise ??= manager.nativeMediaLimits(activeProvider, activeModel, 'audio'));
     const nativeMediaBlocks: ContentBlock[] = [];
     let attachedVideos = 0;
+    let onDemandVideo = false;
     let attachedAudios = 0;
     let oversizedVideoLimitMb: number | undefined;
 
@@ -421,14 +422,18 @@ export async function handleInbound(
       const block = await manager.createNativeMediaBlock(file.localPath, limits.maxBytes);
       if (block === undefined) continue;
       nativeMediaBlocks.push(block);
-      if (kind === 'video') attachedVideos++;
-      else attachedAudios++;
+      if (kind === 'video') {
+        attachedVideos++;
+        onDemandVideo = limits.videoRead === 'client';
+      } else attachedAudios++;
     }
 
     if (attachedVideos > 0) {
       content.push({
         type: 'text' as const,
-        text: '[视频已原生附上（含原音轨），可直接看画面和听声音，不用调用 qqbot_describe_video。]',
+        text: onDemandVideo
+          ? '[视频附件可按需读取。请用随附的视频读取工具查看相关时间段的画面和原声，只描述实际读取的内容。]'
+          : '[视频已原生附上（含原音轨），可直接看画面和听声音，不用调用 qqbot_describe_video。]',
       });
     }
     if (attachedAudios > 0) {

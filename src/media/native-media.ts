@@ -19,6 +19,8 @@ export interface NativeMediaLimits {
   readonly inlineMaxBytes: number;
   readonly maxBytes: number;
   readonly supportsFilesApi: boolean;
+  /** 适配器按模型选定的时间段读取本地附件，不内联整片。 */
+  readonly videoRead?: 'client';
 }
 
 export interface NativeMediaRoute {
@@ -161,6 +163,9 @@ export function canStoreNativeFiles(attachments: FileAttachmentStoreLike | undef
 
 function normalizeLimits(raw: NativeMediaLimits | undefined): NativeMediaLimits {
   if (raw !== undefined && Number.isFinite(raw.maxBytes) && raw.maxBytes > 0) {
+    if (raw.videoRead === 'client') {
+      return { videoRead: 'client', inlineMaxBytes: 0, maxBytes: raw.maxBytes, supportsFilesApi: false };
+    }
     const inlineMaxBytes = Number.isFinite(raw.inlineMaxBytes) && raw.inlineMaxBytes > 0
       ? raw.inlineMaxBytes
       : DEFAULT_NATIVE_MEDIA_INLINE_MAX_BYTES;

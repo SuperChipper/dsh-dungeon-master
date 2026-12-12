@@ -723,6 +723,39 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     expect((probeJson.streams ?? []).map((s) => s.codec_type)).toContain('video');
   });
 
+  it('Astra 按需读本地视频，保留原始附件和裁片时间基准，不转发给外部网关', async () => {
+    const fetchMock = vi.fn(() => { throw new Error('unexpected gateway'); });
+    vi.stubGlobal('fetch', fetchMock);
+    const { tool, savedFiles, prompts } = await register(asr, video, -1, {
+      withFileStore: true,
+      resolveModelInfo: async (_, model) => ({
+        inputModalities: model === 'gpt-6.3-astra' ? ['text', 'image', 'video'] : ['text', 'image'],
+      }),
+      nativeMediaLimits: () => ({ inlineMaxBytes: 0, maxBytes: 2 ** 31, supportsFilesApi: false, videoRead: 'client' }),
+    });
+    const out = await tool!.execute({ video: clip, start_seconds: 1, end_seconds: 4 }, {
+      signal: new AbortController().signal,
+      agent: {
+        options: { provider: 'openai-codex', model: 'gpt-6.2-astra' },
+        session: { requestHeader: () => ({ config: { provider: 'openai-codex', model: 'gpt-6.3-astra' } }) },
+      },
+    });
+    expect(out).toMatchObject({ mode: 'native', frames: 0, transcribed: false, analyzedStart: 1, analyzedEnd: 4 });
+    expect(out.text).toContain('on-demand');
+    expect(out.text).toContain('available=1.0–4.0s');
+    expect(out.text).toContain('0s corresponds to 1s');
+    expect(savedFiles).toHaveLength(1);
+    const slice = join(dir, 'on-demand-slice.mp4');
+    writeFileSync(slice, savedFiles[0]!.data);
+    const duration = execFileSync('ffprobe', [
+      '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', slice,
+    ], { encoding: 'utf8' });
+    expect(Number(duration)).toBeCloseTo(3, 1);
+    expect(tool!.output!.render!({}, out)[1]).toMatchObject({ type: 'file', attachment: out.nativeFile });
+    expect(prompts).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('无外部视觉/视频网关配置时，仅凭原生文件附件仍可注册并服务 Google 路由，非视频模型报清晰错误', async () => {
     const { tool, savedFiles } = await register(
       { ...asr, enabled: false, baseUrl: '', model: '', apiKey: '' },
