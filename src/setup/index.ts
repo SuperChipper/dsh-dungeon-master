@@ -14,6 +14,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '../types.ts';
+import type { BotConnectionInfo } from '../shared/bind-protocol.ts';
 import { injectHostService, registerHostEffect } from '../host-adapter/index.ts';
 import { buildHostModelCatalog } from '../model/index.ts';
 import { BindingService } from './binding-service.ts';
@@ -117,11 +118,13 @@ export function registerBoundCredentialRoutes(
   appId: string,
   config: Record<string, unknown>,
   profileDir?: string | null,
+  connection?: { get(): BotConnectionInfo },
 ): void {
   injectHostService<WebServerLike>(ctx, 'webServer', (webServer, scoped) => {
     if (typeof webServer.register !== 'function') return;
     const disposeRoutes = registerBindRoutes(webServer, null, logger, {
       boundAppId: () => appId,
+      ...(connection === undefined ? {} : { connection: () => connection.get() }),
       onManualCredentials: (credentials) => persistCredentials(credentials, logger, profileDir),
       currentConfig: () => config,
       profileDir,

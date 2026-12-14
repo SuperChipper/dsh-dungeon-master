@@ -64,6 +64,7 @@ import {
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
   type BindStateWire,
+  type BotConnectionInfo,
   type ModelsCatalogResponse,
   type PersonaScopeKind,
   type PersonaSummaryWire,
@@ -82,7 +83,14 @@ export {
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
 };
-export type { BindStateWire, ModelsCatalogResponse, PersonaScopeKind, PersonaSummaryWire, UpdateCheckResponse };
+export type {
+  BindStateWire,
+  BotConnectionInfo,
+  ModelsCatalogResponse,
+  PersonaScopeKind,
+  PersonaSummaryWire,
+  UpdateCheckResponse,
+};
 
 /** dsh-host-webserver 的具名路由注册形状（局部投影，避免硬依赖） */
 export interface WebRoute {
@@ -117,6 +125,11 @@ export interface BindRoutesOptions {
    * 已绑定 fiber 注册路由时提供；待绑定流程不提供。
    */
   boundAppId?: () => string | null;
+  /**
+   * 已绑定态：返回网关（QQ WebSocket）连接详情（状态、起点、延迟、重连次数、原因）。
+   * 缺省时不带 connection 字段，客户端不展示状态点。
+   */
+  connection?: () => BotConnectionInfo;
   /**
    * 手动凭据提交处理（默认：persist 到 profile patch）。
    * 待绑定流程会注入「先终止扫码轮询」的包装。
@@ -442,7 +455,12 @@ function handleState(
   // 已绑定优先（appSecret 不回传，appId 非机密可回显）
   const boundAppId = options.boundAppId?.() ?? null;
   if (boundAppId !== null) {
-    sendJson(res, 200, { phase: 'bound', appId: boundAppId });
+    const connection = options.connection?.();
+    sendJson(res, 200, {
+      phase: 'bound',
+      appId: boundAppId,
+      ...(connection === undefined ? {} : { connection }),
+    });
     return;
   }
   sendJson(res, 200, service === null ? { phase: 'starting' } : service.wireState());

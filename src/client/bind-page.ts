@@ -22,11 +22,15 @@ import {
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
   type BindStateWire,
+  type BotConnectionInfo,
 } from '../shared/bind-protocol.ts';
+import { connectionDisplay } from './connection-view.ts';
 
-/** 轮询间隔（毫秒）：活跃轮询 / 失败退避 */
+/** 轮询间隔（毫秒）：活跃轮询 / 失败退避 / 已绑定在线低频 */
 const ACTIVE_POLL_MS = 2000;
 const RETRY_POLL_MS = 3000;
+const BOUND_POLL_MS = 10_000;
+const PRIVATE_CHAT_MODE_TIMEOUT_MS = 5000;
 
 /** 样式注入标记（幂等） */
 const STYLE_ID = 'im-qqbot-bind-panel-styles';
@@ -104,8 +108,31 @@ function usePanelStyles(): void {
   background: #fff; /* 深色企鹅 logo 需浅底，暗色主题下保持可见 */
 }
 .imqb-status-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.imqb-status-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .imqb-status-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.5; }
 .imqb-status-sub { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-tertiary, inherit); opacity: .85; }
+.imqb-conn {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; line-height: 1.5; font-weight: 500;
+}
+.imqb-conn-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.imqb-conn--connected { color: var(--dsw-alias-state-success-primary, #16a34a); }
+.imqb-conn--connecting { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label, #d97706)); }
+.imqb-conn--disconnected { color: var(--dsw-alias-state-error-primary, #f26d6d); }
+@keyframes imqb-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .imqb-conn--connecting .imqb-conn-dot { animation: imqb-pulse 1.4s ease-in-out infinite; }
+}
+.imqb-conn-detail {
+  color: var(--dsw-alias-label-tertiary, inherit); opacity: 0.8;
+  font-weight: 400; font-variant-numeric: tabular-nums;
+}
+.imqb-conn-reason { opacity: 0.95; word-break: break-word; }
+.imqb-conn-reason--connecting { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warn-label, #d97706)); }
+.imqb-conn-reason--disconnected { color: var(--dsw-alias-state-error-primary, #f26d6d); }
 .imqb-status-actions { display: flex; align-items: center; gap: 8px; padding: 4px 0 12px; }
 /* 扫码成功后的连接过渡：二维码模糊变暗 + 覆盖层 */
 .imqb-scanned { position: relative; display: inline-block; }
@@ -151,6 +178,23 @@ function usePanelStyles(): void {
   }, []);
 }
 
+/** 读取浏览器本机离线状态（SSR/无 navigator 或字段缺失时安全兜底 false） */
+export function readNavigatorOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+/** 计算常规轮询间隔：saving 500ms；bound 未连接快轮询 2s、在线或旧协议 10s；其余 2s */
+export function pollIntervalForState(body: BindStateWire): number {
+  if (body.phase === 'saving') return 500;
+  if (body.phase === 'bound') {
+    const connState = body.connection?.state;
+    return connState === 'connecting' || connState === 'resuming' || connState === 'disconnected'
+      ? ACTIVE_POLL_MS
+      : BOUND_POLL_MS;
+  }
+  return ACTIVE_POLL_MS;
+}
+
 /**
  * 绑定状态轮询 hook。
  *
@@ -159,17 +203,17 @@ function usePanelStyles(): void {
  * 低频等待恢复而不是判定终态——否则保存成功提示会被
  * 「插件未启用」覆盖且无法自愈。
  *
- * bound 为稳定态：轮询大幅降频（30s）。因此解绑等本地动作后必须
- * 调用 recheck() 立即重置节拍——否则视图最长停留 30s+ 才收敛到
- * 新相位（如解绑后的 waiting 二维码）。
+ * bound 且在线时轮询降频到 10s；未连接时保持 2s 快轮询。解绑等本地动作后
+ * 调用 recheck() 立即重置节拍——避免视图停留等待收敛到新相位。
  *
  * @returns 轮询快照与 recheck：state 为宿主相位（null = 加载中），
- *          gone 表示插件未启用（从未注册过路由），recheck 废弃当前
- *          定时器并立即重新轮询（新轮询链取代旧链，不产生双计时器）。
+ *          gone 表示插件未启用（从未注册过路由），offline 表示本机断网，
+ *          recheck 废弃当前定时器并立即重新轮询（新轮询链取代旧链，不产生双计时器）。
  */
-function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: () => void } {
+export function useBindState(): { state: BindStateWire | null; gone: boolean; offline: boolean; recheck: () => void } {
   const [state, setState] = useState<BindStateWire | null>(null);
   const [gone, setGone] = useState(false);
+  const [offline, setOffline] = useState<boolean>(readNavigatorOffline);
   const recheckRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -180,7 +224,7 @@ function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: 
     let restartAfterFlight = false;
     // recheck 后的快速收敛窗口：解绑等动作改变的是服务端状态（经
     // HMR 异步生效），动作后立即轮询拿到的可能仍是旧 fiber 的相位
-    // （如 bound→30s 降频），窗口期内强制快轮询直到相位真正变化
+    // （如 bound→10s 降频），窗口期内强制快轮询直到相位真正变化
     let urgentUntil = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -188,8 +232,8 @@ function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: 
       timer = setTimeout(() => { void tick(); }, ms);
     };
 
-    const intervalFor = (phase: BindStateWire['phase']): number => {
-      const base = phase === 'saving' ? 500 : phase === 'bound' ? 30000 : ACTIVE_POLL_MS;
+    const intervalFor = (body: BindStateWire): number => {
+      const base = pollIntervalForState(body);
       return Date.now() < urgentUntil ? Math.min(base, ACTIVE_POLL_MS) : base;
     };
 
@@ -214,7 +258,7 @@ function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: 
         const body = (await res.json()) as BindStateWire;
         if (!alive()) return;
         setState(body);
-        schedule(intervalFor(body.phase));
+        schedule(intervalFor(body));
         return;
       } catch {
         // 宿主启动窗口期不可达：退避重试
@@ -242,13 +286,29 @@ function useBindState(): { state: BindStateWire | null; gone: boolean; recheck: 
       void tick();
     };
 
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    const onOnline = (): void => { setOffline(false); };
+    const onOffline = (): void => { setOffline(true); };
+    if (hasWindowEvents) {
+      window.addEventListener('online', onOnline);
+      window.addEventListener('offline', onOffline);
+      setOffline(readNavigatorOffline());
+    }
+
     void tick();
-    return () => { stopped = true; if (timer !== undefined) clearTimeout(timer); };
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (hasWindowEvents) {
+        window.removeEventListener('online', onOnline);
+        window.removeEventListener('offline', onOffline);
+      }
+    };
   }, []);
 
   const recheck = useCallback((): void => { recheckRef.current(); }, []);
 
-  return { state, gone, recheck };
+  return { state, gone, offline, recheck };
 }
 
 export interface ManualResult { ok: boolean; message?: string; error?: string }
@@ -280,16 +340,26 @@ export function needsOpenPrivateChatConfirm(mode: PrivateChatMode): boolean {
 /**
  * 读取当前私聊访问模式（经 GET BIND_CONFIG_PATH 回显，未绑定与已绑定状态均提供该端点）。
  * 手动填写不改动访问配置，所以当前模式就是保存后生效的模式。
+ * 超时（默认 5000ms）或请求异常时优雅返回 'unknown'，确保二次确认流程不被卡死。
  */
-export async function fetchPrivateChatMode(): Promise<PrivateChatMode> {
+export async function fetchPrivateChatMode(timeoutMs = PRIVATE_CHAT_MODE_TIMEOUT_MS): Promise<PrivateChatMode> {
+  const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+  const timer = controller !== undefined && Number.isFinite(timeoutMs) && timeoutMs >= 0
+    ? setTimeout(() => { controller.abort(); }, timeoutMs)
+    : undefined;
   try {
-    const res = await fetch(BIND_CONFIG_PATH, { cache: 'no-store' });
+    const res = await fetch(BIND_CONFIG_PATH, {
+      cache: 'no-store',
+      ...(controller === undefined ? {} : { signal: controller.signal }),
+    });
     if (!res.ok) return 'unknown';
     const body = (await res.json()) as { config?: { access?: { c2cMode?: unknown } } } | null;
     const mode = body?.config?.access?.c2cMode;
     return mode === 'open' || mode === 'allowlist' || mode === 'disabled' ? mode : 'unknown';
   } catch {
     return 'unknown';
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -382,40 +452,47 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
   const [result, setResult] = useState<ManualResult | null>(null);
   const [confirmOpenPrivateChat, setConfirmOpenPrivateChat] = useState(false);
 
-  const save = useCallback((): void => {
+  const readValidatedCredentials = useCallback((): { appId: string; appSecret: string } | null => {
     const trimmedId = appId.trim();
     const trimmedSecret = appSecret.trim();
     if (trimmedId.length === 0 || trimmedSecret.length === 0) {
       setResult({ ok: false, error: 'appId 与 appSecret 均为必填' });
+      return null;
+    }
+    return { appId: trimmedId, appSecret: trimmedSecret };
+  }, [appId, appSecret]);
+
+  const save = useCallback((): void => {
+    const creds = readValidatedCredentials();
+    if (creds === null) {
+      setConfirmOpenPrivateChat(false);
       return;
     }
     setBusy(true);
     setResult(null);
-    void submitManualCredentials(trimmedId, trimmedSecret)
+    void submitManualCredentials(creds.appId, creds.appSecret)
       .then((outcome) => {
         setResult(outcome);
-        setBusy(false);
       })
       .catch((err: unknown) => {
         setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      })
+      .finally(() => {
+        setConfirmOpenPrivateChat(false);
         setBusy(false);
       });
-  }, [appId, appSecret]);
+  }, [readValidatedCredentials]);
 
   const submit = useCallback((event: FormEvent): void => {
     event.preventDefault();
     if (busy || confirmOpenPrivateChat) return;
-    const trimmedId = appId.trim();
-    const trimmedSecret = appSecret.trim();
-    if (trimmedId.length === 0 || trimmedSecret.length === 0) {
-      setResult({ ok: false, error: 'appId 与 appSecret 均为必填' });
-      return;
-    }
+    const creds = readValidatedCredentials();
+    if (creds === null) return;
     setBusy(true);
     setResult(null);
     // 手动填写不会像扫码那样把操作者写进私聊白名单：私聊为开放模式时先二次提醒。
     // 读取失败按开放处理（访问模式的默认值就是开放），宁可多提醒一次。
-    void requestManualCredentialsSave(trimmedId, trimmedSecret)
+    void requestManualCredentialsSave(creds.appId, creds.appSecret)
       .then((step) => {
         if (step.status === 'confirm') {
           setConfirmOpenPrivateChat(true);
@@ -429,7 +506,7 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
         setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
         setBusy(false);
       });
-  }, [appId, appSecret, busy, confirmOpenPrivateChat]);
+  }, [busy, confirmOpenPrivateChat, readValidatedCredentials]);
 
   if (result !== null && result.ok) {
     return createElement('div', { className: 'imqb-status' },
@@ -471,10 +548,9 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
     createElement(OpenPrivateChatConfirmDialog, {
       open: confirmOpenPrivateChat,
       busy,
-      onCancel: () => { setConfirmOpenPrivateChat(false); },
+      onCancel: () => { if (!busy) setConfirmOpenPrivateChat(false); },
       onConfirm: () => {
         if (busy) return;
-        setConfirmOpenPrivateChat(false);
         save();
       },
     }),
@@ -492,20 +568,32 @@ function QqBotIcon({ size = 28 }: { size?: number }): ReactNode {
   });
 }
 
-/** 已绑定视图：回显 appId + 更换凭据 / 解绑入口 */
-function BoundView({ appId, recheck }: { appId: string; recheck: () => void }): ReactNode {
+/** 已绑定视图：回显 appId 与网关连接状态 + 更换凭据 / 解绑入口 */
+export function BoundView({ appId, connection, offline, recheck }: {
+  appId: string;
+  connection?: BotConnectionInfo;
+  /** 本机断网：状态点立即显示异常 */
+  offline: boolean;
+  recheck: () => void;
+}): ReactNode {
+  const conn = connectionDisplay(connection, offline);
   const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [unbindResult, setUnbindResult] = useState<{ ok: boolean; message: string } | null>(null);
 
+  const skipConfirm = conn?.rebind === true;
   const unbind = useCallback((): void => {
-    if (!window.confirm('确定解绑吗？\n解绑后机器人立即下线，插件将重新进入扫码绑定流程。')) return;
+    if (busy) return;
+    if (!skipConfirm && !window.confirm('确定解绑吗？\n解绑后机器人立即下线，插件将重新进入扫码绑定流程。')) return;
+    setBusy(true);
+    setUnbindResult(null);
     void fetch(BIND_UNBIND_PATH, { method: 'POST' })
       .then(async (res) => {
         const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
         if (res.ok && body.ok === true) {
           setUnbindResult({ ok: true, message: body.message ?? '已解绑，插件将重载并重新进入绑定流程' });
-          // bound 态轮询已降频到 30s：立即重置节拍，让 waiting（二维码）
-          // 尽快出现而不是等下一个 30s 周期
+          // bound 态在线时轮询已降频：立即重置节拍，让 waiting（二维码）
+          // 尽快出现而不是等下一个 10s 周期
           recheck();
           return;
         }
@@ -513,21 +601,22 @@ function BoundView({ appId, recheck }: { appId: string; recheck: () => void }): 
       })
       .catch((err: unknown) => {
         setUnbindResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
+      })
+      .finally(() => {
+        setBusy(false);
       });
-  }, [recheck]);
+  }, [busy, recheck, skipConfirm]);
 
-  if (unbindResult !== null) {
+  if (unbindResult?.ok === true) {
     // 非终态视图：解绑成功后正常由轮询收敛到 waiting；若 HMR 未
     // 触发（状态停留 bound），用户仍有「刷新状态」出口而不是死胡同
     return createElement('div', { className: 'imqb-status' },
       createElement('div', { className: 'imqb-status-row' },
-        createElement('div', { className: 'imqb-status-icon' }, unbindResult.ok ? '👋' : '⚠️'),
+        createElement('div', { className: 'imqb-status-icon' }, '👋'),
         createElement('div', { className: 'imqb-status-meta' },
           createElement('p', { className: 'imqb-status-title' }, unbindResult.message),
         ),
-        unbindResult.ok
-          ? createElement('button', { className: 'imqb-ghost', onClick: recheck }, '刷新状态')
-          : createElement('button', { className: 'imqb-ghost', onClick: () => { setUnbindResult(null); } }, '返回'),
+        createElement('button', { type: 'button', className: 'imqb-ghost', onClick: recheck }, '刷新状态'),
       ),
     );
   }
@@ -538,7 +627,7 @@ function BoundView({ appId, recheck }: { appId: string; recheck: () => void }): 
         createElement('div', { className: 'imqb-status-meta' },
           createElement('p', { className: 'imqb-status-title' }, '更换凭据'),
         ),
-        createElement('button', { className: 'imqb-ghost', onClick: () => { setEditing(false); } }, '返回'),
+        createElement('button', { type: 'button', className: 'imqb-ghost', onClick: () => { setEditing(false); } }, '返回'),
       ),
       createElement(ManualForm, { initialAppId: appId }),
     );
@@ -547,14 +636,53 @@ function BoundView({ appId, recheck }: { appId: string; recheck: () => void }): 
     createElement('div', { className: 'imqb-status-row' },
       createElement(QqBotIcon, { size: 28 }),
       createElement('div', { className: 'imqb-status-meta' },
-        createElement('p', { className: 'imqb-status-title' }, '已绑定'),
-        createElement('p', { className: 'imqb-status-sub imqb-mono' }, `AppID ${appId} · 私聊与群聊已接入`),
+        createElement('div', { className: 'imqb-status-heading' },
+          createElement('p', { className: 'imqb-status-title' }, '已绑定'),
+          conn === undefined
+            ? null
+            // 状态词单独放在 live region 里：只在状态变化时被读屏播报；
+            // 延迟随心跳变化，放在 live region 之外
+            : createElement('span', { className: `imqb-conn imqb-conn--${conn.tone}`, title: conn.label },
+              createElement('span', { className: 'imqb-conn-dot', 'aria-hidden': 'true' }),
+              createElement('span', { className: 'imqb-conn-word', role: 'status' }, conn.word),
+              conn.tone === 'connected' && conn.detail !== ''
+                ? createElement('span', { className: 'imqb-conn-detail' }, conn.detail)
+                : null,
+            ),
+        ),
+        createElement('p', { className: 'imqb-status-sub imqb-mono' },
+          conn === undefined ? `AppID ${appId} · 私聊与群聊已接入` : `AppID ${appId}`),
+        // 异常时的补充信息（第几次重连、原因）单独成行，不挤占标题行
+        conn !== undefined && conn.tone !== 'connected' && conn.detail !== ''
+          ? createElement('p', { className: `imqb-status-sub imqb-conn-reason imqb-conn-reason--${conn.tone}`, title: conn.label }, conn.detail)
+          : null,
       ),
     ),
     createElement('div', { className: 'imqb-status-actions' },
-      createElement('button', { className: 'imqb-btn imqb-btn--primary', onClick: () => { setEditing(true); } }, '更换凭据'),
-      createElement('button', { className: 'imqb-btn imqb-btn--danger', onClick: unbind }, '解绑'),
+      createElement('button', {
+        type: 'button',
+        className: conn?.rebind === true ? 'imqb-btn' : 'imqb-btn imqb-btn--primary',
+        disabled: busy,
+        onClick: () => { setEditing(true); },
+      }, '更换凭据'),
+      // 凭据失效：平台已明确拒绝，直接升级为「解绑并重新扫码」，免二次确认
+      conn?.rebind === true
+        ? createElement('button', {
+          type: 'button',
+          className: 'imqb-btn imqb-btn--primary',
+          disabled: busy,
+          onClick: unbind,
+        }, busy ? '正在解绑…' : '解绑并重新扫码')
+        : createElement('button', {
+          type: 'button',
+          className: 'imqb-btn imqb-btn--danger',
+          disabled: busy,
+          onClick: unbind,
+        }, busy ? '正在解绑…' : '解绑'),
     ),
+    unbindResult !== null && !unbindResult.ok
+      ? createElement('p', { className: 'imqb-error', role: 'alert' }, unbindResult.message)
+      : null,
   );
 }
 
@@ -588,7 +716,7 @@ function UnboundView({ state }: { state: Extract<BindStateWire, { phase: 'waitin
 /** 依据宿主相位渲染面板主体（各展示位共用） */
 export function BindPanelBody(): ReactNode {
   usePanelStyles();
-  const { state, gone, recheck } = useBindState();
+  const { state, gone, offline, recheck } = useBindState();
   // 扫码成功的连接过渡场景需要保留最后一帧二维码：waiting 相位持续记录，
   // bound 后清空（避免下次解绑重绑时旧码闪现）
   const [lastQr, setLastQr] = useState<string | null>(null);
@@ -650,7 +778,13 @@ export function BindPanelBody(): ReactNode {
   }
 
   if (state.phase === 'bound') {
-    return createElement(BoundView, { appId: state.appId, recheck });
+    return createElement(BoundView, {
+      key: state.appId,
+      appId: state.appId,
+      connection: state.connection,
+      offline,
+      recheck,
+    });
   }
 
   return createElement(UnboundView, { state });

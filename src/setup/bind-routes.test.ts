@@ -28,6 +28,7 @@ import {
   openDirectoryInOs,
   registerBindRoutes,
   type BindRoutesOptions,
+  type BotConnectionInfo,
   type WebRoute,
 } from './bind-routes.ts';
 import type { BindingService } from './binding-service.ts';
@@ -148,8 +149,55 @@ describe('bind-routes', () => {
     await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
 
     expect(res.statusCode).toBe(200);
-    expect(json(res)).toEqual({ phase: 'bound', appId: '102120114' });
+    const body = json(res) as Record<string, unknown>;
+    expect(body).toEqual({ phase: 'bound', appId: '102120114' });
+    expect('connection' in body).toBe(false);
     expect(service.wireState).not.toHaveBeenCalled();
+  });
+
+  it('GET state（bound + connection）：实时透出网关连接状态，未绑定时不调用 connection', async () => {
+    let current: BotConnectionInfo = { state: 'connecting', since: 1_000_000 };
+    const connection = vi.fn(() => current);
+    const { routes } = createHarness({ boundAppId: () => '102120114', connection });
+
+    const res1 = fakeRes();
+    await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res1);
+    expect(res1.statusCode).toBe(200);
+    expect(json(res1)).toEqual({
+      phase: 'bound',
+      appId: '102120114',
+      connection: { state: 'connecting', since: 1_000_000 },
+    });
+
+    current = {
+      state: 'disconnected',
+      since: 1_000_500,
+      reason: 'AppID 或 AppSecret 不正确',
+      action: 'rebind',
+    };
+    const res2 = fakeRes();
+    await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res2);
+    expect(res2.statusCode).toBe(200);
+    expect(json(res2)).toEqual({
+      phase: 'bound',
+      appId: '102120114',
+      connection: {
+        state: 'disconnected',
+        since: 1_000_500,
+        reason: 'AppID 或 AppSecret 不正确',
+        action: 'rebind',
+      },
+    });
+    expect(connection).toHaveBeenCalledTimes(2);
+
+    // 未绑定态不调用 connection，照常返回扫码状态机相位
+    const unboundConnection = vi.fn(() => ({ state: 'connected' as const, since: 2_000_000, ping: 20 }));
+    const { routes: unboundRoutes } = createHarness({ boundAppId: () => null, connection: unboundConnection });
+    const res3 = fakeRes();
+    await invoke(unboundRoutes.get(BIND_STATE_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res3);
+    expect(res3.statusCode).toBe(200);
+    expect(json(res3)).toEqual({ phase: 'starting' });
+    expect(unboundConnection).not.toHaveBeenCalled();
   });
 
   it('HEAD state：允许', async () => {

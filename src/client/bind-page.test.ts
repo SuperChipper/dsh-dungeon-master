@@ -1,12 +1,85 @@
-import { isValidElement, type ReactElement, type ReactNode } from 'react';
+import { isValidElement, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BIND_CONFIG_PATH, BIND_MANUAL_PATH } from '../shared/bind-protocol.ts';
+import { BIND_CONFIG_PATH, BIND_MANUAL_PATH, BIND_STATE_PATH, BIND_UNBIND_PATH } from '../shared/bind-protocol.ts';
+
+const hookRuntime = vi.hoisted(() => ({
+  active: null as null | {
+    states: unknown[];
+    refs: Array<{ current: unknown }>;
+    effects: Array<{ deps?: unknown[]; cleanup?: () => void }>;
+    pendingEffects: Array<() => void>;
+    stateIdx: number;
+    refIdx: number;
+    effectIdx: number;
+    scheduleRerender: () => void;
+  },
+}));
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState: (init: unknown) => {
+      const rt = hookRuntime.active;
+      if (!rt) return actual.useState(init as never);
+      const idx = rt.stateIdx++;
+      if (!(idx in rt.states)) {
+        rt.states[idx] = typeof init === 'function' ? (init as () => unknown)() : init;
+      }
+      const setState = (next: unknown) => {
+        const prev = rt.states[idx];
+        const value = typeof next === 'function' ? (next as (p: unknown) => unknown)(prev) : next;
+        if (!Object.is(prev, value)) {
+          rt.states[idx] = value;
+          rt.scheduleRerender();
+        }
+      };
+      return [rt.states[idx], setState];
+    },
+    useRef: (init: unknown) => {
+      const rt = hookRuntime.active;
+      if (!rt) return actual.useRef(init);
+      const idx = rt.refIdx++;
+      if (!(idx in rt.refs)) rt.refs[idx] = { current: init };
+      return rt.refs[idx];
+    },
+    useCallback: (fn: unknown) => {
+      const rt = hookRuntime.active;
+      if (!rt) return actual.useCallback(fn as never, []);
+      return fn;
+    },
+    useEffect: (effect: () => (() => void) | void, deps?: unknown[]) => {
+      const rt = hookRuntime.active;
+      if (!rt) return actual.useEffect(effect, deps);
+      const idx = rt.effectIdx++;
+      const prev = rt.effects[idx];
+      const changed = !prev
+        || deps === undefined
+        || prev.deps === undefined
+        || deps.length !== prev.deps.length
+        || deps.some((d, i) => !Object.is(d, prev.deps![i]));
+      if (changed) {
+        rt.pendingEffects.push(() => {
+          prev?.cleanup?.();
+          const cleanup = effect();
+          rt.effects[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+        });
+      }
+    },
+  };
+});
+
 import {
+  BoundView,
+  ManualForm,
   OpenPrivateChatConfirmDialog,
   fetchPrivateChatMode,
   needsOpenPrivateChatConfirm,
+  pollIntervalForState,
+  readNavigatorOffline,
   requestManualCredentialsSave,
   submitManualCredentials,
+  useBindState,
 } from './bind-page.ts';
 
 function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElement[] {
@@ -21,14 +94,77 @@ function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElemen
   return out;
 }
 
+function mountHookComponent<T>(render: () => T): {
+  current: () => T;
+  rerender: () => void;
+  unmount: () => void;
+} {
+  let latest!: T;
+  let unmounted = false;
+  let rendering = false;
+  let needsRerender = false;
+  const rt = {
+    states: [] as unknown[],
+    refs: [] as Array<{ current: unknown }>,
+    effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
+    pendingEffects: [] as Array<() => void>,
+    stateIdx: 0,
+    refIdx: 0,
+    effectIdx: 0,
+    scheduleRerender: () => {
+      if (unmounted) return;
+      if (rendering) {
+        needsRerender = true;
+        return;
+      }
+      runRender();
+    },
+  };
+  const runRender = (): void => {
+    if (unmounted) return;
+    do {
+      needsRerender = false;
+      rendering = true;
+      rt.stateIdx = 0;
+      rt.refIdx = 0;
+      rt.effectIdx = 0;
+      rt.pendingEffects = [];
+      hookRuntime.active = rt;
+      try {
+        latest = render();
+        const effects = rt.pendingEffects.splice(0);
+        for (const run of effects) run();
+      } finally {
+        hookRuntime.active = null;
+        rendering = false;
+      }
+    } while (needsRerender && !unmounted);
+  };
+  runRender();
+  return {
+    current: () => latest,
+    rerender: () => { runRender(); },
+    unmount: () => {
+      unmounted = true;
+      for (const eff of rt.effects) eff.cleanup?.();
+    },
+  };
+}
+
+function hasClass(el: ReactElement, cls: string): boolean {
+  const className = (el.props as { className?: string }).className ?? '';
+  return className.split(/\s+/).includes(cls);
+}
+
 describe('bind-page', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
   describe('fetchPrivateChatMode', () => {
     it.each(['open', 'allowlist', 'disabled'] as const)(
-      '读取有效 c2cMode=%s（使用 no-store 缓存策略）',
+      '读取有效 c2cMode=%s（使用 no-store 缓存策略并附带 signal）',
       async (mode) => {
         const fetchMock = vi.fn(async () => new Response(
           JSON.stringify({ config: { access: { c2cMode: mode } } }),
@@ -37,7 +173,10 @@ describe('bind-page', () => {
         vi.stubGlobal('fetch', fetchMock);
 
         await expect(fetchPrivateChatMode()).resolves.toBe(mode);
-        expect(fetchMock).toHaveBeenCalledWith(BIND_CONFIG_PATH, { cache: 'no-store' });
+        expect(fetchMock).toHaveBeenCalledWith(BIND_CONFIG_PATH, {
+          cache: 'no-store',
+          signal: expect.any(AbortSignal),
+        });
       },
     );
 
@@ -56,6 +195,28 @@ describe('bind-page', () => {
 
       vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
       await expect(fetchPrivateChatMode()).resolves.toBe('unknown');
+    });
+
+    it('请求超时时中止 fetch 并降级返回 unknown，正常返回时清理定时器', async () => {
+      vi.useFakeTimers();
+      vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'));
+        });
+      })));
+
+      const pending = fetchPrivateChatMode(50);
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(pending).resolves.toBe('unknown');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 快速响应路径：finally 必须清理未触发的超时定时器
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(
+        JSON.stringify({ config: { access: { c2cMode: 'allowlist' } } }),
+        { status: 200 },
+      )));
+      await expect(fetchPrivateChatMode(5000)).resolves.toBe('allowlist');
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 
@@ -116,7 +277,7 @@ describe('bind-page', () => {
     });
   });
 
-  describe('OpenPrivateChatConfirmDialog', () => {
+  describe('OpenPrivateChatConfirmDialog & ManualForm', () => {
     it('open=false 时不渲染弹层', () => {
       expect(OpenPrivateChatConfirmDialog({
         open: false,
@@ -169,6 +330,319 @@ describe('bind-page', () => {
       (busyConfirm!.props as { onClick: () => void }).onClick();
       expect(onCancel).toHaveBeenCalledTimes(2);
       expect(onConfirm).toHaveBeenCalledTimes(1);
+    });
+
+    it('点击继续保存后保持弹层并显示正在保存…，直至 submitManualCredentials 返回后关闭弹层', async () => {
+      let resolveSave!: (value: Response) => void;
+      const fetchMock = vi.fn((url: string) => {
+        if (url === BIND_CONFIG_PATH) {
+          return Promise.resolve(new Response(JSON.stringify({ config: { access: { c2cMode: 'open' } } }), { status: 200 }));
+        }
+        if (url === BIND_MANUAL_PATH) {
+          return new Promise<Response>((resolve) => { resolveSave = resolve; });
+        }
+        return Promise.reject(new Error(`unexpected url ${url}`));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const mounted = mountHookComponent(() => ManualForm({}));
+      try {
+        const inputs = collectElements(mounted.current()).filter((el) => el.type === 'input');
+        // 空/纯空白提交被共享校验拦截，不发网络请求
+        (inputs[0]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: '  ' } });
+        (inputs[1]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: 'sec' } });
+        const form0 = collectElements(mounted.current()).find((el) => el.type === 'form')!;
+        (form0.props as { onSubmit: (e: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(collectElements(mounted.current()).some((el) => hasClass(el, 'imqb-error'))).toBe(true);
+
+        // 填写有效凭据并提交 -> 打开二次确认弹层
+        const inputs1 = collectElements(mounted.current()).filter((el) => el.type === 'input');
+        (inputs1[0]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: ' 12345 ' } });
+        (inputs1[1]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: ' secret ' } });
+        const form1 = collectElements(mounted.current()).find((el) => el.type === 'form')!;
+        (form1.props as { onSubmit: (e: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
+
+        await vi.waitFor(() => {
+          const dlg = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog);
+          expect((dlg?.props as { open?: boolean }).open).toBe(true);
+        });
+
+        // 点击「继续保存」：弹层保持 open=true 且 busy=true（显示「正在保存…」）
+        const dlgBefore = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
+        (dlgBefore.props as { onConfirm: () => void }).onConfirm();
+
+        const dlgDuring = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
+        expect((dlgDuring.props as { open?: boolean; busy?: boolean }).open).toBe(true);
+        expect((dlgDuring.props as { open?: boolean; busy?: boolean }).busy).toBe(true);
+        const dialogButtonsDuring = collectElements(OpenPrivateChatConfirmDialog(dlgDuring.props as Parameters<typeof OpenPrivateChatConfirmDialog>[0]))
+          .filter((el) => el.type === 'button');
+        expect(dialogButtonsDuring.some((btn) => (btn.props as { children?: unknown }).children === '正在保存…')).toBe(true);
+
+        // 服务端返回成功 -> 关闭弹层并切换到成功视图
+        resolveSave(new Response(JSON.stringify({ ok: true, message: '凭据已保存' }), { status: 200 }));
+        await vi.waitFor(() => {
+          const titles = collectElements(mounted.current()).filter((el) => hasClass(el, 'imqb-status-title'));
+          expect(titles.some((el) => (el.props as { children?: unknown }).children === '凭据已保存')).toBe(true);
+        });
+      } finally {
+        mounted.unmount();
+      }
+    });
+  });
+
+  describe('useBindState polling & offline tracking', () => {
+    it('按 connection.state 调整 bound 轮询间隔（未连接 2s，在线或无字段 10s）', () => {
+      expect(pollIntervalForState({ phase: 'saving' })).toBe(500);
+      expect(pollIntervalForState({ phase: 'starting' })).toBe(2000);
+      expect(pollIntervalForState({ phase: 'bound', appId: 'a' })).toBe(10_000);
+      expect(pollIntervalForState({ phase: 'bound', appId: 'a', connection: { state: 'connected', since: 1 } })).toBe(10_000);
+      expect(pollIntervalForState({ phase: 'bound', appId: 'a', connection: { state: 'connecting', since: 1 } })).toBe(2000);
+      expect(pollIntervalForState({ phase: 'bound', appId: 'a', connection: { state: 'resuming', since: 1 } })).toBe(2000);
+      expect(pollIntervalForState({ phase: 'bound', appId: 'a', connection: { state: 'disconnected', since: 1 } })).toBe(2000);
+    });
+
+    it('无 navigator 时安全兜底 offline=false', () => {
+      vi.stubGlobal('navigator', undefined);
+      expect(readNavigatorOffline()).toBe(false);
+
+      vi.stubGlobal('navigator', { onLine: false });
+      expect(readNavigatorOffline()).toBe(true);
+
+      vi.stubGlobal('navigator', { onLine: true });
+      expect(readNavigatorOffline()).toBe(false);
+    });
+
+    it('监听 online/offline 事件并在卸载时清理监听与轮询定时器', async () => {
+      vi.useFakeTimers();
+      const listeners = new Map<string, Set<() => void>>();
+      const addEventListener = vi.fn((event: string, cb: () => void) => {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event)!.add(cb);
+      });
+      const removeEventListener = vi.fn((event: string, cb: () => void) => {
+        listeners.get(event)?.delete(cb);
+      });
+      vi.stubGlobal('window', { addEventListener, removeEventListener });
+      vi.stubGlobal('navigator', { onLine: true });
+
+      let callCount = 0;
+      const fetchMock = vi.fn(async (url: string) => {
+        expect(url).toBe(BIND_STATE_PATH);
+        callCount += 1;
+        return new Response(JSON.stringify(
+          callCount === 1
+            ? { phase: 'bound', appId: 'bot-1', connection: { state: 'connecting', since: 1 } }
+            : { phase: 'bound', appId: 'bot-1', connection: { state: 'connected', since: 2, ping: 25 } },
+        ), { status: 200 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const mounted = mountHookComponent(() => useBindState());
+      // 让初始 fetch + res.json() 微任务链完成
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mounted.current().state?.phase).toBe('bound');
+      expect(mounted.current().offline).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // connecting -> 2000ms 后发起第二次轮询
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // 让第二次 res.json() 完成并调度 10_000ms
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mounted.current().state).toEqual({
+        phase: 'bound',
+        appId: 'bot-1',
+        connection: { state: 'connected', since: 2, ping: 25 },
+      });
+
+      // connected -> 降频为 10_000ms
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // offline / online 事件即时更新 offline 状态
+      for (const cb of listeners.get('offline') ?? []) cb();
+      expect(mounted.current().offline).toBe(true);
+      for (const cb of listeners.get('online') ?? []) cb();
+      expect(mounted.current().offline).toBe(false);
+
+      // 卸载：注销监听并清除待执行定时器
+      mounted.unmount();
+      expect(removeEventListener).toHaveBeenCalledWith('online', expect.any(Function));
+      expect(removeEventListener).toHaveBeenCalledWith('offline', expect.any(Function));
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe('BoundView', () => {
+    it('旧服务端未带 connection 时不展示状态点，保持正常解绑入口', () => {
+      const mounted = mountHookComponent(() => BoundView({ appId: '1001', offline: false, recheck: vi.fn() }));
+      try {
+        const els = collectElements(mounted.current());
+        expect(els.some((el) => hasClass(el, 'imqb-conn'))).toBe(false);
+        expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
+        const unbindBtn = els.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑');
+        expect(unbindBtn).toBeDefined();
+        expect(hasClass(unbindBtn!, 'imqb-btn--danger')).toBe(true);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('在线时状态词包在 role="status" 内，ping 放其外且不渲染原因行', () => {
+      const mounted = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'connected', since: 1, ping: 42 },
+        offline: false,
+        recheck: vi.fn(),
+      }));
+      try {
+        const els = collectElements(mounted.current());
+        const conn = els.find((el) => hasClass(el, 'imqb-conn'));
+        expect(conn).toBeDefined();
+        expect(hasClass(conn!, 'imqb-conn--connected')).toBe(true);
+
+        const status = els.find((el) => (el.props as { role?: string }).role === 'status');
+        expect(status).toBeDefined();
+        expect((status!.props as { children?: unknown }).children).toBe('在线');
+
+        const detail = els.find((el) => hasClass(el, 'imqb-conn-detail'));
+        expect(detail).toBeDefined();
+        expect((detail!.props as { children?: unknown }).children).toBe('42ms');
+        // ping 不在 role="status" 内
+        expect(collectElements(status!).some((el) => hasClass(el, 'imqb-conn-detail'))).toBe(false);
+        expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('异常状态渲染 .imqb-conn-reason 行，本机断网立即显「网络已断开」但不覆盖终态 disconnected', () => {
+      const reconnecting = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'connecting', since: 1, attempts: 3, reason: '连接已断开' },
+        offline: false,
+        recheck: vi.fn(),
+      }));
+      try {
+        const els = collectElements(reconnecting.current());
+        expect(hasClass(els.find((el) => hasClass(el, 'imqb-conn'))!, 'imqb-conn--connecting')).toBe(true);
+        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('重连中');
+        const reason = els.find((el) => hasClass(el, 'imqb-conn-reason'));
+        expect(reason).toBeDefined();
+        expect((reason!.props as { children?: unknown }).children).toBe('第 3 次重连，连接已断开');
+      } finally {
+        reconnecting.unmount();
+      }
+
+      const localOffline = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'connected', since: 1, ping: 12 },
+        offline: true,
+        recheck: vi.fn(),
+      }));
+      try {
+        const els = collectElements(localOffline.current());
+        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('网络已断开');
+      } finally {
+        localOffline.unmount();
+      }
+
+      const terminalOffline = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'disconnected', since: 1, reason: 'AppID 或 AppSecret 不正确', action: 'rebind' },
+        offline: true,
+        recheck: vi.fn(),
+      }));
+      try {
+        const els = collectElements(terminalOffline.current());
+        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('离线');
+        const reason = els.find((el) => hasClass(el, 'imqb-conn-reason'));
+        expect((reason!.props as { children?: unknown }).children).toBe('AppID 或 AppSecret 不正确');
+      } finally {
+        terminalOffline.unmount();
+      }
+    });
+
+    it('rebind=true 时升级为主按钮「解绑并重新扫码」（免 confirm，busy 防连点，成功立即 recheck）', async () => {
+      let resolveUnbind!: (value: Response) => void;
+      const fetchMock = vi.fn((url: string) => {
+        expect(url).toBe(BIND_UNBIND_PATH);
+        return new Promise<Response>((resolve) => { resolveUnbind = resolve; });
+      });
+      const confirmMock = vi.fn(() => true);
+      vi.stubGlobal('fetch', fetchMock);
+      vi.stubGlobal('window', { confirm: confirmMock });
+      const recheck = vi.fn();
+
+      const mounted = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'disconnected', since: 1, reason: 'AppID 或 AppSecret 不正确', action: 'rebind' },
+        offline: false,
+        recheck,
+      }));
+      try {
+        const els0 = collectElements(mounted.current());
+        const rebindBtn = els0.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑并重新扫码');
+        expect(rebindBtn).toBeDefined();
+        expect(hasClass(rebindBtn!, 'imqb-btn--primary')).toBe(true);
+
+        // 点击触发解绑：跳过 confirm，置 busy 防连点
+        (rebindBtn!.props as { onClick: () => void }).onClick();
+        expect(confirmMock).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        const elsBusy = collectElements(mounted.current());
+        const busyBtn = elsBusy.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '正在解绑…');
+        expect(busyBtn).toBeDefined();
+        expect((busyBtn!.props as { disabled?: boolean }).disabled).toBe(true);
+        // 连点不会重复发请求
+        (busyBtn!.props as { onClick: () => void }).onClick();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        resolveUnbind(new Response(JSON.stringify({ ok: true, message: '已解绑' }), { status: 200 }));
+        await vi.waitFor(() => {
+          expect(recheck).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('普通解绑经 window.confirm 确认，取消时不发请求，确认后带 busy 防连点', async () => {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      const confirmMock = vi.fn(() => false);
+      vi.stubGlobal('fetch', fetchMock);
+      vi.stubGlobal('window', { confirm: confirmMock });
+      const recheck = vi.fn();
+
+      const mounted = mountHookComponent(() => BoundView({
+        appId: '1001',
+        connection: { state: 'connected', since: 1 },
+        offline: false,
+        recheck,
+      }));
+      try {
+        const unbindBtn = collectElements(mounted.current())
+          .find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑')!;
+        (unbindBtn.props as { onClick: () => void }).onClick();
+        expect(confirmMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        confirmMock.mockReturnValue(true);
+        (unbindBtn.props as { onClick: () => void }).onClick();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => {
+          expect(recheck).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        mounted.unmount();
+      }
     });
   });
 });

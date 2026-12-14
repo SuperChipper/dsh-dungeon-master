@@ -59,6 +59,7 @@ import { registerGatewayTools } from './media-tools.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
+import type { ConnectionStatus } from './connection-status.ts';
 
 /**
  * 注册宿主 `session/event` 监听：
@@ -93,6 +94,7 @@ export async function bootstrapGateway(
   agents: DshAgentRegistry,
   config: ImQQBotConfig,
   logger: Logger,
+  connection?: ConnectionStatus,
 ): Promise<void> {
   const manager = new SessionManager(ctx, agents, config, logger, {
     promptLatchFile: qqbotPromptLatchPath(),
@@ -260,25 +262,23 @@ export async function bootstrapGateway(
 
   bindInteractionHandler(bot, manager, dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
 
+  bot.on('connection', (state, previous) => {
+    logger.info(`Gateway connection: ${previous} → ${state}`);
+  });
+
   bot.on('error', (err: unknown) => {
     logger.error(`bot error: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  // 掉线可观测：willReconnect=false 表示不会再重连（随后 bot.start() 的 Promise 会失败）。
-  // disconnected 事件为 SDK 1.0.5+ 新增：旧版 handlers 表缺该键，bot.on 会抛
-  // TypeError（profiles 增量安装可能残留旧版 SDK）——降级为跳过监听而非崩溃
-  try {
-    bot.on('disconnected', (event: GatewayDisconnect) => {
-      const detail = `code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`;
-      if (event.willReconnect) {
-        logger.warn(`Bot disconnected (${detail}), reconnecting...`);
-      } else {
-        logger.error(`Bot disconnected permanently (${detail}), giving up`);
-      }
-    });
-  } catch (err) {
-    logger.warn(`qqbot-nodejs SDK 不支持 disconnected 事件（请升级 @tencent-connect/qqbot-nodejs 至 1.0.5+）: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  // 掉线可观测：willReconnect=false 表示不会再重连（随后 bot.start() 的 Promise 会失败）
+  bot.on('disconnected', (event: GatewayDisconnect) => {
+    const detail = `code=${event.code}${event.reason ? ` reason=${event.reason}` : ''}`;
+    if (event.willReconnect) {
+      logger.warn(`Bot disconnected (${detail}), reconnecting...`);
+    } else {
+      logger.error(`Bot disconnected permanently (${detail}), giving up`);
+    }
+  });
 
   bot.on('ready', () => {
     console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
@@ -331,7 +331,10 @@ export async function bootstrapGateway(
   // ── 生命周期 ──
   registerHostEffect(ctx, () => {
     logger.info(`Starting bot (appId=${config.appId})`);
+    // 紧挨 start() 之前同步接管：避免 attach 与 start() 之间被轮询读到 idle
+    connection?.attach(bot);
     bot.start().catch((err: unknown) => {
+      connection?.recordStartFailure(err);
       logger.error(`Bot start failed: ${err instanceof Error ? err.message : String(err)}`);
     });
 
