@@ -30,8 +30,9 @@ import {
   readGroupMessagesAfter,
   readHistoryCursor,
   writeHistoryCursor,
-  type GroupMemoryImage,
+  type GroupMemoryEntry,
 } from '../features/group-memory.ts';
+import { historyFileContext } from '../media/history-files.ts';
 import {
   downloadRecentHistoryImages,
   historyImageTag,
@@ -81,16 +82,7 @@ interface ResolvedQuote {
   attachments?: QuotedAttachment[];
 }
 
-interface HistoryEntry {
-  senderId: string;
-  senderName?: string;
-  role?: 'assistant';
-  content: string;
-  timestamp: number;
-  messageId: string;
-  /** 群记忆里的图片（SDK historyBuffer 的条目没有） */
-  images?: GroupMemoryImage[];
-}
+type HistoryEntry = GroupMemoryEntry;
 
 interface MentionState {
   wasMentioned?: boolean;
@@ -108,6 +100,7 @@ interface MiddlewareState {
   /** 多条排队消息携带不同引用时按顺序保留的全部引用（见 mergeWithSenders） */
   mergedQuotes?: MergedQuoteEntry[];
   history?: HistoryEntry[];
+  historyFileHint?: string;
   isGroupCommand?: (content: string) => boolean;
   envelope?: string;
   mention?: MentionState;
@@ -235,6 +228,15 @@ export async function handleInbound(
   const steered = isSteeredContext(ctx);
   const aliasOf = (id: string): string => getSenderAliases().aliasFor(config.appId, peerId, id);
   const label: SenderLabeler = scope === 'group' ? makeSenderLabeler(aliasOf) : () => '对方';
+  // 正文或引用已经带文件时，不顺带下载上一批无关附件。
+  if (isGroupTrigger && !msg.attachments?.some(a => classifyContentType(a.content_type) === 'file')
+    && !stateQuotesOf(mwState).some(q => q.attachments?.some(a => classifyContentType(a.contentType) === 'file'))) {
+    bodyState.historyFileHint = await historyFileContext({
+      appId: config.appId, groupId: peerId, limit: config.historyLimit, text: msg.content ?? '',
+      exclude: excludedMessageIds, fresh: history ?? [], label, media: config.media, logger, signal: ctx.signal,
+    });
+    if (ctx.signal.aborted) return;
+  }
   const assembled = await assembleAgentBody(bodyMsg, bodyState, scope, manager, history, historyImages, forwardImages, label, steered);
   // 正文、历史、引用里的 <@openid> 统一换成 #U 编号，模型才认得出 @ 的是谁，也能照着 @ 回去
   if (scope === 'group') rememberSelfMentions((msg as { mentions?: unknown }).mentions);
@@ -804,6 +806,7 @@ export function buildUserMessage(userContent: string, quotePart: string, sender:
  */
 function buildDynamicCtx(msg: ProcessedMessage, state: MiddlewareState): string {
   const lines: string[] = [];
+  if (state.historyFileHint) lines.push(state.historyFileHint);
 
   if (msg.attachments && msg.attachments.length > 0) {
     const downloadedByFilename = new Map((state.downloadedFiles ?? []).map(d => [d.filename, d]));
@@ -939,6 +942,7 @@ export function buildAgentBody(
 
   const historyLines = history.map(h => {
     const tags = (imagesByMessage.get(h.messageId) ?? []).map((image) => historyImageTag(image));
+    for (const file of h.files ?? []) tags.push('[文件: ' + file.filename + ']');
     const time = formatMessageTime(h.timestamp, now);
     const senderLabel = isBotMemoryEntry(h) ? '[你自己]' : label(h.senderId, h.senderName);
     const line = `${senderLabel} ${[shortenQqMediaUrls(renderChatRecord(h.content)), ...tags].filter(Boolean).join(' ')}`;

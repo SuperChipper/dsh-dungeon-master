@@ -24,6 +24,7 @@ import { REPLY_JUDGE_DEFAULTS, resolveGroupTriggerPolicy, type ImQQBotConfig } f
 import type { SessionManager } from '../session/index.ts';
 import type { Logger, RawAttachment } from '../types.ts';
 import { classifyContentType, isImageContentType } from '../transport/attachment.ts';
+import { collectGroupFiles } from '../media/history-files.ts';
 import { SELF_SENDER_ID, type SelfSentIndex } from '../transport/self-sent.ts';
 import { buildCommandList } from '../commands/index.ts';
 import { attachmentProcessor } from '../middleware/attachment.ts';
@@ -34,6 +35,7 @@ import { JudgeQueue, ReplyJudge, type JudgeLlm } from '../features/reply-judge.t
 import { accessPolicyFromConfig } from '../shared/permissions.ts';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { appendGroupMessage } from '../features/group-memory.ts';
+import { isBroadcastWithoutSelf } from '../features/member-mention.ts';
 import { makeSenderLabeler, MENTION_MARK, type SenderLabeler } from '../features/message-format.ts';
 import { getSenderAliases } from '../features/sender-alias.ts';
 import { createHostCommandBridgeMiddleware, parseHostSlashInput, resolveHostCommand } from '../features/host-commands.ts';
@@ -327,8 +329,10 @@ export function setupMiddlewares(
       return;
     }
 
-    // 图片只记 URL，回灌上下文时再按需下载。
-    const images = ((msg as { attachments?: RawAttachment[] }).attachments ?? [])
+    // 门控前只记元数据；不为未触发的群消息下载文件。
+    const attachments = (msg as { attachments?: RawAttachment[] }).attachments ?? [];
+    const files = collectGroupFiles(attachments);
+    const images = attachments
       .filter((a) => isImageContentType(a.content_type) && a.url)
       .map((a) => ({ url: a.url, ...(a.filename ? { filename: a.filename } : {}) }));
     appendGroupMessage(config.appId, groupId, {
@@ -338,6 +342,7 @@ export function setupMiddlewares(
       content: String(msg.content ?? '').replace(/<@!?\d+>/g, '').trim(),
       timestamp: Date.now(),
       ...(images.length > 0 ? { images } : {}),
+      ...(files.length > 0 ? { files } : {}),
     });
     await recordHistory(ctx, next);
   });
@@ -366,6 +371,18 @@ export function setupMiddlewares(
     serial.isBusy('group', groupId) || manager.isPeerBusy?.('group', groupId) === true;
 
   // 5. 群聊 @bot 门控（由 groupTriggerMode 统一收敛；desire 模式 passthrough 给 5.5 打分）
+  // SDK 的 mentionGate 和 slashCommand 各自信任 AT 事件和 is_you，需在两者之前统一纠正。
+  bot.use(async (ctx, next) => {
+    const msg = ctx.message;
+    if (msg.kind === 'group' && isBroadcastWithoutSelf(msg.content ?? '', msg.mentions ?? [], config.appId)) {
+      ctx.message = {
+        ...msg,
+        rawEventType: 'GROUP_MESSAGE_CREATE',
+        mentions: msg.mentions?.map((m) => m?.is_you ? { ...m, is_you: false } : m),
+      };
+    }
+    await next();
+  });
   const trigger = resolveGroupTriggerPolicy(config);
   bot.use(mentionGate({
     requireMentionInGroup: trigger.requireMentionInGroup,

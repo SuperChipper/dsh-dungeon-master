@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runMiddlewareChain, type Middleware, type MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
@@ -9,17 +9,23 @@ import { clearGroupHistory, getHistoryStore, historyGroupKey } from '../features
 import { handleInbound } from '../transport/inbound.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
 
+// 只替换下载目录与 HTTP 响应；走真实中间件、群记忆、下载器及入站组装。
+vi.mock('../media/media-cleaner.ts', () => ({
+  get MEDIA_ROOT() { return join(process.env.DSH_HOME!, 'media'); },
+}));
+
 const appId = '123';
 const groupId = 'group-test';
 let dir: string | undefined;
 
 afterEach(() => {
   clearGroupHistory(appId, groupId);
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
 });
 
-it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上下文里的命令', async () => {
+function setupGroup(groupTriggerMode: 'mention' | 'all' | 'probability', historyLimit = 1) {
   dir = mkdtempSync(join(tmpdir(), 'qqbot-command-history-'));
   vi.stubEnv('DSH_HOME', dir);
   const middlewares: Middleware[] = [];
@@ -41,7 +47,7 @@ it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上
     routeDndRecord: async (record: unknown) => record,
     maybeAutoCompact: vi.fn(),
   };
-  const config = ConfigSchema({ appId, groupTriggerMode: 'all', historyLimit: 1 } as never);
+  const config = ConfigSchema({ appId, groupTriggerMode, groupReplyProbability: 1, historyLimit } as never);
   setupMiddlewares(bot as never, config, manager as never, logger);
 
   async function dispatch(content: string, messageId: string, mentioned = true, extra: object = {}) {
@@ -59,7 +65,143 @@ it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上
     } as unknown as MiddlewareContext;
     await runMiddlewareChain(middlewares, ctx);
     if (!ctx.stopped) await handleInbound(ctx, manager as never, config, logger);
+    return ctx;
   }
+  return { dispatch, bot, followup };
+}
+
+function groupFile(filename: string, id: string) {
+  return { content_type: 'file', filename, size: 8, url: 'https://8.8.8.8/' + id + '?token=private-test' };
+}
+
+it('未点名连发四份材料时不下载，@ 评审时才落盘并交给模型，同名不串件', async () => {
+  const { dispatch, followup } = setupGroup('mention', 10);
+  const fetcher = vi.fn(async (url: URL) => new Response(url.pathname));
+  vi.stubGlobal('fetch', fetcher);
+  for (const id of ['a', 'b', 'c', 'd']) {
+    await dispatch('', id, false, { attachments: [groupFile('材料.pdf', id)] });
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(followup).not.toHaveBeenCalled();
+  await dispatch('<@!123> 按以下评分标准对上面文档中的课题结题报告材料进行评审打分', 'request');
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  const body = followup.mock.calls[0]![0].content[0].text;
+  const files = readdirSync(join(dir!, 'media'));
+  expect(files).toHaveLength(4);
+  expect(files.map(name => readFileSync(join(dir!, 'media', name), 'utf8')).sort()).toEqual(['/a', '/b', '/c', '/d']);
+  for (const name of files) expect(body).toContain(name);
+  expect(body).not.toContain('private-test');
+});
+
+it('一次闲聊推进历史游标后仍能找回压缩包，不重复注入旧对话或下载', async () => {
+  const { dispatch, followup } = setupGroup('mention', 10);
+  const fetcher = vi.fn(async () => new Response('archive'));
+  vi.stubGlobal('fetch', fetcher);
+  await dispatch('', 'archive', false, { attachments: [groupFile('作业.zip', 'zip')] });
+  await dispatch('<@!123> 今天天气如何', 'chat');
+  expect(fetcher).not.toHaveBeenCalled();
+  await dispatch('<@!123> 看看刚发的压缩包', 'ask');
+  await dispatch('<@!123> 再读一下作业.zip', 'again');
+  expect(fetcher).toHaveBeenCalledOnce();
+  const [name] = readdirSync(join(dir!, 'media'));
+  for (const call of followup.mock.calls.slice(1)) {
+    expect(call[0].content[0].text).toContain(name);
+    expect(call[0].content[0].text).not.toMatch(/private-test|今天天气如何/);
+  }
+});
+
+it('文件超限、链接缺失或 HTTP 出错时说明原因，其余文件仍可读，签名不进上下文', async () => {
+  const { dispatch, followup } = setupGroup('mention', 10);
+  const fetcher = vi.fn(async (url: URL) => url.pathname === '/bad'
+    ? new Response(null, { status: 403 }) : new Response('ok'));
+  vi.stubGlobal('fetch', fetcher);
+  await dispatch('', 'batch', false, { attachments: [
+    { ...groupFile('过大.zip', 'big'), size: 300 * 1024 * 1024 },
+    { ...groupFile('缺链接.doc', 'none'), url: '' },
+    groupFile('过期.pdf', 'bad'),
+    { ...groupFile('还能读.pdf', 'ok'), content_type: 'application/pdf' },
+  ] });
+  await dispatch('<@!123> 看看上面的文件', 'ask');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  const body = followup.mock.calls[0]![0].content[0].text;
+  expect(body).toMatch(/过大.zip.*超过下载上限/);
+  expect(body).toMatch(/缺链接.doc.*未提供下载链接/);
+  expect(body).toMatch(/过期.pdf.*HTTP 403/);
+  expect(body).toMatch(/还能读.pdf.*还能读_.*\.pdf/);
+  expect(body).not.toContain('private-test');
+});
+
+it('按名找文件时不串群、不因同 URL 重复下载，也不在未命中时拿其他文件替代', async () => {
+  const { dispatch, followup } = setupGroup('mention', 10);
+  const fetcher = vi.fn(async () => new Response('ok'));
+  vi.stubGlobal('fetch', fetcher);
+  appendGroupMessage(appId, 'other-group', {
+    messageId: 'f', senderId: 'user-1', content: '', timestamp: Date.now(), files: [groupFile('隔壁.pdf', 'other')],
+  });
+  await dispatch('', 'f1', false, { attachments: [groupFile('文档.pdf', 'doc'), groupFile('无关.zip', 'other')] });
+  await dispatch('', 'f2', false, { attachments: [groupFile('文档.pdf', 'doc')] });
+  await dispatch('<@!123> 打开隔壁.pdf', 'no');
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(followup.mock.calls[0]![0].content[0].text).toContain('没有找到对应附件');
+  await dispatch('<@!123> 打开文档.pdf', 'yes');
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(readdirSync(join(dir!, 'media'))[0]).toMatch(/^文档_.*\.pdf$/);
+});
+
+it.each(['current', 'quoted'])('已有 %s 附件时只下载当次指定文件', async mode => {
+  const { dispatch, followup } = setupGroup('mention', 10);
+  const fetcher = vi.fn(async () => new Response('ok'));
+  vi.stubGlobal('fetch', fetcher);
+  await dispatch('', 'old', false, { attachments: [groupFile('旧.pdf', 'old')] });
+  const attachments = [groupFile('当前.zip', 'current')];
+  await dispatch('<@!123> 看看这个文件', 'now', true, mode === 'current'
+    ? { attachments } : { refMsgIdx: 'ref', msgElements: [{ content: '', attachments }] });
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(followup.mock.calls[0]![0].content[0].text).toMatch(/当前_.*\.zip/);
+  expect(followup.mock.calls[0]![0].content[0].text).not.toContain('[近期群文件]');
+});
+
+it.each([
+  ['<@all> 集合', []],
+  ['<@everyone> <@other> 集合', [{ scope: 'single', is_you: false }]],
+  ['<qqbot-at-everyone /> 集合', []],
+  ['集合', [{ scope: 'all', is_you: true }]],
+] as const)('仅 @ 模式：全体通知不唤醒，保留历史：%s', async (content, mentions) => {
+  const { dispatch, followup } = setupGroup('mention');
+  const ctx = await dispatch(content, 'notice', true, { mentions });
+  expect(ctx.state.mention).toMatchObject({ wasMentioned: false, shouldAnswer: false });
+  expect(followup).not.toHaveBeenCalled();
+  expect(readAllGroupMessages(appId, groupId)).toMatchObject([{ content }]);
+});
+
+it.each([
+  ['<@all> <@!123> 在吗', []],
+  ['<@bot> <@all> 在吗', [{ scope: 'all' }, { scope: 'single', member_openid: 'bot', is_you: true }]],
+  ['讨论一下 @全体成员', []],
+] as const)('保留混合点名和普通 AT 事件：%s', async (content, mentions) => {
+  const { dispatch, followup } = setupGroup('mention');
+  await dispatch(content, 'direct', true, { mentions });
+  expect(followup.mock.calls[0]![0].content[0].text).toContain('(@you)');
+});
+
+it('全体通知仍能随机冒泡，但不标记单独点名', async () => {
+  const { dispatch, followup } = setupGroup('probability');
+  const ctx = await dispatch('<@all> 集合', 'random');
+  expect(ctx.state.mention).toMatchObject({ wasMentioned: false, implicit: true });
+  const text = followup.mock.calls[0]![0].content[0].text;
+  expect(text).toContain('@全体成员 集合');
+  expect(text).not.toContain('(@you)');
+});
+
+it('全部回复模式也不把全体通知当成点名命令', async () => {
+  const { dispatch, bot, followup } = setupGroup('all');
+  await dispatch('<@all> /dnd map', 'broadcast-command', true, { mentions: [{ scope: 'all', is_you: true }] });
+  expect(bot.sendText).not.toHaveBeenCalled();
+  expect(followup).not.toHaveBeenCalled();
+});
+
+it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上下文里的命令', async () => {
+  const { dispatch, bot, followup } = setupGroup('all');
 
   await dispatch('<@!123> /dnd map', 'command');
   expect(bot.sendText).toHaveBeenCalledExactlyOnceWith(expect.anything(), '现在没有进行中的团。');

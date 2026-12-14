@@ -13,12 +13,16 @@ import {
   sanitizeStorageKey,
 } from '../shared/paths.ts';
 import { DEFAULT_PERSONA_NAME } from './persona-store.ts';
+import type { RawAttachment } from '../types.ts';
 
 /** 群消息里的图片（只存 QQ 下发的 URL，真正用到时再下载） */
 export interface GroupMemoryImage {
   url: string;
   filename?: string;
 }
+
+/** 群文件仅存下载所需的字段；不持久化本地路径或整条 SDK 事件。 */
+export type GroupMemoryFile = Pick<RawAttachment, 'url' | 'filename' | 'size' | 'content_type'>;
 
 export interface GroupMemoryEntry {
   messageId: string;
@@ -30,6 +34,7 @@ export interface GroupMemoryEntry {
   timestamp: number;
   /** 图片附件；旧记录没有该字段 */
   images?: GroupMemoryImage[];
+  files?: GroupMemoryFile[];
 }
 
 export interface ReadGroupMessagesOptions {

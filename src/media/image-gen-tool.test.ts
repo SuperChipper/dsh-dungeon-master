@@ -127,6 +127,76 @@ describe('canUseImageGen', () => {
 });
 
 describe('qqbot_image_gen', () => {
+  it('生成 GIF：不指定帧参数时交给上游决定，原样存盘并直发', async () => {
+    const gif = readFileSync(new URL('./fixtures/animated-two-frames.gif', import.meta.url));
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { tool, sentCalls } = setup();
+    const out = await tool.execute({
+      prompt: 'loop', output_format: 'gif', send: true, target: 'c2c:OWNER',
+    }, { signal: new AbortController().signal });
+    const body = JSON.parse(fetchMock.mock.calls[0]![1].body as string);
+    expect(body).toMatchObject({ output_format: 'gif', size: 'auto' });
+    expect(body).not.toHaveProperty('frame_count');
+    expect(body).not.toHaveProperty('frame_duration_ms');
+    expect(out.files).toEqual([expect.stringMatching(/.gif$/)]);
+    expect(sentCalls.map(c => c.localPath)).toEqual(out.files);
+    expect(readFileSync(sentCalls[0]!.localPath)).toEqual(gif);
+  });
+
+  it.each([false, true])('GIF 帧数和时长透传（参考图=%s）', async (edit) => {
+    const gif = readFileSync(new URL('./fixtures/animated-two-frames.gif', import.meta.url));
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { tool, workDir, sentCalls } = setup();
+    const ref = join(workDir, 'ref.png');
+    writeFileSync(ref, PNG_BYTES);
+    await tool.execute({
+      prompt: 'blink', images: edit ? [ref] : [], size: '256x256',
+      output_format: 'gif', frame_count: 2, frame_duration_ms: 80,
+    }, { signal: new AbortController().signal });
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url.endsWith(edit ? '/images/edits' : '/images/generations')).toBe(true);
+    if (edit) {
+      const form = init.body as FormData;
+      expect(form.get('output_format')).toBe('gif');
+      expect(form.get('frame_count')).toBe('2');
+      expect(form.get('frame_duration_ms')).toBe('80');
+      expect(form.get('size')).toBe('256x256');
+    } else {
+      expect(JSON.parse(init.body as string)).toMatchObject({
+        output_format: 'gif', frame_count: 2, frame_duration_ms: 80, size: '256x256',
+      });
+    }
+    expect(sentCalls).toHaveLength(0);
+  });
+
+  it.each([
+    { output_format: 'gif', frame_count: 1 }, { output_format: 'gif', frame_count: 17 },
+    { output_format: 'gif', frame_count: 2.5 }, { output_format: 'gif', frame_duration_ms: 19 },
+    { output_format: 'png', frame_count: 2 }, { frame_duration_ms: 80 },
+  ])('请求前拦截无效动画参数 %j', async (args) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(setup().tool.execute({ prompt: 'loop', ...args }, { signal: new AbortController().signal }))
+      .rejects.toThrow(/frame_count|frame_duration_ms/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['PNG', PNG_BYTES.toString('base64')],
+    ['单帧 GIF', 'R0lGODlhAQABAIAAAExpcf8AACH/C05FVFNDQVBFMi4wAwEAAAAh+QQFCgAAACwAAAAAAQABAAACAkwBADs='],
+  ])('请求动图却返回%s 时不直发', async (_kind, b64_json) => {
+    vi.stubGlobal('fetch', async () => Response.json({ data: [{ b64_json }] }));
+    const { tool, sentCalls } = setup();
+    await expect(tool.execute({
+      prompt: 'loop', output_format: 'gif', send: true, target: 'c2c:OWNER',
+    }, { signal: new AbortController().signal })).rejects.toThrow(/多帧 GIF/);
+    expect(sentCalls).toHaveLength(0);
+  });
+
   it('文生图默认用 gpt-image-2.6-sunburst，支持 variant=standard、complexity 和 transparent 纠偏', async () => {
     const fetchMock = vi.fn(async () => new Response(
       JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64'), revised_prompt: 'refined' }] }),

@@ -3,7 +3,7 @@
  *
  * 下载后仅通过本地绝对路径提示模型，由模型通过 qqbot_describe_image / ffmpeg / tool-fs 等工具自行分析，
  *
- * 下载目录固定为 ~/.dsh-qqbot/media，
+ * 下载目录固定为插件内 media/，
  * 文件名用时间戳+随机数防重名，不依赖 agent cwd，便于 qqbot_describe_image / tool-fs 等工具稳定访问。
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { sniffImageMediaType } from '../media/native-image.ts';
 
 /** 默认富媒体下载大小上限（MB），可被 media.maxMB 覆盖 */
-const DEFAULT_MAX_MB = 200;
+export const DEFAULT_MAX_MB = 200;
 /** 下载超时（毫秒）：限制单附件网络阻塞窗口 */
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 /** 多附件并发下载上限，避免单条多图消息串行累加耗时 */
@@ -64,7 +64,7 @@ function normalizeUrl(url: string): string {
 }
 
 /** 文件名净化：去路径、移除非法字符（保留中文等 Unicode 字符），防止路径穿越 */
-function sanitizeFilename(name: string): string {
+export function sanitizeFilename(name: string): string {
   const base = basename(name.replace(/\\/g, '/'));
   // 仅替换文件系统非法字符（Windows 保留字符 + 控制字符），保留中文/空格等
   // normalize NFC：统一 Unicode 规范化，避免 macOS(NFD) 与 Linux/Windows(NFC) 存储差异导致路径对不上
@@ -107,7 +107,7 @@ function uniqueFilename(name: string): string {
 }
 
 /** 字节数格式化 */
-function formatSize(bytes: number): string {
+export function formatSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}KB`;
   return `${bytes}B`;
@@ -297,7 +297,7 @@ export async function fetchSafe(
 /**
  * 下载消息中的富媒体附件（image/video/file）到本地
  *
- * 下载目录固定为 ~/.dsh-qqbot/media，文件名用时间戳+随机数防重名。
+ * 下载目录固定为插件内 media/，文件名用时间戳+随机数防重名。
  * 下载失败或被取消时不阻断（由调用方回退描述）。
  */
 export async function downloadMediaAttachments(
@@ -305,6 +305,7 @@ export async function downloadMediaAttachments(
   media: MediaConfig,
   logger: Logger,
   signal?: AbortSignal,
+  onFailure?: (att: RawAttachment, reason: string) => void,
 ): Promise<DownloadedFile[]> {
   if (!media.enabled || signal?.aborted) return [];
 
@@ -327,6 +328,7 @@ export async function downloadMediaAttachments(
       const contentType = classifyContentType(att.content_type) as 'image' | 'video' | 'file';
 
       if (att.size > maxBytes) {
+        onFailure?.(att, '超过下载上限 ' + formatSize(maxBytes));
         logger.debug(`im-qqbot: skip download (${att.size}B too large): ${att.filename}`);
         continue; // 超限不下载，由 buildDynamicCtx 回退为描述
       }
@@ -336,6 +338,13 @@ export async function downloadMediaAttachments(
         buf = await fetchSafe(att.url, maxBytes, { signal });
       } catch (err) {
         if (signal?.aborted) return;
+        // 只把归类后的故障送入模型，避免暴露签名 URL 和网络细节。
+        const message = err instanceof Error ? err.message : '';
+        const reason = /^HTTP \d{3}$/.test(message) ? message
+          : message.startsWith('Download exceeds') ? '超过下载上限 ' + formatSize(maxBytes)
+          : err instanceof Error && err.name === 'TimeoutError' ? '下载超时'
+          : '下载失败';
+        onFailure?.(att, reason);
         logger.warn(`im-qqbot: download failed: ${att.filename} — ${err instanceof Error ? err.message : String(err)}`);
         continue; // 下载失败不加入结果，由 buildDynamicCtx 回退为描述
       }

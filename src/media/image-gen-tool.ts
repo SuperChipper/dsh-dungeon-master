@@ -25,6 +25,7 @@ import { canonical, sensitivePathsApply } from '../shared/tool-guard.ts';
 import { fetchSafe } from '../transport/attachment.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { resolveOptionalKey } from './chat-gateway.ts';
+import { countGifFrames } from './gif-sheet.ts';
 import { parseTarget, withFreshReplyTarget, type MediaSenderLike } from './send-file-tool.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { sniffImageMediaType } from './vision-tool.ts';
@@ -36,7 +37,7 @@ const MAX_REF_BYTES = 50 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_BATCH = 4;
 
-const OUTPUT_FORMATS = ['png', 'jpeg', 'webp'] as const;
+const OUTPUT_FORMATS = ['png', 'jpeg', 'webp', 'gif'] as const;
 type OutputFormat = (typeof OUTPUT_FORMATS)[number];
 
 const BACKGROUNDS = ['auto', 'transparent', 'opaque'] as const;
@@ -62,6 +63,8 @@ interface ImageGenArgs {
   quality?: ImageGenQuality;
   background?: ImageBackground;
   output_format?: OutputFormat;
+  frame_count?: number;
+  frame_duration_ms?: number;
   complexity?: Exclude<ImageGenComplexity, ''>;
   n?: number;
   out_dir?: string;
@@ -131,6 +134,9 @@ async function resolveImageGenApiKey(
 
 function extForGeneratedImage(bytes: Uint8Array, requestedFormat: OutputFormat): string {
   const sniffed = sniffImageMediaType(bytes);
+  if (requestedFormat === 'gif' && (sniffed !== 'image/gif' || countGifFrames(bytes) < 2)) {
+    throw new Error('qqbot_image_gen: 上游未返回多帧 GIF，请确认模型和渠道支持动图输出');
+  }
   if (sniffed === 'image/png') return 'png';
   if (sniffed === 'image/jpeg') return 'jpg';
   if (sniffed === 'image/webp') return 'webp';
@@ -244,7 +250,13 @@ export function registerImageGenTool(
         output_format: {
           type: 'string',
           enum: [...OUTPUT_FORMATS],
-          description: 'Default png.',
+          description: 'Default png. For animation use gif and describe the motion and loop; size defaults to auto.',
+        },
+        frame_count: {
+          type: 'integer', minimum: 2, maximum: 16, description: 'GIF only.',
+        },
+        frame_duration_ms: {
+          type: 'integer', minimum: 20, description: 'GIF only; delay per frame.',
         },
         complexity: {
           type: 'string',
@@ -346,7 +358,9 @@ export function registerImageGenTool(
           ? (ig.standardModel?.trim() || ig.model?.trim() || 'gpt-image-2.6')
           : (ig.model?.trim() || 'gpt-image-2.6-sunburst'));
 
-      const sizeCheck = validateImageGenSize(input.size ?? ig.defaultSize ?? '1024x1024');
+      // GIF 按整段动画计算像素预算，未指定尺寸时不要套用静态图默认值。
+      const defaultSize = input.output_format === 'gif' ? 'auto' : ig.defaultSize ?? '1024x1024';
+      const sizeCheck = validateImageGenSize(input.size ?? defaultSize);
       if (!sizeCheck.ok) throw new Error(`qqbot_image_gen: ${sizeCheck.reason}`);
       const chosenSize = sizeCheck.normalized;
 
@@ -366,6 +380,16 @@ export function registerImageGenTool(
       }
       if (chosenBg === 'transparent' && chosenFormat === 'jpeg') {
         chosenFormat = 'png';
+      }
+      const { frame_count, frame_duration_ms } = input;
+      if (chosenFormat !== 'gif' && (frame_count !== undefined || frame_duration_ms !== undefined)) {
+        throw new Error('qqbot_image_gen: frame_count 和 frame_duration_ms 仅适用于 GIF');
+      }
+      if (frame_count !== undefined && (!Number.isInteger(frame_count) || frame_count < 2 || frame_count > 16)) {
+        throw new Error('qqbot_image_gen: frame_count 必须是 2..16 的整数');
+      }
+      if (frame_duration_ms !== undefined && (!Number.isSafeInteger(frame_duration_ms) || frame_duration_ms < 20)) {
+        throw new Error('qqbot_image_gen: frame_duration_ms 必须是至少 20 的整数');
       }
 
       const rawComplexity = (input.complexity ?? ig.defaultComplexity ?? '') as ImageGenComplexity;
@@ -429,18 +453,21 @@ export function registerImageGenTool(
         ? timeoutSignal
         : AbortSignal.any([timeoutSignal, exec.signal]);
 
+      const payload: Record<string, string | number> = {
+        model: chosenModel,
+        prompt,
+        n: count,
+        size: chosenSize,
+        quality: chosenQuality,
+        background: chosenBg,
+        output_format: chosenFormat,
+      };
+      if (rawComplexity !== '') payload.complexity = rawComplexity;
+      if (frame_count !== undefined) payload.frame_count = frame_count;
+      if (frame_duration_ms !== undefined) payload.frame_duration_ms = frame_duration_ms;
+
       let response: Response;
       if (absImages.length === 0) {
-        const payload: Record<string, unknown> = {
-          model: chosenModel,
-          prompt,
-          n: count,
-          size: chosenSize,
-          quality: chosenQuality,
-          background: chosenBg,
-          output_format: chosenFormat,
-        };
-        if (rawComplexity !== '') payload.complexity = rawComplexity;
         response = await fetch(`${baseUrl}/images/generations`, {
           method: 'POST',
           headers: {
@@ -468,14 +495,7 @@ export function registerImageGenTool(
         if (maskFile !== undefined && absMask !== undefined) {
           form.append('mask', new Blob([new Uint8Array(maskFile.data)], { type: maskFile.mime }), basename(absMask));
         }
-        form.append('model', chosenModel);
-        form.append('prompt', prompt);
-        form.append('n', String(count));
-        form.append('size', chosenSize);
-        form.append('quality', chosenQuality);
-        form.append('background', chosenBg);
-        form.append('output_format', chosenFormat);
-        if (rawComplexity !== '') form.append('complexity', rawComplexity);
+        for (const [key, value] of Object.entries(payload)) form.append(key, String(value));
 
         response = await fetch(`${baseUrl}/images/edits`, {
           method: 'POST',

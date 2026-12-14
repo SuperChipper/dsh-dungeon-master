@@ -23,6 +23,7 @@ const EVERYONE = new Set(['all', 'everyone']);
 const selfIds = new Set<string>();
 
 interface MentionLike {
+  scope?: 'all' | 'single';
   member_openid?: string;
   user_openid?: string;
   id?: string;
@@ -41,6 +42,22 @@ export function rememberSelfMentions(mentions: unknown): void {
 
 export function isSelfMention(id: string, appId?: string): boolean {
   return selfIds.has(id) || (appId !== undefined && id === appId);
+}
+
+/** 只认 QQ 结构化提及和标签，不匹配聊天正文里的「@全体成员」。单独点名优先。 */
+export function isBroadcastWithoutSelf(text: string, mentions: readonly MentionLike[], appId: string): boolean {
+  let broadcast = false;
+  for (const m of mentions) {
+    const id = m?.member_openid ?? m?.user_openid ?? m?.id;
+    if (m?.scope === 'all' || (id && EVERYONE.has(id))) broadcast = true;
+    else if (m?.is_you === true || (id && isSelfMention(id, appId))) return false;
+  }
+  for (const [, short, tagged] of text.matchAll(INBOUND_MENTION)) {
+    const id = short ?? tagged;
+    if (id === undefined || EVERYONE.has(id)) broadcast = true;
+    else if (isSelfMention(id, appId)) return false;
+  }
+  return broadcast;
 }
 
 /** 测试用 */

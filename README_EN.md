@@ -1,167 +1,137 @@
 # DSH Dungeon Master
 
-**[简体中文](./README.md) | English** ｜ **[🤖 Agent Install & Migration Guide](./docs/AGENT_GUIDE.md)**
+English | [简体中文](./README.md) | [Agent installation and migration guide](./docs/AGENT_GUIDE.md)
 
-**An AI dungeon master that runs D&D 5e in QQ groups.** Forked from [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot): send `/dnd start` in a group and the bot becomes that group's DM—dice, checks, initiative, grid positions, reactions, and HP are resolved deterministically by tools while the model focuses on narration.
+Run D&D 5e in a QQ group with DeepSeek Harness (DSH). Players describe what they do, tools roll the dice and update character sheets, and the AI Dungeon Master (DM) narrates the outcome. This fork of [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot#readme) uses the same plugin ID, `im-qqbot`. Do not enable it alongside `@tencent-connect/dsh-qqbot` in the same profile.
 
-QR binding, base configuration, and overall architecture follow upstream: see the **[upstream README](https://github.com/tencent-connect/dsh-qqbot#readme)**. Do not enable `@tencent-connect/dsh-qqbot` alongside this package in the same profile (both share the `im-qqbot` plugin ID).
+## Quick start
 
----
+The current version is `0.13.1`. If you're upgrading from `<0.13.0` to `0.13.x`, check your profile against the [migration guide](./docs/AGENT_GUIDE.md). See the [changelog](./CHANGELOG_EN.md) for release notes.
 
-## Quick Start
-
-### 1. Install & Run
-
-#### Option A: Copy Prompt for Your AI Agent (Recommended)
-
-Paste this prompt to your AI coding assistant (DSH / Claude Code / Antigravity / Codex):
+### Option 1: Give this installation prompt to your AI agent
 
 ```text
-Please install or upgrade the DSH plugin dsh-dungeon-master (plugin ID: im-qqbot) on my machine:
-1. Read docs/AGENT_GUIDE.md first (if not present locally yet, read node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md after installation or https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md), and strictly follow its guardrails.
-2. Confirm my target DSH profile (default to web if unspecified), check Node (>= 20.3.0) and dsh versions, and if the conflicting package @tencent-connect/dsh-qqbot is installed in that profile, back up ~/.dsh/profiles/<profile>/cordis.patch.yml first and cleanly remove the old package while preserving credentials.
-3. Install or upgrade (npm: dsh plugin --profile <profile> add dsh-dungeon-master; or build and link local source). If I am upgrading from <0.13.0 (0.12.x, 0.11.x, 0.10.x, 0.9.x, or <0.9.0) to 0.13.x, verify the migration checklist inside AGENT_GUIDE, back up cordis.patch.yml before editing, and merge only the im-qqbot entry using a YAML parser.
-4. Never print or echo appSecret, apiKey, or personal voice_id values, and never invent unconfirmed third-party gateway URLs, model IDs, or API key env var names.
-5. Remind me to restart the dsh process once finished so the updated server bundle loads, then guide me through QR binding under DSH Web -> Plugins -> QQ Bot and running /bot-me, /bot-doctor (plus /bot-doctor fix-schedules if migrating older scheduled tasks), and /dnd start to verify.
+Install or upgrade the local DSH plugin dsh-dungeon-master (ID: im-qqbot).
+1. Read docs/AGENT_GUIDE.md and follow its safeguards. Without a checkout, use https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md. The npm package also includes node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md.
+2. Confirm the target profile with me (default: web) and check for Node >=20.3.0 and DSH >=0.1.0-rc.6 and <1.0.0. If that profile has @tencent-connect/dsh-qqbot, back up ~/.dsh/profiles/<profile>/cordis.patch.yml before removing the conflicting package. Preserve existing credentials.
+3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. For an upgrade from <0.13.0 to 0.13.x, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
+4. Keep appSecret, apiKey and private voice_id values out of chat and logs. Confirm third-party endpoints, model IDs and key environment variable names with me.
+5. Remind me to restart dsh and scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
 ```
 
-See **[`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md)** for full details (also bundled in the npm package).
+### Option 2: Install from the command line
 
-`0.13.1+` adds archived-session detection with `/unarchive` recovery, write-handle disposal waiting & ownership retry guards (never rotating UUIDs on conflict), `sessionIdleTimeout=0` to disable idle eviction, QQ vs Desktop/Web dual-client question racing, explicit `/steer` command, manual-bind open-DM confirmation, notes index-recall improvements, stricter `/learn` input-range attestation, and flat `ContentBlock[]` / `isError` tool-result rendering fixes—building on `0.13.0`'s unified host `ModelPicker`, credential-free `ctx.llm` failover probing, `/dnd switch` 2PC archive switching, and 5e mounted combat; backwards-compatible with `0.13.0`/`0.12.x`/`0.11.x`/`0.10.x`/`0.9.x` saves and [`/learn`](./skills/learn/SKILL.md) with no data migration required.
-
-#### Option B: Manual CLI Install
+Requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`. If the upstream package is installed, follow the [migration guide](./docs/AGENT_GUIDE.md) to back up the profile and preserve its credentials before removing that package. To install from npm in the `web` profile:
 
 ```bash
-# Install from npm (recommended)
 dsh plugin --profile web add dsh-dungeon-master
-
-# Or build and mount from local source
-pnpm install && pnpm build
-npx @deepseek-ai/dsh plugin --profile qqbot add /path/to/dsh-dungeon-master
-npx @deepseek-ai/dsh --profile qqbot
 ```
 
-> **Strongly recommended: Enable PTC (Programmatic Tool Calling / Code mode) by default**
->
-> Active D&D sessions perform heavy multi-step `dnd_*` tool calls (sheet lookups, pathfinding, multi-attacks, group saves, resources, and persistent zones). Enabling DSH's PTC executor (`@deepseek-ai/dsh-tool-executor-ptc` or a PTC-enabled preset) allows the model to batch tool calls in a single script execution—substantially reducing round-trips, turn latency, and prompt/token overhead.
+Or build from a checkout and mount it in the same profile:
 
-- **Requirements**: `Node >= 20.3.0`, `DSH >= 0.1.0-rc.6 <1.0.0` (verified on `0.1.0-rc.8`, `0.2.0-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.5`).
-- **Optional dependencies**: `sharp` for PNG battle/fog-of-war maps; system `ffmpeg` / `ffprobe` for video analysis tools.
-- **Upgrading & reloading changes**: After upgrading the package or running `pnpm build`, **restart the `dsh` process** so Node loads the new server bundle (refreshing the browser updates the client panel `lib/client.js` only, and reloading a profile does not invalidate Node's ESM module cache).
+```bash
+pnpm install && pnpm build
+npx @deepseek-ai/dsh plugin --profile web add /path/to/dsh-dungeon-master
+npx @deepseek-ai/dsh --profile web
+```
 
-### 2. Start a Game in Three Steps
+Restart the `dsh` process after an upgrade or rebuild. Refreshing the browser won't load the new backend. To batch tool calls, enable Programmatic Tool Calling (PTC, or Code mode) in DSH. The DM can then check a sheet, roll an attack and spend a resource in one call. PNG maps require `sharp`; video processing uses `ffmpeg` and `ffprobe`.
 
-1. Run `dsh plugin --profile web add dsh-dungeon-master`, then open DSH Web **Plugins → QQ Bot** to bind via QR scan (or AppID / AppSecret).
-2. Invite the bot to your QQ group. If you need owner approvals or full private-chat access, send `/bot-me` to the bot to copy your `openid` into **Owner openid** in Settings.
-3. Send `/dnd start` in the group (posts check-in buttons; opens automatically once everyone checks in, or click **Start** to begin early), then `@bot` with your action—e.g. *"Kaes swings his greatsword at Goblin 3"* or *"Enzo sneaks to the door and listens"*.
+### Start a game
 
-No preset switch or separate session is needed: active campaigns inject compact DM rules + live state per turn, and `/dnd end` atomically pauses the campaign back into normal chat.
+1. In DSH Web under Plugins → QQ Bot, scan the binding QR code or enter the AppID and AppSecret in settings.
+2. Invite the bot to your group. For owner access, send `/bot-me` and copy your personal `openid` into the owner setting. In a group, the command also returns the group's ID.
+3. Send `/dnd start` in the group. With buttons enabled, the game starts once everyone checks in or someone presses Start. Mention the bot to act: "I sneak up to the door and listen." There is no need to switch presets.
 
----
+## Campaigns
 
-## 🎲 Campaigns
+### Rulings and saves
 
-### Key Highlights
+Each player character is bound to a QQ player, who can lend control to a teammate or the DM. Players confirm reactions such as opportunity attacks with a button or an explicit reply. Combat follows initiative and tracks distance on square or hex maps. It accounts for mounts, flight and persistent areas. Players see descriptions of enemy wounds; routine status reports omit monster AC, HP and difficulty classes.
 
-- **Tool-enforced rulings & hidden secrets**: HP, checks, saves, positions, and resources only mutate through `dnd_*` tools; DM notes, secret doors, and monster AC/HP/DC never leak in routine outputs or group chat (players see wound words only).
-- **Ownership checks & PC delegation**: PCs bind to player openids with recent-sender checks. If a player is AFK, `dnd_character`'s `delegate` temporarily hands control to a teammate or to the DM (`delegate="dm"`) while keeping original ownership intact and preventing stalled reaction windows.
-- **Full 5e combat engine**:
-  - **Reaction windows**: Opportunity Attacks, `Shield`, `Counterspell` (auto-hold within 60 ft with deterministic `DC = 10 + spell level` checks), `Vicious Mockery`, and one-use button/verbal `authorization` tokens.
-  - **Passives, auras & conditions**: Covers PHB conditions & exhaustion, transferable concentration (`Hex` / `Hunter's Mark` retained across kills and short rests), conditional passives (Colossus Slayer, Sneak Attack, Brutal Critical, etc.), Paladin/Cleric auras, Life Domain bonuses, and DM-only tactical caster hints.
-  - **Spatial combat & batching**: 5-ft Dijkstra pathfinding (square grid by default, plus opt-in per-room `grid="hex"` DMG hexagonal grid), full creature size support (Tiny–Gargantuan multi-tile footprints, edge-to-edge distance/reach, dynamic Polymorph/Enlarge/Reduce resizing, size-diff hostile pass-through & `squeeze` movement), 5e mounted combat (`mount`/`dismount` shared cells, synchronized travel, controlled mounts & fall cascades), flight altitude and falls, persistent hazards, same-turn multi-attack `attacks`, and post-reaction `on_hit` spending. Opening formations support 5, 10, or 15 feet of preferred spacing and individual position corrections.
-  - **Hot-registered custom rules (`dnd_rule`)**: Add campaign or global rules for attacks, riders, defenses (including living-node `while_alive` shields), save modifiers, ongoing effects, auras, healing, and Mythic/bloodied `phase_shift` Boss transitions. [Rule extension guide](./skills/dnd-rule-extension/SKILL.md)
-- **Durable state & checkpoints**: Saves live as JSON with 40-step fine-grained rollback history plus dedicated milestone checkpoints (auto-saved on resume, combat start, and cross-site travel, or named manually via `dnd_undo` / `/dnd checkpoint` and restored in one step via `dnd_undo` / `/dnd undo`, even while paused); `/dnd switch` backed by a 2PC disk transaction engine swaps cleanly between archived campaigns while keeping each campaign's history and checkpoints isolated; `/dnd end` runs a serialized atomic pause + DM prep handoff state machine; persistent `PromptLatch` and `DndSnapshotGate` preserve KV cache across restarts and within multi-step turns.
+Each group's campaign is saved locally. You can undo the last 40 changes or save named checkpoints. Pausing preserves unfinished combat and lets the DM prepare the next session in private. Each archived campaign keeps its own progress and checkpoints.
 
-### Common Commands
+### Common commands
 
-| Command | Description |
-|---------|-------------|
-| `/dnd start [module] [5e\|5r]` | Start or resume a campaign (optional `5e`/`5r` for new campaigns; existing saves keep their ruleset) and post check-in buttons |
-| `/dnd new [module] [blank] [5e\|5r]` | Archive current campaign and start fresh (keeps sheets unless `blank`; optional `5e`/`5r`) |
-| `/dnd switch [index\|archive-id\|module]` | List or swap between archived campaigns for this chat (history & checkpoints stay isolated; requires `/dnd end` first) |
-| `/dnd ruleset [5e\|5r]` | View or switch the active/paused campaign ruleset (`5e` 2014 / `5r` 2024; blocked during active combat) |
-| `/dnd status` | Player-facing HP, resources, initiative order, and combat distances |
-| `/dnd map [battle\|explore]` | Send combat grid map or explored fog-of-war map (`sharp`, else ASCII) |
-| `/dnd checkpoint [name\|list]` | Save or list named rollback checkpoints (works while active or paused) |
-| `/dnd undo [list\|N\|cp-id\|name]` | List sanitized undo records or jump back to a checkpoint / N steps |
-| `/dnd checkin` / `/dnd end [recap]` | Re-send check-in buttons / atomically pause campaign & hand off |
-| `/dnd combat` | Show dedicated combat agent route and cached/uncached token usage |
-| `/dnd dungeons` / `/dnd search <term>` / `/dnd spells [class]` | List modules / query [Huiji D&D wiki](https://dnd.huijiwiki.com/wiki/) / list class spells |
-| `/bot-me` | Show your `openid` (plus the group `openid` when sent in a group) for owner/allowlist setup |
-| `/bot-doctor [fix-schedules [dry]]` | Run runtime diagnostics, dependency checks, and global schedule audit (`fix-schedules` safely retargets stale-persona tasks) |
+| Command | Use |
+|---|---|
+| `/dnd start [module-id] [5e\|5r]` | Start or resume a campaign. Existing saves keep their ruleset. |
+| `/dnd new [module-id] [blank] [5e\|5r]` | Archive the old game and carry the character sheets over. Add `blank` for fresh sheets. |
+| `/dnd end [summary]`, `/dnd switch [number]` | Pause before switching saves. Omit the number to list archives; use `/dnd start` to resume. |
+| `/dnd ruleset [5e\|5r]` | Show the ruleset or switch between the 2014 and 2024 rules outside combat. |
+| `/dnd status`, `/dnd map [battle\|explore]` | Show party status, combat positions or explored rooms. Text maps work without PNG support. |
+| `/dnd checkin`, `/dnd delegate [target]` | Repost check-in buttons or lend your character to a teammate or `dm`. Use `none` to take back control. |
+| `/dnd checkpoint [name\|list]` | Save a named checkpoint or list existing ones. |
+| `/dnd undo [list\|N\|cp-id\|name]` | Inspect undo history, roll back N changes or restore a checkpoint. |
+| `/dnd combat` | Show the model and token usage for the last combat agent run. |
+| `/dnd dungeons`, `/dnd search <term>`, `/dnd spells [class]` | List modules or get wiki links for a rule or class spell list. |
+| `/bot-me`, `/bot-doctor [fix-schedules [dry]]` | Get your openid. Owners and admins can check configuration and tasks; `fix-schedules dry` previews repairs. |
+| `/steer <text>`, `/stop`, `/unarchive` | Amend a request mid-turn, stop the current reply or restore an archived chat. |
 
-### Dedicated Combat Agent (Optional, Off by Default)
+### Combat agent
 
-Disabled by default (runs on your main DSH model). Enable **Settings → Advanced D&D & Combat Agent → Dedicated combat agent** to delegate active combat turns to a separate model; the main DM handles initiative and opening narration, while the child resolves turns and narrates the closing round before handing updated state and ledger facts back.
+The main DM normally handles combat. To use another model for fights, enable the combat agent in campaign settings. Choose a provider and model already configured in DSH:
 
 ```yaml
 dnd:
   combatAgent:
     enabled: true
-    provider: <your-provider-id>   # Must match a provider configured in DSH
-    model: <your-model-id>         # Target model ID
+    provider: <your-provider-id>
+    model: <your-model-id>
     reasoningEffort: high
     contextChars: 8000
 ```
 
-- **Scoped & safe**: The child agent receives combat `dnd_*` tools only—no shell, filesystem, or subagent access required.
-- **Private main-DM consult (`dnd_consult_dm`)**: When combat depends on pre-combat verbal agreements, split-party off-battle rulings, or module adaptations absent from the save/ledger, the child may privately consult the main DM (max 1 call per turn) in a read-only `'consult'` view through a silent capture gate—never mutating state or leaking to group chat.
-- **Automatic fallback**: Falls back cleanly through `modelFailover` backups or the main DM route on provider errors without replaying committed actions.
-- **Cost visibility**: `/dnd combat` reports combat, private consult (`consult:`), and post-combat handoff token breakdowns; private handoffs stay in `combat-runs/`.
+The main DM opens the fight. The combat agent runs the turns and can consult the DM privately without group terminal access. The main DM takes over again after the fight. Use `/dnd combat` to check usage.
 
-### DM Tools Overview
+### DM tools
 
-| Group | Tools | Purpose |
-|-------|-------|---------|
-| Dice | `dnd_roll`, `dnd_check`, `dnd_apply` | Dice expressions, checks/attacks/group saves (`attacks`, `on_hit`, `bonus_dice`), batch damage/healing & reactions |
-| Characters | `dnd_character`, `dnd_resource`, `dnd_rest` | Sheet CRUD (compact update diffs, `append_notes`/`remove_notes`, creature `size`/`reach`), player binding, `delegate`, NPC `companion_status` (`following`/`stationed`/`retired`), SRD monsters (auto-importing size & reach), slots/uses, zero-cost `transfer`, short/long rests (with automatic world-clock settlement) |
-| Rules | `dnd_rule` | Hot-register/manage `campaign` or `global` custom combat hooks (including `defense_mod.while_alive` node shields & `phase_shift` Boss phases) with no-`eval` formulas |
-| Combat | `dnd_initiative`, `dnd_position`, `dnd_consult_dm` | Initiative control, `leave` combat & `rehearsal` sandbox, cross-room/trigger `reinforce`, round `alert` reminders, mid-combat parley `pause`/`resume`, `ready` actions, grid layout, `teleport`, `swap`, mounted combat (`mount`/`dismount`), multi-tile Dijkstra & `squeeze` movement, 3D `z`, `area`, persistent `zone`; combat-subagent-only silent read-only main DM consult (`dnd_consult_dm`, max 1/turn) |
-| Story & Maps | `dnd_move`, `dnd_map`, `dnd_story`, `dnd_lookup`, `dnd_hook`, `dnd_chronicle`, `dnd_clock`, `dnd_faction` | Room navigation (cleared-dungeon fast travel, non-linear chapter sync, `outline` soft alerts & secret doors), map pushing (including `baseId:img/...` cross-book player maps), mutex triggers & caster `spellbook`/`escort` spawns, adaptation-first bounded `source` reader (3k-char cap, canon-override pinning & cross-book entity aliases), backstory hooks, long-term ledger (paused `ruling`/`backstory` adds), DM-only strategic clocks (`countdown`/`progress` with milestones & rest ticks) & faction standings (`dnd_faction`, paused-available, read-only in consult) |
-| Saves & SRD | `dnd_undo`, `dnd_progress`, `dnd_prepare`, `dnd_end`, `dnd_srd` | Named checkpoints & 40-step rollback (active/paused), incremental progress, private DM prep (with `brief`, clock/faction snapshots, `outline` alerts & `unpack_targets`/`adaptation_notes` mirrored to `prep-queue.json`), atomic end/pause, 5e/5R SRD queries (5R prefers SRD 5.2 with automatic 2014 fallback) |
+| Tools | Use |
+|---|---|
+| `dnd_roll`, `dnd_check`, `dnd_apply` | Roll dice, resolve attacks and saves, and apply damage, healing or reactions. |
+| `dnd_character`, `dnd_resource`, `dnd_rest` | Manage sheets, spend resources and take rests. |
+| `dnd_initiative`, `dnd_position`, `dnd_consult_dm` | Advance turns and move combatants. Only the combat agent can consult the main DM privately. |
+| `dnd_move`, `dnd_map`, `dnd_lookup`, `dnd_story` | Explore rooms, show maps, look up module entries and trigger events. |
+| `dnd_hook`, `dnd_chronicle`, `dnd_clock`, `dnd_faction` | Record character hooks and rulings; track events and faction relations. |
+| `dnd_progress`, `dnd_undo`, `dnd_prepare`, `dnd_end` | Save progress, undo changes, prepare privately and pause play. |
+| `dnd_rule`, `dnd_srd` | Add campaign or global rules; look up SRD monsters and spells. |
 
-### Modules, Config & Docs
+QQ chats without a campaign don't load these tools. Paused campaigns keep a subset for looking up records, prep and undo.
 
-- **Built-in *"The Sunken Bell Abbey"***: Original 7-room level 1–3 adventure; place custom JSON modules in `<dnd.root>/adventures/` for hot reload (do not commit commercial modules). Supports read-only multi-base mounting with an independent adaptation layer (`adaptation.json`, `adaptation/*.md`, `entities` deduplication, `baseId:img/...` cross-book maps) and an outline-first / on-demand unpacking workflow (`status: "outline"` + `prep-queue.json`), guarded by `npm run validate:adventures -- --strict`.
-- **Zero overhead outside games**: Non-campaign chats never load `dnd_*` tools (~10k tokens saved); paused chats keep ledger, clock/faction, and prep tools only.
-- **Guides**: **[Module Authoring Skill](./skills/dnd-module-authoring/SKILL.md)** (ZH) ｜ **[Module Authoring Guide](./skills/dnd-module-authoring/guide.md)** (ZH) ｜ **[`dnd-rule-extension` Skill](./skills/dnd-rule-extension/SKILL.md)** ｜ **[`dnd-combat-stats` Skill](./skills/dnd-combat-stats/SKILL.md)** (ZH) ｜ **[Long-Lived State Notes](./docs/dnd-long-lived-state.md)** (ZH)
+### Modules and settings
 
-| Config Key | Default | Description |
-|------------|---------|-------------|
-| `dnd.enabled` | `true` | Enable `/dnd` commands and `dnd_*` tools |
-| `dnd.defaultRuleset` | `'5e'` | Default ruleset for new campaigns (`'5e'` 2014 / `'5r'` 2024; existing saves keep their ruleset) |
-| `dnd.root` | `cwd/dnd` | Directory for saves (`campaigns/`) and modules |
-| `dnd.turnButtons` | `true` | Attach turn action buttons on PC turns (falls back to text if denied) |
-| `dnd.interjections` | `true` | Allow non-resolving banter replies during campaigns; off = `@`-only |
+The Sunken Bell Abbey is a seven-room adventure for levels 1–3. Put custom JSON modules in `<dnd.root>/adventures/`. To check a module from a source checkout, run `npm run validate:adventures -- --strict`. Keep commercial modules out of the repository.
 
----
+| Setting | Default | Use |
+|---|---|---|
+| `dnd.enabled` | `true` | Enable campaign commands and tools. |
+| `dnd.defaultRuleset` | `5e` | Start games with the 2014 rules. Set to `5r` for the 2024 rules. |
+| `dnd.root` | Empty string | Store modules and saves under `dnd/` in the working directory by default. |
+| `dnd.turnButtons` | `true` | Send turn buttons if the bot has QQ button permission. |
+| `dnd.interjections` | `true` | Let the DM comment according to group trigger settings without resolving actions. When off, the DM replies only to mentions. |
+| `dnd.snapshotIntervalTurns` | `4` | Chat turns between routine full campaign updates for the DM. |
+| `dnd.combatAgent.enabled` | `false` | Use a separate agent for combat. |
 
-## ✨ Other Features & Security
+For custom adventures, see the [module authoring skill](./skills/dnd-module-authoring/SKILL.md) and [format guide](./skills/dnd-module-authoring/guide.md). See also [custom rules](./skills/dnd-rule-extension/SKILL.md), [combat statistics](./skills/dnd-combat-stats/SKILL.md) and [how saves and undo work](./docs/dnd-long-lived-state.md).
 
-Configurable in the DSH Web **Plugins** settings panel:
+## Other features
 
-| Area | Summary |
-|------|---------|
-| 💬 Group chat | Reply probability & desire scoring, persisted group history & recent images, auto-compaction, `/new` summary inheritance (`/new blank` resets cleanly) |
-| 🎭 Personas | Per-chat `/persona` switching with isolated per-persona history, incremental handoffs, preserved source model, and `scripts/check-persona-handoff-host.mjs` codec check |
-| 🧠 Shared notes | Markdown memory library under `notes/` with BM25 recall, group-scoped `chat` notes, and owner `/bot-notes` inspection |
-| 😺 Stickers & Art | Emotion-based saving (`qqbot_save_sticker`), hash matching, [`qqbot-sticker-maker`](./skills/qqbot-sticker-maker/SKILL.md), and [`qqbot-image-studio`](./skills/qqbot-image-studio/SKILL.md) |
-| 🖼 Multimodal | Caption + media sending, `qqbot_send_file(as_voice)` voice/attachment toggle, native multimodal image input, pluggable TTS (`edge-tts` / OpenAI `/audio/speech` / `tts/v1` webhook / `ctx.qqbot` companion plugins), configurable ASR, and unified video understanding & keyframe inspection (`qqbot_describe_video`, supporting local videos and Bilibili URLs/BVIDs/b23 links with optional subtitles/top comments and `skip_video` text-only mode) |
-| 🔧 Utilities & Extensions | Optional fanart fetcher (`qqbot_fanart`) and reverse image search (`qqbot_reverse_image`, both `enabled: false` by default), `/bot-cleanup`, plus the public Cordis `ctx.qqbot` service surface for companion plugins (see [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)) |
-| ⏰ Reliability | Unified host model catalog picker in Settings, cross-channel model selection sync, `/stop` to cancel the active turn cleanly, scheduled-task migration on `/new` & persona switch, proactive retry queue, and `modelFailover` credential-free host `ctx.llm` streaming failover |
+| Feature | Use |
+|---|---|
+| Group chat and personas | The bot can join a conversation based on probability or message content. Owners and admins can switch personas with `/persona`. Each persona keeps its own chat history. After changing hosts, run `node scripts/check-persona-handoff-host.mjs <host-package-dir>` from a built checkout to check handoff compatibility. |
+| Notes | `qqbot_notes` saves and searches shared or chat-specific notes. Owners and admins can inspect note usage in private with `/bot-notes`. See [/learn](./skills/learn/SKILL.md) for draft review. |
+| Stickers and images | Use `qqbot_sticker` with `save` to collect stickers and `match` to find an exact hash match; generate images with `qqbot_image_gen`. See [sticker making](./skills/qqbot-sticker-maker/SKILL.md) and [image generation](./skills/qqbot-image-studio/SKILL.md). Fan art search (`qqbot_fanart`) and reverse image search (`qqbot_reverse_image`) are off by default. |
+| Voice and video | `qqbot_send_file` sends attachments, `qqbot_speak` sends voice messages and `qqbot_transcribe` transcribes recordings. `qqbot_describe_video` accepts local videos and Bilibili links. |
+| Maintenance | Owners and admins can preview temporary file cleanup with `/bot-cleanup dry` and run it with `/bot-cleanup run`. Scheduled tasks can follow a change of chat session or persona. Use `modelFailover` to configure a fallback model. |
 
-### Permissions & Privacy
+### Permissions and privacy
 
-- **Fail-closed defaults**: Empty `allowlist` blocks everyone; `/model`, `/preset`, `/persona`, and approvals require `ownerOpenid` / `adminOpenids`.
-- **Scoped chat tools (`toolAccess`, on by default)**: Restricted QQ groups have no shell or subagents; file access stays inside media, stickers, temp, and `toolAccess.readRoots`, always blocking `fileAccess.sensitivePaths`.
-- **Granular group grants**: `qqbot_access(capability="image_gen", action="grant")` issues 10-minute owner approval cards per group (`imageGen.allowedGroups`); Bilibili anti-rate-limit QR login (`qqbot_bili_auth`) stays private-owner/admin only.
-- **Privacy hygiene**: Keep secrets in profile configs/env vars, avoid storing private data in shared `notes/`, and never commit `media/`, `stickers/`, `notes/`, `dnd/`, or `tmp/`.
+In allowlist mode, an empty list grants no access. Restricted QQ chats have no terminal or subagent access. File access is limited to media, stickers, temporary storage and `toolAccess.readRoots`. Sensitive paths are blocked in these chats. Image-generation requests made in a group through `qqbot_access` need owner approval within 10 minutes and grant no terminal rights. Bilibili QR login (`qqbot_bili_auth`) is for owners and admins in private chat only.
 
----
+Keep credentials in local profiles or environment variables, not in shared notes. The following local data directories are ignored at the repository root: `data/`, `media/`, `stickers/`, `notes/`, `dnd/` and `tmp/`.
 
-## Credits & License
+## Credits and license
 
-- Upstream: [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot) (MIT) ｜ Host: [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)
-- Monster & spell data: SRD 5.1 (Wizards of the Coast, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)) ｜ Rules reference: [Huiji D&D wiki](https://dnd.huijiwiki.com/wiki/) ｜ Bilibili inspiration: [dsh-bili-scroll](https://github.com/c1overzz/dsh-bili-scroll) (MIT)
+This plugin retains the [upstream QQ plugin](https://github.com/tencent-connect/dsh-qqbot)'s MIT license and runs on [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness). Monster and spell data come from Wizards of the Coast's SRD 5.1 and 5.2 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Rules searches use the [Huiji D&D wiki](https://dnd.huijiwiki.com/wiki/). The Bilibili support draws on [dsh-bili-scroll](https://github.com/c1overzz/dsh-bili-scroll) (MIT).
 
-[MIT](./LICENSE)
+[MIT license](./LICENSE)
