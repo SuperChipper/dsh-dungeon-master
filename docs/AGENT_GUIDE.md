@@ -16,7 +16,7 @@
    - 绝不在终端回显或聊天回复中输出 `appSecret`、`apiKey`、环境变量真实密钥或私人 TTS `voice_id`。
    - 绝不自行编造或硬编码第三方 API 网关 URL、模型 ID 或 Key 环境变量名；缺失时先询问用户自有渠道配置，或留空继承 DSH 主模型路由。
 4. **注意热更新与重载边界**
-   - 新装或升级 `dsh-dungeon-master`、或重建构建产物 `dist/` 后，必须**重启 `dsh` 进程**，服务端新代码才会生效（DSH 仅重载 profile 时不会刷新 Node 的 ESM 模块缓存；仅刷新浏览器只会更新前端面板 `lib/client.js`）。
+   - 安装、升级或本地构建后，先按[让新版插件生效](#让新版插件生效)检查目标 profile。不要仅凭构建成功、保存设置或刷新网页就报告后端已更新，也不要默认重启整个宿主。
 
 ---
 
@@ -85,15 +85,26 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 2. **执行升级**：
    - npm 安装用户：执行 `dsh plugin --profile <profile> upgrade dsh-dungeon-master`（若宿主要求指定版本或重装，可用 `dsh plugin --profile <profile> add dsh-dungeon-master@latest`）。
    - 源码挂载用户：进入插件目录执行 `git pull && npm run clean && npm run build`。
-3. **重启运行态并验证**：
-   - 必须重启 `dsh` 进程使新版后端生效（仅重载 profile 不会刷新 Node ESM 缓存），如打开网页面板也顺手刷新一次页面；
-   - 通过 `/bot-version` 确认版本号已更新，并运行 `/bot-doctor` 检查配置与依赖状态。
+3. **应用并验证**：按下节检查新版本是否已加载，再核对对应版本的迁移清单。
+
+### 让新版插件生效
+
+先确认目标 profile 和插件实际加载的路径。宿主尚未运行时，直接启动该 profile。宿主已经运行时，按以下情况处理：
+
+- **插件管理器返回 `applied`**：直接验证，不必再启停一次。
+- **刚在本地构建或用命令行更新，尚未应用**：支持模块热替换的 Web profile 可在侧边栏「插件」页触发重组。例如，若 `im-qqbot` 的开关可用，先确认允许短暂断开 QQ，等机器人空闲后再停用并重新启用。
+- **`restart-required` 或宿主不支持模块热替换**：若有 `restartReason`，先查明原因；征得用户同意后再重启目标 `dsh` 进程。
+- **`failed`**：先查看导入或启动错误，修正后再重载。不要假定旧版本仍在运行。
+
+在 DSH `0.2.2-rc.5` 中，插件管理器和 HMR 的 profile 文件监听会检查已加载模块的磁盘变化，包括本地链接包的构建产物。默认 `root: []` 不监听源码，因此单跑 `npm run build` 不会触发重载。Config Editor 的配置重组本身不替换模块；刷新浏览器也只更新前端。其他宿主版本请核对对应版本的 `@deepseek-ai/dsh-hmr` 说明。
+
+用 `/bot-doctor` 和 `/bot-ping` 检查配置和连通性。升级发布版时核对 `/bot-version`。同版本重建时要验证改过的行为，例如在支持视频续看的版本中，对超过 120 秒的视频指定 `end_seconds=120`，检查工具是否在 `truncated=false` 时仍返回 `nextStartSeconds=120`。前端也有改动时，再刷新设置页核对。
 
 ---
 
 ### `0.13.0 → 0.13.1` 迁移检查表（向后兼容团档与配置，无数据迁移）
 
-`0.13.1` 完全兼容 `0.13.0` 及更早版本团档、角色卡、配置与共享笔记，无需数据迁移；升级后**重启一次 `dsh` 进程**并刷新浏览器即可，核对以下可选新特性：
+`0.13.1` 完全兼容 `0.13.0` 及更早版本团档、角色卡、配置与共享笔记，无需数据迁移；新版加载后，核对以下可选新特性：
 
 1. **会话归档恢复（`/unarchive`）、句柄冲突防误建新会话与 `sessionIdleTimeout=0`**：
    - 会话在 DSH 端被归档后，QQ 侧会返回带 `/unarchive`、`/new` 快捷点击标签的明确提示，不再静默丢消息；写句柄被另一窗口占用时自动短暂重试并给出清晰提示，不再误创建新 UUID。
@@ -105,7 +116,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ### `0.12.x → 0.13.0` 迁移检查表（向后兼容团档与配置，无数据迁移）
 
-`0.13.0` 完全兼容既有 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡、配置与共享笔记，无需配置或团档迁移；升级后**重启一次 `dsh` 进程**并刷新一次浏览器页面以加载新版前端模型选择器，核对以下 2 项即可：
+`0.13.0` 完全兼容既有 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡、配置与共享笔记，无需配置或团档迁移；新版加载后，刷新浏览器查看新版模型选择器，核对以下 2 项即可：
 
 1. **设置页统一宿主模型选择器与 `modelFailover` 免凭据探测（兼容保留旧键）**：
    - 新增只读端点 `/qqbot/im-qqbot/models`（零密钥，实时读取宿主 `ctx.llm` 模型目录与推理档位；不可用时回退只读 `~/.dsh/settings.yaml`），设置页五大模型槽位（默认会话模型、回复欲望打分、战斗代理、外部视觉、故障转移备用模型）全面升级为宿主 Composer 风格选择器。
@@ -117,11 +128,11 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ### `0.11.x → 0.12.0` 迁移检查表（向后兼容团档，建议自检历史定时任务）
 
-`0.12.0` 完全兼容既有 `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡与共享笔记，无需配置或团档迁移；升级后**重启一次 `dsh` 进程**并核对以下 2 项即可：
+`0.12.0` 完全兼容既有 `0.11.x` / `0.10.x` / `0.9.x` 团档、角色卡与共享笔记，无需配置或团档迁移；新版加载后核对以下 2 项即可：
 
 1. **历史定时任务排查与一键改绑（强烈建议老用户执行）**：
    - 旧版本因未适配 DSH v2 `target.sessionId` 与 `rrule` 格式、且未接管 `schedule/resolve-agent`，曾出现过切人设/`/new` 后任务滞留旧会话或重启后空转丢消息的问题。
-   - 重启后在 QQ 中运行 `/bot-doctor` 查看「定时自检」摘要；若提示存在**滞留旧人设任务**，可直接运行 `/bot-doctor fix-schedules`（可先 `/bot-doctor fix-schedules dry` 预览）将其安全改绑到当前活跃会话（内置跨会话同规则查重，防新旧双跑）。
+   - 在 QQ 中运行 `/bot-doctor` 查看「定时自检」摘要；若提示存在**滞留旧人设任务**，可直接运行 `/bot-doctor fix-schedules`（可先 `/bot-doctor fix-schedules dry` 预览）将其安全改绑到当前活跃会话（内置跨会话同规则查重，防新旧双跑）。
    - 若提示存在**未绑定孤儿任务**或**目标会话已损坏任务**，`/bot-doctor fix-schedules` 不会盲目删除，而是打印精确 `taskId` / `sessionId`；Agent 应先向用户确认哪些需保留/删除，再通过 `schedule_edit` 或停机备份 `~/.dsh/storages/schedule.json` 后精准清理。
 2. **D&D 5R 共存、战斗请示与模组改编层（均为可选增量）**：
    - 新增可选配置 `dnd.defaultRuleset`（`'5e' | '5r'`，默认 `'5e'`；旧团档缺省自动视作 `'5e'`）、战斗代理只读请示主 DM（`dnd_consult_dm`）、独立模组改编层（`adaptation.json` / `entities`）、势力表 `dnd_faction` 与战略时钟 `progress`/`milestones`、大纲占位 `Site.status: "outline"` 及 `prep-queue.json` 联动；不改动既有配置即可直接使用。
@@ -130,7 +141,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ### `0.10.x → 0.11.0` 迁移检查表（向后兼容团档，无数据迁移）
 
-`0.11.0` 完全兼容既有 `0.10.x` / `0.9.x` 团档、角色卡与共享笔记；升级后**重启一次 `dsh` 进程**并核对以下 3 项即可：
+`0.11.0` 完全兼容既有 `0.10.x` / `0.9.x` 团档、角色卡与共享笔记；新版加载后核对以下 3 项即可：
 
 1. **语音合成收口与 `ctx.qqbot` 扩展口**：
    - `config.speak` 移除 `elevenlabs`、`deepseek`、`gsvUrl`/`gsvSpeed`，统一为 `mode: 'edge' | 'openai' | 'webhook'` + `endpoint`/`apiKey`/`apiKeyEnv`/`model`/`defaultVoice`/`roleVoices`/`speed`/`timeoutMs`/`fallbackToEdge`。
@@ -146,7 +157,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ### `0.9.x → 0.10.0` 迁移检查表（向后兼容，无数据迁移）
 
-`0.10.0` 完全兼容既有 `0.9.x` 团档、角色卡与共享笔记；升级后**重启一次 `dsh` 进程**并核对以下 2 项即可：
+`0.10.0` 完全兼容既有 `0.9.x` 团档、角色卡与共享笔记；新版加载后核对以下 2 项即可：
 
 1. **视频与 B 站工具收口至 `qqbot_describe_video` / `config.video`**：
    - 移除了冗余工具 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 及独立开关 `config.bili`；B 站链接 / BV 号 / `b23.tv` 短链与本地视频分段/抽帧均统一由 `qqbot_describe_video`（受 `config.video.enabled` 控制）承载，并保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录。
@@ -207,7 +218,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 1. 备份 `~/.dsh/profiles/<profile>/cordis.patch.yml` 与现有 `dnd/`、`notes/` 目录。
 2. 在 `<profile>` 中卸载 `@tencent-connect/dsh-qqbot`（确保不会在同一个 `package.json` 并存两份 `im-qqbot`）。
-3. 安装 `dsh-dungeon-master`，保存配置触发重载后即可沿用原有绑定凭据、权限名单与笔记。
+3. 安装 `dsh-dungeon-master`，按[让新版插件生效](#让新版插件生效)验证后，核对是否沿用原有绑定凭据、权限名单与笔记。
 
 ---
 
@@ -227,23 +238,27 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 - [ ] `~/.dsh/profiles/<profile>/cordis.patch.yml` 可正常解析为 YAML 数组，且 `id: im-qqbot` 的既有凭据、`ownerOpenid` 与白名单完整保留；
 - [ ] `package.json`（profile 侧）不存在 `@tencent-connect/dsh-qqbot` 与 `dsh-dungeon-master` 并存冲突；
-- [ ] 从 `0.12.x` 升级至 `0.13.x` 时，已重启 `dsh` 并刷新浏览器确认新版模型选择器可拉取 `/qqbot/im-qqbot/models`（旧 `modelFailover.*ApiKeyEnv` 无需清理；`0.13.1+` 如需关闭自动闲置回收可将 `sessionIdleTimeout` 设为 `0`）；从 `0.11.x` 升级至 `0.12.0+` 时，已重启后运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`；从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`；从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键；从 `< 0.9.0` 升级至 `0.13.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）；
+- [ ] 从 `0.12.x` 升级至 `0.13.x` 时，已刷新浏览器确认新版模型选择器可拉取 `/qqbot/im-qqbot/models`（旧 `modelFailover.*ApiKeyEnv` 无需清理；`0.13.1+` 如需关闭自动闲置回收可将 `sessionIdleTimeout` 设为 `0`）。
+- [ ] 从 `0.11.x` 升级至 `0.12.0+` 时，已确认新版后端生效，并运行 `/bot-doctor` 核查全局定时任务健康度，并对滞留旧人设任务按需执行 `/bot-doctor fix-schedules`。
+- [ ] 从 `0.10.x` 升级至 `0.11.0+` 时，已核对旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` / `sing:` 迁移（必要时改用 `speak.mode="webhook"` 或 `ctx.qqbot` 伴生插件）与 `dnd.combatAgent.persona`。
+- [ ] 从 `0.9.x` 升级时，已确认 `video.enabled`（原 `bili` 合并）并清理或确认旧 `bili:` 键。
+- [ ] 从 `< 0.9.0` 升级至 `0.13.x` 时，已向用户确认扩展工具开关（`fanart` / `reverseImage` / `sing`）、`combatAgent` / `modelFailover` / `asr` 自定义渠道以及 `speak.*.roleVoices` 人设键名（`< 0.8.0` 直升还需核对 `groupTriggerMode`、`ownerOpenid` 与无双进程冲突）。
 - [ ] 原跑团存档目录（`<dnd.root>/campaigns/` 或 `<cwd>/dnd/campaigns/`）完好；
-- [ ] 已重启 `dsh` 进程使新版后端生效，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
+- [ ] 已按[让新版插件生效](#让新版插件生效)验证当前后端，且 `/bot-version`、`/bot-doctor`、`/bot-ping` 与（开团后）`/dnd status` 均返回正常。
 
 ---
 
 ## 五、常见升级排障速查
 
-**0.13.1+ 增量说明（会话归档 `/unarchive` 与句柄冲突防护、`sessionIdleTimeout=0`、双端提问竞态、`/steer` 与 `/learn` 鉴权收紧）：** 向后兼容 `0.13.0` 及更早团档与配置，无需数据迁移，升级后请重启一次 `dsh` 进程并刷新浏览器。
+**0.13.1+ 增量说明（会话归档 `/unarchive` 与句柄冲突防护、`sessionIdleTimeout=0`、双端提问竞态、`/steer` 与 `/learn` 鉴权收紧）：** 向后兼容 `0.13.0` 及更早团档与配置，无需数据迁移。
 - **会话生命周期可靠性与可关闭闲置回收**：接入宿主 `workspaceRegistry` 归档查询/恢复并新增 `/unarchive`（`/restore`），入站与 `turn/end` `blocked`、`/compact` 均统一给出可操作提示；`SessionManager` 等待同会话句柄释放并对瞬时写句柄占用做阶梯重试，长期占用时返回 `SessionBusyError` 绝不误换 UUID；`sessionIdleTimeout` 支持设为 `0` 关闭自动闲置回收。
 - **互动与安全打磨**：`QuestionChannel` 改为 QQ 与桌面/Web 端并行先答先赢并按单题隔离 `AbortController`；新增 `/steer` 命令并过滤群命令不入聊天历史；手动绑定凭据在私聊为 `open`/`unknown` 时弹二次确认；共享笔记新增索引类方法论召回与误召回护栏；`/learn` 仅信任入站标记的 `qqbotLearnText` 原文区间；修复 `tool-presenter` 对 DSH 扁平 `ContentBlock[]`、`message.isError` 与 `read` 行号的展示。
 
-**0.13.0+ 增量说明（设置页统一模型选择器、`ctx.llm` 故障转移探测、`/dnd switch` 2PC 切档、5e 骑乘战斗与生命周期编排）：** 向后兼容 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程并刷新浏览器页面。
+**0.13.0+ 增量说明（设置页统一模型选择器、`ctx.llm` 故障转移探测、`/dnd switch` 2PC 切档、5e 骑乘战斗与生命周期编排）：** 向后兼容 `0.12.x` / `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移。
 - **统一宿主模型目录与免凭据故障转移探测**：新增只读 `/qqbot/im-qqbot/models` 接口与 Composer 风格 `ModelPicker`（覆盖默认会话、回复欲望、战斗代理、外部视觉与故障转移备用五大槽位，含推理强度下钻、模糊搜索、缺图告警与缺失路由兜底）；`modelFailover` 对非状态页 Provider 改为走宿主 `ctx.llm.stream()` 流式首 token 探测并自动复用宿主凭据（`primaryApiKeyEnv`/`backupApiKeyEnv` 标为 `@deprecated` 并保留兼容）；接入宿主 `model/selection` 反向同步与存活水位线对账，开放可见 `/stop`（`keepInbox: true` 保留排队消息）并优化 `/status` 未知 preset 显示。
 - **D&D 多团档 2PC 切换、骑乘战斗与串行生命周期编排**：新增 `/dnd switch [编号|归档id|模组]` 与 `campaign-tx.ts` 磁盘两阶段提交事务引擎（独立维护每套团档的主档、`history/` 与 `checkpoints/` 并支持崩溃自愈）；新增 `dnd_position action="mount"|"dismount"` 骑乘战斗与战棋联携；统一串行编排 `startDndSession` / `switchDndSession` / `endDndSession` / `commitToolDndEnd`，对进行中的团重复 `/dnd start` 改为安全短路保护，并为回合按钮增加 `epoch` 代际防残留；同步精简内置人设文案并扩充 `qqbot-image-studio` 生图规范。
 
-**0.12.0+ 增量说明（D&D 5R 共存、战斗请示主 DM、模组改编层与战略时钟/势力表、定时任务迁移全链路修复与 `/bot-doctor` 自检）：** 向后兼容 `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程，并建议跑一次 `/bot-doctor` 检查历史定时任务挂载。
+**0.12.0+ 增量说明（D&D 5R 共存、战斗请示主 DM、模组改编层与战略时钟/势力表、定时任务迁移全链路修复与 `/bot-doctor` 自检）：** 向后兼容 `0.11.x` / `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移。建议运行 `/bot-doctor` 检查历史定时任务挂载。
 - **定时任务迁移全链路修复与宿主唤醒接管**：统一兼容 `ctx.schedule.catalog()` 与磁盘 v2（`target.sessionId`、缺省 `status` 默认 `active`、`rrule`）/ v1 行，`getOrCreate()` 建会话后再原地改绑，待迁移队列持久化防重启丢失，移除 `persona-handoff` 重复下发；接入宿主 `schedule/resolve-agent` 仅接管本 bot 当前活跃绑定 QQ 会话（彻底修复重启/空闲驱逐后空转丢消息），`/new` 同步刷新 `persona-state.json`；新增 `/bot-doctor` 全局定时自检与 `/bot-doctor fix-schedules [dry]` 安全改绑子命令。
 - **D&D 5R（2024）规则版本共存与战斗代理请示主 DM**：新增 `dnd.defaultRuleset`（`'5e'` | `'5r'`，默认 `'5e'`，向后兼容旧存档缺省 `'5e'`）、`/dnd start|new [5e|5r]`、`/dnd ruleset [5e|5r]` 与 `dnd_rule(action="ruleset")`（战斗中禁止切换），5R 团支持 2024 核心规则、8 词条武器精通、`dnd_srd` SRD 5.2 优先查询与 2014 自动回退；新增战斗子代理专属静默只读请示主 DM 工具 `dnd_consult_dm`（主 DM 临时只读 `'consult'` 视图 + 出站静默捕获防泄漏闸门，每回合限 1 次，`/dnd combat` 单列 `consult:` 用量）。
 - **D&D 模组改编层、战略时钟/势力表与按需精拆联动**：
@@ -251,29 +266,29 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
   - 新增 DM 私有势力表工具 `dnd_faction`（`list|show|update|adjust|note`，支持好感数值与 8 档离散态势；停团期可用，战斗咨询 `'consult'` 视图仅放行只读 `list|show`），升级 `dnd_clock` 支持 `Adventure.clocks` 建团入档/旧团懒同步、`mode: 'progress'` 正向进度、`milestones` 里程碑与正/负 `steps`，并扩展 `Condition` 的 `{ clock }` / `{ faction }` 条件（均严禁泄露至玩家状态）；
   - 新增 `Site.status: "outline"` 大纲占位（省略 `rooms` 自动合成稳定入口房，`dnd_move` 进入仅输出软提醒不拦截），打通 `dnd_prepare(action="show|save")` 与 `<adventure.dir>/prep-queue.json` 联动（`unpack_targets` / `adaptation_notes`），并同步升级 `skills/dnd-module-authoring/{SKILL,guide}.md`（Phase 0 规划、Phase B1 总纲全拆、Phase B2 按需精拆快车道）；所有新字段完全可选且向后兼容旧团档与单本原样模组。
 
-**0.11.0+ 增量说明（`ctx.qqbot` 伴生接口与可插拔 TTS、战斗人设与反应/托管加固、战术瞬移与先攻脱战）：** 向后兼容 `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
+**0.11.0+ 增量说明（`ctx.qqbot` 伴生接口与可插拔 TTS、战斗人设与反应/托管加固、战术瞬移与先攻脱战）：** 向后兼容 `0.10.x` / `0.9.x` 团档与笔记，无需数据迁移。
 - **插件扩展与 TTS 收口**：新增对外 Cordis 服务 `ctx.qqbot`（`QQBotService`），`qqbot_speak` 统一为外部 Provider / `openai` / `webhook`（`tts/v1`）/ `edge-tts` 三层链路，`qqbot_send_file` 支持 `as_voice`；移除私有厂商 TTS 字段与 `qqbot_sing`（旧键安全兼容并自动清理）。
 - **D&D 战斗可靠性与体验升级**：新增 `dnd.combatAgent.persona`、`/effort`、`/dnd delegate`、反应窗口口语授权与全链路 `dm_override`、多反应共存保护、空地/多房间战棋出图、`dnd_position move(teleport=true)` 瞬移、`dnd_initiative leave` 脱战；修复重访触发器 `requires` 校验与本房已生效状态回显、分队交战房锁定、战斗交接前情与账本联合查进度、超长单节原书关键词切窗、按钮滞后旧快照竞态与非参战离场探索拦截。
 
-**0.10.0+ 增量说明（视频理解接口统一、D&D 体型/六边形/世界时钟与 DM 上下文瘦身）：** 向后兼容 `0.9.x` 团档与笔记，无需数据迁移，升级后请重启一次 `dsh` 进程。
+**0.10.0+ 增量说明（视频理解接口统一、D&D 体型/六边形/世界时钟与 DM 上下文瘦身）：** 向后兼容 `0.9.x` 团档与笔记，无需数据迁移。
 - **D&D 战斗与地下城增强**：新增生物体型/多格占格/边缘测距与动态变形（`size`/`footprint`/`reach`、`override_size`/`size_delta`、`squeeze` 窄道挤压）、按房间可选的 DMG 六边形宫格战棋（`grid="hex"`）与 `npm run validate:adventures` 模组校验命令；新增内置跑团工具 `dnd_clock`（开团与停团期均可见，自动联动 `dnd_rest` 结算世界/派系时钟），为 `dnd_initiative` 增加 `reinforce` / `alert` / `pause` / `resume` / `ready` 动作，为 `dnd_rule` 增加 `defense_mod.while_alive` 与 `phase_shift` 钩子；随包新增 `skills/dnd-combat-stats/`（骰运与 DPS/DPR 统计 skill）。所有新字段均为可选，完全向后兼容旧团档。
 - **DM 上下文瘦身与战斗反应/资源生命周期加固**：团况资源摘要精简为已消耗视图并移除零上限槽位、战斗卡去除背包与完整资源表、多章节模组 `flags` 按当前章节分流（完整历史移入 epoch 缓存 `dnd-background`）、同房长 `dmNotes` 常规刷新去重、拆分独立战斗代理精简 `COMBAT_AGENT_RULES`；修复诗人激励去重自检与优先消费、护盾术/吸收元素反应窗口消抖与 `魔法飞弹` 已生效护盾免疫及回合到期清理。
 - **视频理解统一与旧键清理**：`qqbot_describe_video` 统一为唯一视频读取与理解工具，直接支持本地路径与 B 站链接 / `b23.tv` 短链 / BV 号（短片整片缓存，长片/大体积片自动按需 HTTP Range 拉取目标时间窗与对应区间带时间戳字幕；支持可选 `include_subtitle` 开关、`include_comments`/`comments_limit` 读取置顶与热评，以及 `skip_video=true` 零下载纯文本模式按时间窗读取元信息/字幕/评论），同时合并原 `qqbot_video_frames`（传入 `timestamps` 与可选 `crop` 即可截取原片高清帧），并具备单段画面/ASR 并行与 90s 软时间预算早停 + `analyzedEnd` 续看游标；移除冗余的 `qqbot_bili`、`qqbot_video_fetch`、`qqbot_video_frames` 与 `config.bili` 开关（统一由 `config.video.enabled` 控制），保留主人/管理员私聊专属的 `qqbot_bili_auth` 扫码登录。旧 `cordis.patch.yml` 中的 `bili:` 字段可安全加载，保存一次设置会自动清理（`/bot-doctor` 也会提示）。
 
-**0.9.2+ 增量说明（`/learn` 与结构化笔记、`desire` 全灰区看图、空闲压缩规则升级）：** 无需迁移旧配置或旧笔记，升级后请重启一次 `dsh` 进程。
+**0.9.2+ 增量说明（`/learn` 与结构化笔记、`desire` 全灰区看图、空闲压缩规则升级）：** 无需迁移旧配置或旧笔记。
 - 包内已随 npm 提供 `skills/learn/SKILL.md`；如宿主尚未自动发现该 skill，可复制到目标工作区的 `.agents/skills/learn`（若已有自定义版本，先比对再合并）。主人可在 QQ 私聊或本地 DSH Web/Desktop 会话显式发送 `/learn` 审阅该 bot 的 QQ 经验草稿，确认后才写入或通过 `revise` 原地修订正式笔记（新节用「召回正文：」开头，另起一段「依据：」记录来源）。
 - `groupTriggerMode: "desire"` 默认直接启用灰区模型打分（无需单独勾选子开关），对话窗口内模型声明支持 `image` 时自动附带最新 2 张图参与打分；开团且 `dnd.interjections: true` 时改用极克制的「旁观 DM」专用提示词。
 - `idleCompactProviders` 默认值调整为 `google, */*gemini*`（支持 `provider/model` 与 `model:*` 通配）；若用户旧 `cordis.patch.yml` 中曾手动保存过 `idleCompactProviders: "google"` 且通过聚合 provider（如 `opencode`）使用 Gemini，可提示其改为 `google, */*gemini*` 或清空恢复默认。
 
-**0.9.1 发布时的行为（主人私聊经验草稿 & 设置页检查更新）：** 无需迁移笔记或增加配置。经验草稿仅在配置了主人 openid 且能定位 profile 时启用，保存在该 profile 的 `qqbot-learn-inbox` 目录，不在笔记索引中；需要可调用 `qqbot_learn_inbox` 的宿主及配套 `/learn` skill，重启宿主后在主人 QQ 私聊发送 `/learn` 审阅（非主人、群聊、本地 Web 会话或未经直接请求均不能读取；技术证据首版仅识别同轮、同目录、同命令的定向 Vitest 失败→文件改动→复验全过，偏好草稿只保留原消息指针，未批准前不写正式笔记）。设置页顶部同步提供只读「检查更新」与「复制升级 Prompt」入口。
+**0.9.1 发布时的行为（主人私聊经验草稿 & 设置页检查更新）：** 无需迁移笔记或增加配置。经验草稿仅在配置了主人 openid 且能定位 profile 时启用，保存在该 profile 的 `qqbot-learn-inbox` 目录，不在笔记索引中；需要可调用 `qqbot_learn_inbox` 的宿主及配套 `/learn` skill，插件加载后在主人 QQ 私聊发送 `/learn` 审阅（非主人、群聊、本地 Web 会话或未经直接请求均不能读取；技术证据首版仅识别同轮、同目录、同命令的定向 Vitest 失败→文件改动→复验全过，偏好草稿只保留原消息指针，未批准前不写正式笔记）。设置页顶部同步提供只读「检查更新」与「复制升级 Prompt」入口。
 
 遇到以下异常时，Agent 可直接按现象定位并修复：
 
-1. **设置页人设区提示 `404` / 找不到新版人设接口**：升级后只刷新浏览器或仅在页面点「重载 profile」时，Node ESM 缓存仍停留在旧版 `dist/`；**请提示用户重启一次 `dsh` 进程**，再刷新设置页。
+1. **设置页人设区提示 `404` / 找不到新版人设接口**：核对当前 profile、插件路径及启用状态。按[让新版插件生效](#让新版插件生效)检查加载结果，再刷新页面复测接口。若仍返回 `404`，检查后端日志和路由是否注册，不要仅凭 `404` 判断必须重启。
 2. **`/bot-doctor` 或启动日志提示残留 `browser`、`bili`、`sing`、旧 `speak` 私有厂商字段或内嵌 `groupPrompt` / `directPrompt`**：让用户在 DSH Web「插件 → QQ 机器人」中点击一次「保存设置」（保存动作会自动清理已下线/迁出的 `browser`、`bili`、`sing` 及旧 `speak.{elevenlabs,deepseek,gsvUrl,gsvSpeed}` 字段；清除内嵌提示词可在「会话、权限与人设进阶」人设管理器下方点击）；或按本文档红线备份后用 YAML 解析器迁移/移除对应字段。
 3. **升级后搜图 / B 站 / 以图搜图 / 点歌不可用**：`0.9.0` 起 `fanart`、`reverseImage` 改为默认 `enabled: false`（`0.10.0` 起 B 站视频读取已并入 `qqbot_describe_video`，由 `video.enabled` 控制；`0.10.0` 之后点歌工具 `qqbot_sing` 已迁出公共包，需改由独立伴生插件通过 `ctx.qqbot` 提供）。
 4. **`asr`（chat 模式）/ `modelFailover` / `dnd.combatAgent` 报错或未生效**：`0.9.0` 已清空第三方厂商默认预设；按 `/bot-doctor` 输出的提示询问用户自有网关 / 模型配置并补填，或将对应开关设为 `false` 继承 DSH 主模型路由。
-5. **定时任务触发但 QQ 没收到消息，或切人设后仍用旧人格发图**：先确认已升级到 `0.12.0+` 并重启 `dsh`（日志应可见 `宿主 schedule/resolve-agent 唤醒接管已启用`），再在 QQ 运行 `/bot-doctor` 与 `/bot-doctor fix-schedules` 改绑滞留旧人设任务；如报未绑定孤儿或损坏会话任务，按报告中的 `taskId` 与用户确认后通过 `schedule_edit` 或停机备份 `~/.dsh/storages/schedule.json` 清理（切勿在 DSH 运行期间直接改盘，以免被宿主内存缓存覆写）。
+5. **定时任务触发但 QQ 没收到消息，或切人设后仍用旧人格发图**：先确认当前运行的是 `0.12.0+`（日志应可见 `宿主 schedule/resolve-agent 唤醒接管已启用`），再在 QQ 运行 `/bot-doctor` 与 `/bot-doctor fix-schedules` 改绑滞留旧人设任务；如报未绑定孤儿或损坏会话任务，按报告中的 `taskId` 与用户确认后通过 `schedule_edit` 或停机备份 `~/.dsh/storages/schedule.json` 清理（切勿在 DSH 运行期间直接改盘，以免被宿主内存缓存覆写）。
 
 ---
 

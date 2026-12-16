@@ -16,7 +16,7 @@ Install or upgrade the local DSH plugin dsh-dungeon-master (ID: im-qqbot).
 2. Confirm the target profile with me (default: web) and check for Node >=20.3.0 and DSH >=0.1.0-rc.6 and <1.0.0. If that profile has @tencent-connect/dsh-qqbot, back up ~/.dsh/profiles/<profile>/cordis.patch.yml before removing the conflicting package. Preserve existing credentials.
 3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. For an upgrade from <0.13.0 to 0.13.x, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
 4. Keep appSecret, apiKey and private voice_id values out of chat and logs. Confirm third-party endpoints, model IDs and key environment variable names with me.
-5. Remind me to restart dsh and scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
+5. Check that the plugin is active. Ask before restarting dsh, and only restart if required or hot replacement is unavailable. Scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
 ```
 
 ### Option 2: Install from the command line
@@ -35,7 +35,9 @@ npx @deepseek-ai/dsh plugin --profile web add /path/to/dsh-dungeon-master
 npx @deepseek-ai/dsh --profile web
 ```
 
-Restart the `dsh` process after an upgrade or rebuild. Refreshing the browser won't load the new backend. To batch tool calls, enable Programmatic Tool Calling (PTC, or Code mode) in DSH. The DM can then check a sheet, roll an attack and spend a resource in one call. PNG maps require `sharp`; video processing uses `ffmpeg` and `ffprobe`.
+After an upgrade or rebuild, [check that the new plugin is active](./docs/AGENT_GUIDE.md#让新版插件生效). On Web profiles with hot module replacement, Plugin Manager can load changes to a locally linked package. Restart `dsh` if it reports `restart-required` or hot replacement is unavailable. Refreshing the browser alone does not update the backend.
+
+To batch tool calls, enable Programmatic Tool Calling (PTC, or Code mode) in DSH. The DM can then check a sheet, roll an attack and spend a resource in one call. PNG maps require `sharp`; video processing uses `ffmpeg` and `ffprobe`.
 
 ### Start a game
 

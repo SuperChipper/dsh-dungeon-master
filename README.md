@@ -16,7 +16,7 @@
 2. 向我确认目标 profile（默认 web），检查 Node >=20.3.0、DSH >=0.1.0-rc.6 且 <1.0.0。若同一 profile 已安装 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml，再卸载冲突包，保留已有凭据。
 3. 运行 dsh plugin --profile <profile> add dsh-dungeon-master；用源码时先构建再挂载。从 <0.13.0 升到 0.13.x 时逐项执行迁移检查表。改配置前先备份，用 YAML 解析器仅合并 im-qqbot 的 config，不覆盖其他条目或权限名单。
 4. 不在聊天或日志中显示 appSecret、apiKey 或私人 voice_id。第三方网关、模型 ID 和密钥环境变量名须经我确认。
-5. 提醒我重启 dsh，在 DSH Web「插件 → QQ 机器人」扫码绑定，用 /bot-me 配好主人 openid，再运行 /bot-doctor 和群内 /dnd start 验收。旧定时任务仍绑在旧人设时，用 /bot-doctor fix-schedules 修复。
+5. 按指南检查插件加载结果，只有宿主要求重启或不支持热替换时才征得我同意后重启。在 DSH Web「插件 → QQ 机器人」扫码绑定，用 /bot-me 配好主人 openid，再运行 /bot-doctor 和群内 /dnd start 验收。旧定时任务仍绑在旧人设时，用 /bot-doctor fix-schedules 修复。
 ```
 
 ### 方式二：手动命令行安装
@@ -35,7 +35,9 @@ npx @deepseek-ai/dsh plugin --profile web add /path/to/dsh-dungeon-master
 npx @deepseek-ai/dsh --profile web
 ```
 
-升级或重新构建后，重启 `dsh` 进程以加载后端代码；仅刷新浏览器不够。可在宿主开启 PTC（Programmatic Tool Calling，Code 模式），让 DM 在一次调用中查卡、掷骰并扣除资源。PNG 地图需要 `sharp`，视频处理需要 `ffmpeg` 和 `ffprobe`。
+升级或重新构建后，先检查[插件加载结果](./docs/AGENT_GUIDE.md#让新版插件生效)。支持热替换的 Web profile 可以通过插件管理器加载本地链接包的新代码。若显示 `restart-required` 或宿主不支持热替换，再重启 `dsh`。仅刷新网页不会更新后端。
+
+可在宿主开启 PTC（Programmatic Tool Calling，Code 模式），让 DM 在一次调用中查卡、掷骰并扣除资源。PNG 地图需要 `sharp`，视频处理需要 `ffmpeg` 和 `ffprobe`。
 
 ### 三步开团
 

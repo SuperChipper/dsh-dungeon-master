@@ -11,7 +11,7 @@ npx vitest run --pool=threads    # 默认沙箱里 video-tool 真实 ffmpeg 用�
 node scripts/source-stats.mjs    # 结构体检：>1000 行文件、>200 行函数与静态循环依赖（大改/拆模块前后看增量）
 ```
 
-改完 `dist/` 或 `lib/client.js` 后宿主**不会**自动重载插件代码，需一次 profile 重组（保存一次设置或插件管理器操作）才生效；仅刷新浏览器只能拿到新前端 bundle。
+服务端重建后，按[加载与验证步骤](./docs/AGENT_GUIDE.md#让新版插件生效)检查目标 profile。支持模块热替换时，优先用插件管理器触发重组；不要把普通保存设置或浏览器刷新当作后端生效的证据。宿主不支持热替换或返回 `restart-required` 时，先征得用户同意再重启。
 
 ## 关键红线与目录约定
 
