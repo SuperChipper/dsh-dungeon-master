@@ -300,6 +300,13 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 2. **内置通用协议驱动**：`speak.mode = "openai"`（OpenAI 兼容 `POST /audio/speech`）或 `speak.mode = "webhook"`（通用 HTTP `tts/v1`）；
 3. **免费兜底驱动**：`edge-tts`（`speak.mode = "edge"` 或 `fallbackToEdge !== false` 时生效）。
 
+> [!WARNING]
+> **OpenAI 官方语音模型将于 2027 年 1 月 6 日停用。** 如果 `speak.mode: openai` 指向 OpenAI 官方 API，且使用 `tts-1`（`speak.model` 留空时的默认值）、`tts-1-hd` 或 `gpt-4o-mini-tts` 系列，请在停用前更换语音后端。`gpt-realtime-2.1-mini` 走 Realtime API，不能只替换 `speak.model` 来继续调用 `/audio/speech`。
+>
+> 可以显式切换到 `speak.mode: edge`，或改用可用的 Webhook / 伴生插件。若保留原配置，合成失败时，启用 `speak.fallbackToEdge` 会尝试用 Edge TTS 兜底；关闭回退且没有其他后端产出音频时，语音工具会报错。
+>
+> 此变更不影响跑团主模型。第三方 OpenAI 兼容服务的模型可用性以该服务为准。详见 [OpenAI Speech API 停用说明](https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create)。
+
 ### 1. 通用 HTTP Webhook 协议（`speak.mode = "webhook"`）
 
 适用于 Python / Go / Rust 等任意语言的自建 TTS 网关或本地推理服务：
