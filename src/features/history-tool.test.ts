@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { createTempDshHome } from '../../tests/dsh-home.ts';
 import { registerHistorySearchTool } from './history-tool.ts';
+import { appendDirectMessage, clearGroupMemoryCache, listMemoryChats } from './group-memory.ts';
 
 const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
@@ -15,6 +16,7 @@ interface Executed {
 function setup(
   entries: Array<{ id: string; senderId?: string; name?: string; role?: 'assistant'; content: string; ts: number }>,
   peerId = 'G1',
+  resolve = (_agent: unknown) => ({ scope: 'group', peerId }),
 ): Executed {
   const memory = join(createTempDshHome(), 'qqbot-memory');
   mkdirSync(memory, { recursive: true });
@@ -34,12 +36,38 @@ function setup(
       ? { register: (def: Executed) => { registered.push(def); return () => {}; } }
       : undefined,
   } as unknown as Context;
-  const manager = { findByAgent: () => ({ scope: 'group', peerId }) };
+  const manager = { findByAgent: resolve };
   registerHistorySearchTool(ctx, 'app1', manager as never, logger);
   return registered[0]!;
 }
 
 describe('qqbot_history_search', () => {
+  it('换 session 后同私聊可检索，群、同名群、其他人、其他应用和全量搜索均不可见', async () => {
+    const tool = setup([{ id: 'g', content: '公开记录', ts: Date.now() }], 'same',
+      agent => agent as { scope: string; peerId: string });
+    const now = Date.now();
+    const entry = { messageId: 'p', content: '私聊 暗号', timestamp: now, senderId: 'same' };
+    appendDirectMessage('app1', 'same', entry);
+    appendDirectMessage('app2', 'same', { ...entry, content: '其他应用' });
+    appendDirectMessage('app1', 'other', { ...entry, senderId: 'other', content: '另一个人' });
+    clearGroupMemoryCache();
+    const me = { agent: { scope: 'c2c', peerId: 'same', sessionId: 'new' } };
+    const group = { agent: { scope: 'group', peerId: 'same' } };
+    const other = { agent: { scope: 'c2c', peerId: 'other' } };
+    expect(listMemoryChats('app1')).toEqual(['same']);
+    expect(await tool.execute({}, me)).toMatchObject({ count: 1, message: expect.stringContaining('私聊 暗号') });
+    expect((await tool.execute({ query: '暗号 私聊', chat: 'same' }, me)).count).toBe(1);
+    expect((await tool.execute({}, group)).message).toContain('公开记录');
+    for (const ctx of [me, other, group, {}]) {
+      expect((await tool.execute({ chat: '*', query: '暗号' }, ctx)).count).toBe(0);
+      if (ctx !== me) {
+        expect((await tool.execute({ query: '暗号' }, ctx)).count).toBe(0);
+        expect((await tool.execute({ query: '暗号', chat: 'same' }, ctx)).count).toBe(0);
+      }
+    }
+    expect(logger.info.mock.calls.flat().join(' ')).not.toContain('暗号');
+  });
+
   it('按关键词命中，多个词必须全部出现', async () => {
     const tool = setup([
       { id: 'm1', name: '薯条', content: '大肥鱼那个模拟盘跑起来了吗', ts: Date.UTC(2026, 10, 4, 2) },

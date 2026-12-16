@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { runMiddlewareChain, type Middleware, type MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConfigSchema } from '../config.ts';
-import { appendGroupMessage, readAllGroupMessages } from '../features/group-memory.ts';
+import { appendGroupMessage, readAllGroupMessages, readDirectMessages } from '../features/group-memory.ts';
 import { clearGroupHistory, getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { handleInbound } from '../transport/inbound.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
@@ -67,8 +67,39 @@ function setupGroup(groupTriggerMode: 'mention' | 'all' | 'probability', history
     if (!ctx.stopped) await handleInbound(ctx, manager as never, config, logger);
     return ctx;
   }
-  return { dispatch, bot, followup };
+  async function direct(content: string, id: string, extra: object = {}) {
+    const target = { scope: 'c2c', targetId: 'user-1', msgId: id };
+    const ctx = {
+      bot, replyTarget: target, state: {}, log: logger, stopped: false, signal: new AbortController().signal,
+      stop() { this.stopped = true; },
+      message: { kind: 'c2c', senderId: target.targetId, messageId: id, content, replyTarget: target,
+        rawEventType: 'C2C_MESSAGE_CREATE', timestamp: new Date().toISOString(), ...extra },
+    } as unknown as MiddlewareContext;
+    await runMiddlewareChain(middlewares, ctx);
+  }
+  return { dispatch, bot, followup, direct };
 }
+
+it('私聊归档只记用户原话，不写入同名群归档', async () => {
+  const { direct } = setupGroup('mention');
+  await direct('跨会话私聊记录', 'private-message');
+  expect(readDirectMessages(appId, 'user-1')).toMatchObject([
+    { messageId: 'private-message', senderId: 'user-1', content: '跨会话私聊记录' },
+  ]);
+  expect(readAllGroupMessages(appId, 'user-1')).toEqual([]);
+});
+
+it('附件只保存类型占位，不保存地址和文件名；重复推送不重复归档', async () => {
+  const { direct } = setupGroup('mention');
+  const attachment = { content_type: 'image/png', filename: 'private.png', url: 'https://example.invalid/?sig=private-test' };
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
+  await direct('', 'private-img', { attachments: [attachment] });
+  await direct('', 'private-img', { attachments: [attachment] });
+  const rows = readDirectMessages(appId, 'user-1');
+  expect(rows.map(r => r.content)).toEqual(['[图片]']);
+  expect(JSON.stringify(rows)).not.toContain('private-test');
+  expect(JSON.stringify(rows)).not.toContain('private.png');
+});
 
 function groupFile(filename: string, id: string) {
   return { content_type: 'file', filename, size: 8, url: 'https://8.8.8.8/' + id + '?token=private-test' };

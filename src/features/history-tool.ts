@@ -13,15 +13,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import type { Logger } from '../types.ts';
 import type { SessionManager } from '../session/session-manager.ts';
 import { senderAliasesPath } from '../shared/paths.ts';
-import { isBotMemoryEntry, listMemoryChats, readAllGroupMessages } from './group-memory.ts';
+import { isBotMemoryEntry, listMemoryChats, readAllGroupMessages, readDirectMessages } from './group-memory.ts';
 
 export const HISTORY_SEARCH_TOOL_NAME = 'qqbot_history_search';
 
 const DESCRIPTION =
-  'Search archived chat history (every group/private message is written to a JSONL archive). '
+  'Search archived group history or the current private chat, including earlier sessions. '
   + 'Read-only. Use it when you half-remember something said earlier: a repo name, a promise, a running joke, '
   + 'who said what. Filters: keywords (all must appear), sender name/id substring, date range, chat. '
-  + 'Defaults to the current conversation. Cross-chat search needs an explicit `chat` id. '
+  + 'Only the current private chat can read its own private history. Wildcard search covers groups only. '
   + 'Returns matched messages oldest-first with timestamps.';
 
 /** 单条命中里保留的正文字符数，避免一次把整段聊天拉进上下文 */
@@ -143,7 +143,7 @@ export function registerHistorySearchTool(
         },
         chat: {
           type: 'string',
-          description: 'Chat id to search, or "*" for every archived chat. Omit for the current conversation. Use a group openid only when the user asks about that specific chat.',
+          description: 'Omit for the current chat. Explicit group openid or * searches group archives. Private history is restricted to the current peer.',
         },
         sender: { type: 'string', description: 'Sender name or id substring, e.g. "薯条", "U3", or "bot".' },
         since: { type: 'string', description: 'Inclusive start: "YYYY-MM-DD" or "YYYY-MM-DD HH:mm" (local time).' },
@@ -178,7 +178,9 @@ export function registerHistorySearchTool(
       const record = exec.agent !== undefined ? manager.findByAgent(exec.agent as never) : undefined;
       const currentChat = record?.peerId;
       const wanted = a.chat?.trim();
-      // "*" = 全部会话，只给定时摘要这类明确要跨群的场景用
+      // Never derive the private partition from a tool argument.
+      const directPeer = record?.scope === 'c2c' && wanted !== '*' && (!wanted || wanted === currentChat)
+        ? record.peerId : undefined;
       const chats = wanted === '*'
         ? listMemoryChats(appId)
         : wanted !== undefined && wanted.length > 0
@@ -201,10 +203,11 @@ export function registerHistorySearchTool(
       let total = 0;
       for (const chat of chats) {
         // sender 写成 U3 / #u3 时先翻成 openid，再按 openid 精确匹配
-        const aliases = sender !== undefined ? aliasMap(appId, chat) : undefined;
+        const aliases = !directPeer && sender !== undefined ? aliasMap(appId, chat) : undefined;
         const aliasKey = sender !== undefined ? sender.replace(/^#/, '').toUpperCase() : undefined;
         const aliasOpenid = aliasKey !== undefined ? aliases?.get(aliasKey) : undefined;
-        for (const entry of readAllGroupMessages(appId, chat) as RawEntry[]) {
+        const entries = directPeer ? readDirectMessages(appId, directPeer) : readAllGroupMessages(appId, chat);
+        for (const entry of entries as RawEntry[]) {
           const ts = entryTime(entry);
           if (!Number.isFinite(ts)) continue;
           if (from !== undefined && ts < from) continue;
@@ -240,7 +243,7 @@ export function registerHistorySearchTool(
       const truncated = hits.length > limit;
       const kept = truncated ? hits.slice(-limit) : hits;
       const scope = chats.length === 1 ? chats[0]! : `${chats.length} 个会话`;
-      logger.info(`qqbot_history_search: scope=${scope} terms=${terms.join(',')} hits=${total}/${limit}`);
+      logger.info(`qqbot_history_search: scope=${directPeer ? 'c2c' : 'group'} terms=${terms.length} hits=${total}/${limit}`);
       return {
         chat: scope,
         count: kept.length,

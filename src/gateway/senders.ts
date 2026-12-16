@@ -10,7 +10,7 @@ import { PeerSendQueue } from '../transport/peer-send-queue.ts';
 import { ReplyLimiter } from '../transport/reply-limiter.ts';
 import { resolveReplyTarget, sendResolvedMarkdown } from '../transport/reply-target.ts';
 import { mediaQuoteText, mediaRefIdx, type SelfSentIndex } from '../transport/self-sent.ts';
-import { appendBotGroupMessage, resolveBotSenderName, type BotPersonaNameSource } from '../features/group-memory.ts';
+import { appendBotMessage, resolveBotSenderName, type BotPersonaNameSource } from '../features/group-memory.ts';
 import { renderOutboundMentions } from '../features/member-mention.ts';
 import { getSenderAliases } from '../features/sender-alias.ts';
 import type { MediaSenderLike } from '../media/send-file-tool.ts';
@@ -54,10 +54,10 @@ export function createGatewaySenders(deps: GatewaySendersDeps): GatewaySenders {
       : content;
 
   const archiveBotMessage = (target: ReplyTarget, content: string, result: unknown): void => {
-    if (target.scope !== 'group' || !target.targetId) return;
-    appendBotGroupMessage(config.appId, target.targetId, {
+    if (!target.targetId) return;
+    appendBotMessage(config.appId, target.scope, target.targetId, {
       content,
-      senderName: resolveBotSenderName(target.targetId, config.replyDesire?.names, manager.personaStore),
+      senderName: resolveBotSenderName(target.targetId, config.replyDesire?.names, manager.personaStore, target.scope),
       result,
     });
   };
@@ -69,13 +69,26 @@ export function createGatewaySenders(deps: GatewaySendersDeps): GatewaySenders {
         archiveBotMessage(target, content, result);
         return result;
       }),
-    openStream: (target) => sendQueue.stream(target, () => bot.openStream({
-      target: {
-        scope: target.scope,
-        targetId: target.targetId,
-        msgId: target.msgId as string,
-      },
-    })),
+    openStream: (target) => {
+      const stream = sendQueue.stream(target, () => bot.openStream({
+        target: { scope: target.scope, targetId: target.targetId, msgId: target.msgId as string },
+      }));
+      if (target.scope !== 'c2c') return stream;
+      // update 传的是累计全文。只有成功关闭才记最后一次已送达的内容。
+      let delivered = '';
+      let completion: Promise<unknown> | undefined;
+      return {
+        async update(text) {
+          const result = await stream.update(text);
+          delivered = text;
+          return result;
+        },
+        complete: () => completion ??= stream.complete().then(result => {
+          if (delivered) archiveBotMessage(target, delivered, result);
+          return result;
+        }),
+      };
+    },
   };
 
   // 媒体发送不走 onMessageSent，结果里的 ref_idx 自己记，群友引用表情/配图时才认得出是 bot 发的；群聊同时写入归档

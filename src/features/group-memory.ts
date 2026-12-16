@@ -7,13 +7,14 @@ import { dirname } from 'node:path';
 import { SELF_SENDER_ID } from '../transport/self-sent.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import {
+  directMemoryPath,
   groupMemoryCursorPath,
   groupMemoryPath,
   qqbotMemoryDir,
   sanitizeStorageKey,
 } from '../shared/paths.ts';
 import { DEFAULT_PERSONA_NAME } from './persona-store.ts';
-import type { RawAttachment } from '../types.ts';
+import type { ChatScope, RawAttachment } from '../types.ts';
 
 /** 群消息里的图片（只存 QQ 下发的 URL，真正用到时再下载） */
 export interface GroupMemoryImage {
@@ -87,14 +88,15 @@ export function extractSentMessageId(result: unknown, now: number = Date.now()):
 
 /** 解析 bot 在某个群当前显示的称呼（非默认人设名 > 配置别名 > 默认人设别名 > 'bot'） */
 export function resolveBotSenderName(
-  groupId: string,
+  peerId: string,
   configuredNames: readonly string[] | undefined,
   personaStore?: BotPersonaNameSource,
+  scope: ChatScope = 'group',
 ): string {
   const firstTrimmed = (values: readonly string[] | undefined): string | undefined =>
     values?.map((v) => v.trim()).find((v) => v !== '');
 
-  const current = personaStore?.current?.(groupId, 'group');
+  const current = personaStore?.current?.(peerId, scope);
   if (current !== undefined) {
     const display = current.name.trim();
     if (display !== '' && display !== DEFAULT_PERSONA_NAME) return display;
@@ -108,7 +110,7 @@ export function resolveBotSenderName(
     .find((name) => name !== '');
   if (configured !== undefined) return configured;
 
-  const fallback = personaStore?.defaultPersona?.('group');
+  const fallback = personaStore?.defaultPersona?.(scope);
   if (fallback !== undefined) {
     const alias = firstTrimmed(fallback.names);
     if (alias !== undefined) return alias;
@@ -146,11 +148,21 @@ export function clearGroupMemoryCache(): void {
 
 /** 追加一条群消息到持久化记忆（JSONL，写失败静默不阻断消息处理） */
 export function appendGroupMessage(appId: string, groupId: string, entry: GroupMemoryEntry): void {
+  appendMemory(groupMemoryPath(appId, groupId), entry);
+}
+
+/** 私聊只保留正文和附件占位，不落下载链接或 SDK 事件。 */
+export function appendDirectMessage(appId: string, peerId: string, entry: GroupMemoryEntry): void {
+  if (!appId || !peerId || !entry.content.trim()) return;
+  const { messageId, senderId, senderName, role, content, timestamp } = entry;
+  appendMemory(directMemoryPath(appId, peerId), { messageId, senderId, senderName, role, content, timestamp });
+}
+
+function appendMemory(p: string, entry: GroupMemoryEntry): void {
   try {
-    const p = groupMemoryPath(appId, groupId);
-    mkdirSync(dirname(p), { recursive: true });
+    mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     const line = `${JSON.stringify(entry)}\n`;
-    appendFileSync(p, line, 'utf8');
+    appendFileSync(p, line, { encoding: 'utf8', mode: 0o600 });
     const cached = memoryCache.get(p);
     if (cached !== undefined) {
       try {
@@ -178,8 +190,14 @@ export function appendBotGroupMessage(
   groupId: string,
   input: BotGroupMessageInput,
 ): GroupMemoryEntry | undefined {
+  return appendBotMessage(appId, 'group', groupId, input);
+}
+
+export function appendBotMessage(
+  appId: string, scope: ChatScope, peerId: string, input: BotGroupMessageInput,
+): GroupMemoryEntry | undefined {
   const content = input.content.trim();
-  if (!groupId || content === '') return undefined;
+  if (!peerId || content === '') return undefined;
   const timestamp = input.timestamp ?? Date.now();
   const explicitId = input.messageId?.trim();
   const messageId = explicitId !== undefined && explicitId !== ''
@@ -194,14 +212,22 @@ export function appendBotGroupMessage(
     content,
     timestamp,
   };
-  appendGroupMessage(appId, groupId, entry);
+  if (scope === 'c2c') appendDirectMessage(appId, peerId, entry);
+  else appendGroupMessage(appId, peerId, entry);
   return entry;
 }
 
 /** 读取全部群记忆（带基于 stat 校验的内存缓存，坏行跳过，读失败返回空） */
 export function readAllGroupMessages(appId: string, groupId: string): GroupMemoryEntry[] {
+  return readMemory(groupMemoryPath(appId, groupId));
+}
+
+export function readDirectMessages(appId: string, peerId: string): GroupMemoryEntry[] {
+  return appId && peerId ? readMemory(directMemoryPath(appId, peerId)) : [];
+}
+
+function readMemory(p: string): GroupMemoryEntry[] {
   try {
-    const p = groupMemoryPath(appId, groupId);
     if (!existsSync(p)) {
       memoryCache.delete(p);
       return [];
@@ -330,11 +356,7 @@ export function writeHistoryCursor(appId: string, groupId: string, cursor: Group
   }
 }
 
-/**
- * 列出这个 appId 下所有有记忆文件的会话 id。
- * 只用于「检索时不给会话就是全量搜」——文件名里除了会话 id 没有别的元信息，
- * 群/私聊的区别只有调用方知道（见 history-tool 的 chat 参数）。
- */
+/** 只列出群归档。不得递归遍历私聊分区。 */
 export function listMemoryChats(appId: string): string[] {
   try {
     const dir = qqbotMemoryDir();

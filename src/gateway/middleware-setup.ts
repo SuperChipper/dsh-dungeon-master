@@ -34,7 +34,7 @@ import { replyDecider, type JudgeDeps } from '../middleware/reply-decider.ts';
 import { JudgeQueue, ReplyJudge, type JudgeLlm } from '../features/reply-judge.ts';
 import { accessPolicyFromConfig } from '../shared/permissions.ts';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.ts';
-import { appendGroupMessage } from '../features/group-memory.ts';
+import { appendDirectMessage, appendGroupMessage } from '../features/group-memory.ts';
 import { isBroadcastWithoutSelf } from '../features/member-mention.ts';
 import { makeSenderLabeler, MENTION_MARK, type SenderLabeler } from '../features/message-format.ts';
 import { getSenderAliases } from '../features/sender-alias.ts';
@@ -458,6 +458,21 @@ export function setupMiddlewares(
 
   // 8.5. 待答问题截获（在 concurrencyGuard 之前，答案消息不排队直接作答）
   bot.use(questionAnswer(manager));
+
+  // 经过准入、限流、命令及问答拦截后逐条记录，不混入引用、合并消息或模型提示。
+  bot.use(async (ctx, next) => {
+    const msg = ctx.message;
+    if (msg.kind === 'c2c' && msg.senderId) {
+      const tags = { image: '[图片]', video: '[视频]', voice: '[语音]', file: '[文件]' };
+      const attachments = (msg as { attachments?: RawAttachment[] }).attachments ?? [];
+      const content = [String(msg.content ?? '').trim(), ...attachments.map(a => tags[classifyContentType(a.content_type)])]
+        .filter(Boolean).join(' ');
+      appendDirectMessage(config.appId, msg.senderId, {
+        messageId: msg.messageId, senderId: msg.senderId, senderName: msg.senderName, content, timestamp: Date.now(),
+      });
+    }
+    await next();
+  });
 
   // 8.8. 引用消息解析（放在 serialMerge 之前：每条排队消息各自记入 refStore 并解析引用，合并时不丢引用）
   //      preferMsgElements 命中时 SDK 只留 msg_elements 的原文和附件，丢掉 store 里的发送者；

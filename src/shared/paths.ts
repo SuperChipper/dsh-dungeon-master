@@ -8,6 +8,7 @@
  * - QQ Bot 历史运行态目录（固定 `~/.dsh-qqbot`）：
  *   personas / persona-state.json / persona-handoffs / tool-access.json / model-prefs.json / media
  */
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +52,12 @@ export function qqbotPromptLatchPath(homeDir?: string): string {
 
 export function groupMemoryPath(appId: string, groupId: string, homeDir?: string): string {
   return join(qqbotMemoryDir(homeDir), `${sanitizeStorageKey(appId)}-${sanitizeStorageKey(groupId)}.jsonl`);
+}
+
+/** 私聊单独分区，不加入群归档的枚举；键不依赖 sessionId 或人设。 */
+export function directMemoryPath(appId: string, peerId: string, homeDir?: string): string {
+  const key = createHash('sha256').update(JSON.stringify([appId, peerId])).digest('hex');
+  return join(qqbotMemoryDir(homeDir), 'c2c', key + '.jsonl');
 }
 
 export function groupMemoryCursorPath(appId: string, groupId: string, homeDir?: string): string {
