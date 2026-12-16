@@ -59,7 +59,7 @@ export const DEFAULT_VIDEO_CALL_TIME_BUDGET_MS = 90_000;
 
 const DESCRIPTION =
   'Video understanding & keyframe inspection for a local video path or Bilibili URL / b23.tv / BVID. '
-  + 'Default (describe mode): native-video models receive video+audio directly with Bilibili metadata/subtitles/comments; other models run segmented vision+ASR (long Bilibili fetches <=5-min window via HTTP range; continue via `start_seconds=analyzedEnd`; check coverage/partial/truncated before claiming full read). '
+  + 'Native video or segmented vision+ASR. Viewing range is independent of reply length. For full viewing inspect every interval, using the original source and nextStartSeconds until duration; fill gaps. For casual shares decide whether to continue based on the content. truncated=false concerns only the requested window; availableOnly means use the attached reader, not watched. '
   + 'Bilibili text-only: `skip_video=true` with `include_comments`/`include_subtitle` (no video download). '
   + 'Frame-inspect: pass `timestamps` (1-6 s, optional `crop`, rejected on rotated video) to inspect high-res frames directly.';
 
@@ -202,7 +202,7 @@ export async function registerDescribeVideoTool(
           description: 'Describe: question/focus for fallback vision model.',
         },
         start_seconds: { type: 'number', minimum: 0, description: 'Start offset s (default 0).' },
-        end_seconds: { type: 'number', minimum: 0, description: 'Exclusive end offset s.' },
+        end_seconds: { type: 'number', minimum: 0, description: 'Exclusive end offset s. Omit for full viewing; a window ending here does not imply end of source.' },
         page: { type: 'integer', minimum: 1, description: 'Bili: 1-based part number.' },
         quality: { type: 'integer', minimum: 16, description: 'Bili: 16/32/64(default 720P)/80.' },
         max_mb: { type: 'number', minimum: 1, description: 'Bili: max MB (default 200).' },
@@ -256,6 +256,7 @@ export async function registerDescribeVideoTool(
           transcribed: { type: 'boolean' },
           analyzedStart: { type: 'number' }, analyzedEnd: { type: 'number' },
           requestedEnd: { type: 'number' }, truncated: { type: 'boolean' },
+          nextStartSeconds: { type: 'number' }, availableOnly: { type: 'boolean' },
           partial: { type: 'boolean' }, textTruncated: { type: 'boolean' },
           nativeFile: {
             type: 'object',

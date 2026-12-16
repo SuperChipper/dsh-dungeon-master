@@ -283,11 +283,17 @@ export async function handleInbound(
   }
 
   // Arm before any assistant stream frame; late tool-result hooks cannot retract QQ output.
-  manager.mediaReview?.arm(record.agent, inboundOperations(msg.content ?? '', [
+  const mediaOperations = inboundOperations(msg.content ?? '', [
     ...(msg.attachments ?? []).map(a => a.type),
     ...(mwState.downloadedFiles ?? []).map(f => f.contentType),
+    ...(mwState.downloadedQuoteFiles ?? []).map(f => f.contentType),
+    ...(quoteText && inboundOperations(quoteText, []).includes('media.video.inspect') ? ['video'] : []),
     ...(forwardImages.length ? ['image'] : []),
-  ].filter((value): value is string => typeof value === 'string')));
+  ].filter((value): value is string => typeof value === 'string'));
+  const fullViewing = mediaOperations.includes('media.video.full');
+  // Without the range tool a native attachment can still be watched directly, but it has no tool ledger.
+  if (!manager.videoToolRegistered && fullViewing) mediaOperations.splice(mediaOperations.indexOf('media.video.full'), 1);
+  manager.mediaReview?.arm(record.agent, mediaOperations);
 
   // ── 构建 UserMessage → followup ──
   const bodyWithMigration = migrationHint ? `${migrationHint}\n${agentBody}` : agentBody;
@@ -316,6 +322,7 @@ export async function handleInbound(
     }
   }
   const content: ContentBlock[] = [{ type: 'text' as const, text }];
+  if (fullViewing) content.push({ type: 'text', text: '[本次要求看完视频。按原片时间连续读取，核对到片尾。即使只回一句也不缩短观看范围；失败时说明未读范围。]' });
 
   // 原生读图：主模型路由声明 image 输入时，直接把原图作为 ImageBlock 交给模型，
   // 不再先经过 qqbot_describe_image 的「图片 → 文字描述」链路。
@@ -413,6 +420,8 @@ export async function handleInbound(
       seenMedia.add(file.localPath);
       const kind = file.contentType === 'video' ? 'video' : nativeMediaKindForPath(file.localPath);
       if (kind === undefined) continue;
+      // For a full watch use the same range-aware tool as links, not a second untracked attachment.
+      if (kind === 'video' && fullViewing && manager.videoToolRegistered) continue;
       const limits = kind === 'video' ? await getVideoLimits() : await getAudioLimits();
       if (limits === undefined) continue;
       const fileStat = await stat(file.localPath).catch(() => undefined);
@@ -434,8 +443,8 @@ export async function handleInbound(
       content.push({
         type: 'text' as const,
         text: onDemandVideo
-          ? '[视频附件可按需读取。请用随附的视频读取工具查看相关时间段的画面和原声，只描述实际读取的内容。]'
-          : '[视频已原生附上（含原音轨），可直接看画面和听声音，不用调用 qqbot_describe_video。]',
+          ? '[视频附件可按需读取。请用随附的读取工具看画面和听原声；随手分享时自行判断是否续看，只描述实际读取的内容。]'
+          : '[视频已原生附上（含原音轨），可直接看画面和听声音。]',
       });
     }
     if (attachedAudios > 0) {

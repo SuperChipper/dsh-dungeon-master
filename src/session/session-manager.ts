@@ -627,6 +627,7 @@ export class SessionManager {
   /** 短时入站自动 steer 阶段跟踪器（与出站事件、流式帧同步） */
   public readonly turnSteer = new TurnSteerTracker();
   public mediaReview?: MediaReviewCoordinator;
+  public videoToolRegistered = false;
   /** 由 bootstrap 注入的跑团按钮（/dnd start 发签到）；按钮关闭时为空 */
   public dndButtons?: DndTurnButtons;
   public personaStore?: PersonaStore;
@@ -1052,13 +1053,14 @@ export class SessionManager {
         order: 94,
         text: [
           '【视频：先分清是要解读还是随口聊】',
-          '有人发视频、B 站卡片/链接，或让你看某个视频时，先判断他要哪种回应，再决定看多少、说多少：',
+          '观看范围和回复长度分开判断。随手分享时，结合已看到的内容和用户兴趣，自己判断是否继续看；没有默认停止点，也不要求看完整片。指定片段就按指定范围。',
+          '明确要求「看完」「从头看到尾」「完整观看」时，即使只回一句，也要读完整片。用原链接或原文件，按 nextStartSeconds 续传 start_seconds，检查片头、中间缺口和片尾。truncated=false 只表示本次范围未截断。按需附件可读不等于已看，须实际读取各段画面和原声；纯字幕或抽帧不能当成看完。确实读不了、缺段或不再推进时如实说明，不空转。',
           '1. 反应（默认）：只是分享、只 @ 你、「看看」「你觉得呢」「好笑吗」。像群友看完随口回一句：笑了、无语、想起群里谁，一两句就够。不复述剧情、不引台词、不点评拍得怎么样，不报 UP 主/播放量/时长，不搬评论区，不翻译全文。',
           '2. 解读：明确说「讲了啥」「总结」「解读」「翻译」「转写」「细说」。按要点讲清楚，结论放前面，不逐句复述。',
           '3. 具体问题：问什么答什么，视频内容只当依据；一条消息里有几问，就按顺序逐个答完。',
           '4. 问能力：「你能看视频吗」「能转写吗」，先回答能不能；能看就顺手看了，按第 1 条回，别借机把内容整段讲一遍。',
           '5. 让你自己挑、「喜欢就细品」：说你挑了哪条、喜欢哪儿、为什么，用你自己的口味说话，别交调研报告，也别把字幕整理成文件当作回答。',
-          '拿不准就按「反应」处理，说短一点，对方想听细节会追问。字幕、转写、抽帧描述都是你看片的素材，不是要原样转述的稿子。',
+          '没指定回复形式时按「反应」简短回复，不据此缩短观看范围。字幕、转写、抽帧描述是素材，不是要原样转述的稿子。',
         ].join('\n'),
       });
 
@@ -1872,7 +1874,7 @@ export class SessionManager {
   }
 
   private registerOperationRecall(): void {
-    interface Exec { name: string; callId?: string; agent?: unknown; signal: AbortSignal }
+    interface Exec { name: string; callId?: string; agent?: unknown; signal: AbortSignal; arguments?: { timestamps?: unknown; skip_video?: boolean } }
     interface Result { isError?: boolean; value?: unknown; error?: unknown }
     interface Decision { kind: string; additionalContexts?: unknown[]; [key: string]: unknown }
     const handler = async (exec: Exec, result: Result, next: () => Promise<Decision>): Promise<Decision> => {
@@ -1882,20 +1884,27 @@ export class SessionManager {
       const effectiveResult = Object.prototype.hasOwnProperty.call(decision, 'value')
         ? { ...result, value: decision.value }
         : Object.prototype.hasOwnProperty.call(decision, 'content') ? { ...result, value: undefined } : result;
-      const evidence = toolOperationEvidence(exec.name, effectiveResult);
+      const auxiliary = Array.isArray(exec.arguments?.timestamps) ? 'frames' : exec.arguments?.skip_video ? 'text' : undefined;
+      const evidence = toolOperationEvidence(exec.name, effectiveResult, auxiliary);
       if (!evidence) return decision;
-      this.mediaReview?.observe(record.agent, evidence);
+      const progress = this.mediaReview?.observe(record.agent, evidence);
       const state = this.operationRecalls.get(record.sessionKey);
-      if (!state) return decision;
       const eventKey = exec.callId ?? randomUUID();
-      if (state.events.has(eventKey) || state.events.size >= 16) return decision;
-      state.events.add(eventKey);
-      const hint = await this.recallAtOperation([state.query, evidence.query].filter(Boolean).join('\n'), evidence.operations,
-        record.scope, record.peerId, state, undefined, exec.signal);
-      if (exec.signal.aborted || this.operationRecalls.get(record.sessionKey) !== state) return decision;
-      const factsBudget = Math.max(0, 1200 - state.factChars);
-      const facts = `[媒体操作结果 · 执行事实]\n${evidence.facts.join('；')}\n`.slice(0, Math.min(220, factsBudget));
-      state.factChars += facts.length;
+      if (state?.events.has(eventKey)) return decision;
+      let facts = '';
+      let hint = '';
+      if (state && state.events.size < 16) {
+        state.events.add(eventKey);
+        hint = await this.recallAtOperation([state.query, evidence.query].filter(Boolean).join('\n'), evidence.operations,
+          record.scope, record.peerId, state, undefined, exec.signal);
+        if (exec.signal.aborted || this.operationRecalls.get(record.sessionKey) !== state) return decision;
+        const factsBudget = Math.max(0, 1200 - state.factChars);
+        const report = `[媒体操作结果 · 执行事实]\n${evidence.facts.join('；')}\n`;
+        if (report.length <= Math.min(220, factsBudget)) facts = report;
+        state.factChars += facts.length;
+      }
+      // The next window is operational state, not a note. Keep it even when notes are off or exhausted.
+      if (progress) facts += '[视频区间] ' + progress + '\n';
       if (!facts && !hint) return decision;
       const contextMessage = hint
         ? createNotesRecallMessage(facts + hint, summarizeNotesHint(hint))

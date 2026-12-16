@@ -76,6 +76,7 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
     resolveTmpDir(config),
     biliClient !== undefined ? { biliClient } : {},
   );
+  manager.videoToolRegistered = videoRegistered;
   // 随视频理解提供主人/管理员私聊扫码登录（L0 对群聊与普通私聊自动隐藏），避免 B 站游客态风控限流
   if (videoRegistered && biliClient !== undefined) {
     const biliTools = ctx.get('tools') as { register(definition: unknown): unknown } | undefined;

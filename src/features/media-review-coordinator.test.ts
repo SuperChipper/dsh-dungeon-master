@@ -7,7 +7,7 @@ import { MediaReviewCoordinator } from './media-review-coordinator.ts';
 import { MediaReplyReviewBuffer, type ArmMediaReplyReview, type MediaReplyReviewer } from './media-reply-review.ts';
 import type { OutboundHandlers } from '../transport/outbound.ts';
 import type { DshAgent } from '../session/types.ts';
-import type { OperationEvidence } from '../notes/operation-recall.ts';
+import { inboundOperations, toolOperationEvidence, type OperationEvidence } from '../notes/operation-recall.ts';
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -42,6 +42,130 @@ function setup(options: { noSteer?: boolean; auditRoot?: string } = {}) {
   return { root, buffers, outbound, agent, steer, warn, coordinator, auditPath,
     buffer: () => buffers.get(sessionId)!, signal: new AbortController().signal };
 }
+
+describe('video watch scope', () => {
+  const source = 'https://www.bilibili.com/video/BV1234567890';
+  const call = (start: number, end: number, extra: Record<string, unknown> = {}) => toolOperationEvidence('qqbot_describe_video', {
+    value: { sourceUrl: source, video: 'cache-' + start + '.mp4', duration: 1148, mode: 'native', analyzedStart: start,
+      analyzedEnd: end, transcribed: true, truncated: false, partial: false, ...extra },
+  })!;
+  function watching(text = '看完再随便回一句') {
+    const h = setup();
+    h.coordinator.arm(h.agent, inboundOperations(text + ' ' + source, []));
+    return { ...h, add: (result: OperationEvidence) => h.coordinator.observe(h.agent, result), finish: async (draft: string) => {
+      h.buffer().append(draft);
+      await h.coordinator.stopping(h.agent, h.signal);
+    } };
+  }
+  it('lets the model decide on a sample without steering an ordinary reaction', async () => {
+    const h = watching('你觉得呢');
+    const hint = h.add(call(0, 120, { truncated: true }));
+    expect(hint).toContain('自行判断是否续看');
+    expect(hint).toContain('start_seconds=120');
+    await h.finish('这一段我真笑了');
+    expect(h.steer).not.toHaveBeenCalled();
+    expect(h.buffer().finish()).toEqual(['这一段我真笑了']);
+  });
+  it('respects a user-selected excerpt instead of suggesting an out-of-scope continuation', async () => {
+    const h = watching('只看前两分钟');
+    const hint = h.add(call(0, 120));
+    expect(hint).toContain('指定的片段');
+    expect(hint).not.toContain('续看');
+    await h.finish('前两分钟很精彩');
+    expect(h.steer).not.toHaveBeenCalled();
+  });
+  it('does not equate a complete 120 second request with the full 1148 second video', async () => {
+    const h = watching('看看');
+    h.add(call(0, 120));
+    await h.finish('我看完了');
+    expect(h.steer).toHaveBeenCalledOnce();
+    expect(JSON.stringify(h.steer.mock.calls)).not.toContain('不必继续调用工具');
+    await h.finish('看完了');
+    expect(h.buffer().finish()[0]).toContain('未确认');
+  });
+  it('keeps the first unresolved cursor through reordering, overlap, a second steer and a terse reply', async () => {
+    const h = watching();
+    h.add(call(0, 120)); h.add(call(900, 1148));
+    await h.finish('只看了前面。');
+    expect(JSON.stringify(h.steer.mock.calls[0])).toContain('start_seconds=120, end_seconds=900');
+    h.add(call(110, 410)); h.add(call(410, 710));
+    await h.finish('挺好。');
+    expect(JSON.stringify(h.steer.mock.calls[1])).toContain('start_seconds=710');
+    expect(h.add(call(710, 900))).toContain('已覆盖');
+    await h.finish('结尾真好笑');
+    expect(h.steer).toHaveBeenCalledTimes(2);
+    expect(h.buffer().finish()).toEqual(['结尾真好笑']);
+    expect(JSON.stringify(h.buffer().snapshot().evidence)).not.toContain('BV1234567890');
+  });
+  it('does not combine parts, metadata or frames and stops when the same window repeats', async () => {
+    const h = watching();
+    h.add(call(0, 120)); h.add(call(120, 1148, { sourceUrl: source + '?p=2' }));
+    h.add(call(0, 1148, { mode: 'text' })); h.add(call(0, 1148, { mode: 'extract' }));
+    await h.finish('看完了。');
+    expect(JSON.stringify(h.steer.mock.calls[0])).toContain('start_seconds=120');
+    h.add(call(0, 120));
+    await h.finish('看完了。');
+    expect(h.steer).toHaveBeenCalledOnce();
+    expect(h.buffer().finish()[0]).toContain('120–1148');
+  });
+  it('preserves a failed middle segment, then accepts a successful patch of just that segment', async () => {
+    const h = watching();
+    h.add(call(0, 1148, { mode: 'segmented', partial: true, segments: [
+      { start: 0, end: 300, visualStatus: 'video', speechStatus: 'no-audio' },
+      { start: 300, end: 600, visualStatus: 'failed', speechStatus: 'transcribed' },
+      { start: 600, end: 1148, visualStatus: 'video', speechStatus: 'transcribed' },
+    ] }));
+    await h.finish('已看完');
+    expect(JSON.stringify(h.steer.mock.calls[0])).toContain('300–600');
+    h.add(call(300, 600));
+    await h.finish('这回看完了');
+    expect(h.buffer().finish()).toEqual(['这回看完了']);
+  });
+  it('blocks false completion on hard failure but does not ask for retries', async () => {
+    const h = watching();
+    h.add(call(0, 120));
+    h.add(toolOperationEvidence('qqbot_describe_video', { isError: true })!);
+    await h.finish('已经看完了');
+    expect(h.steer).not.toHaveBeenCalled();
+    expect(h.buffer().finish()[0]).toContain('读取失败');
+  });
+  it('distinguishes an available native file from inspected audio and frames', async () => {
+    const h = watching();
+    const first = call(0, 120, { availableOnly: true, transcribed: false });
+    expect(first.facts.join(' ')).toContain('附件可读');
+    expect(first.facts.join(' ')).not.toContain('实际覆盖');
+    h.add(first);
+    await h.finish('只看了开头');
+    expect(JSON.stringify(h.steer.mock.calls)).toContain('start_seconds=120');
+    expect(h.add(call(120, 1148, { availableOnly: true }))).toContain('仅表示可读');
+    await h.finish('看完了');
+    expect(JSON.stringify(h.steer.mock.calls[1])).toContain('按需附件核对');
+    expect(first.video?.usable).toEqual([]);
+    await h.finish('最后那一下真有意思');
+    expect(h.buffer().finish()).toEqual(['最后那一下真有意思']);
+  });
+  it('keeps auxiliary frame failures separate from an already processed full video', async () => {
+    const h = watching();
+    h.add(call(0, 1148));
+    h.add(toolOperationEvidence('qqbot_describe_video', { isError: true }, 'frames')!);
+    await h.finish('看完了，不过小字看不清');
+    expect(h.buffer().snapshot().status).not.toBe('replaced');
+    expect(JSON.stringify(h.steer.mock.calls)).not.toContain('全片观看未完成');
+  });
+  it('still requests full viewing after the user explicitly changes a casual request in the same turn', async () => {
+    const h = watching('随便看看');
+    h.add(call(0, 120));
+    h.coordinator.arm(h.agent, inboundOperations('还是看完再说', []));
+    await h.finish('只看了开头');
+    expect(JSON.stringify(h.steer.mock.calls[0])).toContain('start_seconds=120');
+  });
+  it('does not accept only a subtitle pass or a single frame when asked to finish', async () => {
+    const h = watching();
+    h.add(call(0, 1148, { mode: 'text' })); h.add(call(0, 1148, { mode: 'extract' }));
+    await h.finish('只看过字幕');
+    expect(JSON.stringify(h.steer.mock.calls)).toContain('start_seconds=0');
+  });
+});
 
 describe('MediaReviewCoordinator', () => {
   it('does not arm ordinary chat or unrelated operations', () => {

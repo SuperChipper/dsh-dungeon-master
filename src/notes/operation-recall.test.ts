@@ -2,6 +2,19 @@ import { describe, it, expect, vi } from 'vitest';
 import { boundedRecall, inboundOperations, noteRevisionKey, operationQueryTerms, RecallTurnState, toolOperationEvidence } from './operation-recall.ts';
 
 describe('operation recall', () => {
+  it.each(['看完再随便回一句', '帮我从头看到尾', '请完整看一遍', '看完这个视频', '看完整个视频', '整条看完',
+    '这个给我看完', '看完以后你觉得怎么样？', '看完，不要总结', '看完不用总结', '不用总结直接看完', '看完这段视频就好', '把这个视频完整看完', 'watch the whole thing'])('requires full coverage: %s', text => {
+    expect(inboundOperations(text + ' https://b23.tv/test', [])).toContain('media.video.full');
+  });
+  it.each(['随手分享', '看看', '你看完了吗？', '不用看完，随便看看', '只看前两分钟', '我看完了', '不用完整看一遍',
+    '你能看视频吗', '看完没', '有兴趣就看完', '你自己判断要不要看完', '【看完你就懂了】-哔哩哔哩', '看完前两分钟', '只看完前两分钟', '我已经看完了'])('does not force continuation: %s', text => {
+    expect(inboundOperations(text + ' https://b23.tv/test', [])).not.toContain('media.video.full');
+  });
+  it('keeps non-video requests outside media review and recognizes video-only follow-ups', () => {
+    expect(inboundOperations('请看完论文再改', [])).toEqual([]);
+    expect(inboundOperations('看完再说', [])).toContain('media.video.full');
+    expect(inboundOperations('看完', ['video/mp4'])).toContain('media.video.full');
+  });
   it('detects media without requiring model names and keeps ordinary chat empty', () => {
     expect(inboundOperations('https://b23.tv/example', [])).toContain('media.video.inspect');
     expect(inboundOperations('你好', [])).toEqual([]);

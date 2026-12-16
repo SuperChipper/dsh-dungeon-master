@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { firstGap, videoWindow, wantsFullVideo, wantsVideoExcerpt, type VideoCoverage } from '../features/video-coverage.ts';
 
 export interface OperationEvidence {
   operations: string[];
@@ -6,6 +7,8 @@ export interface OperationEvidence {
   media: boolean;
   incomplete: boolean;
   facts: string[];
+  video?: VideoCoverage;
+  videoFailed?: boolean;
 }
 const TOOL_OPERATIONS: Record<string, string> = {
   qqbot_describe_video: 'media.video.inspect',
@@ -25,7 +28,11 @@ export function operationQueryTerms(operations: readonly string[]): string {
 
 export function inboundOperations(text: string, mediaTypes: readonly string[]): string[] {
   const operations = new Set<string>();
-  if (mediaTypes.includes('video') || /b23\.tv\/|bilibili\.com\/video\/|BV[\w]{10}/i.test(text)) operations.add('media.video.inspect');
+  const video = mediaTypes.some(t => t === 'video' || t.startsWith('video/')) || /b23\.tv\/|bilibili\.com\/video\/|BV[\w]{10}/i.test(text);
+  const full = wantsFullVideo(text, video);
+  if (video || full) operations.add('media.video.inspect');
+  if (full) operations.add('media.video.full');
+  else if (video && wantsVideoExcerpt(text)) operations.add('media.video.excerpt');
   if (mediaTypes.includes('voice') || /转写|听写|音频转文字/.test(text)) operations.add('media.audio.transcribe');
   if (mediaTypes.includes('image')) operations.add('media.image.inspect');
   if (mediaTypes.includes('image') && /这是谁|出自|出处|什么梗|认得/.test(text)) operations.add('media.image.origin');
@@ -33,25 +40,33 @@ export function inboundOperations(text: string, mediaTypes: readonly string[]): 
 }
 
 /** Only explicit public media fields are retrieval material; raw arguments, shell output and secrets never enter this route. */
-export function toolOperationEvidence(name: string, result: { isError?: boolean; value?: unknown; error?: unknown }): OperationEvidence | undefined {
+export function toolOperationEvidence(name: string, result: { isError?: boolean; value?: unknown; error?: unknown },
+  auxiliary?: 'frames' | 'text'): OperationEvidence | undefined {
   const operation = TOOL_OPERATIONS[name];
   if (!operation) return undefined;
   const failed = result.isError === true;
   const value = result.value && typeof result.value === 'object' ? result.value as Record<string, unknown> : {};
   const error = result.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : {};
-  const isFrameExtract = name === 'qqbot_describe_video' && !failed
-    && (value.mode === 'extract' || Array.isArray(value.extractedFrames));
+  const isFrameExtract = name === 'qqbot_describe_video' && (failed ? auxiliary === 'frames'
+    : value.mode === 'extract' || Array.isArray(value.extractedFrames));
   const isNativeVideo = name === 'qqbot_describe_video' && !failed && value.mode === 'native';
-  const isTextOnly = name === 'qqbot_describe_video' && !failed && value.mode === 'text';
+  const isTextOnly = name === 'qqbot_describe_video' && (failed ? auxiliary === 'text' : value.mode === 'text');
   const effectiveOperation = isFrameExtract
     ? 'media.video.frames'
     : name === 'read_media' && value.mediaKind === 'audio'
       ? 'media.audio.transcribe'
       : operation;
+  const video = !failed && name === 'qqbot_describe_video' && !isFrameExtract && !isTextOnly ? videoWindow(value) : undefined;
   const partial = value.partial === true || value.truncated === true || value.textTruncated === true;
-  const facts = [`工具:${name}`, `结果:${failed ? '失败' : partial ? '部分完成' : '成功'}`];
-  if (typeof value.analyzedStart === 'number' && typeof value.analyzedEnd === 'number') facts.push(`实际覆盖:${value.analyzedStart}–${value.analyzedEnd}秒`);
-  const missingSpeech = !isFrameExtract && !isNativeVideo && !isTextOnly && value.transcribed === false && name === 'qqbot_describe_video';
+  const outcome = failed ? '失败' : video ? '本次区间已返回' : partial ? '部分完成' : '成功';
+  const facts = [`工具:${name}`, `结果:${outcome}`];
+  if (typeof value.analyzedStart === 'number' && typeof value.analyzedEnd === 'number') {
+    const label = value.availableOnly ? '附件可读（非已看）' : video ? '本次区间' : '实际覆盖';
+    facts.push(`${label}:${value.analyzedStart}–${value.analyzedEnd}秒`);
+  }
+  if (!failed && (isTextOnly || isFrameExtract)) facts.push(isTextOnly ? '仅文本，未看视频' : '仅抽查指定帧');
+  const missingSpeech = !isFrameExtract && !isNativeVideo && !isTextOnly && value.transcribed === false && name === 'qqbot_describe_video'
+    && !(Array.isArray(value.segments) && value.segments.length && value.segments.every(s => s?.speechStatus === 'no-audio' || s?.speechStatus === 'empty'));
   if (missingSpeech) facts.push('音轨未转写，不能据此声称已听完');
   // Error text is classified, never copied into the note query (could include URLs or credentials).
   const errorMessage = typeof error.message === 'string' ? error.message : '';
@@ -59,7 +74,8 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   if (failed && /凭证|credential|api.?key|unauthorized/i.test(errorMessage)) operations.push('credentials.resolve.missing');
   const allowed = failed ? '' : [value.text, value.title].filter((x): x is string => typeof x === 'string').join('\n');
   const query = allowed.replace(/(?:https?:\/\/|[A-Za-z]:[\\/])\S+/g, ' ').slice(0, 4000);
-  return { operations, query, media: true, incomplete: failed || partial || missingSpeech, facts };
+  return { operations, query, media: true, incomplete: failed || partial || missingSpeech || !!(video && firstGap(video, video.usable)), facts,
+    ...(video && { video }), ...(failed && !auxiliary && name === 'qqbot_describe_video' && { videoFailed: true }) };
 }
 
 /** Identity includes content revision: a corrected note can be recalled again in the same turn. */

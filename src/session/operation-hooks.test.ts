@@ -6,6 +6,7 @@ import type { StagedNoteRecall } from './session-manager.ts';
 
 interface Exec {
   name: string;
+  arguments?: Record<string, unknown>;
   callId?: string;
   agent?: unknown;
   signal: AbortSignal;
@@ -53,6 +54,30 @@ describe('SessionManager operation recall hook', () => {
     expect(recallAtOperation).toHaveBeenCalledWith(
       '当前问题\n视频中出现蓝色列车', ['media.video.inspect'], 'group', 'G', expect.any(RecallTurnState), undefined, exec.signal,
     );
+  });
+
+  it('injects the merged cursor and does not expose tool arguments for failed frame requests', async () => {
+    const { handler, exec, observe } = setup();
+    observe.mockReturnValueOnce('原片未覆盖 120–1148 秒，start_seconds=120');
+    const out = await handler(exec, { value: { mode: 'native', video: 'sample', duration: 1148,
+      analyzedStart: 0, analyzedEnd: 120, availableOnly: true } }, async () => continueDecision());
+    expect(JSON.stringify(out.additionalContexts)).toContain('start_seconds=120');
+    await handler({ ...exec, callId: 'frame', arguments: { timestamps: [90], video: 'private-path' } },
+      { isError: true }, async () => continueDecision());
+    expect(observe.mock.calls[1]![1].operations).toEqual(['media.video.frames']);
+    expect(JSON.stringify(observe.mock.calls)).not.toContain('private-path');
+  });
+
+  it('keeps the video cursor when note recall is exhausted without spending more recall budget', async () => {
+    const { handler, exec, observe, state, recallAtOperation } = setup();
+    for (let i = 0; i < 16; ++i) state.events.add('old-' + i);
+    state.factChars = 1200;
+    observe.mockReturnValueOnce('继续：start_seconds=4800');
+    const out = await handler(exec, { value: { mode: 'native', video: 'long', duration: 5000,
+      analyzedStart: 4500, analyzedEnd: 4800, availableOnly: true } }, async () => continueDecision());
+    expect(JSON.stringify(out.additionalContexts)).toContain('start_seconds=4800');
+    expect(recallAtOperation).not.toHaveBeenCalled();
+    expect(state.factChars).toBe(1200);
   });
 
   it('deduplicates a repeated callId while distinct calls with identical text remain separate events', async () => {

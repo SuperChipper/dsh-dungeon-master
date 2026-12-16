@@ -1,7 +1,7 @@
 export type MediaReviewDecision =
   | { action: 'approve' }
   | { action: 'replace'; text: string }
-  | { action: 'correct'; instruction: string };
+  | { action: 'correct'; instruction: string; videoProgress?: number };
 
 export interface MediaReplyReviewState {
   readonly sessionId: string;
@@ -9,6 +9,7 @@ export interface MediaReplyReviewState {
   readonly drafts: readonly string[];
   readonly status: 'collecting' | 'review-required' | 'correction-requested' | 'approved' | 'replaced' | 'held';
   readonly correctionRequested: boolean;
+  readonly videoProgress?: number;
   readonly reason?: string;
 }
 
@@ -27,6 +28,7 @@ export class MediaReplyReviewBuffer {
   private status: MediaReplyReviewState['status'] = 'collecting';
   private correctionRequested = false;
   private correctionStart = 0;
+  private videoProgress?: number;
   private reason: string | undefined;
   private output: string[] | undefined;
   private reviewing: Promise<MediaReviewDecision | undefined> | undefined;
@@ -47,6 +49,7 @@ export class MediaReplyReviewBuffer {
     return {
       sessionId: this.sessionId, evidence: this.options.evidence, drafts: [...this.drafts],
       status: this.status, correctionRequested: this.correctionRequested,
+      ...(this.videoProgress !== undefined ? { videoProgress: this.videoProgress } : {}),
       ...(this.reason ? { reason: this.reason } : {}),
     };
   }
@@ -82,7 +85,10 @@ export class MediaReplyReviewBuffer {
       });
       const decision = await Promise.race([Promise.resolve().then(() => reviewer(this.snapshot(), controller.signal)), stopped]);
       if (revision !== this.revision || this.output !== undefined || this.status === 'held') return undefined;
-      if (decision.action === 'correct' && !this.correctionRequested && decision.instruction.trim()) {
+      // Text corrections remain single-shot. A whole-video continuation needs new coverage each time.
+      if (decision.action === 'correct' && decision.instruction.trim() && (!this.correctionRequested
+        || (decision.videoProgress !== undefined && this.videoProgress !== undefined && decision.videoProgress > this.videoProgress))) {
+        this.videoProgress = decision.videoProgress;
         this.correctionRequested = true;
         this.correctionStart = this.drafts.length;
         this.status = 'correction-requested';

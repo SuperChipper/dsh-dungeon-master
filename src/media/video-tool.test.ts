@@ -73,6 +73,14 @@ describe('视频模式与原片时间映射', () => {
       .toEqual([[0, 150, 3600, 3750], [150, 298.8, 3750, 3900]]);
   });
 
+  it('keeps an overlong final keyframe inside the source and does not credit an actually short download', () => {
+    const prepared = { isClip: true, clipStart: 900, clipEnd: 1148, fullDuration: 1148 };
+    const final = planAnalysisRange(248.7, 300, { startSeconds: 900 }, prepared);
+    expect(final.fullDuration).toBe(1148);
+    expect(final.native.end).toBe(1148);
+    expect(planAnalysisRange(140, 300, { startSeconds: 900 }, prepared).native.end).toBe(1040);
+  });
+
   it('原生整片策略保留显式范围和时长上限', () => {
     expect(planAnalysisRange(600, 300, {}).native.end).toBe(600);
     expect(planAnalysisRange(601, 300, {}).native.end).toBe(300);
@@ -524,6 +532,9 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     expect(String(mid.text)).toContain('01:00:00.0–01:00:06.0');
     expect(String(mid.text)).toContain('按需拉取区间');
     expect(String(mid.text)).toContain('一小时处的量化讨论');
+    expect(mid.nextStartSeconds).toBe(3606);
+    expect(String(mid.text)).toContain('start_seconds=3606');
+    expect(String(mid.text)).toContain('decide whether to continue');
 
     // 2) 未传 end_seconds：只拉首段（maxSeconds=6）并明确给出续看游标 start_seconds=6
     const head = await tool!.execute(
@@ -556,7 +567,8 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     });
     expect(out.segments).toHaveLength(1);
     expect(String(out.text)).toContain('Stopped early');
-    expect(String(out.text)).toContain('continue with start_seconds=2');
+    expect(String(out.text)).toMatch(/continue with start_seconds=2/i);
+    expect(out.nextStartSeconds).toBe(2);
   });
 
   it('Google 原生视频路由下读取 B 站视频跳过外部网关与 ASR，直接返回持久化 FileBlock 供主模型直看直听', async () => {
@@ -743,6 +755,7 @@ describe.runIf(hasFfmpeg())('qqbot_describe_video with real ffmpeg', () => {
     expect(out).toMatchObject({ mode: 'native', frames: 0, transcribed: false, analyzedStart: 1, analyzedEnd: 4 });
     expect(out.text).toContain('on-demand');
     expect(out.text).toContain('available=1.0–4.0s');
+    expect(out).toMatchObject({ availableOnly: true, nextStartSeconds: 4, truncated: false });
     expect(out.text).toContain('0s corresponds to 1s');
     expect(savedFiles).toHaveLength(1);
     const slice = join(dir, 'on-demand-slice.mp4');
