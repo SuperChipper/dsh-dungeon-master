@@ -3,7 +3,9 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
 import { isLearnRequest, isOwnerUserSource, LearnInbox, preferenceExcerpt, qqLearnText } from '../features/learn-inbox.ts';
-import { onHostAgentLifecycle, onHostSessionEvent, onHostToolsResult, tryReadSessionEvents } from '../host-adapter/index.ts';
+import { categories, normalized, startDailyReview, type Suggestion } from '../features/learn-daily.ts';
+import { onHostAgentLifecycle, onHostSessionEvent, onHostToolsResult, registerHostEffect, tryReadSessionEvents } from '../host-adapter/index.ts';
+import { chatKeyOf } from '../notes/notes-store.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
 import type { SessionLike } from '../transport/outbound.ts';
@@ -54,6 +56,17 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
   const inbox = new LearnInbox(join(profileDir, 'qqbot-learn-inbox'), config.appId,
     () => config.ownerOpenid, () => logger.warn('im-qqbot: 无法保存经验草稿，正式笔记未改动'));
   manager.learnInbox = inbox;
+  registerHostEffect(ctx, () => startDailyReview(() => {
+    const owner = config.ownerOpenid?.trim();
+    if (!owner) return;
+    const key = chatKeyOf('c2c', owner);
+    inbox.collectDaily(seed => {
+      const text = normalized(seed.summary);
+      const matches = manager.notesStore?.search(seed.summary, 8, key, { scenes: ['c2c'], ...(seed.project && { projects: [seed.project] }) }) ?? [];
+      return matches.some(hit => hit.meta?.inject !== 'search-only' && hit.meta?.status !== 'superseded'
+        && normalized(hit.section?.recall ?? hit.text).includes(text));
+    });
+  }, () => logger.warn('im-qqbot: 日终候选整理失败，仅保留待处理材料')), 'im-qqbot.learn-daily');
   const recordFor = (agent: DshAgent) => manager.findByAgent(agent) ?? manager.findBySessionId(agent.session.id);
 
   onHostSessionEvent<SessionLike, RawSessionEvent>(ctx, (session, event) => {
@@ -73,32 +86,50 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
 
   tools.register({
     name: TOOL,
-    description: 'Read this bot owner’s pending drafts during an explicit /learn from the owner’s QQ private chat or local host session. Search existing scoped notes before proposing a change. Wait for approval before writing.',
+    description: 'List private drafts only during an explicit owner /learn (default). In a regular owner QQ DM turn, suggest only stages one anonymized lesson for nightly review; it cannot read drafts. Never auto-approve or write formal notes.',
     parameters: {
       type: 'object',
-      properties: { limit: { type: 'integer', minimum: 1, maximum: 12 } },
+      properties: {
+        action: { type: 'string', enum: ['list', 'suggest'] },
+        limit: { type: 'integer', minimum: 1, maximum: 12 },
+        offset: { type: 'integer', minimum: 0, description: 'List: use nextOffset to review older drafts during this /learn.' },
+        category: { type: 'string', enum: [...categories] },
+        project: { type: 'string', maxLength: 48, description: '可选：归纳范围，填写项目短名。' },
+        topic: { type: 'string', maxLength: 68, description: '与 project 同传：同一问题复用同一脱敏标题，日终按问题汇总不同回合。' },
+        summary: { type: 'string', minLength: 8, maxLength: 180, description: '适用条件和下次具体做法，禁止私聊原话' },
+        basis: { type: 'string', minLength: 4, maxLength: 120, description: '怎么纠正或验证的，不含原话、身份、路径和密钥' },
+        target: { type: 'string', minLength: 2, maxLength: 60, description: '建议修订的位置及范围，不填本机路径' },
+      },
       additionalProperties: false,
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
       render: (_args: unknown, value: unknown): ContentBlock[] => {
-        const drafts = (value as { drafts?: unknown[] } | undefined)?.drafts ?? [];
+        if ((value as { staged?: boolean })?.staged) return [{ type: 'text', text: '候选已暂存，正常结束后参加日终筛选；未写入正式笔记。' }];
+        const { drafts = [], total, nextOffset } = (value ?? {}) as { drafts?: unknown[]; total?: number; nextOffset?: number };
         if (drafts.length === 0) {
-          return [{ type: 'text', text: 'qqbot_learn_inbox：没有待归档的经验草稿。' }];
+          return [{ type: 'text', text: total ? '没有更多草稿。' : '暂无待审草稿。日终候选每天北京时间 23:50 整理，没有新经验时跳过。' }];
         }
+        const more = nextOffset === undefined ? '' : '，继续查看请传 offset=' + nextOffset;
         return [{
           type: 'text',
-          text: `qqbot_learn_inbox：${drafts.length} 条草稿\n${JSON.stringify(drafts, null, 2)}`,
+          text: `待审草稿：本页 ${drafts.length} 条，共 ${total ?? drafts.length} 条${more}。occurrences 是同题回合数，related 是对照依据，重复不代表验证。先查同范围笔记与项目已有错题本（如 .agents/wiki/PITFALLS.md），日记方法经批准后用 index 和 when，原始记录仍仅检索。\n${JSON.stringify(drafts, null, 2)}`,
         }];
       },
     },
-    async execute(args: { limit?: number }, exec: { agent?: DshAgent }) {
+    async execute(args: { action?: 'list' | 'suggest'; limit?: number; offset?: number } & Partial<Suggestion>, exec: { agent?: DshAgent }) {
       const agent = exec.agent;
       if (!agent?.session?.id) throw new Error('请在主人会话显式发起 /learn。');
       const chat = recordFor(agent);
       if (chat && chat.sessionId !== agent.session.id) throw new Error('请在当前主人会话发起 /learn。');
+      if (args?.action === 'suggest') {
+        if (!chat || !inbox.allows(chat)) throw new Error('候选只接受当前主人私聊。');
+        inbox.suggest(chat, args);
+        return { staged: true };
+      }
       const events = tryReadSessionEvents<ReviewEvent>(agent.session);
-      const drafts = inbox.list(chat, args?.limit, events && hostRequestedReview(events, !!chat && inbox.allows(chat)));
+      const { drafts, total, nextOffset } = inbox.page(chat, args?.limit,
+        events && hostRequestedReview(events, !!chat && inbox.allows(chat)), args?.offset);
       // Existing log content, read only for a specifically identified preference from this active session.
       const pending = new Set(drafts.filter(d => d.kind === 'preference' && d.evidence.sessionId === agent.session.id)
         .map(d => d.evidence.agentMessageId));
@@ -110,7 +141,8 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
         const excerpt = text === undefined ? undefined : preferenceExcerpt(text);
         if (excerpt) source.set(data.id, excerpt);
       }
-      return { drafts: drafts.map(d => ({ ...d, ...(d.evidence.agentMessageId && source.has(d.evidence.agentMessageId)
+      return { ...(total ? { total } : {}), ...(nextOffset !== undefined ? { nextOffset } : {}),
+        drafts: drafts.map(d => ({ ...d, ...(d.kind === 'preference' && d.evidence.agentMessageId && source.has(d.evidence.agentMessageId)
         ? { sourceExcerpt: source.get(d.evidence.agentMessageId) } : {}) })) };
     },
   }, { when: ({ agent }) => {

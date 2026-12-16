@@ -1,14 +1,16 @@
 /** Drafts are owner-private and never enter NotesStore. */
-import { createHash, randomUUID } from 'node:crypto';
-import { linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-
+import { ReadEvidence, corroborated, parseExperience, experienceSeed, sameProject, type ExperienceInput,
+  type Experience, type ExperienceDecision } from '../notes/project-experience.ts';
+import { collectDaily, dailyDrafts, diarySuggestion, digest, normalized, publishOnce, queueDaily, validSuggestion,
+  type DailyDraft, type DailySeed, type LearnEvidence, type Suggestion } from './learn-daily.ts';
 export interface LearnScope { scope: string; peerId: string; sessionId: string }
 interface LearnDraft {
   id: string;
   kind: 'preference' | 'verified-check';
   summary: string;
-  evidence: { sessionId: string; messageId?: string; agentMessageId?: string; toolCallIds?: string[] };
+  evidence: LearnEvidence;
   createdAt: string;
 }
 type DraftInput = Omit<LearnDraft, 'id' | 'createdAt'>;
@@ -22,6 +24,14 @@ interface LearnTurn {
   lastEdit?: string;
   failed: Map<string, { callId: string; revision: number; total: number }>;
   verified?: DraftInput;
+  verification?: { cwd: string; proof: string };
+  daily: Map<string, DailySeed>;
+  checks: string[];
+  humanText?: string;
+  reads: ReadEvidence;
+  failure?: string;
+  // A distinct qqbot_notes request, not a draft. Only the caller's notes writer can commit it.
+  experience?: { commit: () => ExperienceDecision; item: Experience; evidence: LearnEvidence; matchedCheck: boolean };
 }
 interface LearnEvent { type: string; data: Record<string, unknown> }
 interface LearnExec { name: string; callId: string; arguments: unknown }
@@ -30,10 +40,6 @@ interface LearnResult { isError: boolean; value?: unknown }
 const MAX_PENDING = 24;
 const SAFE_REF = /^[\p{L}\p{N}_.:@/+=-]{1,200}$/u;
 const UNSUITABLE = /[\x00-\x1f<>\x60「」『』“”"]|https?:\/\/|[\\/]|\b(?:bearer|cookie|password|api[_ -]?key|token|secret)\b|密码|密钥|凭证|验证码|住址|身份证|手机号|\d{8}|[A-Za-z0-9_=-]{24}/iu;
-
-function digest(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -81,12 +87,12 @@ export function isLearnRequest(text: string): boolean {
   return /^\/learn(?:\s|$)/iu.test(text.trim());
 }
 
-function checkRun(exec: LearnExec, result: LearnResult): { key: string; target: string; failed: number; passed: number } | undefined {
+function checkRun(exec: LearnExec, result: LearnResult): { key: string; target: string; cwd: string; failed: number; passed: number } | undefined {
   if (exec.name !== 'pwsh' && exec.name !== 'bash') return undefined;
   const cmd = object(exec.arguments)?.command;
   // Narrow initial adapter: exact test file(s), not arbitrary shell programs or exit codes.
   if (typeof cmd !== 'string' || /[\r\n]/u.test(cmd) || cmd.length > 240) return undefined;
-  const run = /^\s*(?:npx\s+vitest|pnpm\s+(?:exec\s+)?vitest|vitest)\s+run\s+((?:[\w./-]+\.test\.[cm]?[jt]sx?\s*)+)(?:--pool[= ]threads\s*)?$/u.exec(cmd);
+  const run = /^\s*(?:npx\s+(?:--no-install\s+)?vitest|pnpm\s+(?:exec\s+)?vitest|vitest)\s+run\s+((?:[\w./-]+\.test\.[cm]?[jt]sx?\s*)+)(?:--pool[= ]threads\s*)?$/u.exec(cmd);
   if (!run) return undefined;
   const target = run[1]!.trim().split(/\s+/u).join(' ');
   if (target.length > 180 || /(?:\.\.\/|(?:^| )\/)/u.test(target)) return undefined;
@@ -102,7 +108,7 @@ function checkRun(exec: LearnExec, result: LearnResult): { key: string; target: 
   const failed = Number(/(\d+) failed/u.exec(stats)?.[1] ?? 0);
   const passed = Number(/(\d+) passed/u.exec(stats)?.[1] ?? 0);
   if (passed + failed !== Number(matches[0]![2]) || passed + failed < 1 || value.exitCode !== (failed > 0 ? 1 : 0)) return undefined;
-  return { key: digest([exec.name, cmd.trim().replace(/\s+/gu, ' '), value.cwd]), target, failed, passed };
+  return { key: digest([exec.name, cmd.trim().replace(/\s+/gu, ' '), value.cwd]), target, cwd: value.cwd, failed, passed };
 }
 
 export class LearnInbox {
@@ -136,7 +142,8 @@ export class LearnInbox {
   observe(chat: LearnScope, event: LearnEvent): void {
     if (!this.allows(chat)) return;
     if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
-      this.turns.set(chat.sessionId, { number: event.data.turn, review: false, preferences: [], revision: 0, failed: new Map() });
+      this.turns.set(chat.sessionId, { number: event.data.turn, review: false, preferences: [], revision: 0,
+        failed: new Map(), daily: new Map(), checks: [], reads: new ReadEvidence() });
       return;
     }
     const turn = this.turns.get(chat.sessionId);
@@ -147,6 +154,14 @@ export class LearnInbox {
       // Authorization belongs to the committed human message, not a best-effort draft pointer.
       turn.review = input !== undefined && isLearnRequest(input);
       turn.user = input !== undefined && selected?.sessionId === chat.sessionId ? selected : undefined;
+      turn.humanText = turn.user ? input : undefined;
+      turn.experience = undefined;
+      turn.reads.clear();
+      turn.failure = undefined;
+      turn.checks = [];
+      turn.failed.clear();
+      turn.verified = undefined;
+      if (turn.review) turn.daily.clear();
       if (turn.user) {
         if (turn.user.preference && !turn.review) turn.preferences.push(turn.user);
         this.staged.delete(turn.user.agentMessageId);
@@ -155,6 +170,19 @@ export class LearnInbox {
     if (event.type !== 'turn/end' || event.data.turn !== turn.number) return;
     this.turns.delete(chat.sessionId);
     if (object(event.data.reason)?.kind !== 'completed') return;
+    if (turn.experience && turn.user && !turn.review) {
+      const { commit, item, evidence, matchedCheck } = turn.experience;
+      try {
+        const outcome = commit();
+        if (matchedCheck && item.inject !== 'search-only') {
+          turn.verified = undefined;
+          turn.daily.delete('method');
+        }
+        if (outcome === 'review' || item.inject === 'search-only') {
+          queueDaily(this.dir(chat.peerId), experienceSeed(item, evidence, outcome === 'review'));
+        }
+      } catch { this.warn(); }
+    }
     const drafts: DraftInput[] = turn.preferences.map(input => ({
       kind: 'preference', summary: '可能适用于后续的偏好或纠正，请核对原消息及范围。',
       evidence: { sessionId: chat.sessionId, messageId: input.messageId, agentMessageId: input.agentMessageId },
@@ -163,6 +191,60 @@ export class LearnInbox {
     for (const draft of drafts) {
       try { this.save(chat, draft); } catch { this.warn(); }
     }
+    if (!turn.user || turn.review || !SAFE_REF.test(chat.sessionId)) return;
+    for (const seed of turn.daily.values()) {
+      try { queueDaily(this.dir(chat.peerId), seed); } catch { this.warn(); }
+    }
+  }
+
+  /** Bind an ordinary notes action to its own completed turn. No access to earlier drafts. */
+  stageExperience(chat: LearnScope, input: ExperienceInput, workspace: string,
+    writer: (item: Experience, proof: string, commit: boolean) => ExperienceDecision): ExperienceDecision {
+    const turn = this.turns.get(chat.sessionId);
+    if (!this.allows(chat) || !turn?.user || turn.review || !turn.humanText || !SAFE_REF.test(chat.sessionId)) {
+      throw new Error('项目归纳只在主人私聊的普通回合可用，不能用于审批草稿。');
+    }
+    if (turn.experience) throw new Error('本轮已有一条项目经验，请勿覆盖。');
+    const item = parseExperience(input, turn.humanText);
+    const { ids: refs, local } = turn.reads.verify(item.refs, item.project, workspace);
+    const matchedCheck = !refs.length && !!turn.verified && sameProject(item.project, turn.verification?.cwd, workspace);
+    const ids = refs.length ? refs : turn.verified?.evidence.toolCallIds ?? (turn.failure ? [turn.failure] : turn.checks);
+    if (!ids.length) throw new Error('没有本轮可核对的依据，不记录猜测。');
+    const { sessionId, messageId, agentMessageId } = turn.user;
+    const evidence = { sessionId, messageId, agentMessageId, toolCallIds: [...ids] };
+    const proof = refs.length ? item.refs.join('、') : matchedCheck ? turn.verification!.proof : '本轮试验观察，未确立通用做法';
+    const strong = matchedCheck || (local && corroborated(item.refs));
+    const decide = (commit: boolean) => !local || (item.inject !== 'search-only' && !strong) ? 'review' : writer(item, proof, commit);
+    const planned = decide(false);
+    turn.experience = { item, evidence, matchedCheck, commit: () => planned === 'save' ? decide(true) : planned };
+    return planned;
+  }
+
+  /** Write-only staging. No access to previously collected drafts, including this session's. */
+  suggest(chat: LearnScope, input: Partial<Suggestion>): void {
+    const turn = this.turns.get(chat.sessionId);
+    if (!this.allows(chat) || !turn?.user || turn.review || !turn.humanText || !SAFE_REF.test(chat.sessionId)) {
+      throw new Error('只允许在主人私聊的普通对话中暂存候选。');
+    }
+    if (!validSuggestion(input)) throw new Error('候选须简短脱敏，包含做法、依据和建议位置。');
+    const { category, summary, basis, target, project, topic } = input;
+    const raw = normalized(turn.humanText);
+    const proposed = [summary, basis, target, project ?? '', topic ?? ''].map(normalized);
+    if (category !== 'method' && (/^(好|好的|行|可以|嗯|收到|没问题|对|yes|ok)$/u.test(raw)
+        || /转发|引用如下|举例|(?:^|\n)\s*>/u.test(turn.humanText))) throw new Error('请只提交本轮明确的纠正或偏好。');
+    if (proposed.some(s => (s.length >= 8 && raw.includes(s)) || (raw.length >= 6 && s.includes(raw)))) {
+      throw new Error('请概括经验，不要摘录对话。');
+    }
+    if (category === 'method' && !turn.checks.length) throw new Error('尚无本轮可核对的验证结果。');
+    const { sessionId, messageId, agentMessageId } = turn.user;
+    const toolCallIds = category === 'method' ? turn.verified?.evidence.toolCallIds ?? [...turn.checks] : undefined;
+    turn.daily.set(category, { category, summary, basis, target, ...(project && { project }), ...(topic && { topic }),
+      evidence: { sessionId, messageId, agentMessageId, toolCallIds } });
+  }
+
+  collectDaily(covered: (seed: DailySeed) => boolean): void {
+    const owner = this.getOwner()?.trim();
+    if (owner) collectDaily(this.dir(owner), covered);
   }
 
   observeTool(chat: LearnScope, exec: LearnExec, result: LearnResult): void {
@@ -170,6 +252,12 @@ export class LearnInbox {
     const turn = this.turns.get(chat.sessionId);
     if (!turn?.user || turn.review) return;
     const value = object(result.value);
+    if (exec.name === 'read' && value) turn.reads.observe(exec.callId, value);
+    if (exec.name === 'qqbot_notes' && value?.action === 'save' && value.file === '人类观察日记.md') {
+      const proposal = diarySuggestion(object(exec.arguments) ?? {});
+      const { sessionId, messageId, agentMessageId } = turn.user;
+      if (proposal) turn.daily.set('correction', { ...proposal, evidence: { sessionId, messageId, agentMessageId, toolCallIds: [exec.callId] } });
+    }
     const patched = exec.name === 'apply_patch' && value?.cancelled === false && Array.isArray(value.operations)
       && value.operations.length > 0 && value.operations.every(op => object(op)?.status === 'completed');
     const edited = (exec.name === 'edit' || exec.name === 'write') && typeof value?.path === 'string'
@@ -177,23 +265,53 @@ export class LearnInbox {
     if (patched || edited) {
       turn.revision++;
       turn.lastEdit = exec.callId;
+      turn.experience = undefined;
+      turn.reads.clear();
+      turn.failure = undefined;
       turn.verified = undefined; // A later edit invalidates earlier verification.
+      turn.checks = [];
+      turn.daily.delete('method');
       return;
+    }
+    // An observed artifact or command is a pointer for human review, never proof by itself.
+    const shell = exec.name === 'pwsh' || exec.name === 'bash';
+    if (shell && value?.kind === 'foreground' && typeof value.exitCode === 'number' && value.exitCode !== 0
+        && !value.timedOut && !value.aborted && !value.signal && !object(value.sandbox)?.denied) {
+      turn.failure = exec.callId;
+      turn.experience = undefined;
+      turn.verified = undefined;
+      turn.daily.delete('method');
+      turn.checks = [];
+    }
+    if ((shell && value?.kind === 'foreground' && value.exitCode === 0 && !value.timedOut && !value.aborted && !value.signal
+          && !object(value.sandbox)?.denied && typeof object(value.stdout)?.text === 'string' && String(object(value.stdout)?.text).trim())
+        || (exec.name === 'office_render' && Array.isArray(value?.images) && value.images.length)
+        || (exec.name === 'read_image' && value?.image)) {
+      turn.checks.push(exec.callId);
+      if (turn.checks.length > 3) turn.checks.shift();
     }
     const check = checkRun(exec, result);
     if (!check) return;
     const previous = turn.failed.get(check.key);
     if (check.failed > 0) {
       turn.verified = undefined;
+      turn.daily.delete('method');
+      turn.checks = [];
       if (turn.failed.size < MAX_PENDING || previous) {
         turn.failed.set(check.key, { callId: exec.callId, revision: turn.revision, total: check.failed + check.passed });
       }
     } else if (previous && previous.total === check.passed && previous.revision < turn.revision && turn.lastEdit && previous.callId !== exec.callId) {
+      const suites = check.target.split(' ').map(path => path.split('/').pop()!);
+      turn.verification = { cwd: check.cwd, proof: suites.join('、') + ' 先失败，修改后同命令复验 ' + check.passed + ' 项全过' };
       turn.verified = {
         kind: 'verified-check',
         summary: 'Vitest：同一检查 ' + check.target + ' 曾失败，改动后复验 ' + check.passed + ' 项通过；修正做法和适用范围需回看证据。',
         evidence: { sessionId: chat.sessionId, toolCallIds: [previous.callId, turn.lastEdit, exec.callId] },
       };
+      const suite = suites[0]!;
+      turn.daily.set('method', { category: 'method', evidence: turn.verified.evidence,
+        summary: '排查 ' + suite + ' 相关回归时，保留相同测试集对比修复前后结果，核对修复步骤是否可复用。',
+        basis: '定向 Vitest 先失败，修改后同一命令复验 ' + check.passed + ' 项全过', target: '项目排障笔记' });
     }
   }
 
@@ -206,39 +324,26 @@ export class LearnInbox {
   private save(chat: LearnScope, input: DraftInput): void {
     if (!SAFE_REF.test(chat.sessionId)) return;
     const id = digest([input.kind, input.evidence.messageId ?? input.evidence]);
-    const dir = this.dir(chat.peerId);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const temp = join(dir, '.' + randomUUID() + '.tmp');
-    const target = join(dir, id + '.json');
-    const draft: LearnDraft = { id, ...input, createdAt: new Date().toISOString() };
-    const payload = JSON.stringify(draft);
-    try {
-      writeFileSync(temp, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      try {
-        linkSync(temp, target); // Atomic publish; replay cannot overwrite a draft.
-      } catch (linkErr) {
-        const code = object(linkErr)?.code;
-        if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP' || code === 'EXDEV') {
-          writeFileSync(target, payload, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-        } else {
-          throw linkErr;
-        }
-      }
-    } catch (err) {
-      if (object(err)?.code !== 'EEXIST') throw err;
-    } finally {
-      try { unlinkSync(temp); } catch { /* no temp file */ }
-    }
+    publishOnce(this.dir(chat.peerId), id + '.json', { id, ...input, createdAt: new Date().toISOString() });
   }
 
-  list(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean): LearnDraft[] {
+  list(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean): (LearnDraft | DailyDraft)[] {
+    return this.page(chat, limit, hostRequest).drafts;
+  }
+
+  page(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean, offset = 0): {
+    drafts: (LearnDraft | DailyDraft)[]; total: number; nextOffset?: number;
+  } {
     const owner = this.getOwner()?.trim();
     if (!owner || (chat && !this.allows(chat)) || !(hostRequest ?? (chat && this.canReview(chat)))) {
       throw new Error('请在主人私聊或本地主人会话显式发起 /learn 后读取经验草稿。');
     }
     const dir = this.dir(owner);
     let files: string[];
-    try { files = readdirSync(dir); } catch (err) { if (object(err)?.code === 'ENOENT') return []; throw err; }
+    try { files = readdirSync(dir); } catch (err) {
+      if (object(err)?.code === 'ENOENT') return { drafts: [], total: 0 };
+      throw err;
+    }
     const found: LearnDraft[] = [];
     for (const file of files) {
       if (!/^[a-f0-9]{64}\.json$/u.test(file)) continue;
@@ -250,7 +355,14 @@ export class LearnInbox {
       if (!candidate || candidate.id !== file.slice(0, -5) || typeof candidate.summary !== 'string' || typeof candidate.createdAt !== 'string' || !candidate.evidence) continue;
       found.push(candidate as LearnDraft);
     }
-    return found.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
-      .slice(0, Number.isSafeInteger(limit) ? Math.max(1, Math.min(12, limit)) : 8);
+    const daily = dailyDrafts(dir);
+    const refs = new Set(daily.flatMap(d => [d, ...(d.related ?? [])].map(({ evidence }) =>
+      digest([d.category, evidence.sessionId, d.category === 'method' ? evidence.toolCallIds : evidence.messageId]))));
+    const unmatched = found.filter(d => !refs.has(digest([d.kind === 'verified-check' ? 'method' : d.kind, d.evidence.sessionId,
+      d.kind === 'verified-check' ? d.evidence.toolCallIds : d.evidence.messageId])));
+    const sorted = [...daily, ...unmatched].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+    const from = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+    const to = from + (Number.isSafeInteger(limit) ? Math.max(1, Math.min(12, limit)) : 8);
+    return { drafts: sorted.slice(from, to), total: sorted.length, ...(to < sorted.length ? { nextOffset: to } : {}) };
   }
 }

@@ -61,6 +61,38 @@ describe('人设提示词注入', () => {
     expect(sections.some((s) => s.name === 'qqbot:notes-index')).toBe(false);
   });
 
+  it.each([['group', 'owner', false], ['c2c', 'visitor', false], ['c2c', 'owner', true]] as const)(
+    '日终候选提示仅用于主人普通私聊：%s %s', async (scope, peerId, allowed) => {
+      const agent = { session: { id: 'private' } };
+      let assemble!: Assemble;
+      const manager = createSessionManagerHarness({
+        ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
+        config: {}, getEffectiveModel: () => undefined,
+        findByAgent: () => ({ scope, peerId, agent }),
+        learnInbox: { allows: (chat: { scope: string; peerId: string }) => chat.scope === 'c2c' && chat.peerId === 'owner' },
+      });
+      manager['registerScopePromptInjection']();
+      const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
+      expect(sections.some(s => s.name === 'qqbot:learn-candidates' && s.text.includes('action="suggest"'))).toBe(allowed);
+    });
+
+  it('区分主人普通项目经验和审批草稿，不向群聊开放项目经验提示', async () => {
+    const agent = { session: { id: 'project-owner' } };
+    let assemble!: Assemble;
+    const manager = createSessionManagerHarness({
+      ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
+      config: {}, getEffectiveModel: () => undefined,
+      findByAgent: () => ({ scope: 'c2c', peerId: 'owner', agent }),
+      notesStore: { formatNotesIndex: () => '' }, learnInbox: { allows: () => true },
+    });
+    manager['registerScopePromptInjection']();
+    const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
+    const entry = sections.find(s => s.name === 'qqbot:learn-candidates')!.text;
+    expect(entry).toContain('action="experience"');
+    expect(entry).toContain('PITFALLS.md');
+    expect(entry).toContain('待审箱不自动转正');
+  });
+
   it('方法论目录在群聊、主人私聊、跑团和战斗子 agent 之间隔离；同一范围同一 epoch 锁住', async () => {
     const root = mkdtempSync(join(tmpdir(), 'persona-index-'));
     try {

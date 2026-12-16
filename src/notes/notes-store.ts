@@ -453,6 +453,8 @@ function matchTargetRef(ref: string, candidate: Pick<IndexedChunk, 'file' | 'hea
     || candidate.heading === normRef;
 }
 
+export const PROJECT_EXPERIENCE_SOURCE = '项目归纳';
+
 /** Indexed notes use the same visibility rules in the catalog and on-demand search. */
 function matchesChunkScope(meta: NoteMeta, context: NoteQueryContext, query = ''): boolean {
   if (meta.inject !== 'index') return matchesNoteScope(meta, context, query);
@@ -461,7 +463,8 @@ function matchesChunkScope(meta: NoteMeta, context: NoteQueryContext, query = ''
     ...context,
     unscoped: false,
     // A trusted session already sees the project entry; searching it need not repeat its project slug.
-    ...(context.allowQueryProjectMatch === true && meta.scope.projects?.length ? { projects: meta.scope.projects } : {}),
+    ...(meta.source !== PROJECT_EXPERIENCE_SOURCE && context.allowQueryProjectMatch === true && meta.scope.projects?.length
+      ? { projects: meta.scope.projects } : {}),
   }, query);
 }
 

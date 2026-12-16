@@ -14,13 +14,13 @@ import {
   chatKeyOf,
   chatNotesDir,
   formatConflictsSummary,
-  type NoteInjectPolicy,
   type NoteQueryContext,
   type NoteScene,
   type NotesStore,
   type SaveNoteResult,
 } from './notes-store.ts';
 import { deriveProjectsFromCwd } from './note-metadata.ts';
+import { assessExperience, saveExperience, type ExperienceInput } from './project-experience.ts';
 import { findDmSecret } from '../features/campaign-secrets.ts';
 import { NOTE_STATS_VIEWS, type NoteStatsView } from '../features/note-stats.ts';
 
@@ -31,7 +31,7 @@ export const NOTES_MANAGE_TOOL_NAME = 'qqbot_notes_manage';
 const SEARCH_SNIPPET_CHARS = 800;
 
 const NOTES_DESCRIPTION =
-  'Search scoped long-term notes or save distilled guidance, including on-demand methodology entries. For /learn, search first; use a question title + `召回正文：` + `依据：`. Scope private notes to the right chat; never save DM secrets.';
+  'Search scoped notes or save guidance. Owner DM: experience records a project trial or verified lesson directly from this ordinary turn, never from /learn drafts. Search first; use a question title. Keep private notes scoped; never save DM secrets.';
 
 const MANAGE_DESCRIPTION =
   'Owner-only (owner c2c/local) notes maintenance: stats (injection/relevance ledger), mute/unmute (auto-injection), revise (exact `expected_content` -> `content`), supersede, archive (moves to .archive/).';
@@ -75,15 +75,12 @@ interface ToolsRegistryLike {
   register(definition: unknown): unknown;
 }
 
-interface NotesArgs {
-  action: 'search' | 'save';
+interface NotesArgs extends ExperienceInput {
+  action: 'search' | 'save' | 'experience';
   query?: string;
   limit?: number;
-  project?: string;
   persona?: string;
   all_scopes?: boolean;
-  title?: string;
-  content?: string;
   file?: string;
   scope?: 'shared' | 'chat';
   projects?: string[];
@@ -91,8 +88,6 @@ interface NotesArgs {
   scenes?: NoteScene[];
   operations?: string[];
   triggers?: string[];
-  inject?: NoteInjectPolicy;
-  when?: string;
   budget_chars?: number;
   supersedes?: string[];
 }
@@ -161,14 +156,16 @@ export function registerNotesTools(
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['search', 'save'] },
+        action: { type: 'string', enum: ['search', 'save', 'experience'] },
         query: { type: 'string', description: 'search: required keywords.' },
         limit: { type: 'integer', description: 'search: 1-8 (default 4).' },
-        project: { type: 'string', description: 'search: project filter.' },
+        project: { type: 'string', description: 'search: project filter. experience: required single project slug.' },
+        basis: { type: 'string', description: 'experience: short anonymized observation, test result or contrary evidence.' },
+        refs: { type: 'array', maxItems: 4, items: { type: 'string' }, description: 'experience: file:line references read this turn, basename only. Cite documentation and implementation for source checks.' },
         persona: { type: 'string', description: 'search: persona filter.' },
         all_scopes: { type: 'boolean', description: 'search (owner/local): bypass project/persona/scene/model filters for non-index notes.' },
-        title: { type: 'string', description: 'save: required short title.' },
-        content: { type: 'string', description: 'save: required distilled markdown body.' },
+        title: { type: 'string', description: 'save/experience: short question. Reuse it for the same issue.' },
+        content: { type: 'string', description: 'save: distilled markdown body. experience: one anonymized line on what failed or what to do next and its limits.' },
         file: { type: 'string', description: 'save: existing filename to append.' },
         scope: {
           type: 'string',
@@ -199,9 +196,9 @@ export function registerNotesTools(
         inject: {
           type: 'string',
           enum: ['auto', 'index', 'search-only'],
-          description: 'save: auto (default), index (list methodology; body on demand or explicit trigger), or search-only.',
+          description: 'auto: verified fact (save default); index: verified method; search-only: evidence only (experience default).',
         },
-        when: { type: 'string', description: 'save: one-line applicability condition for an index entry.' },
+        when: { type: 'string', description: 'Applicability condition; required for experience.' },
         budget_chars: {
           type: 'integer',
           description: 'save: auto-inject char budget (60-2000).',
@@ -294,6 +291,26 @@ export function registerNotesTools(
           };
         });
         return { action: 'search', query, hits };
+      }
+
+      if (input.action === 'experience') {
+        const agent = exec.agent as DshAgent | undefined;
+        const record = agent && manager.findByAgent(agent);
+        const inbox = manager.learnInbox;
+        if (!agent?.session?.id || !record || record.sessionId !== agent.session.id || !inbox?.allows(record)
+            || manager.dndService?.active(record.sessionKey)) throw new Error('项目归纳仅限主人当前非跑团私聊。');
+        if (Object.keys(input).some(key => !['action', 'project', 'title', 'when', 'basis', 'content', 'inject', 'refs'].includes(key))) {
+          throw new Error('项目经验固定为当前私聊、单个项目，仅新增，不接受自选文件、共享或替代设置。');
+        }
+        const decision = inbox.stageExperience(record, input, dirname(store.root), (item, proof, commit) => {
+          const outcome = assessExperience(store, record.peerId, item);
+          if (commit && outcome === 'save') saveExperience(store, record.peerId, item, proof);
+          return outcome;
+        });
+        const message = decision === 'duplicate' ? '已有相同结论，不重复写入。'
+          : decision === 'review' ? '需人工核对证据、范围或冲突。仅暂存待审，不写正式笔记。'
+            : '项目经验已暂存，正常结束且证据仍有效时写入当前私聊，方式：' + (input.inject ?? 'search-only') + '。';
+        return { action: 'experience', decision, message };
       }
 
       if (input.action !== 'save') {
