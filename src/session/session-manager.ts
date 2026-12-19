@@ -1856,6 +1856,7 @@ export class SessionManager {
             ...rest,
             ...(campaignRunning ? { scenes: ['dnd'] as const } : {}),
             operations: [...operations],
+            forInjection: true,
             allowQueryProjectMatch: false,
           }), 1200, signal);
       } catch {
@@ -1988,6 +1989,12 @@ export class SessionManager {
   /** 账本概览保留历史；只让低分清单跟随当前索引和静音策略。 */
   public noteStats(view: NoteStatsView, limit: number): string | undefined {
     if (this.noteMetrics === undefined) return undefined;
+    if (view === 'search' || view === 'types') {
+      const owner = this.config.ownerOpenid?.trim() ?? '';
+      const visible = owner
+        ? this.notesStore?.visibleHeadings(this.buildNoteQueryContext('c2c', owner)) ?? [] : [];
+      return this.noteMetrics.usageReport(owner, view, visible, limit);
+    }
     const rows = this.noteMetrics.summary(Number.POSITIVE_INFINITY);
     const notes = this.config.notes;
     const canInject = notes?.autoInject === true && notes.injectTopK > 0
@@ -2024,8 +2031,14 @@ export class SessionManager {
    * 打分异步进行，不等结果。
    */
   settleNoteInjection(record: SessionRecord, ok: boolean, turn?: NoteTurnSummary): void {
-    this.operationRecalls.delete(record.sessionKey);
+    const tracked = this.operationRecalls.delete(record.sessionKey);
     const pending = this.pendingNoteInjections.get(record.sessionKey);
+    const owner = this.config.ownerOpenid?.trim();
+    if (tracked && ok && owner && record.scope === 'c2c' && record.peerId === owner
+        && !pending?.campaignRunning && !this.dndService?.active(record.sessionKey)
+        && (!pending || Date.now() - pending.at <= NOTE_INJECTION_TTL_MS)) {
+      this.noteMetrics?.recordOwnerUsage(owner, { type: 'turn', hits: pending?.hits ?? [] });
+    }
     if (pending === undefined) return;
     this.pendingNoteInjections.delete(record.sessionKey);
     // 登记后一直没等到自己那一轮（消息被丢弃、会话创建失败），别让后来不相干的一轮替它结算

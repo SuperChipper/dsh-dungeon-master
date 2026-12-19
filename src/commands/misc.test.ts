@@ -72,15 +72,37 @@ describe('/stop', () => {
 });
 
 describe('/steer', () => {
-  function makeRunningTurn() {
-    const agent = { status: 'running', followup: vi.fn(), cancel: vi.fn(), steer: vi.fn(), session: { id: 's1' } };
+  function makeSteerHarness(running: boolean) {
+    const agent = {
+      status: running ? 'running' : 'idle',
+      followup: vi.fn(),
+      cancel: vi.fn(),
+      steer: vi.fn(),
+      whenIdle: vi.fn().mockResolvedValue(undefined),
+      session: { id: 's1' },
+    };
+    const record = {
+      agent,
+      replyTarget: { scope: 'c2c', targetId: 'user-1' } as Record<string, unknown>,
+      lastActivity: 0,
+    };
     const turnSteer = new TurnSteerTracker();
-    const manager = { getRunningAgent: () => agent as never, findByAgent: () => undefined, turnSteer };
-    return { agent, turnSteer, routeCommand: setup(manager) };
+    const noteSender = vi.fn();
+    const getOrCreate = vi.fn().mockResolvedValue(record);
+    const routeDndRecord = vi.fn().mockImplementation(async (r) => r);
+    const manager = {
+      getRunningAgent: () => (running ? agent : undefined) as never,
+      findByAgent: () => record as never,
+      getOrCreate,
+      routeDndRecord,
+      noteSender,
+      turnSteer,
+    };
+    return { agent, record, turnSteer, getOrCreate, routeDndRecord, noteSender, routeCommand: setup(manager) };
   }
 
   it('生成中打断旧输出，仅提交补充内容', async () => {
-    const { agent, turnSteer, routeCommand } = makeRunningTurn();
+    const { agent, turnSteer, routeCommand } = makeSteerHarness(true);
     turnSteer.onStreamStart(agent.session.id);
     const { ctx, bot, replyTarget } = makeContext('/steer 改成三点');
     const next = vi.fn();
@@ -97,7 +119,7 @@ describe('/steer', () => {
   });
 
   it('工具执行中投递到下一步边界', async () => {
-    const { agent, turnSteer, routeCommand } = makeRunningTurn();
+    const { agent, turnSteer, routeCommand } = makeSteerHarness(true);
     turnSteer.onSessionEvent(agent.session.id, { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call' }] } } });
     const { ctx } = makeContext('/steer 查完给个摘要');
 
@@ -108,30 +130,49 @@ describe('/steer', () => {
     expect(agent.followup).not.toHaveBeenCalled();
   });
 
-  it('准备阶段原轮次结束时提示用户，原指令不自动开新轮', async () => {
-    const { agent, turnSteer, routeCommand } = makeRunningTurn();
+  it('准备阶段原轮次结束时，等待空闲并自动退化为开启新轮次（不打回消息）', async () => {
+    const { agent, turnSteer, getOrCreate, routeDndRecord, noteSender, routeCommand } = makeSteerHarness(true);
     turnSteer.markSubmitting(agent.session.id);
-    const { ctx, bot, replyTarget } = makeContext('/steer 改成三点');
+    const { ctx, bot } = makeContext('/steer 改成三点');
 
     const running = routeCommand(ctx, vi.fn());
     turnSteer.onSessionEvent(agent.session.id, { type: 'turn/end', data: {} });
     await running;
 
     expect(agent.cancel).not.toHaveBeenCalled();
-    expect(agent.followup).not.toHaveBeenCalled();
     expect(agent.steer).not.toHaveBeenCalled();
-    expect(bot.sendText).toHaveBeenCalledWith(replyTarget, '原轮次已结束，请直接发送补充内容。');
+    expect(agent.whenIdle).toHaveBeenCalledOnce();
+    expect(getOrCreate).toHaveBeenCalledOnce();
+    expect(routeDndRecord).toHaveBeenCalledOnce();
+    expect(noteSender).toHaveBeenCalledWith(expect.anything(), 'user-1');
+    expect(agent.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      content: [{ type: 'text', text: '改成三点' }],
+    }));
+    expect(bot.sendText).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['/steer', '用法：/steer <补充内容>'],
-    ['/steer 改成三点', '当前没有进行中的对话轮次'],
-  ])('空参数或空闲时提示用户（%s）', async (content, reply) => {
-    const routeCommand = setup({ getRunningAgent: () => undefined });
-    const { ctx, bot, replyTarget } = makeContext(content);
+  it('空闲/未进行会话时直接退化为新消息开启新轮次（不打回）', async () => {
+    const { agent, record, turnSteer, getOrCreate, routeDndRecord, noteSender, routeCommand } = makeSteerHarness(false);
+    const { ctx, bot } = makeContext('/steer 改成三点');
 
     await routeCommand(ctx, vi.fn());
 
-    expect(bot.sendText).toHaveBeenCalledExactlyOnceWith(replyTarget, reply);
+    expect(getOrCreate).toHaveBeenCalledOnce();
+    expect(routeDndRecord).toHaveBeenCalledOnce();
+    expect(noteSender).toHaveBeenCalledWith(record, 'user-1');
+    expect(turnSteer.phaseOf(agent.session.id)).toBe('preparing');
+    expect(agent.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      content: [{ type: 'text', text: '改成三点' }],
+    }));
+    expect(bot.sendText).not.toHaveBeenCalled();
+  });
+
+  it('空参数时提示用法', async () => {
+    const { routeCommand } = makeSteerHarness(false);
+    const { ctx, bot, replyTarget } = makeContext('/steer');
+
+    await routeCommand(ctx, vi.fn());
+
+    expect(bot.sendText).toHaveBeenCalledExactlyOnceWith(replyTarget, '用法：/steer <补充内容>');
   });
 });

@@ -5,11 +5,11 @@
 import type { NoteStatRow } from '../notes/note-metrics.ts';
 
 /** low = 相关分最低的；top = 注入最多的；muted = 已静音的 */
-export type NoteStatsView = 'low' | 'top' | 'muted';
+export const NOTE_STATS_VIEWS = ['low', 'top', 'muted', 'search', 'types'] as const;
+export type NoteStatsView = typeof NOTE_STATS_VIEWS[number];
+type InjectionView = Exclude<NoteStatsView, 'search' | 'types'>;
 
-export const NOTE_STATS_VIEWS: readonly NoteStatsView[] = ['low', 'top', 'muted'];
-
-export function pickNoteStats(rows: readonly NoteStatRow[], view: NoteStatsView, limit: number): NoteStatRow[] {
+export function pickNoteStats(rows: readonly NoteStatRow[], view: InjectionView, limit: number): NoteStatRow[] {
   const n = Math.max(1, Math.floor(limit));
   if (view === 'muted') {
     return rows.filter((row) => row.mutedAt !== undefined).sort((a, b) => (b.mutedAt ?? 0) - (a.mutedAt ?? 0)).slice(0, n);
@@ -28,7 +28,7 @@ function line(row: NoteStatRow, index: number, showMute: boolean): string {
   return `${index + 1}. ${relevance} · 注入 ${row.injected} 次${muted}\n   ${row.file} › ${row.heading}`;
 }
 
-const TITLES: Record<NoteStatsView, string> = {
+const TITLES: Record<InjectionView, string> = {
   low: '相关分最低（当前可自动注入）',
   top: '注入最多',
   muted: '已静音',
@@ -36,7 +36,7 @@ const TITLES: Record<NoteStatsView, string> = {
 
 /** 概览一行 + 所选视图的清单 */
 export function renderNoteStats(
-  rows: readonly NoteStatRow[], view: NoteStatsView, limit: number, judgeEnabled: boolean,
+  rows: readonly NoteStatRow[], view: InjectionView, limit: number, judgeEnabled: boolean,
   lowRows: readonly NoteStatRow[],
 ): string {
   const injected = rows.reduce((sum, row) => sum + row.injected, 0);

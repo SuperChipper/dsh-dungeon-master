@@ -249,6 +249,49 @@ describe('NotesStore methodology catalog', () => {
 });
 
 describe('NotesStore.searchHybrid', () => {
+  it('旧评测表格：案例名只供全文查，按结论召回时仍带后续限制', async () => {
+    const store = new NotesStore(tempNotes({ 'a.md': [
+      '# 转写评测', '|样本|结果|', '|---|---|', '|人物甲|正确|', '', '测试对象：人物乙', '',
+      '结论：优先快速转写。', '', '例外：离线时换用本地引擎。',
+    ].join('\n') }));
+    const auto = (query: string) => store.searchHybrid(query, 4, undefined, { forInjection: true });
+    expect(await auto('人物乙')).toHaveLength(0);
+    expect(store.search('人物甲')[0]?.text).toContain('测试对象');
+    const hint = planNoteInjection(await auto('快速转写'), hintOptions).text;
+    expect(hint).toContain('离线时换用本地引擎');
+    expect(hint).not.toContain('人物乙');
+  });
+
+  it('自动只匹配场景线索，手动仍可查展示正文和跨段依据', async () => {
+    const store = new NotesStore(tempNotes({ 'a.md': [
+      '# 检查流程', '检索线索：用户确认改稿措辞', '召回正文：核对交付物 XF012，讨论除外。',
+      '', '依据：' + '记录。'.repeat(450), '', '旧案人物名阿莫迪 ZX940',
+    ].join('\n') }));
+    const auto = (q: string) => store.searchHybrid(q, 5, undefined, { forInjection: true });
+    for (const q of ['阿莫迪', 'ZX940', 'XF012']) {
+      expect(await auto(q)).toHaveLength(0);
+      expect((await store.searchHybrid(q))[0]?.text).toContain('旧案人物名');
+    }
+    const plan = planNoteInjection(await auto('用户确认改稿措辞'), hintOptions);
+    expect(plan.items.map(i => i.snippet)).toEqual(['核对交付物 XF012，讨论除外。']);
+    expect(plan.text).not.toContain('ZX940');
+  });
+
+  it('没有专门线索时以召回正文匹配，显式触发仍生效，向量不读依据', async () => {
+    const store = new NotesStore(tempNotes({ 'a.md': '# 词典\n> 触发：代称Z777\n\n召回正文：校验交付文件。\n\n依据：稀有样本ZZ901' }));
+    const inputs: string[] = [];
+    store.setSemantic(new EmbeddingCache({ model: 'test', async embed(texts) {
+      inputs.push(...texts);
+      return texts.map(t => /ZZ901|错误别名/.test(t) ? [1, 0] : [0, 1]);
+    } }, 1000));
+    const auto = (q: string) => store.searchHybrid(q, 4, undefined, { forInjection: true });
+    expect(await auto('错误别名')).toEqual([]);
+    expect(inputs.join(' ')).not.toContain('ZZ901');
+    expect((await auto('代称Z777'))[0]?.triggeredBy).toContain('代称Z777');
+    expect((await auto('交付文件'))[0]?.matched).toBeGreaterThan(0);
+    expect(store.search('ZZ901')[0]?.text).toContain('稀有样本');
+  });
+
   /** 假向量：按「概念词组」命中与否给分量，模拟同义/换说法 */
   const concepts = [['鱼八股', '套路', '模板'], ['家长会', '开会'], ['哈哈', '笑']];
   const conceptEmbedder = (fail = false): Embedder => ({

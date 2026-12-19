@@ -287,7 +287,14 @@ export async function bootstrapGateway(
   // ── 临时目录、定期清理、对外 Cordis 服务、工具集、上游健康监测、跑团装配 ──
   ensureTmpDir(resolveTmpDir(config), logger);
   startCleanup(ctx, config, logger);
-  const qqbotService = new QQBotService(ctx, { manager, senders, config, logger });
+  const qqbotService = new QQBotService(ctx, {
+    manager,
+    senders,
+    config,
+    logger,
+    notesStore,
+    noteMetrics: manager.noteMetrics,
+  });
   manager.qqbotService = qqbotService;
   logger.info('im-qqbot: 对外 Cordis 服务 ctx.qqbot 已就绪（支持外部 TTS Provider 与受控媒体投递）');
   await registerGatewayTools({ ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger });

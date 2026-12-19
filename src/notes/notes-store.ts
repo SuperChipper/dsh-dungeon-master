@@ -91,7 +91,7 @@ export interface NoteChunk {
   heading: string;
   text: string;
   /** Shared by all retrieval chunks of one marked section. */
-  section?: { text: string; recall: string };
+  section?: { text: string; recall: string; cue?: string };
   /** 解析并继承后的结构化元数据 */
   meta?: NoteMeta;
 }
@@ -237,9 +237,13 @@ export function tokenize(text: string): string[] {
   return tokens;
 }
 
-/** 参与检索/算向量的全文：标题路径 + 适用条件 + 正文 + 显式触发词 */
-function embeddingText(chunk: Pick<NoteChunk, 'heading' | 'text' | 'meta'>): string {
-  return [chunk.heading, chunk.meta?.when, chunk.text, chunk.meta?.triggers?.join(' ')].filter(Boolean).join('\n');
+/** 两条检索通道共享标题、条件和显式触发词，只有手动词面查询检索原始依据。 */
+function indexText(chunk: NoteChunk, body = chunk.text): string {
+  return [chunk.heading, chunk.meta?.when, body, chunk.meta?.triggers?.join(' ')].filter(Boolean).join('\n');
+}
+
+function embeddingText(chunk: NoteChunk): string {
+  return indexText(chunk, chunk.section?.cue ?? chunk.section?.recall ?? chunk.text);
 }
 
 function countTerms(tokens: string[]): Map<string, number> {
@@ -307,8 +311,7 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
     }
     const text = bodyLines.join('\n').trim();
     if (text.length === 0) return;
-    const recall = readRecallBody(text);
-    const section = recall === undefined ? undefined : { text, recall };
+    const section = readRecallSection(text) ?? tableConclusion(text);
     for (const part of splitLong(text)) {
       chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }), ...(indexHeading === undefined ? {} : { indexHeading }) });
     }
@@ -343,10 +346,23 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
 /** 归档目录：点开头，不进检索索引 */
 const ARCHIVE_DIR = '.archive';
 
-function readRecallBody(text: string): string | undefined {
-  const label = /^召回正文[：:]/u.exec(text);
+/** 旧评测没有正式标记。仅识别表格之后唯一的独立结论，保留结论后面的限制条件。 */
+function tableConclusion(text: string): NoteChunk['section'] {
+  const divider = /^\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*:?-{3,}:?/mu.exec(text);
+  if (!divider || /^(?:~~~|\x60{3})/mu.test(text)) return;
+  const labels = [...text.matchAll(/^结论[：:][ \t]*(.+)$/gmu)];
+  if (labels.length !== 1) return;
+  const label = labels[0]!;
+  if (divider.index >= label.index || !label[1]!.trim()) return;
+  return { text, cue: label[1]!.trim(), recall: text.slice(label.index) };
+}
+
+function readRecallSection(text: string): NoteChunk['section'] {
+  const label = /^(?:检索线索[：:]([^\n]*)\n\s*)?召回正文[：:]/u.exec(text);
   if (!label) return undefined;
-  return text.slice(label[0].length).split(/^依据[：:]/mu, 1)[0]!.trim();
+  const cue = label[1]?.trim();
+  const recall = text.slice(label[0].length).split(/^依据[：:]/mu, 1)[0]!.trim();
+  return { text, recall, ...(cue ? { cue } : {}) };
 }
 
 export interface ArchiveNoteResult {
@@ -512,12 +528,35 @@ function resolveSupersessionLinks(chunks: IndexedChunk[]): void {
   }
 }
 
+/** 自动检索将长依据的多个分块折回一节。两套词频及替代索引必须各自计算。 */
+function buildCorpus(source: MarkdownChunk[], automatic: boolean) {
+  const chunks: IndexedChunk[] = [];
+  const docFreq = new Map<string, number>();
+  let totalLength = 0;
+  let previous: NoteChunk['section'];
+  for (const chunk of source) {
+    const section = automatic ? chunk.section : undefined;
+    if (section && section === previous) continue;
+    previous = section;
+    const text = section?.cue ?? section?.recall ?? chunk.text;
+    const meta = chunk.meta ?? deriveDirMeta(chunk.file);
+    const tokens = tokenize(indexText(chunk, text));
+    const terms = countTerms(tokens);
+    for (const term of terms.keys()) docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
+    totalLength += tokens.length;
+    chunks.push({ ...chunk, text, meta: cloneNoteMeta(meta), rawMeta: cloneNoteMeta(meta),
+      replacedByIndices: [], terms, leafHeadingTerms: new Set(tokenize(chunk.heading.split(' › ').at(-1)!)), length: tokens.length });
+  }
+  resolveSupersessionLinks(chunks);
+  return { chunks, docFreq, avgLength: chunks.length > 0 ? totalLength / chunks.length : 0 };
+}
+
 export class NotesStore {
   public readonly root: string;
   private readonly logger: Logger | undefined;
-  private chunks: IndexedChunk[] = [];
-  private docFreq = new Map<string, number>();
-  private avgLength = 0;
+  private full = buildCorpus([], false);
+  private automatic = this.full;
+  private get chunks(): IndexedChunk[] { return this.full.chunks; }
   private signature = '';
   private lastScan = 0;
   private semantic: { cache: EmbeddingCache; gate: SemanticGate } | undefined;
@@ -538,7 +577,7 @@ export class NotesStore {
     this.semantic = cache === undefined ? undefined : { cache, gate };
     if (cache === undefined) return;
     this.refresh();
-    void cache.warm(this.chunks.map(embeddingText));
+    void cache.warm(this.automatic.chunks.map(embeddingText));
   }
 
   /**
@@ -565,23 +604,34 @@ export class NotesStore {
     query: string,
     limit = 5,
     chatKey?: string,
-    options: Omit<NoteQueryContext, 'chatKey'> = {},
+    options: Omit<NoteQueryContext, 'chatKey'> & { forInjection?: boolean } = {},
   ): Promise<NoteHit[]> {
     this.refresh();
-    const queryCtx: NoteQueryContext = { ...options, ...(chatKey === undefined ? {} : { chatKey }) };
+    const { forInjection, ...scope } = options;
+    const corpus = forInjection ? this.automatic : this.full;
+    const queryCtx: NoteQueryContext = { ...scope, ...(chatKey === undefined ? {} : { chatKey }) };
+    const rank = (similarity?: ReadonlyMap<string, number>) => this.rank(query, limit, queryCtx, similarity, corpus);
     const semantic = this.semantic;
-    if (semantic === undefined || this.chunks.length === 0) return this.rank(query, limit, queryCtx);
-    void semantic.cache.warm(this.chunks.map(embeddingText));
+    if (semantic === undefined || corpus.chunks.length === 0) return rank();
+    void semantic.cache.warm(this.automatic.chunks.map(embeddingText));
     const queryVector = await semantic.cache.embedQuery(query);
-    if (queryVector === undefined) return this.rank(query, limit, queryCtx);
+    if (queryVector === undefined) return rank();
 
     const vectors: Array<{ id: string; vector: Float32Array }> = [];
-    this.chunks.forEach((chunk, index) => {
+    corpus.chunks.forEach((chunk, index) => {
+      if (chunk.section && chunk.section === corpus.chunks[index - 1]?.section) return;
       if (!matchesChunkScope(chunk.meta, queryCtx, query)) return;
       const vector = semantic.cache.vectorFor(embeddingText(chunk));
       if (vector !== undefined) vectors.push({ id: String(index), vector });
     });
-    return this.rank(query, limit, queryCtx, gateSimilarities(queryVector, vectors, semantic.gate));
+    return rank(gateSimilarities(queryVector, vectors, semantic.gate));
+  }
+
+  /** 统计只展开当前范围仍可见的标题，查询本身不产生搜索记录。 */
+  public visibleHeadings(context: NoteQueryContext): Pick<NoteChunk, 'file' | 'heading'>[] {
+    this.refresh();
+    return this.chunks.filter(c => matchesChunkScope(c.meta, context))
+      .map(({ file, heading }) => ({ file, heading }));
   }
 
   /** 索引里有没有这一段（file + 完整标题路径） */
@@ -649,13 +699,15 @@ export class NotesStore {
     limit: number,
     queryCtx: NoteQueryContext,
     similarity?: ReadonlyMap<string, number>,
+    corpus = this.full,
   ): NoteHit[] {
+    const { chunks, docFreq, avgLength } = corpus;
     const queryTerms = [...new Set(tokenize(query))];
     const normalizedQuery = query.normalize('NFKC').toLowerCase();
-    if ((normalizedQuery.trim() === '' && !queryCtx.operations?.length) || this.chunks.length === 0) return [];
+    if ((normalizedQuery.trim() === '' && !queryCtx.operations?.length) || chunks.length === 0) return [];
 
-    const total = this.chunks.length;
-    const knownTerms = queryTerms.filter((term) => this.docFreq.has(term)).length;
+    const total = chunks.length;
+    const knownTerms = queryTerms.filter((term) => docFreq.has(term)).length;
 
     interface Candidate {
       id: string;
@@ -675,7 +727,7 @@ export class NotesStore {
     const candidates: Candidate[] = [];
     let anyTrigger = false;
 
-    this.chunks.forEach((chunk, index) => {
+    chunks.forEach((chunk, index) => {
       if (!matchesChunkScope(chunk.meta, queryCtx, query)) return;
       let score = 0;
       let matched = 0;
@@ -685,9 +737,9 @@ export class NotesStore {
         const tf = chunk.terms.get(term);
         if (tf === undefined) continue;
         matched++;
-        const df = this.docFreq.get(term) ?? 0;
+        const df = docFreq.get(term) ?? 0;
         const idf = Math.log(1 + (total - df + 0.5) / (df + 0.5));
-        const norm = BM25_K1 * (1 - BM25_B + BM25_B * (chunk.length / (this.avgLength || 1)));
+        const norm = BM25_K1 * (1 - BM25_B + BM25_B * (chunk.length / (avgLength || 1)));
         score += idf * ((tf * (BM25_K1 + 1)) / (tf + norm));
         matchedEntries.push({ term, idf, df });
       }
@@ -706,7 +758,7 @@ export class NotesStore {
 
       const distinctiveSet = new Set<string>();
       for (const term of chunk.terms.keys()) {
-        const df = this.docFreq.get(term) ?? 1;
+        const df = docFreq.get(term) ?? 1;
         if (term.length >= 2 && df <= distinctiveDfCutoff && !/^\d+$/.test(term)
           && !STOP_BIGRAMS.has(term) && !CONFLICT_META_TERMS.has(term)) distinctiveSet.add(term);
       }
@@ -736,7 +788,7 @@ export class NotesStore {
     // 含有它的段一定在 hits 里，这样被粗检索截断的段也能被捞回来
     const exact = scoreExact(
       query,
-      hits.filter((h) => h.matched > 0).map((hit) => ({ id: hit.id, text: embeddingText(hit.chunk), terms: hit.chunk.terms })),
+      hits.filter((h) => h.matched > 0).map((hit) => ({ id: hit.id, text: indexText(hit.chunk), terms: hit.chunk.terms })),
       candidates.length,
     );
 
@@ -817,7 +869,7 @@ export class NotesStore {
 
       if (chunk.meta.status === 'superseded') {
         for (const repIdx of chunk.replacedByIndices) {
-          const repChunk = this.chunks[repIdx];
+          const repChunk = chunks[repIdx];
           if (repChunk === undefined || repChunk.meta.status === 'superseded' || !matchesChunkScope(repChunk.meta, queryCtx, query)) continue;
           list.push({
             file: repChunk.file,
@@ -925,7 +977,7 @@ export class NotesStore {
       const publicMeta = cloneNoteMeta(chunk.meta);
       delete publicMeta.supersedes;
       delete publicMeta.supersededBy;
-      const visibleReplacement = chunk.replacedByIndices.map((i) => this.chunks[i]!).find((c) => matchesChunkScope(c.meta, queryCtx, query));
+      const visibleReplacement = chunk.replacedByIndices.map((i) => chunks[i]!).find((c) => matchesChunkScope(c.meta, queryCtx, query));
       if (visibleReplacement) publicMeta.supersededBy = `${visibleReplacement.file} › ${visibleReplacement.heading}`;
       result.push({
         file: chunk.file,
@@ -1091,7 +1143,7 @@ export class NotesStore {
   public revise(file: string, heading: string, expectedContent: string, content: string): string {
     if (!heading.trim() || !expectedContent.trim()) throw new Error('原节标题和审阅过的原文不能为空');
     const next = content.replace(/\r\n/g, '\n').trim();
-    if (!readRecallBody(next) || next.length > MAX_SAVE_CHARS || /^#{1,3}\s/m.test(next)) {
+    if (!readRecallSection(next)?.recall || next.length > MAX_SAVE_CHARS || /^#{1,3}\s/m.test(next)) {
       throw new Error('请提供带完整「召回正文：」的一节，保留依据，勿新增标题或超过字数上限');
     }
     const { source, lines, eol, target, firstNonEmpty } = this.sectionForEdit({ file, heading });
@@ -1223,7 +1275,7 @@ ${readFileSync(source, 'utf8')}
     if (signature === this.signature) return;
     this.signature = signature;
 
-    const chunks: IndexedChunk[] = [];
+    const source: MarkdownChunk[] = [];
     for (const file of files) {
       let markdown: string;
       try {
@@ -1231,33 +1283,11 @@ ${readFileSync(source, 'utf8')}
       } catch {
         continue;
       }
-      for (const chunk of chunkMarkdown(file.rel, markdown)) {
-        const meta = chunk.meta ?? deriveDirMeta(chunk.file);
-        const tokens = tokenize(embeddingText(chunk));
-        const leafHeadingTerms = new Set(tokenize(chunk.heading.split(' › ').at(-1)!));
-        chunks.push({
-          ...chunk,
-          meta: cloneNoteMeta(meta),
-          rawMeta: cloneNoteMeta(meta),
-          replacedByIndices: [],
-          terms: countTerms(tokens),
-          leafHeadingTerms,
-          length: tokens.length,
-        });
-      }
+      for (const chunk of chunkMarkdown(file.rel, markdown)) source.push(chunk);
     }
-
-    resolveSupersessionLinks(chunks);
-
-    const docFreq = new Map<string, number>();
-    let totalLength = 0;
-    for (const chunk of chunks) {
-      totalLength += chunk.length;
-      for (const term of chunk.terms.keys()) docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
-    }
-    this.chunks = chunks;
-    this.docFreq = docFreq;
-    this.avgLength = chunks.length > 0 ? totalLength / chunks.length : 0;
+    this.full = buildCorpus(source, false);
+    this.automatic = source.some(chunk => chunk.section) ? buildCorpus(source, true) : this.full;
+    const { chunks } = this.full;
     this.logger?.debug(`im-qqbot: 笔记索引重建 files=${files.length} chunks=${chunks.length}`);
   }
 

@@ -11,6 +11,7 @@ function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi
   const stub = {
     config: {
       appId: 'app-note-settle',
+      ownerOpenid: 'OWNER',
       provider: 'opencode-go',
       model: 'deepseek-v4.1-flash',
       notes: {
@@ -37,7 +38,7 @@ function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi
     noteMuted: () => false,
     pendingNoteInjections,
     operationRecalls,
-    noteMetrics: { recordInjection, recordJudgement },
+    noteMetrics: { recordInjection, recordJudgement, recordOwnerUsage: vi.fn() },
     noteJudge: { enqueue },
     sessionKey: (scope: string, peerId: string) => `qqbot:app-note-settle:${scope}:${peerId}`,
     getEffectiveModel: () => undefined,
@@ -47,6 +48,20 @@ function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi
 }
 
 describe('SessionManager 笔记注入与完成回复后结算打分', () => {
+  it('主人零注入回合也有观测，失败和重复结束不计，旧评分不变', async () => {
+    const { manager, stub, recordInjection } = makeManagerStub(vi.fn());
+    const record = { sessionKey: stub.sessionKey('c2c', 'OWNER'), scope: 'c2c', peerId: 'OWNER' } as SessionRecord;
+    stub.notesStore.searchHybrid.mockResolvedValue([]);
+    await manager.notesHint('没命中', 'c2c', 'OWNER');
+    expect(stub.notesStore.searchHybrid).toHaveBeenCalledWith('没命中', expect.any(Number), expect.anything(), expect.objectContaining({ forInjection: true }));
+    manager.settleNoteInjection(record, true);
+    manager.settleNoteInjection(record, true);
+    await manager.notesHint('失败的回合', 'c2c', 'OWNER');
+    manager.settleNoteInjection(record, false);
+    expect(stub.noteMetrics.recordOwnerUsage).toHaveBeenCalledExactlyOnceWith('OWNER', { type: 'turn', hits: [] });
+    expect(recordInjection).not.toHaveBeenCalled();
+  });
+
   it('群聊复用群记忆 + bot 发言上下文，并在回复完成后连同实际回复与工具名送入 NoteJudge', async () => {
     const spy = vi.spyOn(groupMemory, 'readRecentGroupMessages').mockReturnValue([
       { messageId: 'm1', senderId: 'u1', senderName: '阿明', content: '深渊巨口海报改好没', timestamp: 1000 },

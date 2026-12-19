@@ -1,6 +1,11 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
+import { NotesStore } from '../notes/notes-store.ts';
+import { NoteMetricsStore } from '../notes/note-metrics.ts';
 import type { ReplyTarget } from '../types.ts';
 import { QQBotService, type QQBotTtsProvider } from './public-service.ts';
 
@@ -18,6 +23,11 @@ function createDeps() {
       currentId: vi.fn(() => 'dragon'),
       current: vi.fn(() => ({ id: 'dragon', name: '肥龙', names: [], prompt: 'p', voiceId: 'v-dragon' })),
       defaultPersona: vi.fn(() => ({ id: 'default', name: '肥鱼', names: [], prompt: 'p', voiceId: 'v-default' })),
+      find: vi.fn((idOrName: string) => (
+        idOrName === 'Gemini' || idOrName === '哈基米'
+          ? { id: 'Gemini', name: '哈基米', names: ['哈基米', '吉米', '猫猫'], prompt: '你是哈基米' }
+          : undefined
+      )),
     },
   };
   const rememberMediaCb = vi.fn();
@@ -191,5 +201,113 @@ describe('QQBotService (ctx.qqbot)', () => {
 
     await expect(service.sendText('invalid-target', 'hi')).rejects.toThrow('无效的发送目标字符串');
     await expect(service.sendText({ id: 'unknown-agent' }, 'hi')).rejects.toThrow('无法从该 agent 解析 QQ 会话');
+  });
+
+  it('formatLocalNotesIndex / recallLocalNotes / formatNotesRecallMessage 仅读共享区与主人私聊区并遵守静音与隔离', async () => {
+    const root = new Context();
+    const deps = createDeps();
+    const notesRoot = mkdtempSync(join(tmpdir(), 'qqbot-svc-notes-'));
+    mkdirSync(join(notesRoot, 'chats', 'c2c_owner-1'), { recursive: true });
+    mkdirSync(join(notesRoot, 'chats', 'c2c_other-2'), { recursive: true });
+    mkdirSync(join(notesRoot, 'chats', 'group_g-1'), { recursive: true });
+
+    writeFileSync(
+      join(notesRoot, '共享方法.md'),
+      '# 共享构建流程\n\n> 注入：目录 · 何时：发布构建前\n\n先跑 typecheck 再打包。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'c2c_owner-1', '主人偏好.md'),
+      '# 读者断点审稿法\n\n> 注入：目录 · 何时：审稿文稿时\n\n先找读者第一次会误解的断点。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'c2c_owner-1', '技术方案.md'),
+      '# 技术方案写法\n\n> 触发词：技术方案\n\n先讲改哪里和改完会怎样。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'c2c_other-2', '别人私聊.md'),
+      '# 他人秘密\n\n> 注入：目录 · 何时：他人私聊时\n\n绝对不能泄露给本机。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'c2c_other-2', '他人方案.md'),
+      '# 他人技术方案\n\n> 触发词：技术方案\n\n绝对不能泄露给本机。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'group_g-1', '群聊笔记.md'),
+      '# 群聊秘密\n\n> 注入：目录 · 何时：群聊时\n\n群私有笔记不应被本机召回。',
+      'utf8',
+    );
+    writeFileSync(
+      join(notesRoot, 'chats', 'group_g-1', '群聊方案.md'),
+      '# 群聊技术方案\n\n> 触发词：技术方案\n\n群私有笔记不应被本机召回。',
+      'utf8',
+    );
+
+    const notesStore = new NotesStore(notesRoot);
+    const noteMetrics = new NoteMetricsStore(join(notesRoot, '.metrics.json'));
+    const service = new QQBotService(root, {
+      manager: deps.manager as never,
+      senders: deps.senders as never,
+      config: { ...deps.config, notes: { enabled: true, root: notesRoot, autoInject: true, injectTopK: 4, injectMaxChars: 800, injectMinCoverage: 0.3 } } as unknown as ImQQBotConfig,
+      logger: deps.logger as never,
+      notesStore,
+      noteMetrics,
+    });
+
+    const idxAll = service.formatLocalNotesIndex();
+    expect(idxAll).toContain('共享构建流程');
+    expect(idxAll).toContain('读者断点审稿法');
+    expect(idxAll).not.toContain('他人秘密');
+    expect(idxAll).not.toContain('群聊秘密');
+
+    const idxSharedOnly = service.formatLocalNotesIndex({ includeOwnerNotes: false });
+    expect(idxSharedOnly).toContain('共享构建流程');
+    expect(idxSharedOnly).not.toContain('读者断点审稿法');
+
+    const recall = await service.recallLocalNotes('这个技术方案怎么写');
+    expect(recall).toBeDefined();
+    expect(recall!.text).toContain('先讲改哪里和改完会怎样');
+    expect(recall!.text).not.toContain('绝对不能泄露给本机');
+    expect(recall!.text).not.toContain('群私有笔记不应被本机召回');
+
+    const msg = service.formatNotesRecallMessage(recall!.text, recall!.summary);
+    expect(msg.source).toMatchObject({ kind: 'qqbot-notes-recall', form: 'notice' });
+
+    // 手动静音后不再被自动召回
+    noteMetrics.mute('chats/c2c_owner-1/技术方案.md', '技术方案写法');
+    const afterMute = await service.recallLocalNotes('这个技术方案怎么写');
+    expect(afterMute?.text ?? '').not.toContain('先讲改哪里和改完会怎样');
+
+    // resolvePersona 与 persona 范围过滤：传 persona 时命中对应人设笔记，不传时不串台
+    expect(service.resolvePersona('Gemini', 'c2c')).toEqual({
+      id: 'Gemini',
+      name: '哈基米',
+      names: ['哈基米', '吉米', '猫猫'],
+      prompt: '你是哈基米',
+    });
+    expect(service.resolvePersona('unknown', 'c2c')).toBeUndefined();
+
+    writeFileSync(
+      join(notesRoot, '哈基米设定.md'),
+      '# 哈基米口癖规则\n\n> 范围：persona=哈基米 · 触发：小笨猫\n\n被叫小笨猫时嘴硬半句。',
+      'utf8',
+    );
+    const notesStoreWithPersona = new NotesStore(notesRoot);
+    const serviceWithPersona = new QQBotService(new Context(), {
+      manager: deps.manager as never,
+      senders: deps.senders as never,
+      config: { ...deps.config, notes: { enabled: true, root: notesRoot, autoInject: true, injectTopK: 4, injectMaxChars: 800, injectMinCoverage: 0.3 } } as unknown as ImQQBotConfig,
+      logger: deps.logger as never,
+      notesStore: notesStoreWithPersona,
+      noteMetrics,
+    });
+    expect(await serviceWithPersona.recallLocalNotes('你是不是小笨猫')).toBeUndefined();
+    const personaRecall = await serviceWithPersona.recallLocalNotes('你是不是小笨猫', { persona: 'Gemini' });
+    expect(personaRecall?.text).toContain('被叫小笨猫时嘴硬半句');
+    noteMetrics.dispose();
   });
 });

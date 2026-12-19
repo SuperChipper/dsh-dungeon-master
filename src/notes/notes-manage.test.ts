@@ -51,7 +51,7 @@ function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', pe
   const ctx = { get: () => ({ register: (d: Tool) => tools.set(d.name, d) }) };
   const notes = { autoInject: true, injectTopK: 2, injectMaxChars: 600, judge: { enabled: true, muteBelow: 0.4 } };
   const manager = createSessionManagerHarness({
-    findByAgent: () => record, noteMetrics: metrics, notesStore: store, config: { notes },
+    findByAgent: () => record, noteMetrics: metrics, notesStore: store, config: { notes, ownerOpenid: 'OWNER' },
     getEffectiveModel: () => undefined,
   });
   registerNotesTools(ctx as never, store, manager, logger as never, { ownerOpenid: 'OWNER' });
@@ -65,6 +65,58 @@ function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', pe
   };
   return { root, store, metrics, call, callSave, callSearch, archived, manager, notes, tools };
 }
+
+describe('主人私聊：检索和注入分账', () => {
+  it('同一节可以有注入与主动检索；归档后报表不再展开标题，旧注入计数不变', async () => {
+    const { manager, metrics, store, callSearch } = setup();
+    const note = { file: '单篇.md', heading: '单篇' };
+    metrics.recordInjection([{ ...note, score: 1 }]);
+    metrics.recordOwnerUsage('OWNER', { type: 'turn', hits: [note, note] });
+    await callSearch({ query: '单篇', purpose: 'user' });
+    const command = notesCommand({ manager, config: { ownerOpenid: 'OWNER', textChunkLimit: 4000 } } as never);
+    const sendMarkdown = vi.fn(async () => undefined);
+    await command.handler({ bot: { sendMarkdown }, message: { kind: 'c2c', senderId: 'OWNER' }, replyTarget: {}, command: { raw: 'types' } } as never);
+    expect(sendMarkdown).toHaveBeenCalledWith({}, expect.stringContaining('单篇：注入 1 · 目录 0 · 任务 0 · 点查 1'));
+    store.archive(note);
+    expect(manager.noteStats('search', 10)).not.toContain('单篇');
+    expect(metrics.summary()[0]?.injected).toBe(1);
+    metrics.dispose();
+  });
+
+  it('按次记录用途和空查，查重不混进任务，标题来自笔记而非查询文本', async () => {
+    const { root, callSearch, call, metrics, manager } = setup();
+    await callSearch({ query: '观察日记', purpose: 'maintenance' });
+    await callSearch({ query: '单篇', purpose: 'task' });
+    await callSearch({ query: 'sensitiveQuery789' });
+    const report = (await call({ action: 'stats', view: 'search' })).message;
+    expect(report).toContain('搜索 3 次');
+    expect(report).toContain('空查 1 次');
+    expect(report).toContain('维护查重 1');
+    expect(report).toContain('任务检索 1');
+    expect(report).toContain('未标明 1');
+    expect(report).toContain('单篇');
+    expect(manager.noteStats('types', 10)).toContain('观察日记');
+    expect(metrics.summary()).toEqual([]);
+    metrics.dispose();
+    const path = join(root, '.metrics.json');
+    const disk = readFileSync(path, 'utf8');
+    for (const secret of ['sensitiveQuery789', 'OWNER', '第一条正文', '观察日记.md']) expect(disk).not.toContain(secret);
+    manager.noteMetrics = new NoteMetricsStore(path);
+    expect(manager.noteStats('search', 10)).toBe(report);
+    manager.noteMetrics.dispose();
+  });
+
+  it('群聊、别的私聊和本地检索不进入主人统计；管理员看不到私人视图', async () => {
+    for (const record of [null, { scope: 'group', peerId: 'G1' }, { scope: 'c2c', peerId: 'X' }]) {
+      const { callSearch, metrics, manager } = setup(record);
+      await callSearch({ query: '单篇', purpose: 'task' });
+      expect(manager.noteStats('search', 10)).toContain('搜索 0 次');
+      const command = notesCommand({ manager, config: { ownerOpenid: 'OWNER', adminOpenids: ['ADMIN'] } } as never);
+      expect(await command.handler({ message: { kind: 'c2c', senderId: 'ADMIN' }, command: { raw: 'types' } } as never)).toContain('仅限主人');
+      metrics.dispose();
+    }
+  });
+});
 
 describe('cutSection', () => {
   it('切出一节，其余原样保留', () => {
@@ -317,6 +369,36 @@ describe('qqbot_notes_manage', () => {
       { agent: {} },
     ) as { hits: Array<Record<string, unknown>> };
     expect(groupRes.hits.map((h) => h.file)).toEqual([]);
+  });
+
+  it('本机会话可读并修订主人私聊区（chats/c2c_OWNER/），仍隔离群聊与他人私聊区', async () => {
+    const local = setup(null);
+    mkdirSync(join(local.root, 'chats', 'c2c_OWNER'), { recursive: true });
+    mkdirSync(join(local.root, 'chats', 'c2c_OTHER'), { recursive: true });
+    writeFileSync(join(local.root, 'chats', 'c2c_OWNER', '私聊约定.md'), '# 私聊约定\n\n召回正文：主人私聊约定旧版\n依据：测试', 'utf8');
+    writeFileSync(join(local.root, 'chats', 'c2c_OTHER', '他人约定.md'), '# 他人约定\n\n他人私有约定内容', 'utf8');
+
+    const ownerHits = await local.callSearch({ query: '主人私聊约定' }) as { hits: Array<{ file: string }> };
+    expect(ownerHits.hits.some((hit) => hit.file === 'chats/c2c_OWNER/私聊约定.md')).toBe(true);
+    const otherHits = await local.callSearch({ query: '他人私有约定', all_scopes: true }) as { hits: Array<{ file: string }> };
+    expect(otherHits.hits.some((hit) => hit.file.includes('c2c_OTHER'))).toBe(false);
+    const groupHits = await local.callSearch({ query: '点歌约定', all_scopes: true }) as { hits: Array<{ file: string }> };
+    expect(groupHits.hits.some((hit) => hit.file.includes('group_G1'))).toBe(false);
+
+    await expect(local.call({
+      action: 'revise',
+      file: 'chats/c2c_OWNER/私聊约定.md',
+      heading: '私聊约定',
+      expected_content: '召回正文：主人私聊约定旧版\n依据：测试',
+      content: '召回正文：主人私聊约定新版\n依据：测试',
+    })).resolves.toMatchObject({ message: expect.stringContaining('已修订') });
+    await expect(local.call({
+      action: 'revise',
+      file: 'chats/group_G1/点歌.md',
+      heading: '点歌',
+      expected_content: '群里的点歌约定',
+      content: '篡改',
+    })).rejects.toThrow(/只能修订/);
   });
 
   it('qqbot_notes(save) 转发 index 和 when 到目录，正文仍可按需查', async () => {

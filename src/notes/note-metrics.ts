@@ -16,6 +16,7 @@ import type { Logger } from '../types.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { qqbotNotesMetricsPath } from '../shared/paths.ts';
 import { shouldMute } from '../features/note-judge.ts';
+import { recordUsage, renderUsage, type UsageDays, type UsageEvent } from '../features/note-usage.ts';
 
 interface EntryStats {
   file: string;
@@ -43,6 +44,8 @@ export interface MetricsFile {
   /** 按天汇总，看总量趋势用；明细在 entries */
   days: Record<string, { injections: number; distinct: number }>;
   entries: Record<string, EntryStats>;
+  /** 仅主人私聊，独立于旧的全局注入榜和评分。 */
+  usage?: UsageDays;
 }
 
 const FLUSH_INTERVAL_MS = 60_000;
@@ -87,13 +90,28 @@ export class NoteMetricsStore {
       if (existsSync(this.path)) {
         const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as Partial<MetricsFile>;
         if (parsed.version === 1 && parsed.entries !== undefined) {
-          return { version: 1, updatedAt: parsed.updatedAt ?? 0, days: parsed.days ?? {}, entries: parsed.entries };
+          return { version: 1, updatedAt: parsed.updatedAt ?? 0, days: parsed.days ?? {}, entries: parsed.entries,
+            ...(parsed.usage ? { usage: parsed.usage } : {}) };
         }
       }
     } catch (err) {
       this.logger?.warn(`im-qqbot: 笔记账本读取失败，从空账本开始: ${err instanceof Error ? err.message : String(err)}`);
     }
     return { version: 1, updatedAt: 0, days: {}, entries: {} };
+  }
+
+  recordOwnerUsage(owner: string, event: UsageEvent, now = Date.now()): void {
+    try {
+      recordUsage(this.data.usage ??= {}, dayKey(now), owner, event);
+      this.data.updatedAt = now;
+      this.dirty = true;
+    } catch {
+      this.logger?.warn('im-qqbot: 笔记观测失败，跳过本次统计');
+    }
+  }
+
+  usageReport(owner: string, view: 'search' | 'types', visible: UsageEvent['hits'], limit: number, now = Date.now()): string {
+    return renderUsage(this.data.usage ?? {}, dayKey(now), owner, view, visible, limit);
   }
 
   /** 一轮注入结束后调用；hits 是按最终顺序排好的、真正进了提示词的那几段 */

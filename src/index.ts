@@ -24,6 +24,10 @@ export type { ImQQBotConfig } from './config.ts';
 export {
   QQBotService,
   type QQBotExplicitTarget,
+  type QQBotLocalNotesOptions,
+  type QQBotLocalNotesRecallOptions,
+  type QQBotNotesRecallResult,
+  type QQBotPersonaSnapshot,
   type QQBotSendResult,
   type QQBotSendTarget,
   type QQBotServiceDeps,

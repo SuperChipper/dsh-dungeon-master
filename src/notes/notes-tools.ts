@@ -23,6 +23,7 @@ import { deriveProjectsFromCwd } from './note-metadata.ts';
 import { assessExperience, saveExperience, type ExperienceInput } from './project-experience.ts';
 import { findDmSecret } from '../features/campaign-secrets.ts';
 import { NOTE_STATS_VIEWS, type NoteStatsView } from '../features/note-stats.ts';
+import { SEARCH_PURPOSES, type SearchPurpose } from '../features/note-usage.ts';
 
 export const NOTES_TOOL_NAME = 'qqbot_notes';
 export const NOTES_MANAGE_TOOL_NAME = 'qqbot_notes_manage';
@@ -78,6 +79,7 @@ interface ToolsRegistryLike {
 interface NotesArgs extends ExperienceInput {
   action: 'search' | 'save' | 'experience';
   query?: string;
+  purpose?: SearchPurpose;
   limit?: number;
   persona?: string;
   all_scopes?: boolean;
@@ -158,6 +160,7 @@ export function registerNotesTools(
       properties: {
         action: { type: 'string', enum: ['search', 'save', 'experience'] },
         query: { type: 'string', description: 'search: required keywords.' },
+        purpose: { type: 'string', enum: [...SEARCH_PURPOSES], description: 'search: label why. maintenance for dedup/review before writing notes; user if asked to look it up; catalog if following the methods index; task for self-initiated lookup; unknown otherwise.' },
         limit: { type: 'integer', description: 'search: 1-8 (default 4).' },
         project: { type: 'string', description: 'search: project filter. experience: required single project slug.' },
         basis: { type: 'string', description: 'experience: short anonymized observation, test result or contrary evidence.' },
@@ -165,7 +168,7 @@ export function registerNotesTools(
         persona: { type: 'string', description: 'search: persona filter.' },
         all_scopes: { type: 'boolean', description: 'search (owner/local): bypass project/persona/scene/model filters for non-index notes.' },
         title: { type: 'string', description: 'save/experience: short question. Reuse it for the same issue.' },
-        content: { type: 'string', description: 'save: distilled markdown body. experience: one anonymized line on what failed or what to do next and its limits.' },
+        content: { type: 'string', description: 'save: optional 检索线索：... line, then 召回正文：... and 依据：... on separate lines. experience: one anonymized line on what failed or what to do next and its limits.' },
         file: { type: 'string', description: 'save: existing filename to append.' },
         scope: {
           type: 'string',
@@ -251,10 +254,10 @@ export function registerNotesTools(
             allowQueryProjectMatch: ownerOrLocal,
           };
         } else {
-          chatKey = undefined;
+          chatKey = owner !== '' ? chatKeyOf('c2c', owner) : undefined;
           const projects = deriveProjectsFromCwd(agent?.session?.header?.cwd, dirname(store.root));
           queryCtx = {
-            scenes: ['local'],
+            scenes: owner !== '' ? ['local', 'c2c'] : ['local'],
             ...(projects.length > 0 ? { projects } : {}),
             allowQueryProjectMatch: true,
           };
@@ -270,7 +273,7 @@ export function registerNotesTools(
           queryCtx = { ...queryCtx, unscoped: true };
         }
 
-        if (record === undefined) queryCtx = { ...queryCtx, sharedOnly: true };
+        if (record === undefined && owner === '') queryCtx = { ...queryCtx, sharedOnly: true };
         const rawHits = await store.searchHybrid(query, n, chatKey, queryCtx);
         const hits: SearchOutputHit[] = rawHits.map((hit) => {
           const conflictStrings = hit.conflicts?.map((c) => formatConflictsSummary([c])).filter(Boolean);
@@ -290,6 +293,9 @@ export function registerNotesTools(
             ...(conflictStrings === undefined || conflictStrings.length === 0 ? {} : { conflicts: conflictStrings }),
           };
         });
+        if (record?.scope === 'c2c' && owner && record.peerId === owner && !manager.dndService?.active(record.sessionKey)) {
+          manager.noteMetrics?.recordOwnerUsage(owner, { type: 'search', purpose: input.purpose, hits: rawHits });
+        }
         return { action: 'search', query, hits };
       }
 
@@ -375,7 +381,7 @@ export function registerNotesTools(
         action: { type: 'string', enum: ['stats', 'mute', 'unmute', 'archive', 'supersede', 'revise'] },
         expected_content: { type: 'string', description: 'revise: exact original body (excluding heading/meta).' },
         content: { type: 'string', description: 'revise: replacement body (`召回正文：` + `依据：`).' },
-        view: { type: 'string', enum: ['low', 'top', 'muted'], description: 'stats: low(default)/top/muted.' },
+        view: { type: 'string', enum: [...NOTE_STATS_VIEWS], description: 'stats: low(default)/top/muted; search or types: 30-day owner DM usage by search purpose or note type.' },
         limit: { type: 'integer', description: 'stats: 1-30 (default 10).' },
         file: { type: 'string', description: 'Relative note path (from stats/search).' },
         heading: { type: 'string', description: 'Heading path ("一级 › 二级"); omit for whole file on archive/supersede.' },
@@ -417,7 +423,10 @@ export function registerNotesTools(
           throw new Error('修订需要 heading、expected_content 和 content');
         }
         if (path.split('/').some(part => !part || part.startsWith('.'))) throw new Error('请使用搜索显示的笔记相对路径');
-        if (path.startsWith('chats/') && (!record || path.split('/')[1] !== chatNotesDir(chatKeyOf(record.scope, record.peerId)))) {
+        const allowedChatDir = record !== undefined
+          ? chatNotesDir(chatKeyOf(record.scope, record.peerId))
+          : (owner !== '' ? chatNotesDir(chatKeyOf('c2c', owner)) : undefined);
+        if (path.startsWith('chats/') && (allowedChatDir === undefined || path.split('/')[1] !== allowedChatDir)) {
           throw new Error('只能修订共享笔记或当前会话私有笔记');
         }
         checkCampaignContent(manager, record?.sessionKey, `${section}\n${content}`);

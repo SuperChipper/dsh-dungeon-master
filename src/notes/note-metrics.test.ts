@@ -17,6 +17,24 @@ const hit = (file: string, heading: string, score: number, extra: Record<string,
 });
 
 describe('NoteMetricsStore', () => {
+  it('主人统计按自然日滚动、隔离身份和用途；一条笔记的多个块不重复计', () => {
+    const path = tempPath();
+    const store = new NoteMetricsStore(path);
+    const day = (date: number) => new Date(2026, 0, date, 12).getTime();
+    const n = hit('人类观察日记.md', '经验', 1);
+    const report = (date: number) => store.usageReport('one', 'types', [], 10, day(date));
+    store.recordOwnerUsage('one', { type: 'turn', hits: [] }, day(1));
+    store.recordOwnerUsage('one', { type: 'turn', hits: [n, n] }, day(2));
+    store.recordOwnerUsage('two', { type: 'search', hits: [n], purpose: 'user' }, day(2));
+    store.recordOwnerUsage('one', { type: 'search', hits: [n, n], purpose: 'maintenance' }, day(2));
+    expect(report(30)).toContain('正常回合 2 · 有注入 1 · 无注入 1');
+    expect(report(31)).toContain('正常回合 1 · 有注入 1 · 无注入 0');
+    expect(report(31)).toContain('观察日记：注入 1 · 目录 0 · 任务 0 · 点查 0 · 维护 1');
+    expect(report(32)).toContain('搜索 0 次');
+    expect(store.summary()).toEqual([]);
+    store.dispose();
+  });
+
   it('空注入不写账本', () => {
     const path = tempPath();
     const store = new NoteMetricsStore(path);
