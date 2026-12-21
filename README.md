@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-当前版本 `0.13.1`。从 `<0.13.0` 升到 `0.13.x` 时，按[迁移指南](./docs/AGENT_GUIDE.md)核对配置；各版本改动见[更新日志](./CHANGELOG.md)。
+当前版本 `0.14.0`。从旧版本升级到 `0.14.0` 时，按[迁移指南](./docs/AGENT_GUIDE.md)核对配置与玩家讲义/探索地图清单；各版本改动见[更新日志](./CHANGELOG.md)。
 
 ### 方式一：复制提示词交给 AI Agent 安装或升级
 
@@ -14,7 +14,7 @@
 请帮我安装或升级本地 DSH 插件 dsh-dungeon-master（ID：im-qqbot）。
 1. 先读 docs/AGENT_GUIDE.md 并遵守其中的操作限制。没有仓库时看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md；npm 包内也有 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md。
 2. 向我确认目标 profile（默认 web），检查 Node >=20.3.0、DSH >=0.1.0-rc.6 且 <1.0.0。若同一 profile 已安装 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml，再卸载冲突包，保留已有凭据。
-3. 运行 dsh plugin --profile <profile> add dsh-dungeon-master；用源码时先构建再挂载。从 <0.13.0 升到 0.13.x 时逐项执行迁移检查表。改配置前先备份，用 YAML 解析器仅合并 im-qqbot 的 config，不覆盖其他条目或权限名单。
+3. 运行 dsh plugin --profile <profile> add dsh-dungeon-master；用源码时先构建再挂载。从旧版升到 0.14.0 时逐项执行迁移检查表。改配置前先备份，用 YAML 解析器仅合并 im-qqbot 的 config，不覆盖其他条目或权限名单。
 4. 不在聊天或日志中显示 appSecret、apiKey 或私人 voice_id。第三方网关、模型 ID 和密钥环境变量名须经我确认。
 5. 按指南检查插件加载结果，只有宿主要求重启或不支持热替换时才征得我同意后重启。在 DSH Web「插件 → QQ 机器人」扫码绑定，用 /bot-me 配好主人 openid，再运行 /bot-doctor 和群内 /dnd start 验收。旧定时任务仍绑在旧人设时，用 /bot-doctor fix-schedules 修复。
 ```
@@ -62,6 +62,8 @@ npx @deepseek-ai/dsh --profile web
 | `/dnd end [摘要]`、`/dnd switch [编号]` | 停团后可按编号切档。不带编号列出归档，再用 `/dnd start` 续跑。 |
 | `/dnd ruleset [5e\|5r]` | 查看规则版本；战斗外可切换 2014 或 2024 版。 |
 | `/dnd status`、`/dnd map [battle\|explore]` | 查看团况、战场或已探索区域。没有 PNG 图时使用字符图。 |
+| `/dnd scene [party]`、`/dnd map room [房间编号] [grid]`、`/dnd map puzzle [grid]` | 本人所在房间或主队的公开面板、已共享房间高清图与已出示的解谜图。 |
+| `/dnd handouts`、`/dnd handout <序号或标题>` | 查看、重发已经向本团成功出示的玩家讲义。 |
 | `/dnd checkin`、`/dnd delegate [目标]` | 补发签到；将自己的角色托给队友或 `dm`，用 `none` 收回。 |
 | `/dnd checkpoint [名称\|list]` | 保存命名检查点或列出已有检查点。 |
 | `/dnd undo [list\|N\|cp-编号\|名称]` | 查看回退记录、撤销最近 N 步或恢复检查点。 |
@@ -94,11 +96,14 @@ dnd:
 | `dnd_character`、`dnd_resource`、`dnd_rest` | 管理角色卡、消耗资源与休息。 |
 | `dnd_initiative`、`dnd_position`、`dnd_consult_dm` | 推进回合、调整站位；只有战斗代理可私下请示 DM。 |
 | `dnd_move`、`dnd_map`、`dnd_lookup`、`dnd_story` | 探索房间、展示地图、查模组资料和触发剧情。 |
+| `dnd_scene`、`dnd_handout` | 以行动角色所在房记录；明确分享用 `share`。支持编号互动图、机关结算与已登记玩家讲义。 |
 | `dnd_hook`、`dnd_chronicle`、`dnd_clock`、`dnd_faction` | 记录角色线索与裁定，跟踪事件进度和势力关系。 |
 | `dnd_progress`、`dnd_undo`、`dnd_prepare`、`dnd_end` | 存进度、回退、私下备团和停团。 |
 | `dnd_rule`、`dnd_srd` | 添加本团或全局规则，查询 SRD 怪物与法术。 |
 
 尚未开团的 QQ 会话不加载这些工具。停团后仍可查档、备团和回退。
+
+战场图标为草稿时，先据原图和正文手绘地形，或明确指定每个单位的 x/y；不能用自动阵型和 near。已标明的特殊地表不会被选为自动落点。见[模组战场验收](docs/battlemap-authoring.md)。
 
 ### 模组与配置
 

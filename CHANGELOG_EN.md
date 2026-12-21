@@ -6,6 +6,35 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.14.0] - 2026-12-21
+
+> Backwards-compatible with `0.13.x` / `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. After upgrading, reload the plugin backend per the [activation guide](./docs/AGENT_GUIDE.md#让新版插件生效) and refresh the browser to load the live connection status view. `skills/dnd-combat-stats` is no longer bundled in the npm package.
+
+### Added & Enhanced
+
+- **D&D Exploration Panel, Full-Resolution Local Maps, Handout Whitelist, Undoable Mechanisms & Split-Party Masking**:
+  - Added `dnd_scene` and `dnd_handout` tools alongside `/dnd scene [party]`, `/dnd map room [room] [grid]`, `/dnd map puzzle [grid]`, `/dnd handouts`, and `/dnd handout <number or title>`: supports room landmarks, public notes/experiment logs, undoable declared mechanisms (including `remoteFrom`), and a strict player-handout whitelist (native realpath + pixel-crop checks, never falls back to raw/DM art, opt-in `auto` delivery, and replay locked to the last delivered variant);
+  - Added opt-in numbered room boards (`board` / `counter`) and same-room encounter defeat tracking (`deviceEncounters` / `dnd_story resolve`) with automatic board updates on entry and resolution (published handouts take priority; suppressed during combat);
+  - Added read-only split-party projection (`sharedCampaign` / `privateRooms`) so unshared rooms stay hidden from group maps, panels, and exits until reunited or explicitly shared via `dnd_scene share`.
+- **D&D Battlemap Review (`draft` / `verified`), Strict Footprint Bounds & Hazard Surfaces**:
+  - Added `review: 'draft' | 'verified'` on battlemaps: draft maps disable automatic formations, `rank`, `auto_rest`, and `near` while keeping explicit `x/y` coordinates and DM-authored `terrain`; verified upgrades sync masks and terrain cleanly;
+  - Added `battlemap.art.strictShade` playable footprints (enforced across deployment, riding, movement, and dragging) and explicit `surface` hazard tags (`shallow`, `deep`, `pit`, `lava`, `slime`) avoided by auto-placement, plus offline scale/connectivity/deployment review scripts and [battlemap authoring docs](./docs/battlemap-authoring.md).
+- **Live Gateway Connection Status & `@tencent-connect/qqbot-nodejs` `^1.1.0`**:
+  - Upgraded `@tencent-connect/qqbot-nodejs` to `^1.1.0` and added live connection state monitoring with a real-time status view in the Web bind page.
+- **QQ Markdown Dual-Budget Chunking & Non-Replaying Shrink-on-Oversize**:
+  - Split outbound QQ Markdown by both character and UTF-8 byte budgets (`MARKDOWN_BYTE_LIMIT = 1800`, lossless block → line → grapheme → code point splitting), advancing the offset only after confirmed delivery and halving remaining chunks (up to 2 times) on explicit body-length rejections without replaying confirmed segments.
+- **Direct-Message History Search, Media & Learning/Notes Improvements**:
+  - Added per-peer direct-message archiving and search in `qqbot_history_search`, group history file reading, animated GIF image generation, and `@all` broadcast mention guards;
+  - Added on-demand local video reading for native-video models and decoupled video coverage tracking from reply length;
+  - Added scoped project evidence capture with nightly owner review queues in `/learn`, local notes usage/recall metrics, and `/steer` fallback improvements.
+- **Generic Companion Plugin Extension Hooks on `ctx.qqbot`**:
+  - Extended `QQBotService` (`ctx.qqbot`) with `registerToolGate`, `registerGroupTurnHook`, `registerSilentToolBypass`, `syncSessionTools`, and a scoped `getSessionRuntime` facade so external private companion plugins can isolate tools and coordinate interruptible silent turns without modifying core source.
+
+### Fixed & Internal Refactoring
+
+- **Unified Attack Settlement & Module Decomposition**: Unified immediate and reaction-window attack settlement, decomposed large modules (`battlefield`, `campaign`, `tools/*`, `video-tool`, `session-manager`), and added `scripts/source-stats.mjs` (0 static runtime dependency cycles).
+- **Docs & Packaging Cleanup**: Streamlined Chinese/English READMEs, clarified HMR/plugin reload vs. profile/browser refresh behavior, documented OpenAI Speech model retirement fallbacks, tuned casual chat personas, included `docs/battlemap-authoring.md` in npm `files`, and removed `skills/dnd-combat-stats` from the published package.
+
 ## [0.13.1] - 2026-12-12
 
 > Backwards-compatible with `0.13.0` / `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. Restart the `dsh` process once after upgrading to reload the backend ESM bundle, and refresh the browser to load the updated bind page and Settings panel.

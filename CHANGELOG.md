@@ -6,6 +6,35 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.14.0] - 2026-12-21
+
+> 本版本向后兼容 `0.13.x` / `0.12.x` / `0.11.x` / `0.10.x` 团档、角色卡、配置与共享笔记，无需数据迁移；升级后请按[加载与验证步骤](./docs/AGENT_GUIDE.md#让新版插件生效)重载插件后端，并刷新浏览器以加载新版连接状态视图。`skills/dnd-combat-stats` 不再随 npm 包发布。
+
+### 新功能与增强
+
+- **D&D 探索面板、高清局部图、玩家讲义白名单、可撤销机关与分队隔离**：
+  - 新增 `dnd_scene`、`dnd_handout` 工具与玩家斜杠命令 `/dnd scene [party]`、`/dnd map room [房间] [grid]`、`/dnd map puzzle [grid]`、`/dnd handouts`、`/dnd handout <序号或标题>`：支持房间地标定位、公开标注与实验记录、按模组声明可撤销的机关操作（含 `remoteFrom` 远程操作）与按上次成功投递版本复看的玩家讲义白名单（校验路径与裁剪边界，缺 `sharp` 或越界绝不回退原图，自动出示按讲义显式启用）；
+  - 新增编号探索现场图（`board` / `counter`）与同房全灭型机关自动追踪（`deviceEncounters` / `dnd_story resolve`），可在首次进房或实质进度变化后按模组选项自动发图（原书讲义优先，战斗中不追加）；
+  - 新增分队只读投影（`sharedCampaign` / `privateRooms`）：分队发现的未共享房间自动从群视角地图、面板与出口中遮蔽，直至归队或由 DM 调用 `dnd_scene share` 公开。
+- **D&D 战场验收机制、逐格边界（`strictShade`）与危险地表（`surface`）**：
+  - 战场新增 `review: 'draft' | 'verified'` 标记：草稿图禁用自动阵型、`rank`、`auto_rest` 与 `near`（保留显式 `x/y` 坐标与 DM `terrain` 手绘），验收后自动同步新版遮罩与地形；
+  - 新增 `battlemap.art.strictShade` 逐格通行外轮廓（覆盖布阵、骑乘、移动与拖带）与 `surface` 危险地表标注（`shallow` / `deep` / `pit` / `lava` / `slime`，自动落点自动避险）；配套提供离线比例、连通与布阵验收脚本及[制图与验收说明](./docs/battlemap-authoring.md)。
+- **网关实时连接状态与 `@tencent-connect/qqbot-nodejs` `^1.1.0` 升级**：
+  - 升级 `@tencent-connect/qqbot-nodejs` 至 `^1.1.0`，新增网关实时连接状态追踪与 Web 绑定页在线状态视图，方便定位重连与鉴权异常。
+- **QQ Markdown 双预算分片与无重发缩片**：
+  - 出站 Markdown 改为同时满足字符数与 UTF-8 字节预算（`MARKDOWN_BYTE_LIMIT = 1800`，按块→行→字素→码点无损切分），仅在每片确认送达后推进偏移；遇明确正文超长拒绝时按被拒片大小减半重试剩余后缀（最多 2 次），不重发已确认分片。
+- **私聊历史检索、媒体能力与学习/笔记增强**：
+  - 私聊消息现支持按当前 QQ 对端归档与检索（`qqbot_history_search`），群聊支持读取历史文件、GIF 动图生图与 `@all` 全体成员误触防护；
+  - 支持原生视频模型按需读取本地视频，视频分析独立追踪覆盖率与采样窗口；
+  - `/learn` 新增项目级经验采集与夜间主人待审队列，共享笔记新增召回/使用指标与 `/steer` 回退增强。
+- **对外 Cordis 服务 `ctx.qqbot` 通用伴生扩展钩子**：
+  - 新增 `registerToolGate`、`registerGroupTurnHook`、`registerSilentToolBypass`、`syncSessionTools` 与受控 `getSessionRuntime` 接口，支持仓外私有伴生插件在不修改本体源码的前提下按会话隔离工具与协同后台静默回合（不饿死群聊普通对话）。
+
+### 修复与内部优化
+
+- **D&D 攻击结算统一与超千行模块拆解**：统一立即攻击与反应窗口后的攻击落账路径，拆解 `battlefield`、`campaign`、`tools/*`、`video-tool` 与 `session-manager` 等巨型文件，新增 `scripts/source-stats.mjs` 结构体检（0 静态运行时循环依赖）。
+- **文档与打包整理**：精简中英文 README，补充 HMR/模块重载排查指引与 OpenAI Speech 旧模型退市替代说明；微调内置人设闲聊提示词；将 `docs/battlemap-authoring.md` 纳入发布包，并将含个人示例数据的 `skills/dnd-combat-stats` 移出 npm 发布清单。
+
 ## [0.13.1] - 2026-12-12
 
 > 本版本向后兼容 `0.13.0` / `0.12.x` / `0.11.x` / `0.10.x` 团档、角色卡、配置与共享笔记，无需数据迁移；升级后请重启一次 `dsh` 进程以刷新后端 ESM 缓存，并刷新浏览器加载新版绑定页与设置页前端。

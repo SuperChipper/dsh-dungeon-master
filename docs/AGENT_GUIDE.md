@@ -102,6 +102,22 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 ---
 
+### `0.13.1 → 0.14.0` 迁移检查表（向后兼容团档与配置，无数据迁移）
+
+`0.14.0` 完全兼容 `0.13.x` 及更早版本团档、角色卡、配置与共享笔记，无需数据迁移；新版加载后刷新浏览器即可查看新版网关连接状态视图，并按需核对以下新特性：
+
+- **依赖与打包变化**：`@tencent-connect/qqbot-nodejs` 升级至 `^1.1.0`；`docs/battlemap-authoring.md` 纳入包内；`skills/dnd-combat-stats` 不再随 npm 包发布；`ctx.qqbot` 新增通用伴生插件扩展钩子（`registerToolGate` / `registerGroupTurnHook` / `registerSilentToolBypass` / `syncSessionTools` / `getSessionRuntime`）。
+- **战场生产**：先加载新版后端，再使用新模组。旧后端不认识草稿和地表限制。标记为 draft 的图禁用自动阵型、rank 与 near，按原图手绘或显式给 x/y；缺少 review 的老模组维持原行为。保留手绘缓存，必要时经 DM 确认后用 clear_terrain 恢复模组版（会丢弃手绘）。不要在战斗中强制更新或覆盖团档。见[制图与验收](battlemap-authoring.md)。
+- 分队：`/dnd scene` 按查询者的角色定位，`/dnd scene party` 看主队公开位置，`/dnd map room 68 grid` 查看已共享房间。分队发现的新房按未共享处理，DM 核对玩家转述后 `dnd_scene action=share room=<id>`，或归队后解除遮蔽。旧档非主队位置先核实。`record` 用在场角色真名作为 actor，label 可省略。
+- 编号现场图：为 `points` 增加配套的 `board:{title,auto,objects:[{point,encounter?,clearedBy?,doneLabel?,obstacle?}]}`。编号由对象顺序决定，公开地标坐标须落在玩家底图；visible 文字不得含解法。`clearedBy` 用已公开状态 flag，`obstacle` 精确匹配预设场地物件名。`auto:true` 启用首次进房和进度变化发图，原书讲义优先，战斗中不追加探索图。
+- 同房全灭型机关使用 `encounter` 指向一次性本房刷怪事件，`counter:{label,finish,flag,closed,opened}` 关联自动完成事件。真实同房死亡才结算；桌上明确叙事全灭时可用 `dnd_story action=resolve id=<遭遇事件> defeated=true`，撤退、投降、删卡不算。计时仍由 DM 裁定，确认周期重置用 `dnd_story action=flag id=<完成标志> on=false`。旧档无来源时不要据已触发猜测已击败；有终态标志则沿用。
+- 逐格核准的场地使用 `battlemap.art.strictShade=true`，`shade` 是不可通行的外轮廓。仅同底图、同裁剪旧场地自动升级，原有越界人物先复核再用 `dnd_position set` 调整。实团验收：检查进房一次、开柜未点灯、原房战后进度和闸门一致，分队未共享时不显示局部图，确认共享后成员能查到正确房间。
+- 旧团档和配置无需转换。构建并按下文加载后，确认在开团工具列表里新增 `dnd_scene`、`dnd_handout`；不需要给群开放通用文件发送或终端权限。原有团不会追溯发图，已探索房间可手动出示。
+- 在模组顶层 `handouts` 数组登记 `{id,title,image}`；可选 `crop:[left,top,width,height]`、`grid:{rows,cols}` 和 `variants:[{flag,image,crop?}]`（按顺序首个命中，缺省继承裁剪）。改编层需自行声明讲义，底座图片用 `baseId:img/…`。每项最多绑定 `room`、`trigger`、`npc` 之一，只有明确 `auto:true` 才在对应事件后尝试发图。私密、须搜索或翻译才看到的内容不要设置自动触发。只登记人工审核的玩家图；不要靠文件名检查来识别图内机密。
+- 安装可选依赖 sharp 并执行 `node scripts/validate-adventures.mjs <模组根目录> --id <模组ID> --strict`。检查讲义所有变体、底图、裁剪范围。图片不可用时不回退到未裁剪原图。网络结果未知时先核对群消息；只补发讲义，不重跑行动。
+- 在房间 `points:[{id,label,x,y,markerFlag?}]` 登记探索底图绝对像素地标。DM 用 `dnd_scene focus` 定位，`mark` 加短标签，`note` 更新公开事项，`record` 只记录公开实验。玩家用 `/dnd scene`、`/dnd map room grid`、`/dnd handouts`、`/dnd handout 1` 和 `/dnd map puzzle` 查询。复看按最近成功出示的版本，不随私有 flag 预览未发图。
+- 房间可选 `mechanism:{remoteFrom?, indicators?:[{when?,text}], actions:[{id,label,outcomes:[{requires?,trigger?,set?,clear?,feedback}]}]}`；`requires` 使用原条件语法，按顺序首个满足的结果生效，`trigger` 仅引用本房已有事件。出口、标签和状态共用 flag。仅在确认角色能接触机关后用 `dnd_scene operate` 结算；远程还需指定已探索设备房间和操作者。时间、环境特殊裁定和伤害另结，不能把私密回传写进公开反馈。
+
 ### `0.13.0 → 0.13.1` 迁移检查表（向后兼容团档与配置，无数据迁移）
 
 `0.13.1` 完全兼容 `0.13.0` 及更早版本团档、角色卡、配置与共享笔记，无需数据迁移；新版加载后，核对以下可选新特性：

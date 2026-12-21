@@ -6,7 +6,7 @@ Run D&D 5e in a QQ group with DeepSeek Harness (DSH). Players describe what they
 
 ## Quick start
 
-The current version is `0.13.1`. If you're upgrading from `<0.13.0` to `0.13.x`, check your profile against the [migration guide](./docs/AGENT_GUIDE.md). See the [changelog](./CHANGELOG_EN.md) for release notes.
+The current version is `0.14.0`. When upgrading to `0.14.0`, check your profile and exploration/handout setup against the [migration guide](./docs/AGENT_GUIDE.md). See the [changelog](./CHANGELOG_EN.md) for release notes.
 
 ### Option 1: Give this installation prompt to your AI agent
 
@@ -14,7 +14,7 @@ The current version is `0.13.1`. If you're upgrading from `<0.13.0` to `0.13.x`,
 Install or upgrade the local DSH plugin dsh-dungeon-master (ID: im-qqbot).
 1. Read docs/AGENT_GUIDE.md and follow its safeguards. Without a checkout, use https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md. The npm package also includes node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md.
 2. Confirm the target profile with me (default: web) and check for Node >=20.3.0 and DSH >=0.1.0-rc.6 and <1.0.0. If that profile has @tencent-connect/dsh-qqbot, back up ~/.dsh/profiles/<profile>/cordis.patch.yml before removing the conflicting package. Preserve existing credentials.
-3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. For an upgrade from <0.13.0 to 0.13.x, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
+3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. When upgrading to 0.14.0, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
 4. Keep appSecret, apiKey and private voice_id values out of chat and logs. Confirm third-party endpoints, model IDs and key environment variable names with me.
 5. Check that the plugin is active. Ask before restarting dsh, and only restart if required or hot replacement is unavailable. Scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
 ```
@@ -62,6 +62,8 @@ Each group's campaign is saved locally. You can undo the last 40 changes or save
 | `/dnd end [summary]`, `/dnd switch [number]` | Pause before switching saves. Omit the number to list archives; use `/dnd start` to resume. |
 | `/dnd ruleset [5e\|5r]` | Show the ruleset or switch between the 2014 and 2024 rules outside combat. |
 | `/dnd status`, `/dnd map [battle\|explore]` | Show party status, combat positions or explored rooms. Text maps work without PNG support. |
+| `/dnd scene [party]`, `/dnd map room [room] [grid]`, `/dnd map puzzle [grid]` | Show a public view of your room or the main party, a shared local map or a previously published puzzle. |
+| `/dnd handouts`, `/dnd handout <number or title>` | List or replay only successfully delivered player sheets. |
 | `/dnd checkin`, `/dnd delegate [target]` | Repost check-in buttons or lend your character to a teammate or `dm`. Use `none` to take back control. |
 | `/dnd checkpoint [name\|list]` | Save a named checkpoint or list existing ones. |
 | `/dnd undo [list\|N\|cp-id\|name]` | Inspect undo history, roll back N changes or restore a checkpoint. |
@@ -94,11 +96,14 @@ The main DM opens the fight. The combat agent runs the turns and can consult the
 | `dnd_character`, `dnd_resource`, `dnd_rest` | Manage sheets, spend resources and take rests. |
 | `dnd_initiative`, `dnd_position`, `dnd_consult_dm` | Advance turns and move combatants. Only the combat agent can consult the main DM privately. |
 | `dnd_move`, `dnd_map`, `dnd_lookup`, `dnd_story` | Explore rooms, show maps, look up module entries and trigger events. |
+| `dnd_scene`, `dnd_handout` | Record in the acting character’s room, share explicitly, use numbered interactions and publish registered player sheets. |
 | `dnd_hook`, `dnd_chronicle`, `dnd_clock`, `dnd_faction` | Record character hooks and rulings; track events and faction relations. |
 | `dnd_progress`, `dnd_undo`, `dnd_prepare`, `dnd_end` | Save progress, undo changes, prepare privately and pause play. |
 | `dnd_rule`, `dnd_srd` | Add campaign or global rules; look up SRD monsters and spells. |
 
 QQ chats without a campaign don't load these tools. Paused campaigns keep a subset for looking up records, prep and undo.
+
+Draft battlemaps require a DM-authored terrain layout or explicit x/y coordinates. Automatic formations and near-placement avoid marked hazards and are disabled on drafts. See [battlemap review](docs/battlemap-authoring.md) (Chinese).
 
 ### Modules and settings
 
