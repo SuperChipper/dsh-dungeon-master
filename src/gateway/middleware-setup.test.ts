@@ -25,7 +25,14 @@ afterEach(() => {
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
 });
 
-function setupGroup(groupTriggerMode: 'mention' | 'all' | 'probability', historyLimit = 1) {
+function setupGroup(
+  groupTriggerMode: 'mention' | 'all' | 'probability',
+  historyLimit = 1,
+  extras?: {
+    isPeerBusy?: (scope: string, peerId: string) => boolean;
+    groupTurnHooks?: { onTurn(peerId: string): void; isInterruptibleBusy(peerId: string): boolean };
+  },
+) {
   dir = mkdtempSync(join(tmpdir(), 'qqbot-command-history-'));
   vi.stubEnv('DSH_HOME', dir);
   const middlewares: Middleware[] = [];
@@ -36,6 +43,7 @@ function setupGroup(groupTriggerMode: 'mention' | 'all' | 'probability', history
   const manager = {
     dndService: { active: () => undefined },
     getRunningAgent: () => undefined,
+    isPeerBusy: extras?.isPeerBusy ?? (() => false),
     listHostCommands: () => [{ name: 'host-test' }],
     sessionIdFor: () => agent.session.id,
     sessionKey: () => 'group-session',
@@ -48,7 +56,7 @@ function setupGroup(groupTriggerMode: 'mention' | 'all' | 'probability', history
     maybeAutoCompact: vi.fn(),
   };
   const config = ConfigSchema({ appId, groupTriggerMode, groupReplyProbability: 1, historyLimit } as never);
-  setupMiddlewares(bot as never, config, manager as never, logger);
+  setupMiddlewares(bot as never, config, manager as never, logger, undefined, undefined, extras?.groupTurnHooks);
 
   async function dispatch(content: string, messageId: string, mentioned = true, extra: object = {}) {
     const replyTarget = { scope: 'group', targetId: groupId, msgId: messageId };
@@ -259,4 +267,25 @@ it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上
   expect(text).toContain('地图已经发了');
   expect(text).toContain('继续刚才的话题');
   expect(text).not.toMatch(/\/dnd map|\/host-test/i);
+});
+
+it('可打断的后台忙期不饿死群聊概率触发，并在入站通过门控后触发 onTurn', async () => {
+  let interruptible = false;
+  const onTurn = vi.fn();
+  const { dispatch, followup } = setupGroup('probability', 1, {
+    isPeerBusy: () => true,
+    groupTurnHooks: {
+      onTurn,
+      isInterruptibleBusy: () => interruptible,
+    },
+  });
+
+  await dispatch('普通忙期不插嘴', 'busy-hard', false);
+  expect(followup).not.toHaveBeenCalled();
+  expect(onTurn).not.toHaveBeenCalled();
+
+  interruptible = true;
+  await dispatch('可打断后台忙期允许接话', 'busy-interruptible', false);
+  expect(followup).toHaveBeenCalledOnce();
+  expect(onTurn).toHaveBeenCalledExactlyOnceWith(groupId);
 });

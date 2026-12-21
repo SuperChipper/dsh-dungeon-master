@@ -122,11 +122,80 @@ export interface SessionScopeRecord {
   agent: ScopedAgent;
 }
 
+interface AppliedRestriction {
+  denyKey: string;
+  lift?: () => void;
+  record?: SessionScopeRecord;
+}
+
 export class SessionToolScope {
   /** agent → 已生效的规范化拒绝集键值与撤销函数；agent 销毁时 release，插件卸载时 disposeAll */
-  private readonly applied = new Map<object, { denyKey: string; lift?: () => void }>();
+  private readonly applied = new Map<object, AppliedRestriction>();
+  private readonly toolGates = new Map<string, (agent: ScopedAgent) => boolean>();
 
   public constructor(private readonly deps: SessionToolScopeDeps) {}
+
+  /** 注册按 agent 判定是否放行的外部工具门控，返回幂等注销函数 */
+  public registerToolGate(toolName: string, allow: (agent: ScopedAgent) => boolean): () => void {
+    const name = toolName.trim();
+    if (name === '' || typeof allow !== 'function') {
+      throw new Error('SessionToolScope.registerToolGate: 需要非空工具名与 allow 回调');
+    }
+    this.toolGates.set(name, allow);
+    this.resyncAll();
+    return () => {
+      if (this.toolGates.get(name) === allow) {
+        this.toolGates.delete(name);
+        this.resyncAll();
+      }
+    };
+  }
+
+  private gatedToolNames(): string[] {
+    return [...this.toolGates.keys()];
+  }
+
+  private isGateAllowed(toolName: string, allow: (agent: ScopedAgent) => boolean, agent: ScopedAgent): boolean {
+    try {
+      return allow(agent) === true;
+    } catch (err) {
+      this.deps.logger.debug(
+        `im-qqbot: 工具门控判定失败 tool=${toolName}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
+  private syncNonQq(agent: ScopedAgent): void {
+    try {
+      const tools = agent.ctx.get('tools') as ScopedTools | undefined;
+      if (tools?.restrict === undefined) return;
+      const candidates = [...NON_QQ_ONLY_TOOLS, ...this.gatedToolNames()];
+      const deny = filterRestrictable(candidates, tools, agent);
+      const denyKey = deny.join('\0');
+      const previous = this.applied.get(agent);
+      if (previous !== undefined && previous.denyKey === denyKey) return;
+      if (deny.length === 0) {
+        previous?.lift?.();
+        this.applied.set(agent, { denyKey: '' });
+        return;
+      }
+      const lift = tools.restrict({ deny });
+      previous?.lift?.();
+      this.applied.set(agent, { denyKey, lift });
+    } catch (err) {
+      this.deps.logger.debug(
+        `im-qqbot: 会话初始工具隐藏跳过: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private resyncAll(): void {
+    for (const [agent, entry] of [...this.applied.entries()]) {
+      if (entry.record !== undefined) this.sync(entry.record);
+      else this.syncNonQq(agent as ScopedAgent);
+    }
+  }
 
   /**
    * 宿主新建 agent（或插件加载时已存在的非 QQ agent）先隐藏强绑定 QQ 会话的工具；
@@ -135,21 +204,22 @@ export class SessionToolScope {
    */
   public hideForNonQq(agent: ScopedAgent): void {
     if (this.applied.has(agent) || this.deps.isCombatAgent?.(agent) === true) return;
-    try {
-      const tools = agent.ctx.get('tools') as ScopedTools | undefined;
-      if (tools?.restrict === undefined) return;
-      const deny = filterRestrictable(NON_QQ_ONLY_TOOLS, tools, agent);
-      if (deny.length === 0) {
-        this.applied.set(agent, { denyKey: '' });
-        return;
-      }
-      const lift = tools.restrict({ deny });
-      this.applied.set(agent, { denyKey: deny.join('\0'), lift });
-    } catch (err) {
-      this.deps.logger.debug(
-        `im-qqbot: 会话初始工具隐藏跳过: ${err instanceof Error ? err.message : String(err)}`,
-      );
+    this.syncNonQq(agent);
+  }
+
+  /** 按当前状态重新同步指定 agent（QQ 会话走 sync，非 QQ 会话走门控重算） */
+  public syncAgent(agent: ScopedAgent, record?: SessionScopeRecord): void {
+    if (record !== undefined) {
+      this.sync(record);
+      return;
     }
+    const existing = this.applied.get(agent)?.record;
+    if (existing !== undefined) {
+      this.sync(existing);
+      return;
+    }
+    if (this.deps.isCombatAgent?.(agent) === true) return;
+    this.syncNonQq(agent);
   }
 
   /** 将 QQ 会话的可见工具集同步到当前权限状态；拒绝集未变化时什么都不做以保住提示词缓存 */
@@ -165,10 +235,16 @@ export class SessionToolScope {
     }
 
     const candidates = computeSessionDeniedTools(record, this.deps.config, this.deps.isFullAccess);
-    const deny = tools !== undefined ? filterRestrictable(candidates, tools, record.agent) : [...candidates];
+    for (const [toolName, allow] of this.toolGates) {
+      if (!this.isGateAllowed(toolName, allow, record.agent)) candidates.push(toolName);
+    }
+    const deny = tools !== undefined ? filterRestrictable(candidates, tools, record.agent) : [...candidates].sort();
     const denyKey = deny.join('\0');
     const previous = this.applied.get(record.agent);
-    if (previous?.denyKey === denyKey) return;
+    if (previous?.denyKey === denyKey) {
+      if (previous.record !== record) this.applied.set(record.agent, { ...previous, record });
+      return;
+    }
 
     let lift: (() => void) | undefined;
     try {
@@ -186,7 +262,7 @@ export class SessionToolScope {
       return;
     }
 
-    this.applied.set(record.agent, { denyKey, lift });
+    this.applied.set(record.agent, { denyKey, lift, record });
     this.deps.logger.info(
       `im-qqbot: 会话工具可见范围 key=${record.sessionKey} 隐藏 ${deny.length} 个${deny.length > 0 ? ` (${deny.join(',')})` : ''}`,
     );

@@ -21,18 +21,31 @@ export const inject = ['agents'];
 export const Config = ConfigSchema;
 
 export type { ImQQBotConfig } from './config.ts';
+export type { ChatScope } from './types.ts';
+export type { DshAgent } from './session/index.ts';
+export type { PeerScheduleBinding } from './session/schedule-migration.ts';
+export type { PersonaSwitchState } from './features/persona-store.ts';
+export type { ModelRoute } from './model/types.ts';
+export type { SilentCaptureChannel, SilentCaptureResult } from './transport/outbound.ts';
 export {
+  createQQBotExtensionBridge,
   QQBotService,
   type QQBotExplicitTarget,
+  type QQBotExtensionBridge,
+  type QQBotGroupTurnHook,
   type QQBotLocalNotesOptions,
   type QQBotLocalNotesRecallOptions,
   type QQBotNotesRecallResult,
   type QQBotPersonaSnapshot,
+  type QQBotRuntimeSessionRecord,
   type QQBotSendResult,
   type QQBotSendTarget,
   type QQBotServiceDeps,
   type QQBotServicePaths,
   type QQBotSessionInfo,
+  type QQBotSessionRuntime,
+  type QQBotSilentToolBypassAllow,
+  type QQBotToolGateAllow,
   type QQBotTtsProvider,
   type QQBotTtsRequest,
   type QQBotTtsResult,

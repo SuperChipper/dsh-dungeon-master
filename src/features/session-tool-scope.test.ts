@@ -322,4 +322,26 @@ describe('SessionToolScope', () => {
     expect(live).toHaveLength(1);
     expect(live[0]!.length).toBeLessThan(beforeDenied.length);
   });
+
+  it('registerToolGate 动态拦截非 QQ 与未授权 QQ 会话，并在注销或状态变更重同步后立即放开', () => {
+    const h = makeHarness({}, true);
+    let allowed = false;
+    const qqAgent = h.agent;
+    const nonQqAgent = { ctx: { get: () => h.toolsService } };
+    const record = { sessionKey: 'k_owner', scope: 'c2c' as const, peerId: 'OWNER_1', senderId: 'OWNER_1', agent: qqAgent };
+
+    h.scope.hideForNonQq(nonQqAgent);
+    h.scope.sync(record);
+    expect(h.live).toEqual([]);
+
+    const disposeGate = h.scope.registerToolGate('ext_gate_tool', (a) => a === qqAgent && allowed);
+    expect(h.live).toEqual([['ext_gate_tool'], ['ext_gate_tool']]);
+
+    allowed = true;
+    h.scope.syncAgent(qqAgent);
+    expect(h.live).toEqual([['ext_gate_tool']]);
+
+    disposeGate();
+    expect(h.live).toEqual([]);
+  });
 });

@@ -7,7 +7,7 @@ import type { ImQQBotConfig } from '../config.ts';
 import { NotesStore } from '../notes/notes-store.ts';
 import { NoteMetricsStore } from '../notes/note-metrics.ts';
 import type { ReplyTarget } from '../types.ts';
-import { QQBotService, type QQBotTtsProvider } from './public-service.ts';
+import { createQQBotExtensionBridge, QQBotService, type QQBotSessionRuntime, type QQBotTtsProvider } from './public-service.ts';
 
 function createDeps() {
   const agent = { id: 'agent-1' };
@@ -309,5 +309,90 @@ describe('QQBotService (ctx.qqbot)', () => {
     const personaRecall = await serviceWithPersona.recallLocalNotes('你是不是小笨猫', { persona: 'Gemini' });
     expect(personaRecall?.text).toContain('被叫小笨猫时嘴硬半句');
     noteMetrics.dispose();
+  });
+
+  it('暴露通用扩展钩子（registerToolGate/registerGroupTurnHook/registerSilentToolBypass/syncSessionTools/getSessionRuntime）并支持按插件卸载清理', async () => {
+    const root = new Context();
+    const deps = createDeps();
+    const bridge = createQQBotExtensionBridge();
+    const runtimeMock = {
+      findByAgent: deps.manager.findByAgent,
+      getSessionRecord: vi.fn(),
+      sessionKey: vi.fn((scope, peerId) => `qqbot:app:${scope}:${peerId}`),
+      sessionIdFor: vi.fn(() => 'sid-1'),
+      getPersonaSwitchState: vi.fn(() => 'idle' as const),
+      isSessionArchived: vi.fn(() => false),
+      isCombatAgent: vi.fn(() => false),
+      getPersonaId: vi.fn(() => 'dragon'),
+      getEffectiveModel: vi.fn(() => ({ provider: 'p', model: 'm' })),
+      supportsImageInput: vi.fn(async () => true),
+      isPeerBusy: vi.fn(() => false),
+      isGroupQueued: vi.fn(() => false),
+      listPeerScheduleBindings: vi.fn(() => []),
+      resolveScheduleAgent: vi.fn(async (_id, next) => next()),
+      silentCapture: {
+        armSilentCapture: vi.fn(async () => ({ ok: true, text: 'ok' })),
+        clearSilentCapture: vi.fn(),
+        isSilentCapturing: vi.fn(() => false),
+      },
+      onAgentDisposed: (listener: (agent: unknown) => void) => bridge.onAgentDisposed(listener),
+    } as unknown as QQBotSessionRuntime;
+
+    const registeredGates = new Map<string, (agent: unknown) => boolean>();
+    const syncSpy = vi.fn();
+    const syncAgentSpy = vi.fn();
+    bridge.attachToolScope({
+      registerToolGate(name, allow) {
+        registeredGates.set(name, allow);
+        return () => { registeredGates.delete(name); };
+      },
+      sync: syncSpy,
+      syncAgent: syncAgentSpy,
+    });
+
+    const service = new QQBotService(root, {
+      manager: deps.manager as never,
+      senders: deps.senders as never,
+      config: deps.config,
+      logger: deps.logger as never,
+      extensions: bridge,
+      runtime: runtimeMock,
+    });
+
+    expect(service.getSessionRuntime()).toBe(runtimeMock);
+
+    const onTurn = vi.fn();
+    const disposed = vi.fn();
+    const disposeGate = service.registerToolGate('ext_tool', (a) => a === deps.agent);
+    const disposeTurn = service.registerGroupTurnHook({ onTurn, isInterruptibleBusy: (p) => p === 'g-busy' });
+    const disposeBypass = service.registerSilentToolBypass((a, tool) => a === deps.agent && tool === 'ext_tool');
+    const disposeOnDisposed = service.getSessionRuntime().onAgentDisposed(disposed);
+
+    expect(registeredGates.get('ext_tool')?.(deps.agent)).toBe(true);
+    expect(registeredGates.get('ext_tool')?.({})).toBe(false);
+    expect(bridge.groupTurnHooks.isInterruptibleBusy('g-busy')).toBe(true);
+    expect(bridge.groupTurnHooks.isInterruptibleBusy('g-other')).toBe(false);
+    bridge.groupTurnHooks.onTurn('g-busy');
+    expect(onTurn).toHaveBeenCalledWith('g-busy');
+    expect(bridge.isSilentToolAllowed(deps.agent as never, 'ext_tool', {})).toBe(true);
+    expect(bridge.isSilentToolAllowed(deps.agent as never, 'other_tool', {})).toBe(false);
+
+    service.syncSessionTools(deps.agent);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    const nonQq = { id: 'non-qq' };
+    service.syncSessionTools(nonQq);
+    expect(syncAgentSpy).toHaveBeenCalledWith(nonQq);
+
+    bridge.notifyAgentDisposed(deps.agent);
+    expect(disposed).toHaveBeenCalledWith(deps.agent);
+
+    disposeGate();
+    disposeTurn();
+    disposeBypass();
+    disposeOnDisposed();
+
+    expect(registeredGates.has('ext_tool')).toBe(false);
+    expect(bridge.groupTurnHooks.isInterruptibleBusy('g-busy')).toBe(false);
+    expect(bridge.isSilentToolAllowed(deps.agent as never, 'ext_tool', {})).toBe(false);
   });
 });

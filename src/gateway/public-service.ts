@@ -9,7 +9,13 @@ import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Service, type Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
+import type { PersonaSwitchState } from '../features/persona-store.ts';
+import type { ScopedAgent, SessionToolScope } from '../features/session-tool-scope.ts';
+import type { ModelRoute } from '../model/types.ts';
+import type { PeerScheduleBinding } from '../session/schedule-migration.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
+import type { SilentCaptureChannel } from '../transport/outbound.ts';
+import type { GroupTurnHooks } from './middleware-setup.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { parseTarget, withFreshReplyTarget } from '../media/send-file-tool.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
@@ -108,6 +114,200 @@ export interface QQBotNotesRecallResult {
   readonly summary: string;
 }
 
+export interface QQBotGroupTurnHook {
+  onTurn?(peerId: string): void;
+  isInterruptibleBusy?(peerId: string): boolean;
+}
+
+export type QQBotToolGateAllow = (agent: unknown) => boolean;
+export type QQBotSilentToolBypassAllow = (agent: unknown, toolName: string, args: unknown) => boolean;
+
+export interface QQBotRuntimeSessionRecord {
+  readonly sessionKey: string;
+  readonly sessionId: string;
+  readonly agent: DshAgent;
+  readonly scope: ChatScope;
+  readonly peerId: string;
+}
+
+export interface QQBotSessionRuntime {
+  findByAgent(agent: unknown): QQBotRuntimeSessionRecord | undefined;
+  getSessionRecord(scope: ChatScope, peerId: string): QQBotRuntimeSessionRecord | undefined;
+  sessionKey(scope: ChatScope, peerId: string): string;
+  sessionIdFor(scope: ChatScope, peerId: string): string;
+  getPersonaSwitchState(scope: ChatScope, peerId: string): PersonaSwitchState;
+  isSessionArchived(sessionId: string): boolean;
+  isCombatAgent(agent: unknown): boolean;
+  getPersonaId(scope: ChatScope, peerId: string): string | undefined;
+  getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined;
+  supportsImageInput(provider: string, model: string): Promise<boolean>;
+  isPeerBusy(scope: ChatScope, peerId: string): boolean;
+  isGroupQueued(peerId: string): boolean;
+  listPeerScheduleBindings(): readonly PeerScheduleBinding[];
+  resolveScheduleAgent(sessionId: string, next: () => Promise<DshAgent>): Promise<DshAgent>;
+  readonly silentCapture: SilentCaptureChannel;
+  onAgentDisposed(listener: (agent: unknown) => void): () => void;
+}
+
+export interface QQBotExtensionBridge {
+  readonly groupTurnHooks: GroupTurnHooks;
+  readonly isSilentToolAllowed: (agent: DshAgent, toolName: string, args: unknown) => boolean;
+  attachToolScope(scope: Pick<SessionToolScope, 'registerToolGate' | 'syncAgent' | 'sync'>): void;
+  registerToolGate(toolName: string, allow: QQBotToolGateAllow): () => void;
+  registerGroupTurnHook(hook: QQBotGroupTurnHook): () => void;
+  registerSilentToolBypass(allow: QQBotSilentToolBypassAllow): () => void;
+  syncSessionTools(agent: unknown, record?: QQBotRuntimeSessionRecord): void;
+  onAgentDisposed(listener: (agent: unknown) => void): () => void;
+  notifyAgentDisposed(agent: unknown): void;
+}
+
+export function createQQBotExtensionBridge(): QQBotExtensionBridge {
+  const toolGates = new Map<string, { allow: QQBotToolGateAllow; disposeScope?: () => void }>();
+  const turnHooks = new Set<QQBotGroupTurnHook>();
+  const silentBypasses = new Set<QQBotSilentToolBypassAllow>();
+  const disposedListeners = new Set<(agent: unknown) => void>();
+  let toolScope: Pick<SessionToolScope, 'registerToolGate' | 'syncAgent' | 'sync'> | undefined;
+
+  return {
+    groupTurnHooks: {
+      onTurn(peerId: string) {
+        for (const hook of [...turnHooks]) {
+          try {
+            hook.onTurn?.(peerId);
+          } catch {
+            /* isolate external hook errors */
+          }
+        }
+      },
+      isInterruptibleBusy(peerId: string): boolean {
+        for (const hook of [...turnHooks]) {
+          try {
+            if (hook.isInterruptibleBusy?.(peerId) === true) return true;
+          } catch {
+            /* isolate external hook errors */
+          }
+        }
+        return false;
+      },
+    },
+    isSilentToolAllowed(agent: DshAgent, toolName: string, args: unknown): boolean {
+      for (const allow of [...silentBypasses]) {
+        try {
+          if (allow(agent, toolName, args) === true) return true;
+        } catch {
+          /* isolate external hook errors */
+        }
+      }
+      return false;
+    },
+    attachToolScope(scope) {
+      toolScope = scope;
+      for (const [toolName, entry] of toolGates) {
+        entry.disposeScope?.();
+        entry.disposeScope = scope.registerToolGate(toolName, (agent) => entry.allow(agent));
+      }
+    },
+    registerToolGate(toolName: string, allow: QQBotToolGateAllow): () => void {
+      const name = typeof toolName === 'string' ? toolName.trim() : '';
+      if (name === '' || typeof allow !== 'function') {
+        throw new Error('qqbot.registerToolGate: 需要非空工具名与 allow 回调');
+      }
+      const existing = toolGates.get(name);
+      const entry: { allow: QQBotToolGateAllow; disposeScope?: () => void } = { allow };
+      if (toolScope !== undefined) {
+        entry.disposeScope = toolScope.registerToolGate(name, (agent) => allow(agent));
+      }
+      toolGates.set(name, entry);
+      existing?.disposeScope?.();
+      return () => {
+        if (toolGates.get(name) !== entry) return;
+        toolGates.delete(name);
+        entry.disposeScope?.();
+      };
+    },
+    registerGroupTurnHook(hook: QQBotGroupTurnHook): () => void {
+      if (typeof hook !== 'object' || hook === null) {
+        throw new Error('qqbot.registerGroupTurnHook: hook 必须为对象');
+      }
+      turnHooks.add(hook);
+      return () => {
+        turnHooks.delete(hook);
+      };
+    },
+    registerSilentToolBypass(allow: QQBotSilentToolBypassAllow): () => void {
+      if (typeof allow !== 'function') {
+        throw new Error('qqbot.registerSilentToolBypass: allow 必须为函数');
+      }
+      silentBypasses.add(allow);
+      return () => {
+        silentBypasses.delete(allow);
+      };
+    },
+    syncSessionTools(agent: unknown, record?: QQBotRuntimeSessionRecord): void {
+      if (toolScope === undefined || agent === undefined || agent === null) return;
+      if (record !== undefined) {
+        toolScope.sync({
+          sessionKey: record.sessionKey,
+          scope: record.scope,
+          peerId: record.peerId,
+          agent: record.agent as ScopedAgent,
+        });
+        return;
+      }
+      toolScope.syncAgent(agent as ScopedAgent);
+    },
+    onAgentDisposed(listener: (agent: unknown) => void): () => void {
+      if (typeof listener !== 'function') {
+        throw new Error('qqbot.onAgentDisposed: listener 必须为函数');
+      }
+      disposedListeners.add(listener);
+      return () => {
+        disposedListeners.delete(listener);
+      };
+    },
+    notifyAgentDisposed(agent: unknown): void {
+      for (const listener of [...disposedListeners]) {
+        try {
+          listener(agent);
+        } catch {
+          /* isolate external listener errors */
+        }
+      }
+    },
+  };
+}
+
+const NOOP_SILENT_CAPTURE: SilentCaptureChannel = {
+  armSilentCapture: async () => ({ ok: false, text: '', error: 'unavailable' }),
+  clearSilentCapture: () => {},
+  isSilentCapturing: () => false,
+};
+
+function createFallbackRuntime(
+  manager: Pick<SessionManager, 'findByAgent' | 'personaStore'>,
+  config: ImQQBotConfig,
+  extensions: QQBotExtensionBridge,
+): QQBotSessionRuntime {
+  return {
+    findByAgent: (agent) => (agent ? manager.findByAgent(agent as DshAgent) : undefined),
+    getSessionRecord: () => undefined,
+    sessionKey: (scope, peerId) => `qqbot:${config.appId}:${scope}:${peerId}`,
+    sessionIdFor: () => '',
+    getPersonaSwitchState: () => 'idle',
+    isSessionArchived: () => false,
+    isCombatAgent: () => false,
+    getPersonaId: (scope, peerId) => manager.personaStore?.currentId(peerId, scope),
+    getEffectiveModel: () => undefined,
+    supportsImageInput: async () => false,
+    isPeerBusy: () => false,
+    isGroupQueued: () => false,
+    listPeerScheduleBindings: () => [],
+    resolveScheduleAgent: (_sessionId, next) => next(),
+    silentCapture: NOOP_SILENT_CAPTURE,
+    onAgentDisposed: (listener) => extensions.onAgentDisposed(listener),
+  };
+}
+
 export interface QQBotServiceDeps {
   manager: Pick<SessionManager, 'findByAgent' | 'personaStore'>;
   senders: Pick<GatewaySenders, 'sender' | 'mediaSender' | 'rawSendVoice' | 'rememberMedia'>;
@@ -116,6 +316,8 @@ export interface QQBotServiceDeps {
   paths?: QQBotServicePaths;
   notesStore?: NotesStore;
   noteMetrics?: Pick<NoteMetricsStore, 'mutedManually' | 'mutedAt'>;
+  extensions?: QQBotExtensionBridge;
+  runtime?: QQBotSessionRuntime;
 }
 
 interface RegisteredTtsEntry {
@@ -135,6 +337,8 @@ function isExplicitTarget(value: unknown): value is QQBotExplicitTarget {
 export class QQBotService extends Service {
   private readonly deps: QQBotServiceDeps;
   private readonly ttsEntries = new Map<string, RegisteredTtsEntry>();
+  private readonly extensions: QQBotExtensionBridge;
+  private readonly runtime: QQBotSessionRuntime;
   private nextOrder = 0;
 
   public readonly paths: QQBotServicePaths;
@@ -142,11 +346,40 @@ export class QQBotService extends Service {
   public constructor(ctx: Context, deps: QQBotServiceDeps) {
     super(ctx, 'qqbot');
     this.deps = deps;
+    this.extensions = deps.extensions ?? createQQBotExtensionBridge();
+    this.runtime = deps.runtime ?? createFallbackRuntime(deps.manager, deps.config, this.extensions);
     this.paths = deps.paths ?? {
       mediaDir: MEDIA_ROOT,
       tmpDir: resolveTmpDir(deps.config),
       cwd: deps.config.cwd || process.cwd(),
     };
+  }
+
+  /** 注册按 agent 判定是否放行的扩展工具门控，返回幂等注销函数 */
+  public registerToolGate(toolName: string, allow: QQBotToolGateAllow): () => void {
+    return this.extensions.registerToolGate(toolName, allow);
+  }
+
+  /** 注册群聊入站打断/忙期协同钩子，返回幂等注销函数 */
+  public registerGroupTurnHook(hook: QQBotGroupTurnHook): () => void {
+    return this.extensions.registerGroupTurnHook(hook);
+  }
+
+  /** 注册静默捕获期间额外放行的只读工具判定，返回幂等注销函数 */
+  public registerSilentToolBypass(allow: QQBotSilentToolBypassAllow): () => void {
+    return this.extensions.registerSilentToolBypass(allow);
+  }
+
+  /** 请求按当前门控状态重新同步指定 agent 的可见工具范围 */
+  public syncSessionTools(agent: unknown): void {
+    if (agent === undefined || agent === null) return;
+    const record = this.runtime.findByAgent(agent);
+    this.extensions.syncSessionTools(agent, record);
+  }
+
+  /** 获取供同 profile 扩展插件使用的窄接口会话运行时 */
+  public getSessionRuntime(): QQBotSessionRuntime {
+    return this.runtime;
   }
 
   /** 解析 agent 对应的 QQ 会话只读信息（不暴露内部 SessionManager 或凭据） */

@@ -32,13 +32,16 @@ export function createConsultToolGuard(deps: {
   findByAgent(agent: DshAgent): SessionRecord | undefined;
   isConsulting(sessionKey: string, agent: DshAgent): boolean;
   isSilentCapturing?(sessionId: string): boolean;
+  isSilentToolAllowed?(agent: DshAgent, toolName: string, args: unknown): boolean;
 }): (exec: ConsultToolGuardExec) => string | undefined {
   return (exec) => {
     if (exec.agent === undefined) return undefined;
     const agent = exec.agent as DshAgent;
     const record = deps.findByAgent(agent);
     if (record === undefined) return undefined;
-    const inConsult = deps.isConsulting(record.sessionKey, agent)
+    const consulting = deps.isConsulting(record.sessionKey, agent);
+    if (!consulting && deps.isSilentToolAllowed?.(agent, exec.name, exec.arguments) === true) return undefined;
+    const inConsult = consulting
       || deps.isSilentCapturing?.(record.sessionId) === true;
     if (!inConsult) return undefined;
     if (exec.name === 'dnd_lookup' || exec.name === 'dnd_srd') return undefined;
@@ -69,12 +72,13 @@ export interface WireDndToolsDeps {
   dndButtons?: DndTurnButtons;
   mediaSender: MediaSenderLike;
   silentCapture?: SilentCaptureChannel;
+  isSilentToolAllowed?(agent: DshAgent, toolName: string, args: unknown): boolean;
   logger: Logger;
 }
 
 /** 注册 dnd_* 工具并挂接战斗子代理与按团可见性过滤 */
 export function wireDndTools(deps: WireDndToolsDeps): void {
-  const { ctx, agents, config, manager, dndService, dndButtons, mediaSender, silentCapture, logger } = deps;
+  const { ctx, agents, config, manager, dndService, dndButtons, mediaSender, silentCapture, isSilentToolAllowed, logger } = deps;
 
   // /dnd map 发的是被动回复：target 就是那条 /dnd 消息，不用换新的 msgId
   dndService.sendImage = async (target, path, caption) => {
@@ -144,6 +148,7 @@ export function wireDndTools(deps: WireDndToolsDeps): void {
         findByAgent: (agent) => manager.findByAgent(agent),
         isConsulting: (sessionKey, agent) => manager.combatAgents?.isConsulting(sessionKey, agent) === true,
         ...(silentCapture !== undefined ? { isSilentCapturing: (sessionId) => silentCapture.isSilentCapturing(sessionId) } : {}),
+        ...(isSilentToolAllowed !== undefined ? { isSilentToolAllowed } : {}),
       }));
     }
   } catch (err) {

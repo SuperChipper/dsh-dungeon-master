@@ -54,7 +54,7 @@ import { setupMiddlewares } from './middleware-setup.ts';
 import { bindInteractionHandler, dispatchInteraction } from './interaction.ts';
 import { createDndService, createNotesStore, createStickerStore } from './stores.ts';
 import { createGatewaySenders } from './senders.ts';
-import { QQBotService } from './public-service.ts';
+import { createQQBotExtensionBridge, QQBotService } from './public-service.ts';
 import { registerGatewayTools } from './media-tools.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
@@ -155,7 +155,8 @@ export async function bootstrapGateway(
   bot.messageApi.onMessageSent((refIdx, meta) => {
     selfSent.record(refIdx, meta.text ?? meta.ttsText ?? '');
   });
-  setupMiddlewares(bot, config, manager, logger, llm, selfSent);
+  const extensionBridge = createQQBotExtensionBridge();
+  const groupQueued = setupMiddlewares(bot, config, manager, logger, llm, selfSent, extensionBridge.groupTurnHooks);
 
   // ── 入站：经过中间件链后的消息交给 dsh agent ──
   bot.on('message', async (mCtx: MiddlewareContext) => {
@@ -294,6 +295,29 @@ export async function bootstrapGateway(
     logger,
     notesStore,
     noteMetrics: manager.noteMetrics,
+    extensions: extensionBridge,
+    runtime: {
+      findByAgent: (agent) => (agent ? manager.findByAgent(agent as DshAgent) : undefined),
+      getSessionRecord: (scope, peerId) => manager.getSessionRecord(scope, peerId),
+      sessionKey: (scope, peerId) => manager.sessionKey(scope, peerId),
+      sessionIdFor: (scope, peerId) => manager.sessionIdFor(scope, peerId),
+      getPersonaSwitchState: (scope, peerId) => manager.getPersonaSwitchState(scope, peerId),
+      isSessionArchived: (sessionId) => manager.isSessionArchived(sessionId),
+      isCombatAgent: (agent) => (agent ? manager.combatAgents?.isCombatAgent(agent as DshAgent) === true : false),
+      getPersonaId: (scope, peerId) => manager.personaStore?.currentId(peerId, scope),
+      getEffectiveModel: (scope, peerId) => manager.getEffectiveModel(scope, peerId),
+      supportsImageInput: (provider, model) => manager.supportsImageInput(provider, model),
+      isPeerBusy: (scope, peerId) => manager.isPeerBusy(scope, peerId),
+      isGroupQueued: (peerId) => groupQueued(peerId),
+      listPeerScheduleBindings: () => manager.listPeerScheduleBindings(),
+      resolveScheduleAgent: (sessionId, next) => manager.resolveScheduleAgent(sessionId, next),
+      silentCapture: {
+        armSilentCapture: (sessionId) => outbound.armSilentCapture(sessionId),
+        clearSilentCapture: (sessionId) => outbound.clearSilentCapture(sessionId),
+        isSilentCapturing: (sessionId) => outbound.isSilentCapturing(sessionId),
+      },
+      onAgentDisposed: (listener) => extensionBridge.onAgentDisposed(listener),
+    },
   });
   manager.qqbotService = qqbotService;
   logger.info('im-qqbot: 对外 Cordis 服务 ctx.qqbot 已就绪（支持外部 TTS Provider 与受控媒体投递）');
@@ -311,7 +335,18 @@ export async function bootstrapGateway(
     },
   });
   if (dndService !== undefined) {
-    wireDndTools({ ctx, agents, config, manager, dndService, dndButtons, mediaSender, silentCapture: outbound, logger });
+    wireDndTools({
+      ctx,
+      agents,
+      config,
+      manager,
+      dndService,
+      dndButtons,
+      mediaSender,
+      silentCapture: outbound,
+      isSilentToolAllowed: extensionBridge.isSilentToolAllowed,
+      logger,
+    });
   }
 
   // L0 按会话/宿主作用域隐藏确定不可用的非跑团工具（须在全部工具与 combatAgents 就绪后挂接）
@@ -322,8 +357,14 @@ export async function bootstrapGateway(
     logger,
   });
   manager.sessionToolScope = sessionToolScope;
+  extensionBridge.attachToolScope(sessionToolScope);
   onHostAgentLifecycle<DshAgent>(ctx, 'agent/created', ({ agent }) => { if (agent !== undefined) sessionToolScope.hideForNonQq(agent); });
-  onHostAgentLifecycle<DshAgent>(ctx, 'agent/disposed', ({ agent }) => { if (agent !== undefined) sessionToolScope.release(agent); });
+  onHostAgentLifecycle<DshAgent>(ctx, 'agent/disposed', ({ agent }) => {
+    if (agent !== undefined) {
+      sessionToolScope.release(agent);
+      extensionBridge.notifyAgentDisposed(agent);
+    }
+  });
   try {
     for (const agent of (agents as { list?(): DshAgent[] }).list?.() ?? []) sessionToolScope.hideForNonQq(agent);
   } catch (err) {

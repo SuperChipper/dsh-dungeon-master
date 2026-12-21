@@ -265,6 +265,11 @@ export function quoteSenderFill(store: RefIndexStore, selfSent?: SelfSentIndex):
   };
 }
 
+export interface GroupTurnHooks {
+  onTurn(peerId: string): void;
+  isInterruptibleBusy(peerId: string): boolean;
+}
+
 export function setupMiddlewares(
   bot: QQBot,
   config: ImQQBotConfig,
@@ -272,7 +277,8 @@ export function setupMiddlewares(
   logger: Logger,
   llm?: JudgeLlm,
   selfSent?: SelfSentIndex,
-): void {
+  groupTurnHooks?: GroupTurnHooks,
+): (peer: string) => boolean {
   const commands = buildCommandList({ manager, config, logger });
   const localCommandNames = new Set(commands.flatMap(({ name }) => name).map((name) => name.toLowerCase()));
 
@@ -368,7 +374,8 @@ export function setupMiddlewares(
     },
   });
   const isGroupBusy = (groupId: string): boolean =>
-    serial.isBusy('group', groupId) || manager.isPeerBusy?.('group', groupId) === true;
+    serial.isBusy('group', groupId)
+    || (manager.isPeerBusy?.('group', groupId) === true && !groupTurnHooks?.isInterruptibleBusy(groupId));
 
   // 5. 群聊 @bot 门控（由 groupTriggerMode 统一收敛；desire 模式 passthrough 给 5.5 打分）
   // SDK 的 mentionGate 和 slashCommand 各自信任 AT 事件和 is_you，需在两者之前统一纠正。
@@ -484,6 +491,15 @@ export function setupMiddlewares(
   }));
   bot.use(quoteSenderFill(refStore, selfSent));
 
+  // 8.9. 通知外部群聊回合钩子（如中止可打断的背景静默回合）
+  if (groupTurnHooks !== undefined) {
+    bot.use(async (ctx, next) => {
+      if (ctx.message.kind === 'group' && ctx.message.groupOpenid) {
+        groupTurnHooks.onTurn(ctx.message.groupOpenid);
+      }
+      await next();
+    });
+  }
   // 9. 并发串行 + 消息合并（同 peer 排队，避免 session 冲突；短时显式 @bot / 私聊连发自动 steer 打断当前思考）
   bot.use(serial.middleware);
 
@@ -499,4 +515,5 @@ export function setupMiddlewares(
     includeQuote: true,
     includeSender: true,
   }));
+  return (peer) => serial.isBusy('group', peer);
 }
