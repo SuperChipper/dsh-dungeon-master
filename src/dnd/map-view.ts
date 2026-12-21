@@ -8,12 +8,15 @@ import { type Adventure, roomGraph, siteOfRoom } from './adventure.ts';
 import { hasBattleCanvas, renderBattleImage, roomTokens } from './battle-image.ts';
 import { cellOf, hiddenFromPlayers, mapOf } from './battlefield.ts';
 import { renderBookMap } from './book-map.ts';
+import { focusLabel } from './scene.ts';
+import { privateRooms, sharedCampaign } from './split-view.ts';
 import { type Campaign, type Character, explored, fightRooms, findCharacter, isOut, partyPositions, roomOf } from './campaign.ts';
 import type { CustomEffectDef } from './custom-effects.ts';
 import { findRoom } from './dungeon.ts';
 import { renderMapPng } from './map-render.ts';
 import { type GridKind, gridOf } from './grid.ts';
 import { type CreatureSize, sizeLabel } from './size.ts';
+import { areaName, surfaceBlocksWalk } from './terrain.ts';
 import { exitsLine } from './text-map.ts';
 import { activeVisualAurasInRoom, formatZonePlayerLegend, zonesInRoom } from './zones.ts';
 
@@ -188,10 +191,13 @@ export function mapCaption(
       lines.push(`🌀 区域：${zParts.join('；')}`);
     }
     const areas = mapOf(c, room)?.areas ?? [];
-    const named = (k: 'object' | 'difficult'): string[] => [...new Set(areas.filter((a) => a.kind === k && a.name !== undefined).map((a) => a.name!))];
+    const objects = new Set(areas.filter(a => a.kind === 'object').map(areaName));
+    const rough = new Set(areas.filter(a => a.kind === 'difficult' && (a.name || a.surface) && !surfaceBlocksWalk(a)).map(areaName));
+    const hazards = new Set(areas.filter(surfaceBlocksWalk).map(areaName));
     const terrain = [
-      ...(named('object').length > 0 ? [`挡路：${named('object').join('、')}`] : []),
-      ...(named('difficult').length > 0 ? [`难行：${named('difficult').join('、')}`] : []),
+      ...(objects.size ? [`挡路：${[...objects].join('、')}`] : []),
+      ...(rough.size ? [`难行：${[...rough].join('、')}`] : []),
+      ...(hazards.size ? [`地面禁行，高飞可越：${[...hazards].join('、')}`] : []),
     ];
     if (terrain.length > 0) lines.push(`🧱 ${terrain.join('；')}`);
     // 门是图上的棕色格子，门外是浅色那几格：不说的话新玩家认不出来
@@ -205,12 +211,14 @@ export function mapCaption(
     }
     return lines.join('\n');
   }
+  c = sharedCampaign(c);
   const lines: string[] = [];
   const positions = partyPositions(c);
   if (positions.size > 1) {
     lines.push(`📍 ${[...positions].map(([room, members]) => `${members.map((m) => m.name).join('、')}：${plainRoomName(adv, room)}`).join('｜')}`);
   } else {
-    lines.push('📍 红点是你们');
+    const focus = focusLabel(c, adv);
+    lines.push(focus ? '📍 你们在：' + focus : '📍 红点是你们所在的区域；多段房间未定位时看红框');
   }
   const exits = exitsLine(c, adv, MAX_EXITS);
   if (exits !== undefined) lines.push(exits);
@@ -273,12 +281,14 @@ export async function renderPartyMap(
 ): Promise<RenderedMap | undefined> {
   if (view === 'battle' || (view === 'auto' && c.initiative !== undefined)) {
     const room = options.room ?? battleRoom(c);
+    if (privateRooms(c).includes(room)) throw new Error('分队房间尚未公开，确认共享后才能在群内展示。');
     const visible = (ch: Character): boolean => !hiddenFromPlayers(ch);
     if (!hasBattleCanvas(c, room, visible) && view === 'battle') throw new Error(`「${roomName(adv, room)}」还没有场地图`);
     const path = await renderBattleImage(c, adv, room, battleTitle(c, adv, room), outPath, visible, options.globalEffects);
     if (path !== undefined) return { path, kind: 'battle', room };
     if (view === 'battle') return undefined;
   }
+  c = sharedCampaign(c);
   const title = exploreTitle(c, adv);
   const book = options.schematic === true ? undefined : await renderBookMap(c, adv, outPath, title);
   if (book !== undefined) return { path: book, kind: 'book' };

@@ -99,6 +99,11 @@ export interface DungeonMonster {
 export interface DungeonRoom {
   id: string;
   name: string;
+  /** 玩家探索底图上的地标（原图像素），不是战斗格；未定位的地标不公开。 */
+  points?: Array<{ id: string; label: string; x: number; y: number; markerFlag?: string }>;
+  mechanism?: import('./mechanism.ts').Mechanism;
+  /** 公开互动图层；只填入场能直接看到的对象，不填藏物和解法。 */
+  board?: import('./devices.ts').SceneBoard;
   /** 网格坐标与尺寸（格），地图渲染用 */
   x: number;
   y: number;

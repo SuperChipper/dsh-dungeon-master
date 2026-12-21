@@ -15,7 +15,7 @@ import {
 } from './zones.ts';
 import {
   type Cell, type Reach, areaAt, blocksMove, cellKey, footprintBlocksMove, parseKey, pathTo, walk,
-  wallBetween, type WalkOptions,
+  footprintOutsideRoom, wallBetween, type WalkOptions,
 } from './terrain.ts';
 import { type GridKind, gridOf } from './grid.ts';
 import {
@@ -246,6 +246,9 @@ export function prepareMove(c: Campaign, name: string, request: MoveRequest, opt
   const fromZ = from.z ?? 0;
   const moverSize = effectiveSizeOf(ch);
   const rawSpan = effectiveSpanOf(ch);
+  if (map?.art?.strictShade && footprintOutsideRoom(map, from, rawSpan)) {
+    throw new Error(`${ch.name} 原站位超出房间边界，请先用 dnd_position set 修正`);
+  }
   const squeezingMove = (request.squeeze === true || hasCondition(ch, '挤压')) && rawSpan > 1;
   const moveSpan = squeezingMove ? rawSpan - 1 : rawSpan;
   const sizeNotes: string[] = [];
@@ -326,6 +329,9 @@ export function blockedSight(m: GridMove, other: Character, reactorCell: BattleC
 
 function routeRules(m: GridMove) {
   const { c, ch, map, from, fromZ, targetZ, moveSpan, moverSize, grid, foes, others, keep, keepCell, reactors, options, factor } = m;
+  // 普通移动 walk 已查全部占地；挤压和载有更大骑手时仍要让完整占地留在轮廓内。
+  const fullSpan = Math.max(m.rawSpan, ...m.mountedRiders.map(effectiveSpanOf));
+  const crossesEdge = (at: Cell) => fullSpan > moveSpan && footprintOutsideRoom(map, at, fullSpan);
   const keepSpan = keep === undefined ? 1 : effectiveSpanOf(keep);
   const nearKeep = (at: Cell) => keepCell === undefined
     || footprintDistanceFeet({ ...at, z: targetZ }, moveSpan, keepCell, keepSpan, grid) <= MELEE_REACH_FEET;
@@ -360,11 +366,12 @@ function routeRules(m: GridMove) {
   const hazards = (a: Cell, b: Cell, z: number) =>
     stepHazardNamesAt(c, ch, { ...a, z }, { ...b, z }, from.room, options.globalEffects, moveSpan);
   const reach = (limits: Partial<WalkOptions>, avoidAtZ?: number) => walk(map, from, {
-    blocked: at => meetsFoe(at, false), provokes, costFactor: factor, highAltitude: fromZ >= 15 && targetZ >= 15,
+    provokes, costFactor: factor, highAltitude: fromZ >= 15 && targetZ >= 15,
     cellCostMultiplier: at => terrainCost(at, targetZ), span: moveSpan, ...limits,
+    blocked: at => crossesEdge(at) || (limits.blocked?.(at) ?? meetsFoe(at, false)),
     avoid: avoidAtZ === undefined ? undefined : (a, b) => hazards(a, b, avoidAtZ).length > 0,
   });
-  return { nearKeep, occupied, overlaps, stepCost, hazards, reach };
+  return { nearKeep, occupied, overlaps, stepCost, hazards, reach, crossesEdge };
 }
 
 type RouteRules = ReturnType<typeof routeRules>;
@@ -440,6 +447,7 @@ function coordinateRoute(m: GridMove, rules: RouteRules): Route {
   if (!pureVertical && !fitsGrid(dest, moveSpan, grid)) {
     throw new Error(`${ch.name}（${sizeLabel(moverSize, moveSpan, grid)}）在 (${dest.x},${dest.y}) 超出坐标范围 0-${MAX_COORD}`);
   }
+  if (rules.crossesEdge(dest)) throw new Error(`${ch.name} 的完整占地超出房间边界，换一格或传 to`);
   if (footprintBlocksMove(map, dest, moveSpan, targetZ >= 15)) {
     if (pureVertical) throw new Error(`(${dest.x},${dest.y}) 无法${teleport ? '落脚' : '停靠'}`);
     const blockedCell = footprintCells(dest, moveSpan, grid).find((fc) => blocksMove(map, fc, targetZ >= 15)) ?? dest;
@@ -487,7 +495,7 @@ function teleportToGoal(m: GridMove, rules: RouteRules, score: Score, goal: stri
       if (!fitsGrid(at, moveSpan, grid)) continue;
       const dist = distanceFeet(from, { ...at, z: targetZ }, grid);
       if (maxTeleportFeet !== undefined && dist > maxTeleportFeet) continue;
-      if (footprintBlocksMove(map, at, moveSpan, targetZ >= 15)) continue;
+      if (rules.crossesEdge(at) || footprintBlocksMove(map, at, moveSpan, targetZ >= 15)) continue;
       if (rules.occupied(at) || !rules.nearKeep(at)) continue;
       const s = score(at);
       const hazardous = request.enterHazards !== true
@@ -602,6 +610,9 @@ function swapRoute(m: GridMove, rules: RouteRules, swap: NonNullable<GridMove['s
     approach = best;
   }
   const allyDest = atHeight(approach.dest, swapAdjZ, from.room);
+  if (footprintOutsideRoom(map, allyDest, m.rawSpan) || footprintOutsideRoom(map, swapAllyCell, m.rawSpan)) {
+    throw new Error('换位后占地超出房间边界，请先用 dnd_position set 修正站位');
+  }
   for (const name of fearSources) {
     const source = findCharacter(c, name);
     if (!source) continue;

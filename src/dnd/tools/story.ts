@@ -29,6 +29,7 @@ import { characterBrief, sheet } from './character-card.ts';
 import { fetchSrd, srdMonsterInput } from './srd-data.ts';
 import { applyClockFlags, lookup, npcSceneText, readChronicle, storyAction } from './story-lookup.ts';
 import { int, str, strList, type ToolKit } from './shared.ts';
+import { afterSceneEvent, handoutHint, type HandoutEvent } from './handout.ts';
 
 export function registerStoryTools(kit: ToolKit): void {
   const { service, recordOf, mutate, whoOf, register } = kit;
@@ -37,7 +38,8 @@ export function registerStoryTools(kit: ToolKit): void {
     'dnd_story',
     'Update adventure story state by id (from 【团况】/`dnd_lookup`): begin (first scene), trigger, fact (`dnd_check` first then `passed=true`), lead, flag, quest (`rewarded` pays `to`), npc (attitude/room/met/alive, `join`/`fight` spawns sheet), chapter.',
     {
-      action: { type: 'string', enum: ['begin', 'trigger', 'fact', 'lead', 'flag', 'quest', 'npc', 'chapter'] },
+      action: { type: 'string', enum: ['begin', 'trigger', 'resolve', 'fact', 'lead', 'flag', 'quest', 'npc', 'chapter'] },
+      defeated: { type: 'boolean', description: 'resolve only: explicitly adjudicated narrative kill of all device spawns in original room outside initiative. Never for retreat, removal or surrender.' },
       id: { type: 'string', description: 'Target id.' },
       on: { type: 'boolean', description: 'flag: true set (default), false clear.' },
       passed: { type: 'boolean', description: 'fact: required check passed.' },
@@ -65,8 +67,14 @@ export function registerStoryTools(kit: ToolKit): void {
         const stat = findNpc(adventure, id)?.stat;
         if (stat !== undefined && !('hp' in stat)) srdBase = srdMonsterInput(await fetchSrd('monsters', stat.srd));
       }
-      return mutate(exec, (c, adventure) => {
+      const event: HandoutEvent = {};
+      const result = mutate(exec, (c, adventure) => {
         const lines = storyAction(c, adventure, action, id, args, srdBase);
+        if (adventure.handouts?.length) {
+          if (action === 'begin') event.room = c.currentRoom;
+          if (action === 'trigger') event.trigger = id;
+          if (action === 'npc' && (args.met === true || args.join === true || args.fight === true)) event.npc = id;
+        }
         for (const line of lines) pushLog(c, line);
         // NPC 第一次照面、入队、翻脸：DM 正要给他台词，这时候提来历最用得上
         const npc = action === 'npc' && (args.met === true || args.join === true || args.fight === true) ? findNpc(adventure, id) : undefined;
@@ -74,6 +82,7 @@ export function registerStoryTools(kit: ToolKit): void {
         if (hint !== undefined) lines.push(hint);
         return lines.join('\n');
       });
+      return event.room || event.trigger || event.npc ? afterSceneEvent(kit, exec, result, event) : result;
     },
   );
 
@@ -119,7 +128,10 @@ export function registerStoryTools(kit: ToolKit): void {
         if (target.kind === 'monster') throw new Error(`${target.name} 是怪物：开团时用 dnd_character show 查，停团不查怪物数值`);
         return args.brief === true ? characterBrief(campaign, target) : sheet(target, whoOf(exec), campaign);
       }
-      return lookup(campaign, adventure, String(args.kind), str(args.id), args.brief === true);
+      const result = lookup(campaign, adventure, String(args.kind), str(args.id), args.brief === true);
+      const id = str(args.id);
+      const hint = args.kind === 'npc' && id ? handoutHint(adventure, { npc: findNpc(adventure, id)?.id }) : '';
+      return hint ? result + '\n' + hint : result;
     },
   );
 

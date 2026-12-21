@@ -6,8 +6,8 @@
  * 校验内容：
  * 1. loadAdventureFromDir + validateAdventure 结构、多底座合并与跨本实体冲突拦截、引用、怪物数值与体型、场地图边界与门指向校验（失败直接返回非零退出码）；
  * 2. adventureWarnings 逻辑与空间巡检（不可达房间、缺线索、未设 flag、大体型塞不下/漏写 size、缺 outside 等；outline 占位场景免报误警）；
- * 3. adventureImageWarnings 地图与战斗底图路径（含跨本 baseId:img/... 安全解析）、存在性、防误用 DM 版原图校验；
- * 4. 若安装 sharp，额外做像素级校验：核对 site.maps 房间框与 battlemap.art 裁剪框是否越出原图尺寸（防 10/20 尺比例尺忘除 cell）。
+ * 3. adventureImageWarnings 地图、战斗底图及讲义（含变体）路径、存在性、防误用 DM 版原图校验；
+ * 4. 若安装 sharp，额外做像素级校验：核对 site.maps 房间框、battlemap.art 和讲义的裁剪框及网格尺寸。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
@@ -16,13 +16,15 @@ async function loadModules() {
   try {
     const advMod = await import('../src/dnd/adventure.ts');
     const adaptMod = await import('../src/dnd/adaptation.ts');
+    const handoutMod = await import('../src/dnd/handouts.ts');
     const sizeMod = await import('../src/dnd/size.ts');
-    return { ...advMod, ...adaptMod, ...sizeMod };
+    return { ...advMod, ...adaptMod, ...handoutMod, ...sizeMod };
   } catch {
     const advMod = await import('../dist/dnd/adventure.js');
     const adaptMod = await import('../dist/dnd/adaptation.js');
+    const handoutMod = await import('../dist/dnd/handouts.js');
     const sizeMod = await import('../dist/dnd/size.js');
-    return { ...advMod, ...adaptMod, ...sizeMod };
+    return { ...advMod, ...adaptMod, ...handoutMod, ...sizeMod };
   }
 }
 
@@ -64,23 +66,34 @@ function peekCandidateId(entryPath, name, isDir) {
   return name.replace(/\.json$/i, '');
 }
 
-async function checkImagePixels(adv, sharp, resolveAdventureImagePath) {
+async function checkImagePixels(adv, sharp, { resolveAdventureImagePath, inspectHandoutImages, handoutRegion }) {
   const warnings = [];
   if (!sharp || (!adv.dir && !adv.baseDirs)) return warnings;
   const dimCache = new Map();
-  const getDim = async (relImage) => {
-    const full = resolveAdventureImagePath(adv, relImage);
+  const getMeta = async (full) => {
     if (!full || !existsSync(full)) return undefined;
     if (!dimCache.has(full)) {
       try {
         const meta = await sharp(full).metadata();
-        dimCache.set(full, meta.width && meta.height ? { w: meta.width, h: meta.height } : undefined);
+        dimCache.set(full, meta.width && meta.height ? meta : undefined);
       } catch {
         dimCache.set(full, undefined);
       }
     }
     return dimCache.get(full);
   };
+  const getDim = async (image) => {
+    const meta = await getMeta(resolveAdventureImagePath(adv, image));
+    return meta && { w: meta.width, h: meta.height };
+  };
+
+  for (const source of inspectHandoutImages(adv, true).images) {
+    try {
+      handoutRegion(source, await getMeta(source.file) ?? {});
+    } catch (err) {
+      warnings.push(`${source.owner}（${source.image}）：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   for (const site of adv.sites) {
     for (const map of site.maps ?? []) {
@@ -118,13 +131,13 @@ async function main() {
     console.error(`模组目录不存在：${dir}`);
     process.exit(1);
   }
+  const modules = await loadModules();
   const {
     loadAdventureFromDir,
     adventureWarnings,
     adventureImageWarnings,
-    resolveAdventureImagePath,
     defaultSpanForSize,
-  } = await loadModules();
+  } = modules;
   const sharp = await loadSharpSafe();
 
   let totalLoaded = 0;
@@ -149,12 +162,13 @@ async function main() {
       const warnings = [
         ...adventureWarnings(adv),
         ...adventureImageWarnings(adv, isDir),
-        ...(await checkImagePixels(adv, sharp, resolveAdventureImagePath)),
+        ...(await checkImagePixels(adv, sharp, modules)),
       ];
 
       let rooms = 0;
       let bmSquare = 0;
       let bmHex = 0;
+      let verified = 0, drafts = 0;
       let largeMonsters = 0;
       let outlineSites = 0;
       for (const site of adv.sites) {
@@ -162,6 +176,8 @@ async function main() {
         rooms += site.rooms.length;
         for (const room of site.rooms) {
           if (room.battlemap) {
+            if (room.battlemap.review === 'verified') verified++;
+            if (room.battlemap.review === 'draft') drafts++;
             if (room.battlemap.grid === 'hex') bmHex++;
             else bmSquare++;
           }
@@ -185,6 +201,7 @@ async function main() {
       console.log(
         `[${status}] ${adv.id} (${adv.name}) — sites=${adv.sites.length}${outlineTag}, rooms=${rooms}, battlemaps=${bmSquare + bmHex} (square:${bmSquare}/hex:${bmHex}), large+=${largeMonsters}${adaptTag}`,
       );
+      if (verified + drafts) console.log('  战场验收：verified=' + verified + '，draft=' + drafts + '（草稿不自动布阵）');
       for (const w of warnings) console.log(`  ⚠ ${w}`);
     } catch (err) {
       if (filterId && candidateId !== filterId && name !== filterId && name !== `${filterId}.json`) continue;

@@ -5,14 +5,14 @@ import { isOut, movementOption, pushLog, reactionsOf } from './combat-state.ts';
 import { hasCondition, isInvisibleState } from './conditions.ts';
 import { cryptoRoller } from './dice.ts';
 import { settleMovementHazards } from './zones.ts';
-import { areaAt, areaName, footprintBlocksMove, nearestFree, wallBetweenFootprints } from './terrain.ts';
+import { areaAt, areaName, footprintBlocksMove, nearestFree, surfaceBlocksWalk, wallBetweenFootprints } from './terrain.ts';
 import { hexFootprintCount } from './grid.ts';
 import {
   SIZE_NAMES, canPassThroughHostile, effectiveSizeOf, effectiveSpanOf, footprintCells,
   footprintDistanceFeet, footprintsOverlap3D, sizeLabel,
 } from './size.ts';
 import {
-  MELEE_REACH_FEET, distanceFeet, fmtCoord, syncMountedRiders, occupant, adjacentFoes, characterReaches,
+  MELEE_REACH_FEET, distanceFeet, fmtCoord, syncMountedRiders, adjacentFoes, characterReaches,
 } from './grid-position.ts';
 import {
   type MoveRequest, type MoveResult, type MoveGridOptions, type GridMove, prepareMove, planRoute,
@@ -109,25 +109,45 @@ function clearMount(state: InitiativeState, name: string): void {
   if (state.mounts && !Object.keys(state.mounts).length) delete state.mounts;
 }
 
-function placeDragged(m: GridMove, path: BattleCell[], to: BattleCell): MoveResult['dragged'] {
-  const { c, dragged, from, grid, map, state, moveSpan } = m;
+function planDragged(m: GridMove, path: BattleCell[], to: BattleCell): MoveResult['dragged'] {
+  const { dragged, from, grid, map, moveSpan, others } = m;
   const behind = path.at(-2);
   if (!dragged || !behind || (behind.x === to.x && behind.y === to.y && behind.z === to.z)) return;
   const dragSpan = effectiveSpanOf(dragged);
   let cell = { ...behind };
-  // 多格生物退到身后仍重叠时，找紧邻新占格的空地。
-  if ((moveSpan > 1 || dragSpan > 1)
-    && (footprintsOverlap3D(cell, dragSpan, to, moveSpan, grid) || footprintBlocksMove(map, cell, dragSpan, (cell.z ?? 0) >= 15))) {
+  const occupied = (at: { x: number; y: number; z?: number }) =>
+    others.some(o => footprintsOverlap3D(at, dragSpan, o.cell, effectiveSpanOf(o.ch), grid));
+  // 多格生物退到身后仍重叠、或身后格受阻/被他人占据时，找紧邻新占格且不隔墙的空地。
+  if (footprintsOverlap3D(cell, dragSpan, to, moveSpan, grid)
+    || footprintBlocksMove(map, cell, dragSpan, (cell.z ?? 0) >= 15)
+    || occupied(cell)) {
+    const flying = (to.z ?? 0) >= 15;
+    const searchMap = flying && map
+      ? {
+        ...map,
+        areas: map.areas.map(a => a.kind === 'object' || surfaceBlocksWalk(a)
+          ? { kind: 'difficult' as const, x: a.x, y: a.y, ...(a.w !== undefined ? { w: a.w } : {}), ...(a.h !== undefined ? { h: a.h } : {}) }
+          : a),
+      }
+      : map;
     const free = nearestFree(
-      map,
+      searchMap,
       footprintCells(to, moveSpan, grid),
-      (cand) => footprintsOverlap3D({ ...cand, z: to.z }, dragSpan, to, moveSpan, grid)
-        || occupant(c, from.room, { ...cand, z: to.z }, dragged.name, dragSpan) !== undefined,
+      (cand) => {
+        const cand3d = { ...cand, z: to.z };
+        return footprintsOverlap3D(cand3d, dragSpan, to, moveSpan, grid)
+          || footprintDistanceFeet(cand3d, dragSpan, to, moveSpan, grid) > MELEE_REACH_FEET
+          || wallBetweenFootprints(searchMap, to, moveSpan, cand, dragSpan) !== undefined
+          || footprintBlocksMove(map, cand, dragSpan, flying)
+          || occupied(cand3d);
+      },
       dragSpan,
     );
-    if (free !== undefined) cell = { x: free.x, y: free.y, ...(to.z !== undefined && to.z > 0 ? { z: to.z } : {}), room: from.room };
+    if (!free || footprintDistanceFeet({ ...free, z: to.z }, dragSpan, to, moveSpan, grid) > MELEE_REACH_FEET) {
+      throw new Error(`没有足够容纳 ${dragged.name} 的合法拖带落点，请换一格`);
+    }
+    cell = { x: free.x, y: free.y, ...(to.z !== undefined && to.z > 0 ? { z: to.z } : {}), room: from.room };
   }
-  state.positions![dragged.name] = cell;
   return { name: dragged.name, to: cell };
 }
 
@@ -178,6 +198,8 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
   const blockedSightNotes = new Set<string>();
   let opportunity = pauseForReaction(m, plan, blockedSightNotes);
   const { feet, path3d, dest, allyDest } = plan;
+  const to = path3d.at(-1)!;
+  const draggedTo = planDragged(m, path3d, to);
   let { short } = plan;
   const actuallyLeftMount = currentMount !== undefined && currentMountCell !== undefined
     && !footprintsOverlap3D({ ...dest, z: m.targetZ }, moveSpan, currentMountCell, effectiveSpanOf(currentMount), grid);
@@ -205,10 +227,9 @@ export function moveOnGrid(c: Campaign, name: string, request: MoveRequest, opti
     else enters.push({ name: actor.name, reach: enterReach, reaction });
   }
   const stayedIn = opportunity ? [] : report.stayedIn;
-  const to = path3d.at(-1)!;
   (state.positions ??= {})[ch.name] = to;
   const carriedRiders = mountedRiders.length > 0 ? syncMountedRiders(c, ch, from, to, grid) : [];
-  const draggedTo = placeDragged(m, path3d, to);
+  if (draggedTo) state.positions[draggedTo.name] = draggedTo.to;
   const draggedDismountedFrom = draggedTo && state.mounts?.[draggedTo.name];
   if (draggedTo && draggedDismountedFrom !== undefined) clearMount(state, draggedTo.name);
   let swapped: MoveResult['swapped'];

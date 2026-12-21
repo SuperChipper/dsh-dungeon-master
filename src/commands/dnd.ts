@@ -24,6 +24,10 @@ import { parseRuleset, type DndRuleset } from '../dnd/rules.ts';
 import { roomGraph } from '../dnd/adventure.ts';
 import { findRoom } from '../dnd/dungeon.ts';
 import { buildTextMap } from '../dnd/text-map.ts';
+import { publicScene } from '../dnd/scene.ts';
+import { privateRooms, sharedCampaign } from '../dnd/split-view.ts';
+import { published } from '../dnd/tools/handout.ts';
+import { explorationMedia } from '../dnd/exploration-media.ts';
 import { type RenderedMap, mapCaption, renderPartyMap, resolveBattleRoom } from '../dnd/map-view.ts';
 import { join } from 'node:path';
 
@@ -36,6 +40,9 @@ const USAGE = [
   '/dnd status — 看团况（战斗中发战斗图，带血量、先攻和你到各人的距离）',
   '/dnd combat — 查看最近一场战斗代理的模型与用量（缓存单列）',
   '/dnd map [battle|explore] [房间] — 发地图：战斗中是站位图（分房间交战可指定房间名/编号），平时是探索过的地方',
+  '/dnd map room [房间编号或名称] [grid]｜puzzle [grid] — 已共享房间高清图（默认本人位置）｜复看当地已出示的讲义',
+  '/dnd scene [party] — 本人所在房间的公开探索面板；party 查看主队和分队公开位置',
+  '/dnd handouts｜handout <序号或标题> — 列出或重发已向全队出示的讲义',
   '/dnd checkpoint [名称|list] — 保存或查看命名检查点（开团与停团均可用，便于整段快速回退）',
   '/dnd undo [list|步数N|cp-编号|检查点名] — 查看可回退记录，或一步回退到检查点/最近 N 步',
   '/dnd checkin — 再发一次签到按钮',
@@ -114,7 +121,7 @@ const HELP = [
   '· 回合按钮里的「法术/能力」列出你自己卡上的法术、职业动作与充能能力，带 wiki 链接；卡上还没有就找 DM 补。',
   `· wiki 首页：${RULES_WIKI}`,
   '',
-  '命令：/dnd start｜new｜switch｜ruleset｜status｜combat｜map｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
+  '命令：/dnd start｜new｜switch｜ruleset｜status｜combat｜map｜scene｜handouts｜handout｜checkpoint｜undo｜checkin｜delegate｜end｜dungeons｜search｜spells｜help',
 ].join('\n');
 
 function formatArchiveTime(ms: number): string {
@@ -128,7 +135,7 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
   return {
     name: 'dnd',
     category: 'qqbot',
-    description: '跑团：开团/结团/切档/规则版本/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|switch|ruleset|status|combat|map|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
+    description: '跑团：开团/结团/切档/规则版本/团况/托管/检查点回退/战斗用量/玩法说明（用法: /dnd start|new|switch|ruleset|status|combat|map|scene|handouts|handout|checkpoint|undo|checkin|delegate|end|dungeons|search|spells|help）',
     handler: async (cmdCtx) => {
       const service = manager.dndService;
       if (service === undefined) return '跑团功能未启用（配置 dnd.enabled）';
@@ -277,7 +284,8 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
           }
           const advName = adventure?.name ?? switchedTo.adventureId;
           const pcs = switchedTo.characters.filter((ch) => ch.kind === 'pc').map((ch) => ch.name);
-          const roomName = (adventure !== undefined ? findRoom(roomGraph(adventure), switchedTo.currentRoom)?.name : undefined) ?? switchedTo.currentRoom;
+          const roomName = privateRooms(switchedTo).includes(switchedTo.currentRoom) ? '分队尚未共享'
+            : (adventure !== undefined ? findRoom(roomGraph(adventure), switchedTo.currentRoom)?.name : undefined) ?? switchedTo.currentRoom;
           const lines: string[] = [];
           if (archivedPrevious !== undefined) {
             lines.push(`📦 原团档已归档：${archivedPrevious.adventureName} [${rulesetLabel(archivedPrevious.ruleset)}]（进度、回退栈与检查点已独立保留）`);
@@ -352,6 +360,33 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         }
       }
 
+      if (sub === 'scene' || sub === 'handouts' || sub === 'handout' || (sub === 'map' && (arg === 'room' || arg === 'puzzle'))) {
+        const found = service.active(key);
+        if (!found) return '现在没有进行中的团。';
+        const { campaign, adventure } = found;
+        if (sub === 'scene') return arg === 'party'
+          ? publicScene(sharedCampaign(campaign), adventure)
+          : publicScene(campaign, adventure, cmdCtx.message.senderId);
+        if (sub === 'handouts' || (sub === 'handout' && !rest)) {
+          const titles = published(campaign, adventure).map(({ h }, i) => (i + 1) + '. ' + h.title);
+          return titles.length ? '已出示讲义（/dnd handout 序号）\n' + titles.join('\n') : '暂无已出示的讲义。';
+        }
+        if (!service.sendImage) return '当前会话没有图片发送能力。';
+        try {
+          const view = sub === 'handout' ? 'handout' : arg === 'room' ? 'room' : 'puzzle';
+          const grid = sub === 'map' && more.at(-1) === 'grid';
+          const query = sub === 'handout' ? rest : (grid ? more.slice(0, -1) : more).join(' ');
+          const media = await explorationMedia(campaign, adventure, service.mapDir, view, query,
+            grid || undefined, cmdCtx.message.senderId);
+          if (typeof media === 'string') return media;
+          await service.sendImage(target, media.path, media.caption);
+          return { kind: 'noop' as const };
+        } catch (err) {
+          logger?.warn('im-qqbot: 探索图片失败：' + String(err));
+          return '玩家图片未能确认送达。请核对后重试，或用 /dnd scene 查看公开状态。';
+        }
+      }
+
       if (sub === 'status') {
         const found = service.active(key);
         if (found === undefined) return '现在没有进行中的团。';
@@ -372,7 +407,7 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         let targetRoom: string | undefined;
         if (roomQuery.length > 0) {
           targetRoom = resolveBattleRoom(found.campaign, found.adventure, roomQuery);
-          if (targetRoom === undefined) return `找不到已知房间「${roomQuery}」。`;
+          if (targetRoom === undefined || privateRooms(found.campaign).includes(targetRoom)) return `找不到已知房间「${roomQuery}」。`;
         }
         if (service.sendImage !== undefined) {
           const out = join(service.mapDir, `${key.replace(/[^a-zA-Z0-9_-]+/g, '_')}-cmd-${Date.now()}.png`);
@@ -408,7 +443,7 @@ export function dndCommand({ manager, config, logger }: CommandDeps): Categorize
         if (view === 'battle' && inCombat) {
           return `🎲 ${found.adventure.name}\n${playerStatus(found.campaign, found.adventure, cmdCtx.message.senderId)}`;
         }
-        return buildTextMap(found.campaign, found.adventure);
+        return buildTextMap(sharedCampaign(found.campaign), found.adventure);
       }
 
       if (sub === 'checkpoint') {

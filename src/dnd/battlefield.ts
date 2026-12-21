@@ -25,7 +25,7 @@ import {
   zonesAtFootprint, zonesInRoom,
 } from './zones.ts';
 import {
-  type BattleMap, type Cell, type Reach, areaAt, areaCells, areaName, blocksMove, cellKey,
+  DRAFT_PLACEMENT_HINT, type BattleMap, type Cell, type Reach, areaAt, areaCells, areaName, blocksMove, cellKey,
   footprintBlocksMove, nearestFree, parseBattleMap, parseKey, terrainLine, walk, wallBetweenFootprints,
 } from './terrain.ts';
 import {
@@ -47,7 +47,7 @@ import type { MoveResult } from './grid-route.ts';
 export { canReact, cellOf } from './combat-state.ts';
 export {
   CELL_FEET, DEFAULT_SPEED, distanceFeet, mountOf, ridersOf, isMountedRelated,
-  combatDistanceFeet, mapOf, weaponReach, characterReaches,
+  combatDistanceFeet, ensureBattleMap, mapOf, weaponReach, characterReaches,
 } from './grid-position.ts';
 export { moveOnGrid } from './grid-move.ts';
 export type { MoveGridOptions, MoveRequest, MoveResult } from './grid-route.ts';
@@ -136,13 +136,33 @@ function sameSize(a: BattleMap, b: BattleMap): boolean {
   return a.width === b.width && a.height === b.height;
 }
 
+function assertAutoPlacement(map: BattleMap | undefined, room: string): void {
+  if (map?.review === 'draft') throw new Error(`房间「${room}」的${DRAFT_PLACEMENT_HINT}`);
+}
+
+function assertPlacement(map: BattleMap | undefined, ch: Character, at: Cell, z: number): void {
+  const grid = gridOf(map);
+  const span = effectiveSpanOf(ch);
+  if (!fitsGrid(at, span, grid)) {
+    throw new Error(`${ch.name}（${sizeLabel(effectiveSizeOf(ch), span, grid)}）在 (${at.x},${at.y}) 超出坐标范围 0-${MAX_COORD}`);
+  }
+  if (map && footprintBlocksMove(map, at, span, z >= 15)) {
+    const hit = footprintCells(at, span, grid).find(fc => blocksMove(map, fc, z >= 15))!;
+    const hint = map.review === 'draft' ? DRAFT_PLACEMENT_HINT : '换一格，或用 near / formation';
+    throw new Error(`${fmtActorCoord(ch, at, grid)} 的 (${hit.x},${hit.y}) 是${terrainHere(map, hit)}，${ch.name} 站不上去；${hint}`);
+  }
+}
+
 /** 画/重画一个房间的场地图；返回站在墙里、障碍里的人，让 DM 挪出来 */
 export function setBattleMap(c: Campaign, room: string, input: unknown): { map: BattleMap; misplaced: string[] } {
   const map = parseBattleMap(input);
   const grid = gridOf(map);
   // DM 在模组底图上补门、补障碍时只会重画 areas；尺寸没变且未切换为六边形时保留同一张底图
-  const previous = mapOf(c, room)?.art;
-  if (map.art === undefined && grid !== 'hex' && previous !== undefined && sameSize(mapOf(c, room)!, map)) map.art = previous;
+  const previous = mapOf(c, room);
+  if (map.art === undefined && grid !== 'hex' && previous?.art && sameSize(previous, map)) {
+    map.art = previous.art;
+    map.handDrawn = true;
+  }
   for (const area of map.areas) {
     if (area.to !== undefined && area.to === room) throw new Error(`${areaName(area)} 的 to 是这个房间自己（${room}），应该填门通往的房间`);
   }
@@ -404,6 +424,8 @@ function placeSideByRanks(
   for (let y = bounds.y0; y <= bounds.y1; y++) {
     for (let x = bounds.x0; x <= bounds.x1; x++) {
       const at = { x, y };
+      // 与占格一起硬排除，贪心回退和求解器都会检查多格生物的每一格。
+      if (map && areaAt(map, at)?.surface) blocked.add(cellKey(at));
       if (!dAnchorMap.has(cellKey(at)) || blocked.has(cellKey(at))) continue;
       baseCandidates.push(at);
     }
@@ -630,6 +652,9 @@ export function setPositions(
   placements: readonly Placement[],
   formation?: FormationInput,
 ): string[] {
+  if (!c.initiative && mapOf(c, c.currentRoom)?.review === 'draft') {
+    throw new Error(`当前不在战斗中，先用 dnd_initiative start。${DRAFT_PLACEMENT_HINT}`);
+  }
   const state = requireInitiative(c);
   const { positions, marks, mounts } = state;
   if (positions !== undefined) state.positions = { ...positions };
@@ -694,23 +719,19 @@ function placeFormation(
     const span = effectiveSpanOf(ch);
     let at: Cell;
     if (p.x === undefined && p.y === undefined && p.near !== undefined) {
+      assertAutoPlacement(map, room);
       const spot = spotCells(c, room, p.near);
       if (spot === undefined) throw unknownSpot(c, room, p.near);
       const taken = (cell: Cell): boolean =>
         occupant(c, room, { ...cell, z }, ch.name, span) !== undefined
-        || (spot.blocking && z < 15 && footprintCells(cell, span, grid).some((fc) => spot.cells.some((s) => s.x === fc.x && s.y === fc.y)));
+        || footprintCells(cell, span, grid).some((fc) => (map && areaAt(map, fc)?.surface !== undefined)
+          || (spot.blocking && z < 15 && spot.cells.some((s) => s.x === fc.x && s.y === fc.y)));
       const free = nearestFree(map, spot.cells, taken, span);
       if (free === undefined) throw new Error(`${spot.label} 附近没有足够容纳 ${ch.name}${span > 1 ? `（${sizeLabel(effectiveSizeOf(ch), span, grid)}）` : ''} 的空格了`);
       at = free;
     } else {
       at = { x: requireCoord(p.x, `${p.name} 的 x`), y: requireCoord(p.y, `${p.name} 的 y`) };
-      if (!fitsGrid(at, span, grid)) {
-        throw new Error(`${ch.name}（${sizeLabel(effectiveSizeOf(ch), span, grid)}）在 (${at.x},${at.y}) 超出坐标范围 0-${MAX_COORD}`);
-      }
-      if (footprintBlocksMove(map, at, span, z >= 15)) {
-        const blockedCell = footprintCells(at, span, grid).find((fc) => blocksMove(map, fc, z >= 15)) ?? at;
-        throw new Error(`${fmtActorCoord(ch, at, grid)} 的 (${blockedCell.x},${blockedCell.y}) 是${map === undefined ? '' : terrainHere(map, blockedCell)}，${ch.name} 站不上去；换一格，或用 near / formation`);
-      }
+      assertPlacement(map, ch, at, z);
     }
     (state.positions ??= {})[ch.name] = { x: at.x, y: at.y, ...(z > 0 ? { z } : {}), room };
     directNames.add(ch.name);
@@ -740,6 +761,7 @@ function placeFormation(
     const bucket = ch.kind === 'monster' ? monsterRanked : allyRanked;
     if (expectMonster !== undefined && bucket.has(ch.name)) return;
     const map = mapOf(c, room);
+    assertAutoPlacement(map, room);
     const z = requireAltitude(rawZ, `${ch.name} 的 z`, map?.ceiling);
     bucket.set(ch.name, { ch, room, rank, z, ...(near !== undefined ? { near } : {}) });
   };
@@ -758,6 +780,7 @@ function placeFormation(
     for (const n of formation.back ?? []) registerRanked(n, 'back', undefined, undefined, false);
     if (formation.autoRest === true) {
       const targetRoom = [...allyRanked.values()][0]?.room ?? markRoom(c, state);
+      assertAutoPlacement(mapOf(c, targetRoom), targetRoom);
       for (const orderItem of state.order) {
         const ch = findCharacter(c, orderItem.name);
         if (ch === undefined || ch.kind === 'monster' || isOut(ch) || isAbsent(ch)) continue;
@@ -861,11 +884,12 @@ function placeFormation(
     }
   }
 
-  // 全部放好再查重叠：同一次调用里两个人互换位置或已绑定骑乘不算冲突
+  // 骑乘只豁免重叠，仍须检查自动布阵、绑定和同步后的完整占地。
   for (const name of [...new Set(touchedNames)]) {
     const ch = requireCharacter(c, name);
     const cell = state.positions?.[ch.name];
     if (cell === undefined) continue;
+    assertPlacement(mapOf(c, cell.room), ch, cell, cell.z ?? 0);
     const span = effectiveSpanOf(ch);
     const other = occupant(c, cell.room, cell, ch.name, span);
     if (other !== undefined && !notes.some((n) => n.includes(ch.name) && (n.includes('同一格') || n.includes('占格重叠')))) {
@@ -1003,6 +1027,7 @@ export function mountOnGrid(c: Campaign, riderName: string, mountName: string, o
   if (!footprintsOverlap2D(targetCoord, riderSpan, mountCell, mountSpan, grid)) {
     throw new Error(`指定的 (${targetCoord.x},${targetCoord.y}) 不在坐骑 ${mount.name}${fmtActorCoord(mount, mountCell, grid)} 的占格范围内`);
   }
+  assertPlacement(map, rider, targetCoord, mountCell.z ?? 0);
   const nextCell: BattleCell = {
     x: targetCoord.x,
     y: targetCoord.y,
@@ -1495,7 +1520,7 @@ export function battleLines(c: Campaign, roomName: (id: string) => string, visib
     }).join('、') || '无'}`
       + `${pairs.length > 0 ? `；贴身：${pairs.join('、')}` : ''}`
       + `${roomMarks.length > 0 ? `；标记：${roomMarks.join('、')}` : ''}`);
-    if (map !== undefined) lines.push(`　${terrainLine(map)}`);
+    if (map !== undefined) lines.push(`　${terrainLine(map, isDmView)}`);
     const roomZones = zonesInRoom(c, room);
     if (roomZones.length > 0) {
       lines.push(`　持续区域：${roomZones.map((z) => isDmView ? formatZoneSummary(z, c) : formatZonePlayerLegend(z)).join('；')}`);

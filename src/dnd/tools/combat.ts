@@ -1,4 +1,5 @@
 /** 战斗工具注册：先攻、战场与私下请示。 */
+import { TERRAIN_KINDS, TERRAIN_SURFACES } from '../terrain.ts';
 import { runInitiative } from './initiative.ts';
 import { MOVEMENT_ACTIONS, runPosition, ZONE_OPTIONS } from './position.ts';
 import { str, type ToolKit } from './shared.ts';
@@ -18,7 +19,7 @@ export function registerCombatTools(kit: ToolKit): void {
     'dnd_position',
     'Combat battle grid (5 ft/cell, x east, y south, diagonals 5 ft); sole truth for distance/adjacency/OA. '
     + 'terrain/clear_terrain: define room map (persisted, replaces room map) or clear custom map back to module art. '
-    + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements` for auto front/mid/back setup, `mount` to start mounted, or `name`+`x/y`/`near`. '
+    + 'set: initial/join/forced placement ONLY (never bypass OA); use `formation` + enemy `placements`, `mount` or `name`+`x/y`/`near`. Draft map: draw terrain first or specify x/y per creature. '
     + 'mount/dismount: mount/dismount a willing creature within 5 ft (costs half speed; rider and mount legally share cells and move together—never fake riding with `z`; controlled mounts may move on the rider\'s turn). '
     + 'move/swap: creature movement or consenting ally cell-swap (`swap`). Prefer intent (`to`/`away_from`/`feet`/`keep_adjacent`); auto-detours hazards unless `enter_hazards=true` (always call `move`, never eyeball reach). Pass `teleport=true` (with optional `feet` range) for Misty Step/Dimension Door to bypass walls/enemies/OA without spending walk speed. '
     + 'Pauses before OA -> resolve `dnd_check attack reaction=true` -> `dnd_apply target=mover settle=true`; `swap` pauses for 0-reaction consent unless `ally_declared_by` given. '
@@ -118,9 +119,10 @@ const POSITION_PROPERTIES = {
       properties: {
         kind: {
           type: 'string',
-          enum: ['wall', 'object', 'difficult', 'door', 'outside'],
+          enum: TERRAIN_KINDS,
           description: 'wall/object block; difficult 2x cost; door walkable; outside=corridor beyond door.',
         },
+        surface: { type: 'string', enum: TERRAIN_SURFACES, description: 'difficult only; auto-placement avoids all. Pit/lava require high flight (15+ ft).' },
         x: { type: 'integer' },
         y: { type: 'integer' },
         w: { type: 'integer', description: 'cells (default 1).' },

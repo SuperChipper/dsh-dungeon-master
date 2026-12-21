@@ -11,6 +11,8 @@ import { registerDiceTools } from './tools/dice.ts';
 import { registerCharacterTools } from './tools/character.ts';
 import { registerCombatTools } from './tools/combat.ts';
 import { registerExploreTools } from './tools/explore.ts';
+import { registerHandout } from './tools/handout.ts';
+import { registerScene } from './tools/scene.ts';
 import { registerStoryTools } from './tools/story.ts';
 import { registerSaveTools } from './tools/saves.ts';
 import { registerSrdTools } from './tools/srd.ts';
@@ -31,6 +33,8 @@ export function registerDndTools(ctx: Context, deps: DndToolDeps): string[] {
   registerCharacterTools(kit);
   registerCombatTools(kit);
   registerExploreTools(kit);
+  registerHandout(kit);
+  registerScene(kit);
   registerStoryTools(kit);
   registerSaveTools(kit);
   registerSrdTools(kit);

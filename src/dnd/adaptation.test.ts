@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { validateFixture } from '../../tests/adventure-cli.ts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -750,7 +750,6 @@ describe('source-lookup 改编层优先回落、防串味卡片预算与 validat
 
   it('validate-adventures.mjs CLI 支持改编战役 --strict 验收并拦截未声明冲突', () => {
     const { advRoot, campaignDir } = buildTempMultiBaseFixture();
-    const scriptPath = resolve(process.cwd(), 'scripts/validate-adventures.mjs');
 
     // 1) 未声明冲突 → CLI 非零退出并报「改编冲突」
     writeJson(join(campaignDir, 'adaptation.json'), {
@@ -758,15 +757,9 @@ describe('source-lookup 改编层优先回落、防串味卡片预算与 validat
       name: 'CLI 冲突测试',
       bases: [{ id: 'base-a' }, { id: 'base-b' }],
     });
-    let failedMsg = '';
-    try {
-      execFileSync(process.execPath, [scriptPath, advRoot, '--id', 'cli-remix', '--strict'], { encoding: 'utf8', stdio: 'pipe' });
-    } catch (err) {
-      const e = err as { status?: number; stderr?: string; stdout?: string };
-      expect(e.status).not.toBe(0);
-      failedMsg = `${e.stdout ?? ''}${e.stderr ?? ''}`;
-    }
-    expect(failedMsg).toContain('改编冲突');
+    const conflict = validateFixture(advRoot, 'cli-remix');
+    expect(conflict.status).toBe(1);
+    expect(conflict.output).toContain('改编冲突');
 
     // 2) 修正为完整合法改编清单（含 outline 场景 + 跨本地图）→ CLI 0 退出
     writeJson(join(campaignDir, 'adaptation.json'), {
@@ -777,7 +770,8 @@ describe('source-lookup 改编层优先回落、防串味卡片预算与 validat
         { id: 'future-dungeon', name: '远期副本', status: 'outline', chapter: 'ch-town' },
       ],
     });
-    const out = execFileSync(process.execPath, [scriptPath, advRoot, '--id', 'cli-remix', '--strict'], { encoding: 'utf8', stdio: 'pipe' });
+    const { status, output: out } = validateFixture(advRoot, 'cli-remix');
+    expect(status, out).toBe(0);
     expect(out).toContain('[OK] cli-remix');
     expect(out).toContain('outline=1');
     expect(out).toContain('bases=2');
@@ -785,7 +779,6 @@ describe('source-lookup 改编层优先回落、防串味卡片预算与 validat
 
   it('adaptation.json 缺省 id 默认取战役目录名绝不继承底座 id，且显式同底座 id 硬报错拦截', () => {
     const { advRoot, campaignDir } = buildTempMultiBaseFixture();
-    const scriptPath = resolve(process.cwd(), 'scripts/validate-adventures.mjs');
 
     // 1) adaptation.json 省略 id → 默认使用目录名 remix-campaign，绝不覆盖原底座 base-a
     writeJson(join(campaignDir, 'adaptation.json'), {
@@ -806,14 +799,8 @@ describe('source-lookup 改编层优先回落、防串味卡片预算与 validat
     });
     expect(() => loadAdventureFromDir(campaignDir, { adventuresRoot: advRoot })).toThrow(/不能与挂载底座「base-a」同名/);
 
-    let cliErr = '';
-    try {
-      execFileSync(process.execPath, [scriptPath, advRoot, '--id', 'remix-campaign', '--strict'], { encoding: 'utf8', stdio: 'pipe' });
-    } catch (err) {
-      const e = err as { status?: number; stderr?: string; stdout?: string };
-      expect(e.status).not.toBe(0);
-      cliErr = `${e.stdout ?? ''}${e.stderr ?? ''}`;
-    }
-    expect(cliErr).toContain('不能与挂载底座「base-a」同名');
+    const result = validateFixture(advRoot, 'remix-campaign');
+    expect(result.status).toBe(1);
+    expect(result.output).toContain('不能与挂载底座「base-a」同名');
   });
 });

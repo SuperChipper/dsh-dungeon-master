@@ -36,6 +36,9 @@ import {
 } from './dungeon.ts';
 import { BUILTIN_DUNGEONS } from './dungeons/index.ts';
 import { gridOf } from './grid.ts';
+import { type Handout, inspectHandoutImages, validateHandoutRoots, validateHandouts } from './handouts.ts';
+import { validateMechanism } from './mechanism.ts';
+import { validateBoard } from './devices.ts';
 import { type CreatureSize, SIZE_NAMES, defaultSpanForSize, sizeLabel } from './size.ts';
 import { blocksMove, footprintBlocksMove } from './terrain.ts';
 
@@ -378,6 +381,8 @@ export interface Adventure {
   quests: Quest[];
   /** flag 要先声明，校验和工具都会拒绝没声明的 */
   flags: FlagDef[];
+  /** 玩家讲义白名单；未绑定事件的条目由 DM 手动发放。 */
+  handouts?: Handout[];
   /** 模组/改编层预设战略时钟（建团自动入档、旧团懒同步） */
   clocks?: AdventureClockDef[];
   /** 模组/改编层预设势力表（建团自动入档、旧团懒同步） */
@@ -603,6 +608,7 @@ export function validateAdventure(input: unknown): Adventure {
   const factionIds = unique('势力', (adv.factions ?? []).map((f) => f.id));
   const triggerIds = unique('触发器', allTriggers(adv).map((t) => t.trigger.id));
   unique('信息', allFacts(adv).map((f) => f.fact.id));
+  validateHandouts(adv, { roomIds, triggerIds, npcIds, flagIds });
 
   const need = (ok: boolean, message: string): void => {
     if (!ok) throw new Error(`${where}：${message}`);
@@ -655,6 +661,15 @@ export function validateAdventure(input: unknown): Adventure {
       need(room.knownWhen === undefined || isHub(site), `房间 ${room.id} 的 knownWhen 只用于城镇（hub）地点；地城里藏房间用暗门`);
       need(room.knownWhen === undefined || room.id !== site.entry, `场景 ${site.id} 的入口不能藏起来（knownWhen）`);
       checkCondition(room.knownWhen, `地点 ${room.id}`);
+      validateMechanism(room, checkCondition, roomIds);
+      validateBoard(room, flagIds);
+      for (const ref of room.board?.objects ?? []) {
+        const point = room.points!.find(p => p.id === ref.point)!;
+        const region = site.maps?.find(m => Object.hasOwn(m.rooms, room.id))?.rooms[room.id];
+        if (!region || !mapRects(region).some(([x, y, w, h]) => point.x >= x && point.x < x + w && point.y >= y && point.y < y + h)) {
+          throw new Error('房间 ' + room.id + ' 的公开编号地标不在玩家图内：' + point.id);
+        }
+      }
       for (const exit of room.exits) checkCondition(exit.requires, `${room.id} → ${exit.to} 的出口`);
       for (const variant of room.variants ?? []) checkCondition(variant.when, `房间 ${room.id} 的描述变体`);
       for (const id of room.npcs ?? []) need(npcIds.has(id), `房间 ${room.id} 列了不存在的 NPC ${id}`);
@@ -791,12 +806,19 @@ export function adventureWarnings(adv: Adventure): string[] {
       room.exits.forEach((e) => collect(e.requires));
       room.variants?.forEach((v) => collect(v.when));
       room.triggers?.forEach((t) => collect(t.requires));
+      for (const action of room.mechanism?.actions ?? []) {
+        for (const outcome of action.outcomes) {
+          collect(outcome.requires);
+          for (const id of outcome.set ?? []) produced.add(id);
+        }
+      }
     }
   }
   adv.chapters.forEach((c) => collect(c.exitWhen));
   adv.quests.forEach((q) => { collect(q.completeWhen); collect(q.failWhen); });
   adv.leads.forEach((l) => collect(l.resolvedWhen));
   adv.milestones?.forEach((m) => collect(m.when));
+  for (const h of adv.handouts ?? []) for (const variant of h.variants ?? []) used.add(variant.flag);
   allFacts(adv).forEach(({ fact }) => collect(fact.requires));
   for (const flag of used) {
     if (!produced.has(flag)) warnings.push(`flag「${flag}」被条件用到，但没有触发器/信息/任务奖励会设置它（只能靠 dnd_story flag 手动设）`);
@@ -1047,6 +1069,7 @@ export function adventureImageWarnings(adv: Adventure, isDir: boolean): string[]
       }
     }
   }
+  warnings.push(...inspectHandoutImages(adv, isDir).warnings);
   return warnings;
 }
 
@@ -1082,6 +1105,7 @@ export function loadAdventureFromDir(path: string, options: LoadAdventureOptions
   const isDir = statSync(path).isDirectory();
   if (!isDir) {
     const data = JSON.parse(readFileSync(path, 'utf8')) as Partial<Adventure>;
+    validateHandoutRoots(data);
     return validateAdventure(data);
   }
 
@@ -1101,6 +1125,7 @@ export function loadAdventureFromDir(path: string, options: LoadAdventureOptions
     throw new Error(`模组目录 ${path} 缺少 adventure.json 或 adaptation.json`);
   }
   const data = JSON.parse(readFileSync(main, 'utf8')) as Partial<Adventure>;
+  validateHandoutRoots(data);
   const siteDir = join(path, 'sites');
   const siteFiles = existsSync(siteDir)
     ? readdirSync(siteDir).filter((f) => extname(f).toLowerCase() === '.json').sort().map((f) => join(siteDir, f))

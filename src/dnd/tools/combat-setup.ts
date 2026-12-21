@@ -1,7 +1,7 @@
 /** 先攻和站位工具共用的阵型、房间与回合提示。 */
 import { type Adventure, roomGraph } from '../adventure.ts';
 import {
-  type FormationInput, type Placement, type SideFormationSpec, mapOf, parseFormationRank, turnPositionNote,
+  type FormationInput, type Placement, type SideFormationSpec, ensureBattleMap, parseFormationRank, turnPositionNote,
 } from '../battlefield.ts';
 import { type Campaign, type Character, fightRooms, outsideRooms, resolveFightRoom } from '../campaign.ts';
 import {
@@ -10,6 +10,7 @@ import {
 import type { CustomEffectDef } from '../custom-effects.ts';
 import { type RoomGraph, exitsOf, findRoom, resolveRoom } from '../dungeon.ts';
 import { areaName, terrainLine } from '../terrain.ts';
+import { releaseObstacles } from '../devices.ts';
 import { combatLedgerSuffix, int, str, strList } from './shared.ts';
 
 function parseSideFormationSpec(raw: unknown, label: string): SideFormationSpec {
@@ -91,15 +92,16 @@ export function fightRoom(c: Campaign): string {
  */
 export function battlemapHint(c: Campaign, adventure: Adventure, room: string): string {
   const graph = roomGraph(adventure);
-  const authored = findRoom(graph, room)?.battlemap;
-  if (mapOf(c, room) === undefined && authored !== undefined) (c.battlemaps ??= {})[room] = structuredClone(authored);
-  const map = mapOf(c, room);
+  const authored = findRoom(graph, room);
+  const map = ensureBattleMap(c, room, authored?.battlemap);
+  if (authored?.board) releaseObstacles(c, authored);
   if (map === undefined) {
     const exits = exitsOf(graph, room).filter((e) => e.hidden !== true).map((e) => `${e.label}→${e.to}`);
     return '【场地】这间还没有场地图：先 dnd_position terrain 按房间描述画（width/height；墙 wall，门 door 并填 to=通往的房间 id，'
       + '门外走廊 outside，熔炉石柱这类 object，碎石水渠 difficult），存下来再进这间沿用；然后再 set 摆位。'
       + (exits.length > 0 ? `出口：${exits.join('；')}。` : '');
   }
+  if (map.review === 'draft') return `【场地】${terrainLine(map)}`;
   const from = c.enteredFrom?.[room];
   const door = from === undefined ? undefined : map.areas.find((a) => a.kind === 'door' && a.to === from);
   // 从书里的地图生成的场地图只标了屋子轮廓外的墙；屋里的石柱、坑、隔墙、门要 DM 照房间描述补

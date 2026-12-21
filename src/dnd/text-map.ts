@@ -94,7 +94,11 @@ export function exitsLine(c: Campaign, adv: Adventure, limit = Infinity): string
   const exits = visibleExits(c, adv);
   if (exits.length === 0) return undefined;
   const shown = exits.slice(0, limit).map((e) => {
+    if (c.exploration?.privateRooms?.includes(e.to)) return '未共享的通道';
     const name = plainName(e.name);
+    if (!e.known && (e.label.includes(e.name) || (name.length > 0 && e.label.includes(name)))) {
+      return '未探索的通道' + (e.locked ? '[过不去]' : '');
+    }
     const where = !e.known ? '（未探索）' : (e.label.includes(name) ? '' : `（${name}）`);
     return `${plainName(e.label.replace(/^通往/, '去'))}${where}${e.locked === true ? '[过不去]' : ''}`;
   });

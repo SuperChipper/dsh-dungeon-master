@@ -1,7 +1,7 @@
 /** 站位与占格查询。战场布阵和回合内寻路共用同一套坐标、骑乘和贴身规则。 */
 import type { BattleCell, Campaign, Character, Weapon } from './campaign.ts';
 import { findCharacter, isOut, isRangedWeapon, cellOf } from './combat-state.ts';
-import { type BattleMap, type Cell, areaAt, areaCells, areaName, blocksMove, cellKey, findArea } from './terrain.ts';
+import { type BattleMap, type Cell, type TerrainArea, areaAt, areaCells, areaName, blocksMove, cellKey, findArea } from './terrain.ts';
 import { type GridKind, cellDistanceFeet, gridOf } from './grid.ts';
 import {
   effectiveSizeOf, effectiveSpanOf, footprintCells, footprintDistanceFeet, footprintsOverlap3D,
@@ -173,6 +173,71 @@ export function requireAltitude(value: unknown, label: string, ceiling?: number)
 /** 这个房间的战斗场地图（没画过就是 undefined：空地，不限边界） */
 export function mapOf(c: Campaign, room: string): BattleMap | undefined {
   return c.battlemaps?.[room];
+}
+
+/** 只升级同一裁剪投影的模组缓存。保留 DM 手绘图、层高和叠加物；不反复补回已移除的物件。 */
+export function ensureBattleMap(c: Campaign, room: string, authored?: BattleMap): BattleMap | undefined {
+  const cached = mapOf(c, room);
+  if (!authored || cached?.handDrawn) return cached;
+  const art = authored.art, prev = cached?.art;
+  if (art && prev && (prev.image !== art.image || prev.left !== art.left || prev.top !== art.top || prev.cell !== art.cell)) {
+    const prior = art.previous;
+    if (!prior || prev.image !== art.image || prev.left !== prior[0] || prev.top !== prior[1] || prev.cell !== prior[2]) return cached;
+    // 旧表多切了一倍或尺寸已变，不能把旧坐标平移到另一格上。保留原图，要求 DM 复核/清除。
+    if (cached.width !== authored.width || cached.height !== authored.height || Math.abs(prev.cell / art.cell - 1) > 0.02) {
+      cached.review = 'draft';
+      return cached;
+    }
+    // 行列同构的标定纠偏；保留原来的严格标记，让下方仍能判断是否要补门和障碍。
+    Object.assign(prev, { left: art.left, top: art.top, cell: art.cell });
+  }
+  // 明确标记的粗稿在验收后直接换用正式版本；旧严格图（无 review 字段）则保留机关、地形和层高。
+  if (!cached || (cached.review === 'draft' && authored.review === 'verified')) {
+    const copy = structuredClone(authored);
+    (c.battlemaps ??= {})[room] = copy;
+    return copy;
+  }
+  if (!art || !prev || cached.grid === 'hex') return cached;
+
+  // 同源同原点的粗稿即使后来裁掉了边缘行也不能自动布阵；尺寸一致才能安全套用新遮罩。
+  const sameSize = cached.width === authored.width && cached.height === authored.height;
+  const calibrate = sameSize && art.strictShade && !prev.strictShade;
+  if (calibrate) cached.art = structuredClone(art);
+  if (authored.review === 'draft') {
+    cached.review = 'draft';
+    if (!calibrate) return cached;
+  }
+  const verify = sameSize && authored.review === 'verified' && cached.review !== 'verified';
+  if (!calibrate && !verify) return cached;
+  if (verify) cached.review = 'verified';
+  // 旧严格遮罩已经结算过机关，首次验收只补地表，不恢复被移除的障碍。
+  // 旧图的室内地形优先，已标明同一出口的门不重复添加。
+  const overlaps = (a: TerrainArea, b: TerrainArea): boolean =>
+    a.x < b.x + (b.w ?? 1) && b.x < a.x + (a.w ?? 1) && a.y < b.y + (b.h ?? 1) && b.y < a.y + (a.h ?? 1);
+  const missing = authored.areas.filter(a => (calibrate || a.surface !== undefined) && !cached.areas.some(old => old.kind === a.kind
+    && old.surface === a.surface
+    && ((a.to !== undefined && old.to === a.to) || (old.x === a.x && old.y === a.y))
+    && areaCells(cached, old).length > 0));
+  const prepend: TerrainArea[] = [];
+  for (const a of structuredClone(missing)) {
+    if (a.surface !== undefined) {
+      const exact = cached.areas.findIndex(old => old.kind === 'difficult' && old.surface === undefined
+        && old.x === a.x && old.y === a.y && (old.w ?? 1) === (a.w ?? 1) && (old.h ?? 1) === (a.h ?? 1));
+      if (exact >= 0) {
+        cached.areas[exact] = a;
+        continue;
+      }
+      let cover = -1;
+      for (let i = cached.areas.length - 1; i >= 0; i--) {
+        const old = cached.areas[i]!;
+        if (old.kind === 'difficult' && old.surface === undefined && overlaps(old, a)) { cover = i; break; }
+      }
+      if (cover >= 0) { cached.areas.splice(cover + 1, 0, a); continue; }
+    }
+    prepend.push(a);
+  }
+  if (prepend.length > 0) cached.areas.unshift(...prepend);
+  return cached;
 }
 
 /** 一个地点名对应的格子：同房间的人 → 地标 → 地形区域 */

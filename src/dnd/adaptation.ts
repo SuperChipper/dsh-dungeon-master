@@ -249,8 +249,8 @@ function checkInsideRoot(rootDir: string, fullPath: string): boolean {
   if (rel.startsWith('..') || isAbsolute(rel)) return false;
   if (existsSync(fullPath) && existsSync(rootDir)) {
     try {
-      const rootReal = realpathSync(rootDir);
-      const fullReal = realpathSync(fullPath);
+      const rootReal = realpathSync.native(rootDir);
+      const fullReal = realpathSync.native(fullPath);
       const realRel = relative(rootReal, fullReal);
       if (realRel.startsWith('..') || isAbsolute(realRel)) return false;
     } catch {
@@ -1747,6 +1747,8 @@ export function buildAdaptationAdventure(
   if (isNonEmptyString(localData.start)) merged.start = localData.start;
   if (isNonEmptyString(localData.hook)) merged.hook = localData.hook;
   if (localData.opening !== undefined) merged.opening = structuredClone(localData.opening);
+  // 改编只发布显式列出的讲义；引用底座美术用 baseId:img/...，不继承底座的自动出示条件。
+  if (localData.handouts !== undefined) merged.handouts = structuredClone(localData.handouts);
   if (Array.isArray(localData.truth) && localData.truth.length > 0) {
     merged.truth = dedupeStrings([...(merged.truth ?? []), ...localData.truth]);
   }

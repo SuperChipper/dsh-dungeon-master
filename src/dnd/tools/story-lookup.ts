@@ -21,6 +21,7 @@ import {
   siteCard, updateNpc,
 } from '../story.ts';
 import { str, int } from './shared.ts';
+import { narrativeDefeat, resetDevices, trackSpawn } from '../devices.ts';
 
 /** 防止通过 create 重新捏造模组已有 NPC。已死的只拦同名，仍允许创建替身。 */
 export function moduleNpcNamed(c: Campaign, adventure: Adventure, name: string): Npc | undefined {
@@ -81,18 +82,26 @@ export function storyAction(
     return lines;
   }
   if (id.length === 0) throw new Error('dnd_story: id 不能为空');
+  if (action === 'resolve') return narrativeDefeat(c, id, args.defeated === true);
   if (action === 'trigger') {
     const result = fireTrigger(c, adventure, id);
     const lines = [...result.lines];
     if (result.spawn.length > 0) {
       const made = spawnMonsters(c, result.room.id, result.spawn);
+      trackSpawn(c, result.room, id, made);
+      if (made[0]?.deviceOrigin) lines.push('【DM】本组已绑定机关，同房死亡自动记进度。仅在已明确裁定叙事速清全灭时用 dnd_story resolve id=' + id + ' defeated=true，不要直接删卡。');
       lines.push(`【DM 机密】「${result.room.name}」出现：${made.map((m) => m.name).join('；')}`);
     }
     return lines;
   }
   if (action === 'fact') return revealFact(c, adventure, id, args.passed === true).lines;
   if (action === 'lead') return learnLead(c, adventure, id);
-  if (action === 'flag') return setFlag(c, adventure, id, args.on !== false);
+  if (action === 'flag') {
+    const room = roomGraph(adventure).rooms.find(r => r.board?.counter?.flag === id);
+    if (room && args.on !== false) throw new Error('该标志由机关完成条件自动设置，不能跳过结算');
+    if (room && c.flags.includes(id)) resetDevices(c, room);
+    return setFlag(c, adventure, id, args.on !== false);
+  }
   if (action === 'chapter') return setChapter(c, adventure, id);
   if (action === 'quest') {
     const status = str(args.status) as QuestStatus | undefined;

@@ -2,21 +2,22 @@
 import { roomGraph } from '../adventure.ts';
 import {
   type MoveRequest, areaReport, battleGridLines, battleLines, clearBattleMap, dismountOnGrid, distancesFrom,
-  hiddenFromPlayers, mapOf, mountOnGrid, removeBattleZone, removePosition, setBattleMap, setPositions,
+  ensureBattleMap, hiddenFromPlayers, mapOf, mountOnGrid, removeBattleZone, removePosition, setBattleMap, setPositions,
 } from '../battlefield.ts';
-import { type Campaign, assertCanAct, assertDeclaredByOwner, spendReaction, useResource } from '../campaign.ts';
+import { type Campaign, assertCanAct, assertDeclaredByOwner, fightRooms, spendReaction, useResource } from '../campaign.ts';
 import {
-  assertNoPending, cellOf, effectiveControllerId, findCharacter, isDelegated, requireCharacter, requireInitiative,
+  assertNoPending, cellOf, effectiveControllerId, findCharacter, isDelegated, isOut, requireCharacter, requireInitiative, roomOf,
 } from '../combat-state.ts';
 import { assertTurnActionAllowed, ensureTurnState, hasCondition } from '../conditions.ts';
 import { type RoomGraph, findRoom, resolveRoom } from '../dungeon.ts';
 import { beginMovement } from '../movement.ts';
 import { eligibleSpellReactors, holdNotice, hostileSpellcasterHints, isPlayerReactor } from '../pending-attack.ts';
 import { effectiveSpanOf } from '../size.ts';
-import { terrainLine } from '../terrain.ts';
+import { DRAFT_PLACEMENT_HINT, footprintOutsideRoom, terrainLine } from '../terrain.ts';
 import { type BattleZoneInput, inferSpellSaveDc } from '../zones.ts';
 import { fightRoom, parseFormationInput, parsePlacements, resolveRoomId } from './combat-setup.ts';
 import { holdSpell, settleZone } from './spell-effects.ts';
+import { releaseObstacles } from '../devices.ts';
 import { SECRET_NOTE, combatLedgerSuffix, int, recordSpentSlot, str, strList, type Exec, type ToolKit } from './shared.ts';
 
 type Args = Record<string, unknown>;
@@ -34,15 +35,20 @@ function terrain(c: Campaign, graph: RoomGraph, args: Args, clear: boolean): str
   if (clear) {
     const hadMap = mapOf(c, room) !== undefined;
     const restored = clearBattleMap(c, room, authored?.battlemap);
+    if (restored && authored?.board) releaseObstacles(c, authored);
+    if (restored?.review === 'draft') return `已清除 ${name} 的临时场地图。${DRAFT_PLACEMENT_HINT}`;
     if (restored) return `已清除 ${name} 的临时场地图，并恢复模组预设场地图。`;
     return hadMap ? `已清除 ${name} 的自定义场地图。` : `${name} 当前没有保存的自定义场地图。`;
   }
   const { width, height, grid, ceiling, areas } = args;
+  if (authored?.battlemap?.art && (!mapOf(c, room) || authored.battlemap.art.strictShade)) {
+    ensureBattleMap(c, room, authored.battlemap);
+  }
   const { map, misplaced } = setBattleMap(c, room, { width, height, grid, ceiling, areas });
   const unknown = map.areas.filter((a) => a.to !== undefined && findRoom(graph, a.to) === undefined).map((a) => a.to);
   const lines = [`已存 ${name} 的场地图（再进这间沿用）。${terrainLine(map)}`];
   if (unknown.length > 0) lines.push(`【DM】to 里的房间 id 不认识：${unknown.join('、')}，用 dnd_lookup 查准再画一次。`);
-  if (misplaced.length > 0) lines.push(`【DM】这些人现在站在墙里或障碍上：${misplaced.join('、')}，用 set 挪出来。`);
+  if (misplaced.length > 0) lines.push(`【DM】这些人现在站在不可通行的位置：${misplaced.join('、')}，用 set 挪出来。`);
   return lines.join('\n');
 }
 
@@ -129,7 +135,7 @@ function placeZone(kit: ToolKit, c: Campaign, graph: RoomGraph, args: Args, exec
   return lines.join('\n') + combatLedgerSuffix(c);
 }
 
-function place(c: Campaign, args: Args): string[] {
+function place(c: Campaign, graph: RoomGraph, args: Args): string[] {
   assertNoPending(c, '重新摆位');
   const formation = parseFormationInput(args.formation);
   const name = str(args.name), mount = str(args.mount);
@@ -141,7 +147,25 @@ function place(c: Campaign, args: Args): string[] {
       z: args.z ?? (mount ? undefined : cellOf(c, requireCharacter(c, name))?.z),
     }];
   }
-  return setPositions(c, parsePlacements(placements, formation !== undefined), formation);
+  const parsed = parsePlacements(placements, formation !== undefined);
+  // 允许给尚未加入先攻的增援摆位，其房间也要加载校准底图。
+  const names = parsed.filter(p => !p.mark).map(p => p.name);
+  for (const side of [formation, formation?.enemies]) {
+    if (side) names.push(...side.front ?? [], ...side.mid ?? [], ...side.back ?? []);
+  }
+  for (const name of new Set(names)) {
+    const ch = findCharacter(c, name);
+    const room = ch && roomOf(c, ch);
+    if (room) syncBounds(c, graph, room);
+  }
+  return setPositions(c, parsed, formation);
+}
+
+function syncBounds(c: Campaign, graph: RoomGraph, room: string): void {
+  const authored = findRoom(graph, room);
+  const map = authored?.battlemap;
+  if (map && (map.review || map.art?.strictShade || map.areas.some(a => a.surface))) ensureBattleMap(c, room, map);
+  if (authored?.board) releaseObstacles(c, authored);
 }
 
 export const MOVEMENT_ACTIONS = { move: '移动', swap: '交换站位', mount: '骑乘', dismount: '下马' };
@@ -222,10 +246,27 @@ function move(kit: ToolKit, c: Campaign, action: keyof typeof MOVEMENT_ACTIONS, 
 
 export async function runPosition(kit: ToolKit, args: Args, exec: Exec): Promise<string> {
   const action = String(args.action);
+  let outside: string[] = [];
   const text = kit.mutate(exec, (c, adventure) => {
     const graph = roomGraph(adventure);
     const roomName = (id: string) => findRoom(graph, id)?.name ?? id;
-    if (action === 'terrain' || action === 'clear_terrain') return terrain(c, graph, args, action === 'clear_terrain');
+    // 不擅自挪动旧战斗的角色。允许分批修正，但仍有人越界时不触发开战图。
+    const checked = (result: string) => {
+      outside = c.characters.flatMap(ch => {
+        if (isOut(ch)) return [];
+        const cell = cellOf(c, ch);
+        if (!cell) return [];
+        const map = mapOf(c, cell.room);
+        return map?.art?.strictShade && footprintOutsideRoom(map, cell, effectiveSpanOf(ch))
+          ? [`${ch.name}(${cell.x},${cell.y})`] : [];
+      });
+      return result;
+    };
+    if (action === 'terrain' || action === 'clear_terrain') return checked(terrain(c, graph, args, action === 'clear_terrain'));
+    // 旧战役会缓存开战时的粗略矩形；跨房作战和中途恢复都可能跳过开战导入。
+    const rooms = fightRooms(c);
+    rooms.add(fightRoom(c));
+    for (const room of rooms) syncBounds(c, graph, room);
     if (action === 'area') {
       const shape = str(args.shape);
       if (shape !== 'sphere' && shape !== 'cube' && shape !== 'line') throw new Error('area 要给 shape：sphere / cube / line');
@@ -240,8 +281,8 @@ export async function runPosition(kit: ToolKit, args: Args, exec: Exec): Promise
       return `已移除持续区域：${removed.map((z) => `${z.name}(${z.id})`).join('、')}${combatLedgerSuffix(c)}`;
     }
     if (action === 'set') {
-      const notes = place(c, args);
-      return [...battleLines(c, roomName), ...notes].join('\n');
+      const notes = place(c, graph, args);
+      return checked([...battleLines(c, roomName), ...notes].join('\n'));
     }
     if (isMovement(action)) {
       return move(kit, c, action, args, exec) + combatLedgerSuffix(c);
@@ -258,9 +299,10 @@ export async function runPosition(kit: ToolKit, args: Args, exec: Exec): Promise
     if (lines.length === 0) return '还没有人摆位，用 dnd_position set。';
     const grid = args.text_grid === true ? battleGridLines(c, roomName, (ch) => !hiddenFromPlayers(ch)) : undefined;
     if (grid !== undefined) lines.push('', '玩家视角示意图（原样发送，含代码块围栏）：', ...grid);
-    return lines.join('\n');
+    return checked(lines.join('\n'));
   });
 
+  if (outside.length) return `${text}\n【DM】旧站位超出房间边界：${outside.join('、')}。请用 dnd_position set 修正后再出图。`;
   // 先落盘再发图。发送失败不能让已成功的场地修改回滚或被重复执行。
   if ((action !== 'set' && action !== 'terrain') || !kit.deps.onBattlePlacement) return text;
   try {

@@ -29,6 +29,8 @@ import { type FactionState, factionSummaryLines, syncAdventureFactions } from '.
 import type { ChronicleEntry } from './chronicle.ts';
 import { type CardSpell, cardResources } from './spell-links.ts';
 import type { BackstoryHook } from './hooks.ts';
+import { isStationedNpc, noteArrival, partyPositions, privateRooms, sharedCampaign } from './split-view.ts';
+export { isStationedNpc, partyPositions } from './split-view.ts';
 import { type Adventure, type QuestStatus, type Site, findSite, isHub, roomGraph, siteOfRoom } from './adventure.ts';
 import {
   type DungeonExit,
@@ -127,6 +129,8 @@ export type CompanionStatus = 'following' | 'stationed' | 'retired';
 export interface Character {
   name: string;
   kind: CharacterKind;
+  /** 机关召出的实体：按来源事件和批次内序号记账，不依赖可变的显示名。 */
+  deviceOrigin?: { id: string; index: number };
   /** 玩家群昵称（pc 才有） */
   player?: string;
   /** 玩家 openid：绑定后只有这个人能宣告该角色的行动 */
@@ -475,11 +479,6 @@ export function clearPendingRoll(c: Campaign): void {
   }
 }
 
-/** 留守或已退队的 NPC：不随整队 dnd_move 移动，也不计入分头行动告警。 */
-export function isStationedNpc(ch: Character): boolean {
-  return ch.kind === 'npc' && (ch.companionStatus === 'stationed' || ch.companionStatus === 'retired');
-}
-
 export function companionStatusTag(ch: Character): string | undefined {
   if (ch.kind !== 'npc') return undefined;
   if (ch.companionStatus === 'stationed') return '留守';
@@ -648,6 +647,11 @@ export interface Campaign {
   currentRoom: string;
   revealed: string[];
   discoveredExits: string[];
+  /** 只包含桌上已公开的信息。旧档缺省为空，随整档快照回退。 */
+  exploration?: import('./scene.ts').Exploration;
+  shownHandouts?: Array<{ id: string; variant?: string }>;
+  deviceEncounters?: import('./devices.ts').DeviceEncounter[];
+  shownBoards?: Record<string, string>;
   /** 遭遇已经刷出过的房间（离开再回来不重刷） */
   spawned: string[];
   characters: Character[];
@@ -2480,11 +2484,15 @@ export function moveParty(
     for (const ch of c.characters) {
       if (ch.kind !== 'monster' && !isAbsent(ch) && ch.room === undefined && !movers.includes(ch)) ch.room = c.currentRoom;
     }
+    // 旧档上次已分队时先冻结原来的非共享范围，不能等角色换房后再推断。
+    if (!c.exploration?.privateRooms && partyPositions(c).size > 1) (c.exploration ??= {}).privateRooms = privateRooms(c);
     for (const ch of movers) ch.room = room.id;
     (c.enteredFrom ??= {})[room.id] = enteredFromRoom;
     // 有人检定没过留在原地时，队伍主位置按人数多的一边算
     c.currentRoom = everyone ? room.id : mainRoom(c, room.id);
+    if (c.exploration?.focus && c.exploration.focus.room !== c.currentRoom) delete c.exploration.focus;
     if (firstVisit) c.revealed.push(room.id);
+    noteArrival(c, room.id, firstVisit);
     if (!c.knownSites.includes(site.id)) c.knownSites.push(site.id);
     spawned.push(...spawnEncounter(c, room));
     pushLog(c, `${everyone ? '队伍' : movers.map((ch) => ch.name).join('、')}进入「${room.name}」`);
@@ -2520,17 +2528,6 @@ function mainRoom(c: Campaign, prefer: string): string {
     if (n > (counts.get(best) ?? 0)) best = room;
   }
   return best;
-}
-
-/** 按房间分组的队伍位置（活着的且在队的 PC 与随行 NPC，不含留守/退队 NPC）；全队在一起时只有一组 */
-export function partyPositions(c: Campaign): Map<string, Character[]> {
-  const groups = new Map<string, Character[]>();
-  for (const ch of c.characters) {
-    if (ch.kind === 'monster' || isOut(ch) || isAbsent(ch) || isStationedNpc(ch)) continue;
-    const room = roomOf(c, ch)!;
-    groups.set(room, [...(groups.get(room) ?? []), ch]);
-  }
-  return groups;
 }
 
 // ── 行动界限 ──
@@ -3041,7 +3038,7 @@ export function addSummary(c: Campaign, text: string, now = Date.now()): void {
 
 /** 元数据变化不代表剧情推进；备团计划和停团过渡标记也不能混进已发生事实。 */
 export function campaignState(c: Campaign): string {
-  const { summaries, handoff, preparation, lastCombat, endPrep, outlineEntries, active, updatedAt, sessionStartedAt, rollSeq, ...state } = c;
+  const { summaries, handoff, preparation, lastCombat, endPrep, outlineEntries, active, updatedAt, sessionStartedAt, rollSeq, shownBoards, ...state } = c;
   const normalized = state.characters === undefined
     ? state
     : { ...state, characters: state.characters.map(({ absent: _absent, delegated: _delegated, ...rest }) => rest) };
@@ -3254,6 +3251,7 @@ export function summarizeCombat(
  */
 /** format=image：战斗图下方只保留敌人伤势与先攻（我方血量合在图例里，不刷长串资源与异地角色） */
 export function playerStatus(c: Campaign, adv: Adventure, viewer?: string, format: 'text' | 'markdown' | 'image' = 'text'): string {
+  if (!c.initiative) c = sharedCampaign(c);
   const lines: string[] = [];
   const graph = roomGraph(adv);
   if (format === 'image' && c.initiative !== undefined) {

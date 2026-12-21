@@ -21,9 +21,14 @@ import { footprintCells } from './size.ts';
 
 export type TerrainKind = 'wall' | 'object' | 'difficult' | 'door' | 'outside';
 export const TERRAIN_KINDS: readonly TerrainKind[] = ['wall', 'object', 'difficult', 'door', 'outside'];
+const SURFACE_NAMES = { shallow: '浅水', deep: '深水', pit: '坑洞', lava: '熔岩', slime: '灰黏液' };
+export type TerrainSurface = keyof typeof SURFACE_NAMES;
+export const TERRAIN_SURFACES = Object.keys(SURFACE_NAMES) as TerrainSurface[];
 
 export interface TerrainArea {
   kind: TerrainKind;
+  /** 只用于 difficult。特殊地表均不作自动布阵落点。 */
+  surface?: TerrainSurface;
   x: number;
   y: number;
   /** 宽高（格），默认 1 */
@@ -38,6 +43,10 @@ export interface TerrainArea {
 export interface BattleMap {
   width: number;
   height: number;
+  /** 仅显式 draft 禁止自动布阵；无字段的旧模组照常使用。 */
+  review?: 'draft' | 'verified';
+  /** 战役缓存专用：同投影手绘地形，不能当成旧模组缓存再次导入。 */
+  handDrawn?: true;
   /** 网格形态：默认 square（5e 标准方格）；可选 hex（DMG 六边形宫格，Pointy-top odd-r，不与原书方格 art 底图混用） */
   grid?: GridKind;
   /** 洞顶/室内垂直限高（尺）；未设则视为露天不限高 */
@@ -49,8 +58,8 @@ export interface BattleMap {
 }
 
 /**
- * 场地图在书里地图上的位置。书里的地图本来就是 5 尺一格，格子 (0,0) 的左上角落在原图 (left, top)，
- * 一格 cell 像素。shade 是这张图里不属于这间屋的格子（隔壁没去过的屋、走廊），出图时涂黑。
+ * 场地图在玩家底图上的位置。格子 (0,0) 的左上角落在原图 (left, top)，
+ * cell 是换算后的每 5 尺像素数。shade 是图里不属于这间屋的格子，出图时涂黑。
  */
 export interface BattleArt {
   /** 图片路径，相对模组目录 */
@@ -58,7 +67,11 @@ export interface BattleArt {
   left: number;
   top: number;
   cell: number;
+  /** 同底图已知旧版 [left, top, cell]。仅用于精确识别旧缓存，不按像素近似猜测。 */
+  previous?: [number, number, number];
   shade?: Array<[number, number, number, number]>;
+  /** 逐格校准过的外轮廓：门和地形仅能画在轮廓内。旧底图仍允许在粗遮罩上开门。 */
+  strictShade?: boolean;
 }
 
 export interface Cell {
@@ -71,7 +84,16 @@ const CELL_FEET = 5;
 const DEFAULT_NAMES: Record<TerrainKind, string> = { wall: '墙', object: '障碍', difficult: '难行地形', door: '门', outside: '门外' };
 
 export function areaName(area: TerrainArea): string {
+  if (area.surface) {
+    const label = SURFACE_NAMES[area.surface];
+    if (!area.name) return label;
+    return area.name.includes(label) ? area.name : `${area.name}（${label}）`;
+  }
   return area.name ?? DEFAULT_NAMES[area.kind];
+}
+
+export function surfaceBlocksWalk(area: TerrainArea): boolean {
+  return area.surface === 'pit' || area.surface === 'lava';
 }
 
 function intIn(value: unknown, min: number, max: number, label: string): number {
@@ -86,12 +108,18 @@ export function parseBattleMap(input: unknown): BattleMap {
   const o = (input ?? {}) as Record<string, unknown>;
   const width = intIn(o.width, 1, MAX_SIDE, 'width');
   const height = intIn(o.height, 1, MAX_SIDE, 'height');
+  const review = o.review;
+  if (review !== undefined && review !== 'draft' && review !== 'verified') throw new Error('review 要是 draft / verified');
   const rawAreas = o.areas === undefined ? [] : o.areas;
   if (!Array.isArray(rawAreas)) throw new Error('areas 要是数组');
   const areas = rawAreas.map((raw, i): TerrainArea => {
     const a = (raw ?? {}) as Record<string, unknown>;
     const kind = a.kind as TerrainKind;
     if (!TERRAIN_KINDS.includes(kind)) throw new Error(`areas[${i}].kind 要是 ${TERRAIN_KINDS.join('/')} 之一，收到 ${String(a.kind)}`);
+    const surface = a.surface as TerrainSurface | undefined;
+    if (surface !== undefined && (kind !== 'difficult' || !TERRAIN_SURFACES.includes(surface))) {
+      throw new Error(`areas[${i}].surface 仅限 difficult，取值 ${TERRAIN_SURFACES.join('/')}`);
+    }
     const x = intIn(a.x, 0, width - 1, `areas[${i}].x`);
     const y = intIn(a.y, 0, height - 1, `areas[${i}].y`);
     const w = a.w === undefined ? 1 : intIn(a.w, 1, width - x, `areas[${i}].w（从 x=${x} 起最多到右边界）`);
@@ -99,7 +127,10 @@ export function parseBattleMap(input: unknown): BattleMap {
     const name = typeof a.name === 'string' && a.name.trim().length > 0 ? a.name.trim() : undefined;
     if (kind === 'object' && name === undefined) throw new Error(`areas[${i}] 是 object，要给 name（熔炉、石柱…）`);
     const to = typeof a.to === 'string' && a.to.trim().length > 0 ? a.to.trim() : undefined;
-    return { kind, x, y, ...(w !== 1 ? { w } : {}), ...(h !== 1 ? { h } : {}), ...(name !== undefined ? { name } : {}), ...(to !== undefined ? { to } : {}) };
+    return {
+      kind, x, y, ...(w !== 1 ? { w } : {}), ...(h !== 1 ? { h } : {}),
+      ...(surface !== undefined ? { surface } : {}), ...(name !== undefined ? { name } : {}), ...(to !== undefined ? { to } : {}),
+    };
   });
   const grid = parseGridKind(o.grid);
   const ceiling = o.ceiling === undefined ? undefined : intIn(o.ceiling, 5, 500, 'ceiling');
@@ -110,6 +141,7 @@ export function parseBattleMap(input: unknown): BattleMap {
   return {
     width,
     height,
+    ...(review !== undefined ? { review } : {}),
     ...(grid === 'hex' ? { grid } : {}),
     ...(ceiling !== undefined ? { ceiling } : {}),
     areas,
@@ -124,6 +156,11 @@ function parseArt(input: unknown, width: number, height: number): BattleArt {
     if (typeof v !== 'number' || !Number.isFinite(v) || v < min) throw new Error(`art.${label} 要是不小于 ${min} 的数，收到 ${String(v)}`);
     return v;
   };
+  const previous = a.previous;
+  if (previous !== undefined && (!Array.isArray(previous) || previous.length !== 3
+    || previous.some((n, i) => !Number.isFinite(n) || n < (i === 2 ? 8 : 0)))) {
+    throw new Error('art.previous 要是旧版 [left, top, cell]');
+  }
   const shade = a.shade === undefined ? undefined : a.shade;
   if (shade !== undefined && (!Array.isArray(shade) || shade.some((r) => !Array.isArray(r) || r.length !== 4
     || r.some((n) => !Number.isInteger(n) || n < 0) || r[0] + r[2] > width || r[1] + r[3] > height))) {
@@ -134,7 +171,9 @@ function parseArt(input: unknown, width: number, height: number): BattleArt {
     left: num(a.left, 'left', 0),
     top: num(a.top, 'top', 0),
     cell: num(a.cell, 'cell', 8),
+    ...(previous ? { previous: previous as BattleArt['previous'] } : {}),
     ...(shade !== undefined ? { shade: shade as BattleArt['shade'] } : {}),
+    ...(a.strictShade === true ? { strictShade: true } : {}),
   };
 }
 
@@ -148,23 +187,29 @@ function covers(area: TerrainArea, at: Cell): boolean {
 
 /** 这一格的地形（没写的就是空地）；后写的优先 */
 export function areaAt(map: BattleMap, at: Cell): TerrainArea | undefined {
+  const shaded = map.art?.shade?.some(([x, y, w, h]) => at.x >= x && at.x < x + w && at.y >= y && at.y < y + h);
+  if (shaded && map.art?.strictShade) return OUTSIDE_ROOM;
   for (let i = map.areas.length - 1; i >= 0; i--) {
     if (covers(map.areas[i]!, at)) return map.areas[i];
   }
-  // 底图上不属于这间屋的格子（隔壁、岩体）算墙；画在上面的门、门外照样优先
-  if (map.art?.shade?.some(([x, y, w, h]) => at.x >= x && at.x < x + w && at.y >= y && at.y < y + h) === true) return OUTSIDE_ROOM;
-  return undefined;
+  return shaded ? OUTSIDE_ROOM : undefined;
 }
 
-/** 底图涂黑那部分的墙：只有一个，areaCells 拿它能取回所有涂黑的格子 */
+/** 底图涂黑那部分的墙，区别于屋内可挤过的狭道。 */
 const OUTSIDE_ROOM: TerrainArea = { kind: 'wall', x: 0, y: 0, name: '屋外' };
 
-/** 走不进去：图外、墙、障碍物（highAltitude=true 时忽略地面矮障碍 object，仍受墙与边界阻挡） */
+/** 挤压只改变室内通过宽度；图外和屋外不属于战场，仍按完整占地校验。 */
+export function footprintOutsideRoom(map: BattleMap | undefined, at: Cell, span: number): boolean {
+  return map !== undefined && footprintCells(at, span, gridOf(map))
+    .some(fc => !inBounds(map, fc) || areaAt(map, fc) === OUTSIDE_ROOM);
+}
+
+/** 高飞可跨过地面障碍、坑与熔岩，仍受墙与边界阻挡。地表不参与视线遮挡。 */
 export function blocksMove(map: BattleMap | undefined, at: Cell, highAltitude = false): boolean {
   if (map === undefined) return false;
   if (!inBounds(map, at)) return true;
-  const kind = areaAt(map, at)?.kind;
-  return kind === 'wall' || (!highAltitude && kind === 'object');
+  const area = areaAt(map, at);
+  return area !== undefined && (area.kind === 'wall' || (!highAltitude && (area.kind === 'object' || surfaceBlocksWalk(area))));
 }
 
 /** 边长为 span 的多格生物占地是否撞墙/越界/撞障碍（自动适配方格与六边形） */
@@ -194,7 +239,7 @@ export function areaCells(map: BattleMap, area: TerrainArea): Cell[] {
 export function findArea(map: BattleMap, query: string): TerrainArea | undefined {
   const q = query.trim();
   const named = map.areas.filter((a) => a.kind !== 'wall');
-  return named.find((a) => areaName(a) === q)
+  return named.find((a) => a.name === q || areaName(a) === q)
     ?? named.find((a) => a.to === q)
     // 「门」同时包含在「门(通B)」和「门外(通B)」里：取名字最短的那个，离原话最近
     ?? named.filter((a) => areaName(a).includes(q) || q.includes(areaName(a))).sort((a, b) => areaName(a).length - areaName(b).length)[0];
@@ -394,20 +439,26 @@ export function wallBetweenFootprints(
   return blocker;
 }
 
+export const DRAFT_PLACEMENT_HINT = '模组场地图是未验收草稿，禁用自动布阵。请用 dnd_position terrain 手绘，或用 set 逐人显式指定 x/y。';
+
 /** 给 DM 的一行：有名字的地形和位置（墙不列，太长） */
-export function terrainLine(map: BattleMap): string {
+export function terrainLine(map: BattleMap, dmView = true): string {
   const parts = map.areas
     .filter((a) => a.kind !== 'wall')
     .map((a) => {
       const w = a.w ?? 1;
       const h = a.h ?? 1;
       const span = w === 1 && h === 1 ? `(${a.x},${a.y})` : `(${a.x}-${a.x + w - 1},${a.y}-${a.y + h - 1})`;
-      const tag = a.kind === 'difficult' ? '难行' : a.kind === 'object' ? '挡路' : a.kind === 'outside' ? '门外' : '门';
-      return `${areaName(a)}${span}${areaName(a).includes(tag) ? '' : `[${tag}]`}`;
+      const tag = surfaceBlocksWalk(a) ? '地面禁行，高飞可越'
+        : a.kind === 'difficult' ? '难行' : a.kind === 'object' ? '挡路' : a.kind === 'outside' ? '门外' : '门';
+      const name = areaName(a);
+      return `${name}${span}${name.includes(tag) ? '' : `[${tag}]`}`;
     });
   const tags: string[] = [];
+  if (map.review === 'draft' && !dmView) tags.push('草稿');
   if (map.grid === 'hex') tags.push('六边形宫格');
   if (map.ceiling !== undefined) tags.push(`限高${map.ceiling}尺`);
   const metaTag = tags.length > 0 ? `（${tags.join('，')}）` : '';
-  return `场地 ${map.width}×${map.height}${metaTag}${parts.length > 0 ? `：${parts.join('、')}` : ''}`;
+  const hint = dmView && map.review === 'draft' ? DRAFT_PLACEMENT_HINT : '';
+  return `${hint}场地 ${map.width}×${map.height}${metaTag}${parts.length > 0 ? `：${parts.join('、')}` : ''}`;
 }

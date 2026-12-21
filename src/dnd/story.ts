@@ -27,6 +27,7 @@ import {
 } from './adventure.ts';
 import type { Campaign, Character, CharacterInput } from './campaign.ts';
 import { woundLabel } from './combat-state.ts';
+import { assertDeviceEvent } from './devices.ts';
 import { clockCurrent, clockMode, findClock } from './clocks.ts';
 import { type DungeonMonster, type DungeonRoom, exitsOf, findRoom, normalizeMonsterResources } from './dungeon.ts';
 import { FACTION_STATUS_NAMES, findFaction } from './factions.ts';
@@ -252,6 +253,7 @@ export function fireTrigger(c: Campaign, adv: Adventure, id: string): TriggerRes
   const found = allTriggers(adv).find((t) => t.trigger.id === id.trim());
   if (found === undefined) throw new Error(`模组里没有触发器「${id}」`);
   const { trigger, room } = found;
+  assertDeviceEvent(c, room, trigger.id);
   if (trigger.once !== false && c.firedTriggers.includes(trigger.id)) throw new Error(`触发器 ${trigger.id} 已经触发过了`);
   const conflict = mutexConflict(c, adv, trigger);
   if (conflict !== undefined) {
@@ -517,7 +519,7 @@ export function npcsIn(c: Campaign, adv: Adventure, roomId: string): Npc[] {
 export function pendingTriggers(c: Campaign, adv: Adventure, roomId: string): Trigger[] {
   const room = siteOfRoom(adv, roomId)?.rooms.find((r) => r.id === roomId);
   return (room?.triggers ?? []).filter((t) =>
-    (t.once === false || !c.firedTriggers.includes(t.id))
+    t.id !== room?.board?.counter?.finish && (t.once === false || !c.firedTriggers.includes(t.id))
     && mutexConflict(c, adv, t) === undefined
     && (t.requires === undefined || evalCondition(c, adv, t.requires)),
   );

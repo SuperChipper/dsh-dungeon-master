@@ -13,6 +13,7 @@ import { findRoom, resolveRoom, type RoomGraph } from '../dungeon.ts';
 import { is5r } from '../rules.ts';
 import { settleOngoingSaves } from '../save-effect.ts';
 import { combatSurroundingContext, fireTrigger } from '../story.ts';
+import { trackSpawn } from '../devices.ts';
 import {
   battlemapHint, combatTurnPrompt, fightRoom, initiativeBonusArg, orderLine, positionNote, resolveRoomId,
 } from './combat-setup.ts';
@@ -123,7 +124,11 @@ function reinforcements(c: Campaign, adventure: Adventure, args: Args, lines: st
     const fired = fireTrigger(c, adventure, trigId);
     for (const line of fired.lines) pushLog(c, line);
     lines.push(...fired.lines);
-    if (fired.spawn.length) names.push(...spawnMonsters(c, dstRoom, fired.spawn).map((m) => m.name));
+    if (fired.spawn.length) {
+      const made = spawnMonsters(c, dstRoom, fired.spawn);
+      trackSpawn(c, fired.room, trigId, made);
+      names.push(...made.map(m => m.name));
+    }
   }
   if (fromArg) {
     const srcRoom = resolveRoom(graph, fromArg);
@@ -184,7 +189,7 @@ function join(kit: ToolKit, c: Campaign, adventure: Adventure, args: Args, reinf
     turnTiming(state, added, reinforce) + away,
   );
   if (missing.length) {
-    const hint = reinforce ? '请用 dnd_position set（可传 near="对应门名"）。' : '用 dnd_position set。';
+    const hint = reinforce ? '请用 dnd_position set（非草稿可传 near="对应门名"；草稿请显式给出 x/y）。' : '用 dnd_position set。';
     lines.push(`【站位】还没摆位：${missing.join('、')}，${hint}`);
   }
   const text = lines.join('\n');

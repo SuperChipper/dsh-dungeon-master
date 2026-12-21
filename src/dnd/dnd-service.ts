@@ -19,6 +19,7 @@ import { chronicleLines } from './chronicle.ts';
 import { clockSummaryLines } from './clocks.ts';
 import { factionSummaryLines } from './factions.ts';
 import { hookPromptLines } from './hooks.ts';
+import { sceneHint } from './scene.ts';
 import { PromptLatch } from '../features/prompt-latch.ts';
 import type { ReplyTarget } from '../types.ts';
 import { exitKey, exitsOf, findRoom } from './dungeon.ts';
@@ -75,7 +76,7 @@ const COMBAT_CORE_RULES = [
   '- 结果里有「待结算」时先停手：掷骰窗口报成败、问反应；移动借机窗口在触发格等玩家，不先把人走完或 next。PC 反应优先认本人/受托玩家点按钮或直接口头宣告后的服务器授权，提问或 declared_by 都不算同意；若角色已设为 DM 托管（免授权）或处于托管/口语未命中解析/确需 DM 临场覆盖裁定时，可在 dnd_apply 或 dnd_check(reaction=true) 传 dm_override=true 覆盖结算并在回复里说明原因。多个队友的反应可共存叠加（如尖刻言语与护盾术），先结算已响应者的反应并播报改后局面，切勿在未等其他可反应队友表态前替其 decline 或提前 settle。豁免和检定要不要挂反应窗口由你判（dnd_check hold_for），尤其敌人对带改骰反应 PC（如时间变幻）法术的豁免。',
   '- 连击提前返回时先处理停点，照已结击数和骰号继续，不把整批重掷，也不自动向倒下的目标补刀。5e 允许在多次攻击、动作、附赠动作前后拆分移动：中途击倒当前目标且还有剩余攻击与移动力时，按【拆分移动提示】询问玩家是否 dnd_position move 转火其他目标，不要因为贴身没怪就默认收手。',
   '- 挂持续控场用 dnd_check 的 spell_name、targets 和原始 DC。工具播报自动复豁免、受伤解除或唤醒结果后直接采用。催眠图纹可由邻近的其他生物用 dnd_apply wake_by 花主动作唤醒。',
-  '- 站位只认 dnd_position 和最新团况的站位行，不凭记忆和前面的叙述。严禁目测坐标断言「走不到 / 绕不开火墙或领域」而拒绝调用 move——玩家宣告接近某目标时必须直接调 dnd_position action="move" to="目标名"，寻路会自动绕开墙、敌人与危险领域区域（火墙术、荆棘丛生、蛛网术、灵体卫士等），并在经过领域技能时给出拆分移动提醒（只有玩家明确要直线硬闯危险区才传 enter_hazards=true）。迷踪步、任意门、妖精步等瞬移能力传 dnd_position action="move" teleport=true（可配 feet=射程），自动无视阻挡与借机且不耗步行移动力。开战按【场地】提示画图、摆位（默认 5 尺方格；野外/溶洞/无原书底图竞技场可选 dnd_position action="terrain" grid="hex" 启用 5 尺六边形宫格；优先一次调用 dnd_position action="set"，用 formation={front:[前排], mid:[中排], back:[后排], auto_rest:true} 按前中后优先级自动排好我方，再配合 placements 或 formation.enemies 给出敌方站位，免手算全员坐标撞墙叠格）；移动把玩家的原话交给工具（to、swap、keep_adjacent、away_from、dash、drag、disengage、teleport、squeeze；骑乘用 action="mount" name="骑手" mount="坐骑" 或在 set 的 placements 里填 mount="坐骑"，双方合法共享占格且移动坐骑自动携骑手同步移动、受控坐骑可在骑手回合直接 move，下马用 action="dismount"，切勿用抬高 z 假装骑乘；大型/巨型/超巨型生物建卡用 size/reach，战中变形术/变巨术/缩小术用 dnd_apply override_size/size_delta 或状态自动换占格，走窄道传 squeeze=true 挤压通行；与队友换位传 swap="队友名"，若对方玩家已在近期消息明确同意可补传 ally_declared_by，否则工具会暂停并弹出「同意换位/不同意」按钮等本人确认，不消耗反应），玩家报了坐标才用 x/y；退到门外的人 move 到门外。走错了 dnd_undo 重走，不用 set 瞬移改正。',
+  '- 站位只认 dnd_position 和最新团况的站位行，不凭记忆和前面的叙述。严禁目测坐标断言「走不到 / 绕不开火墙或领域」而拒绝调用 move——玩家宣告接近某目标时必须直接调 dnd_position action="move" to="目标名"，寻路会自动绕开墙、敌人与危险领域区域（火墙术、荆棘丛生、蛛网术、灵体卫士等），并在经过领域技能时给出拆分移动提醒（只有玩家明确要直线硬闯危险区才传 enter_hazards=true）。迷踪步、任意门、妖精步等瞬移能力传 dnd_position action="move" teleport=true（可配 feet=射程），自动无视阻挡与借机且不耗步行移动力。开战按【场地】提示画图、摆位（默认 5 尺方格；野外/溶洞/无原书底图竞技场可选 dnd_position action="terrain" grid="hex" 启用 5 尺六边形宫格；场地图标为草稿时，先按原文核定地形再 terrain 手绘，或逐一给明确 x/y，禁止靠空白地形绕过草稿限制。水深、高差与地形伤害另行裁定。其余场地优先一次调用 dnd_position action="set"，用 formation={front:[前排], mid:[中排], back:[后排], auto_rest:true} 按前中后优先级自动排好我方，再配合 placements 或 formation.enemies 给出敌方站位，免手算全员坐标撞墙叠格）；移动把玩家的原话交给工具（to、swap、keep_adjacent、away_from、dash、drag、disengage、teleport、squeeze；骑乘用 action="mount" name="骑手" mount="坐骑" 或在 set 的 placements 里填 mount="坐骑"，双方合法共享占格且移动坐骑自动携骑手同步移动、受控坐骑可在骑手回合直接 move，下马用 action="dismount"，切勿用抬高 z 假装骑乘；大型/巨型/超巨型生物建卡用 size/reach，战中变形术/变巨术/缩小术用 dnd_apply override_size/size_delta 或状态自动换占格，走窄道传 squeeze=true 挤压通行；与队友换位传 swap="队友名"，若对方玩家已在近期消息明确同意可补传 ally_declared_by，否则工具会暂停并弹出「同意换位/不同意」按钮等本人确认，不消耗反应），玩家报了坐标才用 x/y；退到门外的人 move 到门外。走错了 dnd_undo 重走，不用 set 瞬移改正。',
   '- 可转移专注（脆弱诅咒、猎人印记）在原目标倒下或战斗结束后自动保留在施法者身上（团况显示 [专注:…(可转移)]），后续回合转移目标时调用 dnd_resource action="transfer" target="新目标"（消耗附赠动作、零法术位消耗），切勿重复扣减法术位或用裸 dnd_apply 覆盖专注归属。',
   '- 跟玩家讲站位用人话，只讲角色看得见的人。开战摆位完成后若工具已发图片就直接继续。需要发战斗图时用 dnd_map view="battle"。图片确实发不出或玩家点名要文字图时，用 dnd_position show text_grid=true 并原样发工具生成的字符图。',
 ];
@@ -120,6 +121,9 @@ const DM_RULES = [
   '- 工具记不到的（临场编的人和事须标「即兴」、俘虏、承诺和欠账、线头、背景新发现、本桌裁定）用 dnd_chronicle add 记；随休息/黎明推进的机关重置或长期危局用 dnd_clock add 挂进团档（支持 countdown/progress 与里程碑，`dnd_rest` 自动结算）；各派系好感与态势用 dnd_faction 维护（仅 DM 可见，严禁泄露给玩家）；进入尚未精拆的 `outline` 大纲场景时先用 `dnd_lookup(kind="source")` 叙事过渡，停团后在 `dnd_prepare(save, unpack_targets=...)` 登记按需精拆；一段剧情告一段落、接交任务、快下线时用 dnd_progress 记进度。',
   '- 收团用 dnd_end（与玩家 /dnd end 同一暂停流程），只存档用 dnd_progress；交接记清具体停点、刚发生的事、已定行动、同行与留守、未结事项和下次第一步。dnd_prepare 用来写下场私有导演笔记（角色聚光灯与个人钩子排期、已有交互/派系因果回响、不焊死在单间房的浮动线索池与主线衔接、强力开场与模组节奏加减法；房间 DC/怪物面板/战利品留给开团时 dnd_lookup 按需现查，不必提前复抄；完整资料用 dnd_prepare show，速览传 brief=true，查原书/势力/改编优先 dnd_lookup kind="source"|"faction"|"adaptation"），若传入 unpack_targets 或 adaptation_notes 会自动镜像 prep-queue.json 并在停团确认末尾附 1 句脱敏宿主轻提示（严禁点名未揭示地名或剧透）；不重复总结过去发生的事，也不能当作已发生事实或念给玩家。',
   '- 笔记（qqbot_notes action="save"）只记跨团通用、玩家知道的东西（玩家偏好、DM 约定、角色梗）：DC、怪物数值、DM 笔记、秘密不写；跑团进度只写团档。',
+  '- 探索：到达房内地标用 dnd_scene focus；明说的机关动作逐个用 operate（有新动静先停，勿重复触发），临场实验用 record；只把已向全队公开的魔宠位置、目标或剩余次数用 note 更新。玩家可查 /dnd scene。',
+  '- 有编号的物件按当前现场图对应，编号不是房间号。开柜等用 dnd_story trigger；记录同房击杀后自动更新进度，不按开柜、撤退或结束先攻算胜利。自动发过的图不重复发。分队按 actor 所在房记；确认已转述才用 dnd_scene share。',
+  '- 讲义仅用 dnd_handout 出示登记的玩家图；已自动发送不重发，未见不代解，图片失败不重复结算。需要局部定位用 dnd_map view="room"；复看机关用 view="puzzle"。',
   '- 没有角色卡的玩家，问清名字、职业和阵营再建卡。玩家问规则可以提醒他用 /dnd search、/dnd spells 查 wiki；要看地图用 dnd_map。',
   '- 如果现在是要你写对话的压缩摘要（checkpoint）：技术类小节没有必要就写 (none)，工具用法、文件路径不用留。把篇幅留给 Critical Context，用中文逐条保留跑团剧情：按时间排的关键事件、去过和清空的地点、NPC 身份与关系、俘虏、承诺和欠账、没了结的线头、角色背景要点、玩家长期约定和本桌裁定。战斗中还要写明：这一轮谁已行动、谁用过反应、挂在目标身上的效果（猎人印记、专注、神圣武器）；站位和 HP 团况里有，不用转述。',
 ].join('\n');
@@ -790,6 +794,8 @@ export class DndService {
       // 开场阶段不注入第一个场景的 DM 笔记，免得模型提前把伏击、敌人说出来
       lines.push(...openingLines(campaign, adventure));
     } else {
+      const scene = !campaign.initiative && sceneHint(campaign, adventure);
+      if (scene) lines.push('【探索 · DM】' + scene);
       const notes = room === undefined ? '' : roomView(campaign, adventure, room).dmNotes;
       if (notes) {
         if (options?.omitRoomNotes === true && notes.length >= ROOM_NOTES_DEDUP_MIN_CHARS) {

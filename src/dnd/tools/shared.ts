@@ -15,6 +15,7 @@ import {
 import { markChronicle, recordChanges, seedChronicle } from '../chronicle.ts';
 import type { DndService } from '../dnd-service.ts';
 import { afterChange } from '../story.ts';
+import { type BoardEvent, captureScene, commitScene, flushBoard } from './scene-events.ts';
 import { WEAPON_MASTERY_LABELS, abilityModifier, proficiencyBonus, rulesetOf } from '../rules.ts';
 import { SIZE_NAMES, effectiveSizeOf } from '../size.ts';
 import { type UrlCheck } from '../spell-links.ts';
@@ -61,7 +62,7 @@ export interface MemberIds {
 }
 
 /** rolls：这次调用掷的 d20 编号，写进快照标签，dnd_undo roll= 靠它找 */
-export type Exec = { agent?: unknown; label?: string; rolls?: number[]; signal?: AbortSignal; concludeTurn?(): void };
+export type Exec = { agent?: unknown; label?: string; rolls?: number[]; signal?: AbortSignal; concludeTurn?(): void; board?: BoardEvent; handoutAttempted?: boolean };
 
 /** declared_by 要和这段时间内真正发过消息的人对得上（覆盖一轮里插进来的消息） */
 export const SENDER_WINDOW_MS = 10 * 60 * 1000;
@@ -508,10 +509,12 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
       seedChronicle(c, adventure);
       const before = markChronicle(c);
       const wasRehearsal = c.initiative?.rehearsal === true;
+      const scene = captureScene(c, adventure);
       const result = fn(c, adventure);
       const isRehearsal = wasRehearsal || c.initiative?.rehearsal === true;
       // 停团写卡只记人物变化；演练/梦境战斗不触发真实剧情条件，也不把演练阵亡/击杀写进永久账本。
-      const story = c.active && !isRehearsal ? afterChange(c, adventure) : [];
+      const story = c.active && !isRehearsal
+        ? [...commitScene(c, adventure, exec, scene), ...afterChange(c, adventure)] : [];
       for (const line of story) pushLog(c, line);
       if (!isRehearsal) recordChanges(before, c, adventure);
       return (story.length > 0 && typeof result === 'string' ? `${result}\n【剧情】${story.join('；')}` : result) as T;
@@ -568,7 +571,10 @@ export function createToolKit(ctx: Context, deps: DndToolDeps) {
           .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
           .join(' ')
           .slice(0, 120);
-        return { text: await run(input, { ...exec, concludeTurn: exec.concludeTurn?.bind(exec), label: `${name} ${brief}`, rolls: [] }) };
+        const call: Exec = { ...exec, concludeTurn: exec.concludeTurn?.bind(exec), label: `${name} ${brief}`, rolls: [] };
+        const text = await run(input, call);
+        if (!call.board || call.handoutAttempted) return { text };
+        return { text: await flushBoard(deps, recordOf(call), call.board, text) };
       },
     });
   };
