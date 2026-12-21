@@ -14,7 +14,7 @@ import { SEND_FILE_TOOL_NAME } from '../media/send-file-tool.ts';
 import { IMAGE_GEN_TOOL_NAME } from '../media/image-gen-tool.ts';
 import { captionFromArgs, stripCaptionEcho } from './caption-echo.ts';
 import { dropTrailingPeriod, isBlankReply } from './text-guard.ts';
-import { chunkMarkdownText } from './chunker.ts';
+import { deliverMarkdown } from './markdown-delivery.ts';
 import { OutboundBuffer, type QQBotSender } from './outbound-buffer.ts';
 import { formatToolResult, type ToolsRegistryLike, type ToolResultData } from './tool-presenter.ts';
 import { DND_TOOL_PREFIX } from '../dnd/dnd-tools.ts';
@@ -292,7 +292,7 @@ class OutboundRouter {
         !this.mediaReviews.has(sessionId) && this.shouldStream(record),
         (raw) => this.casualTone(record, this.salvage(raw, captions)),
         (raw) => stripCaptionEcho(sanitizePseudoToolText(raw), captions),
-        (raw) => this.markUnsent(record, stripCaptionEcho(sanitizePseudoToolText(raw), captions)),
+        (unsent) => this.markUnsent(record, unsent),
       );
       this.buffers.set(sessionId, buffer);
     }
@@ -638,20 +638,13 @@ class OutboundRouter {
       if (visible.trim()) this.logger.debug(`im-qqbot: 只有标点的空回复，丢弃: ${JSON.stringify(visible)}`);
       return;
     }
-    const chunks = chunkMarkdownText(visible, this.config.textChunkLimit);
-    let failed = false;
-    for (const chunk of chunks) {
-      try {
-        // 发出去的话由 bootstrap 的 onMessageSent 按 ref_idx 记进自发索引
-        await this.bot.sendMarkdown(record.replyTarget, chunk);
-      } catch (err) {
-        failed = true;
-        this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);
-        break;
-      }
+    const target = record.replyTarget;
+    const failure = await deliverMarkdown(visible, this.config.textChunkLimit, (chunk) => this.bot.sendMarkdown(target, chunk));
+    if (failure) {
+      const { error, unsent } = failure;
+      this.logger.error(`im-qqbot: ${tag} failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.markUnsent(record, unsent);
     }
-    // 补发队列里放清洗后的文字：原文带着 💭 思考和伪工具块，会作为用户消息原样回灌给模型，让它接着学这个格式
-    if (failed) this.markUnsent(record, visible);
   }
 
   /** 群主动消息无权限/被动窗口过期时，内容不能丢：等用户下次说话时注入提示补发 */

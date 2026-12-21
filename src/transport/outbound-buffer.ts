@@ -7,7 +7,7 @@
 import type { InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
 import type { SessionRecord } from '../session/index.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
-import { chunkMarkdownText } from './chunker.ts';
+import { deliverMarkdown } from './markdown-delivery.ts';
 import { StreamingWriter } from './streaming-writer.ts';
 import { isBlankReply } from './text-guard.ts';
 
@@ -36,7 +36,7 @@ export class OutboundBuffer {
   private readonly logger: Logger;
   /** 最终文本的兜底处理：剔除伪工具调用并补执行（只在 flush 调用一次） */
   private readonly salvage: (text: string) => string;
-  /** 静态发送失败时交出原文（挂起到下一次用户消息补发） */
+  /** 静态发送失败时只交出已清洗、未确认的后缀 */
   private readonly onUndelivered: ((text: string) => void) | undefined;
 
   public constructor(
@@ -95,13 +95,14 @@ export class OutboundBuffer {
       // 降级：静态发送（writer 不存在 or 流式失败）
       const visible = this.salvage(this.buffer);
       if (!visible.trim() || isBlankReply(visible)) return;
-      const chunks = chunkMarkdownText(visible, this.limit);
-      for (const chunk of chunks) {
-        await this.bot.sendMarkdown(this.record.replyTarget, chunk);
+      const target = this.record.replyTarget;
+      const failure = await deliverMarkdown(visible, this.limit, (chunk) => this.bot.sendMarkdown(target, chunk));
+      if (failure) {
+        this.onUndelivered?.(failure.unsent);
+        throw failure.error;
       }
     } catch (err) {
       this.logger.error(`im-qqbot: flush failed: ${err instanceof Error ? err.message : String(err)}`);
-      this.onUndelivered?.(this.buffer);
     } finally {
       this.buffer = '';
       this.flushing = false;

@@ -1,85 +1,77 @@
-/**
- * Markdown 文本切分器
- *
- * QQ 单条消息有字符数限制（约 5000），需要在合适边界切分，
- * 并保持 GFM 表格、代码块的完整性。
- */
+/** QQ 的 Markdown 超长拒绝不能靠 JS 字符数预防。保守预算，给群 @ 展开等留余量。 */
+export const MARKDOWN_BYTE_LIMIT = 1800;
 
-const CODE_FENCE_OPEN = /^```/;
-const GFM_TABLE_LINE = /^\|.+\|$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+const graphemes = new Intl.Segmenter('zh', { granularity: 'grapheme' });
 
-/**
- * 按换行边界切分 Markdown 文本
- * - 不在代码块中间断开
- * - 不在 GFM 表格中间断开
- * - 优先在空行处断开
- */
-export function chunkMarkdownText(text: string, limit: number): string[] {
-  if (text.length <= limit) return [text];
+/** 空行归前段；围栏和连续表格行作为独立块。换行符始终保留在原文中。 */
+function* markdownBlocks(text: string): Generator<string> {
+  const lines = text.split(/(?<=\n)/);
+  let i = 0;
+  while (i < lines.length) {
+    const start = i;
+    const first = lines[i++]!;
+    const fence = FENCE.exec(first)?.[1];
+    if (fence) {
+      while (i < lines.length) {
+        const line = lines[i++]!.trim();
+        if (line.startsWith(fence) && /^(?:`+|~+)$/.test(line)) break;
+      }
+    } else if (TABLE_LINE.test(first)) {
+      while (i < lines.length && TABLE_LINE.test(lines[i]!)) i++;
+    } else {
+      while (i < lines.length && lines[i]!.trim() && !FENCE.test(lines[i]!) && !TABLE_LINE.test(lines[i]!)) i++;
+    }
+    while (i < lines.length && !lines[i]!.trim()) i++;
+    yield lines.slice(start, i).join('');
+  }
+}
 
-  const lines = text.split('\n');
+/** 优先按段落/整块，再按行，超长单行按字素切分。所有片段直接拼接即原文。 */
+export function chunkMarkdownText(text: string, limit: number, byteLimit = MARKDOWN_BYTE_LIMIT): string[] {
+  const fits = (part: string): boolean => part.length <= limit && Buffer.byteLength(part) <= byteLimit;
+  if (fits(text)) return [text];
+
   const chunks: string[] = [];
   let current = '';
-  let inCodeBlock = false;
-  let tableBuffer: string[] = [];
-
-  const flushTable = (): void => {
-    if (tableBuffer.length === 0) return;
-    const block = tableBuffer.join('\n');
-    tableBuffer = [];
-
-    if (!current) {
-      current = block;
-      return;
-    }
-
-    const candidate = `${current}\n${block}`;
-    if (candidate.length > limit) {
-      chunks.push(current);
-      current = block;
-    } else {
-      current = candidate;
-    }
+  let bytes = 0;
+  const flush = (): void => {
+    if (current) chunks.push(current);
+    current = '';
+    bytes = 0;
+  };
+  const append = (part: string): void => {
+    const size = Buffer.byteLength(part);
+    if (current.length + part.length > limit || bytes + size > byteLimit) flush();
+    current += part;
+    bytes += size;
   };
 
-  const appendLine = (line: string): void => {
-    if (!current) {
-      current = line;
-      return;
-    }
-    const candidate = `${current}\n${line}`;
-    if (candidate.length > limit) {
-      chunks.push(current);
-      current = line;
-    } else {
-      current = candidate;
-    }
-  };
-
-  for (const line of lines) {
-    if (CODE_FENCE_OPEN.test(line)) {
-      flushTable();
-      inCodeBlock = !inCodeBlock;
-      appendLine(line);
+  for (const block of markdownBlocks(text)) {
+    if (fits(block)) {
+      append(block);
       continue;
     }
-
-    if (inCodeBlock) {
-      appendLine(line);
-      continue;
+    flush();
+    for (const line of block.split(/(?<=\n)/)) {
+      if (fits(line)) {
+        append(line);
+        continue;
+      }
+      for (const { segment } of graphemes.segment(line)) {
+        if (fits(segment)) {
+          append(segment);
+          continue;
+        }
+        // 极长的组合字符本身就超过预算，退到码点，绝不从代理对中间切开。
+        for (const point of segment) {
+          if (!fits(point)) throw new RangeError('Markdown 分片预算不足以容纳一个 Unicode 码点');
+          append(point);
+        }
+      }
     }
-
-    if (GFM_TABLE_LINE.test(line)) {
-      tableBuffer.push(line);
-      continue;
-    }
-
-    flushTable();
-    appendLine(line);
   }
-
-  flushTable();
-  if (current) chunks.push(current);
-
-  return chunks.length > 0 ? chunks : [text];
+  flush();
+  return chunks;
 }

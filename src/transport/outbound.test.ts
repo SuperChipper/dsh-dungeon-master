@@ -226,6 +226,39 @@ describe('OutboundRouter.routeStreamFrame', () => {
     expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, 'group reply');
   });
 
+  it.each(['直发', 'buffer'])('%s：先成功、再超长缩片、随后超时只挂未确认后缀', async (mode) => {
+    const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
+    const send = vi.mocked(bot.sendMarkdown);
+    send.mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('API Error: 消息发送失败, 长度超长'))
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Request timeout'));
+    const first = '甲'.repeat(600);
+    const second = '乙'.repeat(300);
+    const failed = '丙'.repeat(300);
+    const text = '💭[::dnd_move::]{"room":"r1"}[::/dnd_move::]' + first + second + failed + '尚未尝试';
+    if (mode === 'buffer') outbound.routeStreamFrame('sess-qq', delta('a1', text));
+    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
+      type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(send.mock.calls.map(([, part]) => part)).toEqual([first, second + failed, second, failed]);
+    expect(manager.addUnsent).toHaveBeenCalledExactlyOnceWith('k', failed + '尚未尝试');
+  });
+
+  it('其他字段超长不当作正文拒绝，不重发', async () => {
+    const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
+    vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('API Error: 按钮长度超长'));
+    const text = '这段内容本身没有超过长度限制';
+    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
+      type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bot.sendMarkdown).toHaveBeenCalledExactlyOnceWith(groupTarget, text);
+    expect(manager.addUnsent).toHaveBeenCalledExactlyOnceWith('k', text);
+  });
+
   it('群聊 buffer 静态发送失败：原文挂起到下一次用户消息', async () => {
     const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
     vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('msg_id expired'));

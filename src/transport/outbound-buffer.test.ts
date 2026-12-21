@@ -156,7 +156,54 @@ describe('OutboundBuffer', () => {
     expect(bot.sendMarkdown).not.toHaveBeenCalled(); // 不降级静态
   });
 
-  it('静态发送失败 → onUndelivered 拿到原文', async () => {
+  it('925 个汉字静态 flush 在首次投递前就按字节分片，清洗只执行一次', async () => {
+    const bot = createBot();
+    const onUndelivered = vi.fn();
+    const salvage = vi.fn((text: string) => text.replace('<x>', ''));
+    const buffer = new OutboundBuffer(createRecord(c2cTarget), bot, 4500, createLogger(), false, salvage, undefined, onUndelivered);
+    const text = '字'.repeat(925);
+    buffer.append('<x>' + text);
+    await buffer.flush();
+
+    const chunks = vi.mocked(bot.sendMarkdown).mock.calls.map(([, chunk]) => chunk);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.every((chunk) => Buffer.byteLength(chunk) <= 1800)).toBe(true);
+    expect(chunks.join('')).toBe(text);
+    expect(salvage).toHaveBeenCalledOnce();
+    expect(onUndelivered).not.toHaveBeenCalled();
+  });
+
+  it('首次流式失败降级，SDK 明确超长时按被拒片实际大小缩片，当轮发完', async () => {
+    const session = createSession();
+    vi.mocked(session.update).mockRejectedValue(new Error('stream unavailable'));
+    const bot = createBot(() => session);
+    const send = vi.mocked(bot.sendMarkdown);
+    send.mockRejectedValueOnce(new Error('API Error [/v2/users/u/messages]: 消息发送失败, 长度超长'));
+    const onUndelivered = vi.fn();
+    const buffer = new OutboundBuffer(createRecord(c2cTarget), bot, 4500, createLogger(), true, undefined, undefined, onUndelivered);
+    const text = '甲'.repeat(100) + '乙'.repeat(100);
+    buffer.append(text);
+    await buffer.flush();
+
+    expect(send.mock.calls.map(([, part]) => part)).toEqual([text, '甲'.repeat(100), '乙'.repeat(100)]);
+    expect(onUndelivered).not.toHaveBeenCalled();
+  });
+
+  it('持续明确超长最多缩片两次，不递归刷屏', async () => {
+    const bot = createBot();
+    const send = vi.mocked(bot.sendMarkdown);
+    send.mockRejectedValue({ bizMessage: '消息发送失败，长度超长' });
+    const onUndelivered = vi.fn();
+    const buffer = new OutboundBuffer(createRecord(c2cTarget), bot, 4500, createLogger(), false, undefined, undefined, onUndelivered);
+    const text = '文'.repeat(600);
+    buffer.append(text);
+    await buffer.flush();
+
+    expect(send.mock.calls.map(([, part]) => part.length)).toEqual([600, 300, 150]);
+    expect(onUndelivered).toHaveBeenCalledExactlyOnceWith(text);
+  });
+
+  it('静态发送失败 → onUndelivered 拿到未确认正文', async () => {
     const bot = createBot();
     vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('send failed'));
     const onUndelivered = vi.fn();
