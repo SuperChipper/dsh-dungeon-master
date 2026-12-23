@@ -364,7 +364,8 @@ describe('QQBotService (ctx.qqbot)', () => {
     const onTurn = vi.fn();
     const disposed = vi.fn();
     const disposeGate = service.registerToolGate('ext_tool', (a) => a === deps.agent);
-    const disposeTurn = service.registerGroupTurnHook({ onTurn, isInterruptibleBusy: (p) => p === 'g-busy' });
+    const onDirectTurn = vi.fn();
+    const disposeTurn = service.registerGroupTurnHook({ onTurn, onDirectTurn, isInterruptibleBusy: (p) => p === 'g-busy' });
     const disposeBypass = service.registerSilentToolBypass((a, tool) => a === deps.agent && tool === 'ext_tool');
     const disposeOnDisposed = service.getSessionRuntime().onAgentDisposed(disposed);
 
@@ -374,6 +375,8 @@ describe('QQBotService (ctx.qqbot)', () => {
     expect(bridge.groupTurnHooks.isInterruptibleBusy('g-other')).toBe(false);
     bridge.groupTurnHooks.onTurn('g-busy');
     expect(onTurn).toHaveBeenCalledWith('g-busy');
+    await bridge.groupTurnHooks.onDirectTurn!('direct');
+    expect(onDirectTurn).toHaveBeenCalledExactlyOnceWith('direct');
     expect(bridge.isSilentToolAllowed(deps.agent as never, 'ext_tool', {})).toBe(true);
     expect(bridge.isSilentToolAllowed(deps.agent as never, 'other_tool', {})).toBe(false);
 
@@ -392,6 +395,8 @@ describe('QQBotService (ctx.qqbot)', () => {
     disposeOnDisposed();
 
     expect(registeredGates.has('ext_tool')).toBe(false);
+    await bridge.groupTurnHooks.onDirectTurn!('direct');
+    expect(onDirectTurn).toHaveBeenCalledTimes(1);
     expect(bridge.groupTurnHooks.isInterruptibleBusy('g-busy')).toBe(false);
     expect(bridge.isSilentToolAllowed(deps.agent as never, 'ext_tool', {})).toBe(false);
   });

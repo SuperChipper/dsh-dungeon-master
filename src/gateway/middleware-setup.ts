@@ -267,6 +267,7 @@ export function quoteSenderFill(store: RefIndexStore, selfSent?: SelfSentIndex):
 
 export interface GroupTurnHooks {
   onTurn(peerId: string): void;
+  onDirectTurn?(peerId: string): Promise<void> | void;
   isInterruptibleBusy(peerId: string): boolean;
 }
 
@@ -278,7 +279,7 @@ export function setupMiddlewares(
   llm?: JudgeLlm,
   selfSent?: SelfSentIndex,
   groupTurnHooks?: GroupTurnHooks,
-): (peer: string) => boolean {
+): (peer: string, scope?: 'group' | 'c2c') => boolean {
   const commands = buildCommandList({ manager, config, logger });
   const localCommandNames = new Set(commands.flatMap(({ name }) => name).map((name) => name.toLowerCase()));
 
@@ -491,11 +492,13 @@ export function setupMiddlewares(
   }));
   bot.use(quoteSenderFill(refStore, selfSent));
 
-  // 8.9. 通知外部群聊回合钩子（如中止可打断的背景静默回合）
+  // 8.9. 普通入站优先；私聊须先释放后台静默捕获，再进入同一会话。
   if (groupTurnHooks !== undefined) {
     bot.use(async (ctx, next) => {
       if (ctx.message.kind === 'group' && ctx.message.groupOpenid) {
         groupTurnHooks.onTurn(ctx.message.groupOpenid);
+      } else if (ctx.message.kind === 'c2c' && ctx.message.senderId) {
+        await groupTurnHooks.onDirectTurn?.(ctx.message.senderId);
       }
       await next();
     });
@@ -515,5 +518,5 @@ export function setupMiddlewares(
     includeQuote: true,
     includeSender: true,
   }));
-  return (peer) => serial.isBusy('group', peer);
+  return (peer, scope = 'group') => serial.isBusy(scope, peer);
 }

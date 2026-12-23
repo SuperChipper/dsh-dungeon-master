@@ -8,6 +8,8 @@ Run D&D 5e in a QQ group with DeepSeek Harness (DSH). Players describe what they
 
 The current version is `0.14.1`. Upgrading from `0.14.0` requires no data migration. DSH now handles direct message compaction by default. Group chats keep recent messages during turn-end compaction. Manual `/compact` is unchanged. See the [migration guide](./docs/AGENT_GUIDE.md) to restore the previous policy or upgrade from earlier versions, and the [changelog](./CHANGELOG_EN.md) for release notes.
 
+After sharing two documents in a group, mention the bot and ask it to “revise the second document using the first.” If the files did not download automatically, the bot can use `qqbot_fetch_file` with the `qqfile:` references in group history. This requires group history and media downloads to be enabled.
+
 Use `/new` to load the current tools or selected preset. Recent dialogue and existing DSH checkpoints are available immediately. Older context is added when ready. `/new blank` starts fresh, including across persona switches. Neither command deletes chat archives.
 
 ### Option 1: Give this installation prompt to your AI agent

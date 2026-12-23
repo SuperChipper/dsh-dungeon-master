@@ -156,7 +156,7 @@ export async function bootstrapGateway(
     selfSent.record(refIdx, meta.text ?? meta.ttsText ?? '');
   });
   const extensionBridge = createQQBotExtensionBridge();
-  const groupQueued = setupMiddlewares(bot, config, manager, logger, llm, selfSent, extensionBridge.groupTurnHooks);
+  const peerQueued = setupMiddlewares(bot, config, manager, logger, llm, selfSent, extensionBridge.groupTurnHooks);
 
   // ── 入站：经过中间件链后的消息交给 dsh agent ──
   bot.on('message', async (mCtx: MiddlewareContext) => {
@@ -312,7 +312,8 @@ export async function bootstrapGateway(
       getEffectiveModel: (scope, peerId) => manager.getEffectiveModel(scope, peerId),
       supportsImageInput: (provider, model) => manager.supportsImageInput(provider, model),
       isPeerBusy: (scope, peerId) => manager.isPeerBusy(scope, peerId),
-      isGroupQueued: (peerId) => groupQueued(peerId),
+      isGroupQueued: (peerId) => peerQueued(peerId, 'group'),
+      isDirectQueued: (peerId) => peerQueued(peerId, 'c2c'),
       listPeerScheduleBindings: () => manager.listPeerScheduleBindings(),
       resolveScheduleAgent: (sessionId, next) => manager.resolveScheduleAgent(sessionId, next),
       silentCapture: {

@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { personaCommand } from '../commands/persona.ts';
 import { newCommand } from '../commands/session.ts';
 import { PersonaHandoffStore } from '../features/persona-handoff.ts';
+import { PersonaSwitch } from '../features/persona-switch.ts';
 import { appendGroupMessage, readHistoryCursor, readGroupMessagesAfter, writeHistoryCursor } from '../features/group-memory.ts';
 import type { SessionEventLike } from './types.ts';
 
@@ -71,7 +73,7 @@ function fixture(scope: 'group' | 'c2c' = 'group') {
   const make = () => createSessionManagerHarness({
     config: { appId: 'app' },
     ctx: { get: (name: string) => services.get(name) }, agents: { get: vi.fn(), create, resume },
-    personaStore: { handoffs, currentId: () => persona,
+    personaStore: { handoffs, currentId: () => persona, list: () => [],
       sessionFor: (_peer: string, who: string) => remembered.get(who),
       rememberSession: (_peer: string, who: string, id: string) => remembered.set(who, id),
       select: (_peer: string, who: string) => { persona = who; },
@@ -174,7 +176,7 @@ describe('私聊交接和重开', () => {
         id: 'job', action: 'update', patch: { target: { kind: 'session', sessionId: h.current() } },
       }));
       expect(old.handle.dispose).toHaveBeenCalledOnce();
-      expect(await h.swap('q')).toBe('busy');
+      expect(await h.swap('q')).toBe('restart-pending');
       expect(h.handoffs.read(h.key).pending).toBeUndefined();
       await h.open();
       expect(h.inbox()[0]).toContain('原话-7');
@@ -185,6 +187,32 @@ describe('私聊交接和重开', () => {
     const retry = JSON.stringify(h.stream.mock.calls.at(-1)?.[0]?.messages);
     expect(retry).toContain('新摘要');
     expect(retry).not.toContain('old-tool-unique-data');
+  });
+
+  it('/new 后首次聊天前后都说明在补摘要，失败后不自动切换，手动重试可切', async () => {
+    const h = fixture('c2c');
+    const { manager } = h;
+    manager.personaSwitch = new PersonaSwitch(manager, manager.personaStore!, { sendMarkdown: vi.fn() }, {} as never, console);
+    const cmd = personaCommand({ manager } as never);
+    const switchBack = () => cmd.handler({ message: { kind: 'c2c', senderId: 'peer' }, command: { raw: '默认' } } as never);
+    const summary = Promise.withResolvers<void>();
+    h.source.push({ type: 'tool/result', seq: 8, data: { message: { content: '待整理' } } });
+    h.stream.mockImplementationOnce(async function* () { await summary.promise; throw new Error('offline'); });
+    await h.run();
+    const id = h.current();
+    try {
+      const notice = await switchBack();
+      expect(notice).toContain('/new');
+      expect(notice).not.toContain('正在回复');
+      await h.open(); h.say('1');
+      expect(await switchBack()).toBe(notice);
+    } finally {
+      summary.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    expect(h.current()).toBe(id);
+    expect(h.stream).toHaveBeenCalledOnce();
+    expect(await switchBack()).toContain('已切换到「默认」');
   });
 });
 

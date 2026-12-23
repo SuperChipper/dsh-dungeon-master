@@ -3273,8 +3273,8 @@ export class SessionManager {
 
   switchPersona(peerId: string, personaId: string, scope: ChatScope = 'group'): Promise<SwitchPersonaOutcome> {
     const key = this.sessionKey(scope, peerId);
-    if (this.personaTransitions.has(key) || this.activeCompactions.has(key)
-      || this.restarts.unfinished(key, this.sessionIdFor(scope, peerId))) return Promise.resolve('busy');
+    if (this.personaTransitions.has(key) || this.activeCompactions.has(key)) return Promise.resolve('busy');
+    if (this.restarts.unfinished(key, this.sessionIdFor(scope, peerId))) return Promise.resolve('restart-pending');
     // 下一微任务才开始，确保恢复旧会话之前，入站等待锁已经存在。
     const transition = Promise.resolve().then(() => this.performPersonaSwitch(peerId, personaId, scope));
     this.personaTransitions.set(key, transition);

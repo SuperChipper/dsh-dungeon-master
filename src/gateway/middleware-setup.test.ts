@@ -6,8 +6,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ConfigSchema } from '../config.ts';
 import { appendGroupMessage, readAllGroupMessages, readDirectMessages } from '../features/group-memory.ts';
 import { clearGroupHistory, getHistoryStore, historyGroupKey } from '../features/history-store.ts';
+import { registerFetchFileTool } from '../media/history-files.ts';
 import { handleInbound } from '../transport/inbound.ts';
-import { setupMiddlewares } from './middleware-setup.ts';
+import { setupMiddlewares, type GroupTurnHooks } from './middleware-setup.ts';
 
 // 只替换下载目录与 HTTP 响应；走真实中间件、群记忆、下载器及入站组装。
 vi.mock('../media/media-cleaner.ts', () => ({
@@ -30,7 +31,7 @@ function setupGroup(
   historyLimit = 1,
   extras?: {
     isPeerBusy?: (scope: string, peerId: string) => boolean;
-    groupTurnHooks?: { onTurn(peerId: string): void; isInterruptibleBusy(peerId: string): boolean };
+    groupTurnHooks?: GroupTurnHooks;
   },
 ) {
   dir = mkdtempSync(join(tmpdir(), 'qqbot-command-history-'));
@@ -85,7 +86,7 @@ function setupGroup(
     } as unknown as MiddlewareContext;
     await runMiddlewareChain(middlewares, ctx);
   }
-  return { dispatch, bot, followup, direct };
+  return { dispatch, bot, followup, direct, logger, config };
 }
 
 it('私聊归档只记用户原话，不写入同名群归档', async () => {
@@ -130,6 +131,59 @@ it('未点名连发四份材料时不下载，@ 评审时才落盘并交给模�
   expect(files.map(name => readFileSync(join(dir!, 'media', name), 'utf8')).sort()).toEqual(['/a', '/b', '/c', '/d']);
   for (const name of files) expect(body).toContain(name);
   expect(body).not.toContain('private-test');
+});
+
+function fetchTool({ config, logger }: ReturnType<typeof setupGroup>) {
+  const register = vi.fn();
+  registerFetchFileTool({ get: () => ({ register }) } as never, config,
+    { findByAgent: (agent: unknown) => agent } as never, logger);
+  const tool = register.mock.calls[0]![0];
+  expect(tool.name).toBe('qqbot_fetch_file');
+  return (ref: string, agent: unknown = { scope: 'group', peerId: groupId }): Promise<string> =>
+    tool.execute({ ref }, { agent, signal: new AbortController().signal });
+}
+
+it('先发两份文档再自然提问：不靠文件关键词，按引用取件且复用自动下载缓存', async () => {
+  const group = setupGroup('mention', 2);
+  const getFile = fetchTool(group);
+  const fetcher = vi.fn(async (url: URL) => new Response(url.pathname));
+  vi.stubGlobal('fetch', fetcher);
+  await group.dispatch('', 'scheme', false, { attachments: [groupFile('实施方案.docx', 'scheme')] });
+  await group.dispatch('', 'plan', false, { attachments: [groupFile('研究计划.docx', 'plan')] });
+  await group.dispatch('<@!123> 根据调查研究方案，修改拟订近2年的研究计划', 'ask');
+  const body: string = group.followup.mock.calls[0]![0].content[0].text;
+  expect(body).toContain('qqbot_fetch_file');
+  expect(body).not.toMatch(/private-test|https:\/\/8\.8\.8\.8/);
+  const refs = body.match(/qqfile:[a-f0-9]{16}/g)!;
+  expect(new Set(refs).size).toBe(2);
+  expect(fetcher).not.toHaveBeenCalled();
+  const plan = await getFile(refs[1]!);
+  expect(readFileSync(plan, 'utf8')).toBe('/plan');
+  expect(fetcher).toHaveBeenCalledOnce();
+  await group.dispatch('<@!123> 打开研究计划.docx', 'again');
+  expect(group.followup.mock.calls[1]![0].content[0].text).toContain(plan);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(readFileSync(await getFile(refs[0]!), 'utf8')).toBe('/scheme');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('取件拒绝跨群、私聊、外部 URL 及未命中引用，同名附件只取指定的那一份', async () => {
+  const group = setupGroup('mention');
+  const getFile = fetchTool(group);
+  const fetcher = vi.fn(async (url: URL) => new Response(url.pathname));
+  vi.stubGlobal('fetch', fetcher);
+  await group.dispatch('', 'same', false, { attachments: [groupFile('同名.pdf', 'first'), groupFile('同名.pdf', 'second')] });
+  await group.dispatch('<@!123> 第二份怎么样', 'ask');
+  const body: string = group.followup.mock.calls[0]![0].content[0].text;
+  const refs = body.match(/qqfile:[a-f0-9]{16}/g)!;
+  expect(new Set(refs).size).toBe(2);
+  await expect(getFile(refs[1]!, { scope: 'group', peerId: 'other' })).rejects.toThrow('没有对应');
+  await expect(getFile(refs[1]!, { scope: 'c2c', peerId: groupId })).rejects.toThrow('当前 QQ 群');
+  await expect(getFile('https://example.invalid/file')).rejects.toThrow('qqfile');
+  await expect(getFile('qqfile:0000000000000000')).rejects.toThrow('没有对应');
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(readFileSync(await getFile(refs[1]!), 'utf8')).toBe('/second');
+  expect(fetcher).toHaveBeenCalledOnce();
 });
 
 it('一次闲聊推进历史游标后仍能找回压缩包，不重复注入旧对话或下载', async () => {
@@ -267,6 +321,19 @@ it('群命令只走命令路由，后续入站过滤旧群历史和 QQ 附带上
   expect(text).toContain('地图已经发了');
   expect(text).toContain('继续刚才的话题');
   expect(text).not.toMatch(/\/dnd map|\/host-test/i);
+});
+
+it('私聊入站等待本侧静默任务收尾，不触发群聊钩子', async () => {
+  const onTurn = vi.fn(), onDirectTurn = vi.fn(async (_peer: string) => {});
+  const { direct, dispatch } = setupGroup('mention', 1, {
+    groupTurnHooks: { onTurn, onDirectTurn, isInterruptibleBusy: () => false },
+  });
+  await direct('在吗', 'direct-hook');
+  expect(onDirectTurn).toHaveBeenCalledExactlyOnceWith('user-1');
+  expect(onTurn).not.toHaveBeenCalled();
+  await dispatch('在吗', 'group-hook');
+  expect(onTurn).toHaveBeenCalledExactlyOnceWith(groupId);
+  expect(onDirectTurn).toHaveBeenCalledTimes(1);
 });
 
 it('可打断的后台忙期不饿死群聊概率触发，并在入站通过门控后触发 onTurn', async () => {

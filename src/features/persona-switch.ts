@@ -17,7 +17,7 @@ const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 /** QQ 键盘最多 5 行：4 行人设，留 1 行翻页 */
 const PAGE_SIZE = 4 * BUTTONS_PER_ROW;
 
-export type SwitchPersonaOutcome = 'ok' | 'same' | 'dnd' | 'busy' | 'handoff-incomplete' | 'failed';
+export type SwitchPersonaOutcome = 'ok' | 'same' | 'dnd' | 'busy' | 'restart-pending' | 'handoff-incomplete' | 'failed';
 
 export interface PersonaSwitchManager {
   switchPersona(peerId: string, personaId: string, scope?: ChatScope): Promise<SwitchPersonaOutcome> | SwitchPersonaOutcome;
@@ -116,6 +116,7 @@ export class PersonaSwitch {
       case 'same': return `现在就是「${name}」。`;
       case 'dnd': return '正在跑团，结团后再切换人设。';
       case 'busy': return '我正在回复、压缩或整理交接，等这轮结束再切换。';
+      case 'restart-pending': return '/new 还在后台整理旧会话，长对话可能要几分钟。可以正常聊天，稍后请重新切换人设。';
       case 'handoff-incomplete': return `已切换到「${name}」。交接摘要生成失败，旧交接已保留；新增内容已落盘并标为未覆盖，接手时会提示核对。`;
       case 'failed': return '交接保存失败，暂未切换人设，请稍后重试。';
     }

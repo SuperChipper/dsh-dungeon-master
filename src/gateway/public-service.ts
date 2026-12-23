@@ -116,6 +116,8 @@ export interface QQBotNotesRecallResult {
 
 export interface QQBotGroupTurnHook {
   onTurn?(peerId: string): void;
+  /** Only for accepted direct messages. Resolve after releasing any silent capture. */
+  onDirectTurn?(peerId: string): Promise<void> | void;
   isInterruptibleBusy?(peerId: string): boolean;
 }
 
@@ -143,6 +145,7 @@ export interface QQBotSessionRuntime {
   supportsImageInput(provider: string, model: string): Promise<boolean>;
   isPeerBusy(scope: ChatScope, peerId: string): boolean;
   isGroupQueued(peerId: string): boolean;
+  isDirectQueued?(peerId: string): boolean;
   listPeerScheduleBindings(): readonly PeerScheduleBinding[];
   resolveScheduleAgent(sessionId: string, next: () => Promise<DshAgent>): Promise<DshAgent>;
   readonly silentCapture: SilentCaptureChannel;
@@ -170,6 +173,15 @@ export function createQQBotExtensionBridge(): QQBotExtensionBridge {
 
   return {
     groupTurnHooks: {
+      async onDirectTurn(peerId: string) {
+        for (const hook of [...turnHooks]) {
+          try {
+            await hook.onDirectTurn?.(peerId);
+          } catch {
+            /* isolate external hook errors */
+          }
+        }
+      },
       onTurn(peerId: string) {
         for (const hook of [...turnHooks]) {
           try {
@@ -360,7 +372,7 @@ export class QQBotService extends Service {
     return this.extensions.registerToolGate(toolName, allow);
   }
 
-  /** 注册群聊入站打断/忙期协同钩子，返回幂等注销函数 */
+  /** 注册群聊入站打断/忙期协同及可选私聊入站钩子，返回幂等注销函数 */
   public registerGroupTurnHook(hook: QQBotGroupTurnHook): () => void {
     return this.extensions.registerGroupTurnHook(hook);
   }

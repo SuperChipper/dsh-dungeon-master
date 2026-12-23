@@ -32,7 +32,7 @@ import {
   writeHistoryCursor,
   type GroupMemoryEntry,
 } from '../features/group-memory.ts';
-import { historyFileContext } from '../media/history-files.ts';
+import { historyFileContext, historyFileRef } from '../media/history-files.ts';
 import {
   downloadRecentHistoryImages,
   historyImageTag,
@@ -949,7 +949,9 @@ export function buildAgentBody(
 
   const historyLines = history.map(h => {
     const tags = (imagesByMessage.get(h.messageId) ?? []).map((image) => historyImageTag(image));
-    for (const file of h.files ?? []) tags.push('[文件: ' + file.filename + ']');
+    h.files?.forEach((file, index) => {
+      tags.push('[文件: ' + file.filename + '] ' + historyFileRef(h.messageId, index, file));
+    });
     const time = formatMessageTime(h.timestamp, now);
     const senderLabel = isBotMemoryEntry(h) ? '[你自己]' : label(h.senderId, h.senderName);
     const line = `${senderLabel} ${[shortenQqMediaUrls(renderChatRecord(h.content)), ...tags].filter(Boolean).join(' ')}`;
@@ -959,6 +961,9 @@ export function buildAgentBody(
   const notes = [
     '（以上是群聊背景，可以顺着接话；别逐条回一遍，也别把答过的再答一次。）',
   ];
+  if (history.some(h => h.files?.length)) {
+    notes.push('当前请求需要群文件时，优先用已附的本地路径；只有文件名和 qqfile: 引用时用 qqbot_fetch_file 按需获取。');
+  }
   if (historyImages.length > 0) {
     notes.push('[图片#n] 是历史消息里的图片。当前消息问到它们时：消息末尾附了「[历史图片#n]」的直接看，'
       + '其余的用 qqbot_describe_image 传路径或 qqref:... 短引用查看（未下载的引用可能已过期）。');

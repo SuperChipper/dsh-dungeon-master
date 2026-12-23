@@ -14,6 +14,7 @@ import { registerFanartTool } from '../fanart/fanart-tool.ts';
 import { createHttpGet } from '../fanart/http.ts';
 import { FanartSeenStore, markSentCandidate } from '../fanart/seen.ts';
 import { registerHistorySearchTool } from '../features/history-tool.ts';
+import { registerFetchFileTool } from '../media/history-files.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { ensureVisionInputModal, registerDescribeImageTool } from '../media/vision-tool.ts';
@@ -150,4 +151,5 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
 
   // ── 历史归档检索（qqbot_history_search）：归档写得多、读得少，这里补一个查询口 ──
   registerHistorySearchTool(ctx, config.appId, manager, logger);
+  registerFetchFileTool(ctx, config, manager, logger);
 }
