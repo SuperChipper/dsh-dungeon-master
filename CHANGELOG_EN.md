@@ -6,6 +6,14 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.14.1] - 2026-12-23
+
+- `/new` carries over existing DSH summaries and up to 20 recent messages (20,000 characters total). When older messages need a separate summary, the plugin prepares it in the background without blocking the first request. Repeated restarts can reuse completed chunks.
+- Fixed old group messages resurfacing after `/new blank`, stale sessions overwriting new bindings, and messages getting lost after an interrupted persona switch. A blank restart leaves chat archives intact.
+- If a restart summary is still in progress, the bot asks you to retry a persona switch later. Model and reasoning effort changes are blocked during a persona switch.
+- Direct messages now use DSH's own compaction by default. Turn-end and idle compaction in the QQ plugin apply to direct messages only if you enable `autoCompactPrivate`. Existing thresholds and ratios still apply when enabled. Manual `/compact` is unchanged.
+- At the turn-end threshold, group chats use DSH to compact older messages. The target for recent text is 50,000 tokens or half the threshold, whichever is smaller. If the region API is unavailable or compaction fails, the plugin skips the attempt instead of compacting the entire session.
+
 ## [0.14.0] - 2026-12-21
 
 > Backwards-compatible with `0.13.x` / `0.12.x` / `0.11.x` / `0.10.x` campaign saves, character sheets, configs, and shared notes; no data migration required. After upgrading, reload the plugin backend per the [activation guide](./docs/AGENT_GUIDE.md#让新版插件生效) and refresh the browser to load the live connection status view. `skills/dnd-combat-stats` is no longer bundled in the npm package.

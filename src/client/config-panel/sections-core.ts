@@ -275,15 +275,20 @@ export function AdvancedSessionSection({
       onChange: (v) => { patch('askTimeoutMs', v); },
     }),
     createElement(NumberRow, {
-      label: '自动压缩阈值（token）', value: form.autoCompactTokens ?? 160000,
+      label: '轮末自动压缩阈值（token）', value: form.autoCompactTokens ?? 160000,
       min: 0, max: 1000000, step: 10000,
-      help: '群聊上下文超过该值后自动压缩（私聊不低于它）；0 = 插件不自动压缩，交给 dsh 默认阈值',
+      help: '群聊达到阈值后在回复结束时压缩。设为 0 关闭 QQ 轮末压缩，不影响空闲压缩和 DSH 自身的策略',
       onChange: (v) => { patch('autoCompactTokens', v); },
     }),
-    createElement(NumberRow, {
+    createElement(SwitchRow, {
+      label: '私聊也启用 QQ 后台压缩', checked: form.autoCompactPrivate ?? false,
+      help: '默认交给 DSH，压缩时保留近期原文。打开后私聊也按 QQ 的轮末和空闲规则压缩，可能只留最后一条原文。手动 /compact 不受影响',
+      onChange: (v) => { patch('autoCompactPrivate', v); },
+    }),
+    form.autoCompactPrivate && createElement(NumberRow, {
       label: '私聊压缩阈值（占模型窗口）', value: form.autoCompactPrivateRatio ?? 0.5,
-      min: 0, max: 0.9, step: 0.05,
-      help: '私聊做多步任务需要更长上下文：按模型窗口比例算阈值，取不到窗口时用上面的固定值；0 = 与群聊相同',
+      min: 0, max: 0.9, step: 'any',
+      help: '取窗口比例和轮末固定阈值中较大者；比例为 0 或窗口未知时用固定值。轮末固定阈值为 0 时不触发',
       onChange: (v) => { patch('autoCompactPrivateRatio', v); },
     }),
     createElement(SwitchRow, {

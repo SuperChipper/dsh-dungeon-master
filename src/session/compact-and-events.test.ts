@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
-import type { CompactOutcome, DshAgent, SessionRecord } from './types.ts';
+import type { DshAgent, SessionRecord } from './types.ts';
 
 function makeLogger() {
   return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -54,6 +54,21 @@ function makeAgent(overrides: Partial<DshAgent> & { events?: unknown[]; snapshot
 }
 
 describe('SessionManager.compact', () => {
+  it('默认不自动压缩的私聊仍可手动压缩', async () => {
+    const { self, sessions, ctxMap } = createHarness();
+    const compactNow = vi.fn(async () => ({ shadowedSeqs: [1], shadowedTokenCount: 500 }));
+    ctxMap.set('compaction', { compactNow });
+    const agent = makeAgent();
+    const sessionKey = 'qqbot:app:c2c:u1';
+    sessions.set(sessionKey, {
+      sessionKey, sessionId: 'sess-1', agent, handle: { agent, dispose: async () => {} },
+      replyTarget: { scope: 'c2c', targetId: 'u1', msgId: 'm1' },
+      scope: 'c2c', peerId: 'u1', senderId: 'u1', lastActivity: 1,
+    });
+    expect(await self.compact('c2c', 'u1')).toEqual({ ok: true, shadowed: 1, tokens: 500 });
+    expect(compactNow).toHaveBeenCalledOnce();
+  });
+
   it('传递真实 agent 与多级 compaction 解析，并在 summary 失败含真实原因时上浮 failed 而非静默成功', async () => {
     const compactNow = vi.fn(async (target: unknown) => {
       expect(target).toBe(agent);
@@ -240,11 +255,13 @@ describe('SessionManager dsh v4 snapshotEvents & autoCompact', () => {
       },
       { type: 'turn/start' },
       { type: 'tool/call' },
-      { type: 'turn/end' },
+      { type: 'tool/result' },
     ];
-    const agent = makeAgent({ snapshotEvents: () => v4Events });
-    const compactSpy = vi.fn(async (): Promise<CompactOutcome> => ({ ok: true, shadowed: 2, tokens: 100 }));
-    const { self, sessions } = createHarness({ compact: compactSpy });
+    const agent = makeAgent({ status: 'running', snapshotEvents: () => v4Events });
+    const { self, sessions, ctxMap, logger } = createHarness();
+    const measure = vi.fn();
+    ctxMap.set('tokenMeter', { measure });
+    ctxMap.set('compaction', { compactRegion: vi.fn() });
     const record: SessionRecord = {
       sessionKey: 'qqbot:app:group:g9',
       sessionId: 'sess-1',
@@ -273,9 +290,9 @@ describe('SessionManager dsh v4 snapshotEvents & autoCompact', () => {
     expect(md).not.toContain('DM SECRET HP=5');
     expect(self.getStatus('group', 'g9').messageCount).toBe(3);
 
-    // autoCompact 通过 snapshotEvents 读取到上一轮 tool/call 并推迟压缩（不误压）
-    self.maybeAutoCompact(record);
-    await vi.waitFor(() => expect(record.compacting).toBe(false));
-    expect(compactSpy).not.toHaveBeenCalled();
+    // 用当前尚未写入 turn/end 的快照判定是否推迟。
+    await self.maybeAutoCompact(record, new AbortController().signal);
+    expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('自动压缩推迟'));
+    expect(measure).not.toHaveBeenCalled();
   });
 });

@@ -197,6 +197,7 @@ const EDITABLE_CONFIG_SCHEMAS = {
   groupReplyProbability: (v) => numberSchema(v, 'groupReplyProbability', 0, 1),
   historyLimit: (v) => integerSchema(v, 'historyLimit', 0, 200),
   autoCompactTokens: (v) => integerSchema(v, 'autoCompactTokens', 0, 1_000_000),
+  autoCompactPrivate: (v) => booleanSchema(v, 'autoCompactPrivate'),
   autoCompactPrivateRatio: (v) => numberSchema(v, 'autoCompactPrivateRatio', 0, 0.9),
   autoCompactDeferOnTools: (v) => booleanSchema(v, 'autoCompactDeferOnTools'),
   idleCompactMinutes: (v) => numberSchema(v, 'idleCompactMinutes', 0, 1440),

@@ -173,7 +173,7 @@ export async function handleInbound(
   await manager.waitForDndTransition?.(scope, peerId);
   // ── 群历史：被 @/随机触发时读持久化群记忆，并按需下载最近几张历史图片 ──
   // 只注入上次注入之后的新消息：更早的已经在会话历史里了，重复注入只会让上下文越滚越大。
-  // 游标绑定 sessionId，换了新会话（/new）时会话里没有旧历史，退回完整的最近 N 条。
+  // /new 会接续已读水位；没有适用游标时才回退到最近 N 条。
   const isGroupTrigger = scope === 'group'
     && ((mwState.mention?.wasMentioned ?? false) || (mwState.mention?.implicit ?? false));
   const historySessionId = isGroupTrigger ? manager.sessionIdFor(scope, peerId) : undefined;
@@ -523,8 +523,8 @@ export async function handleInbound(
     if (!submitted || !steered) manager.learnInbox?.unstage(message.id);
   }
 
-  // 上下文超阈值时后台压缩（只针对 QQ 会话；steer 注入分支由外层回合统一收尾压缩）
-  if (!steered && !ctx.signal.aborted) manager.maybeAutoCompact(record);
+  // 群聊已在 turn-stopping 处理，不能在这里再触发一次不留尾部的压缩。
+  if (scope === 'c2c' && !steered && !ctx.signal.aborted) void manager.maybeAutoCompact(record);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -574,15 +574,13 @@ async function assembleAgentBody(
     ? ''
     : `[上次的工具调用没有执行]\n你上一条回复里把 ${skipped.join('、')} 写成了正文文字（[::…::] 格式），它们没有执行，群里也没看到这段文字。`
       + '你在那条里说「已经写好 / 已经记下 / 已经移动」的事都没有发生。需要的话现在用真正的工具调用重做，并在回复里如实更正；工具调用不要写进正文。';
-  const handoffHint = await manager.takeHandoff(scope, peerId);
-
   const forwardHint = buildForwardHint(forwardImages);
   const replyStyleHint = buildReplyStyleHint(state.replyDesire as { mode?: string } | undefined);
   const steerHint = steered
     ? '[补充消息] 在上一条消息尚未回复完成时紧接着收到以下补充/跟进，请连同上面尚未回复的内容一并处理：'
     : '';
 
-  const base = [dynamicCtx, stickerHints, forwardHint, unsentHint, skippedHint, handoffHint, replyStyleHint, steerHint, userMessage].filter(Boolean).join('\n');
+  const base = [dynamicCtx, stickerHints, forwardHint, unsentHint, skippedHint, replyStyleHint, steerHint, userMessage].filter(Boolean).join('\n');
   const agentBody = buildAgentBody(base, history, isGroup, wasMentioned || implicit, label, historyImages);
 
   return agentBody;

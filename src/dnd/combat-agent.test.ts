@@ -771,7 +771,8 @@ it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动
     compact,
   });
   const childRec = { ...child, contextTokens: 500_000 } as SessionRecord;
-  fakeManager.maybeAutoCompact(childRec);
+  await fakeManager.maybeAutoCompact(childRec, new AbortController().signal);
+  expect(childRec.compacting).toBeUndefined();
   expect(compact).not.toHaveBeenCalled();
 
   h.service.store.update(h.key, (c) => endInitiative(c));
@@ -779,7 +780,8 @@ it('战斗子代理全程禁用宿主自动压缩/溢出摘要与插件侧自动
   await vi.waitFor(() => expect(h.main.agent.followup).toHaveBeenCalledOnce());
   expect(h.router.isCombatAgent(child.agent)).toBe(true);
   expect(await stepTrigger(child.agent, 'pressure')).toBeNull();
-  fakeManager.maybeAutoCompact(childRec);
+  await fakeManager.maybeAutoCompact(childRec, new AbortController().signal);
+  expect(childRec.compacting).toBeUndefined();
   expect(compact).not.toHaveBeenCalled();
 
   // dispose 后完整撤销对宿主 compaction 实例的方法包装

@@ -63,8 +63,9 @@ export interface CompactionResultLike {
   shadowedTokenCount: number;
 }
 
-/** ctx.compaction 服务的最小接口（compactNow 依赖，可选注入） */
+/** compactRegion 只能在尚未关闭的回合内调用。 */
 export interface CompactionServiceLike {
+  compactRegion?(start: number, end: number, agent: DshAgent, signal: AbortSignal): Promise<CompactionResultLike>;
   compactNow(
     agent: unknown,
     signal: AbortSignal,
@@ -86,7 +87,7 @@ export type UnarchiveOutcome =
 /** compact 操作结果 */
 export interface CompactOutcome {
   ok: boolean;
-  reason?: 'no-session' | 'busy' | 'unavailable' | 'archived' | 'in-use' | 'failed';
+  reason?: 'no-session' | 'busy' | 'unavailable' | 'archived' | 'in-use' | 'failed' | 'no-range';
   shadowed?: number;
   tokens?: number;
   message?: string;

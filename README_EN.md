@@ -6,7 +6,9 @@ Run D&D 5e in a QQ group with DeepSeek Harness (DSH). Players describe what they
 
 ## Quick start
 
-The current version is `0.14.0`. When upgrading to `0.14.0`, check your profile and exploration/handout setup against the [migration guide](./docs/AGENT_GUIDE.md). See the [changelog](./CHANGELOG_EN.md) for release notes.
+The current version is `0.14.1`. Upgrading from `0.14.0` requires no data migration. DSH now handles direct message compaction by default. Group chats keep recent messages during turn-end compaction. Manual `/compact` is unchanged. See the [migration guide](./docs/AGENT_GUIDE.md) to restore the previous policy or upgrade from earlier versions, and the [changelog](./CHANGELOG_EN.md) for release notes.
+
+Use `/new` to load the current tools or selected preset. Recent dialogue and existing DSH checkpoints are available immediately. Older context is added when ready. `/new blank` starts fresh, including across persona switches. Neither command deletes chat archives.
 
 ### Option 1: Give this installation prompt to your AI agent
 
@@ -14,7 +16,7 @@ The current version is `0.14.0`. When upgrading to `0.14.0`, check your profile 
 Install or upgrade the local DSH plugin dsh-dungeon-master (ID: im-qqbot).
 1. Read docs/AGENT_GUIDE.md and follow its safeguards. Without a checkout, use https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md. The npm package also includes node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md.
 2. Confirm the target profile with me (default: web) and check for Node >=20.3.0 and DSH >=0.1.0-rc.6 and <1.0.0. If that profile has @tencent-connect/dsh-qqbot, back up ~/.dsh/profiles/<profile>/cordis.patch.yml before removing the conflicting package. Preserve existing credentials.
-3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. When upgrading to 0.14.0, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
+3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. When upgrading to 0.14.1, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
 4. Keep appSecret, apiKey and private voice_id values out of chat and logs. Confirm third-party endpoints, model IDs and key environment variable names with me.
 5. Check that the plugin is active. Ask before restarting dsh, and only restart if required or hot replacement is unavailable. Scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
 ```

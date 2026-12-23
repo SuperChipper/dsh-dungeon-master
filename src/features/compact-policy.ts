@@ -1,10 +1,9 @@
 /**
- * 自动压缩的触发规则 — 什么时候让宿主 compactNow 把会话历史换成摘要。
+ * QQ 自动压缩的触发规则。群聊在回合关闭前调用宿主 compactRegion，保留近期原文。
  *
- * 宿主的 compactNow 不保留尾部（retainTokens=0）：除最后一条外整段历史都进摘要，
- * 工具结果原文、中间状态都只剩摘要里的几行。所以插件这边能做的是「晚点压、挑时候压」：
- *   - 私聊阈值按模型上下文窗口的比例算，且不低于群聊阈值（私聊只放宽不收紧）；
- *     群聊闲聊多、单条价值低，仍用固定 token 阈值。
+ * 手动、显式开启的私聊轮末和空闲压缩仍使用宿主 compactNow（不预留近期原文）。
+ *   - 群聊用固定阈值。私聊默认由宿主管理；SessionManager 仅在 autoCompactPrivate
+ *     开启时让私聊参与轮末和空闲压缩。此时私聊轮末阈值按窗口比例算，不低于群聊阈值。
  *   - 上一轮调用过工具（多步任务大概率还在进行），超过阈值也先不压，等到一轮没调工具的
  *     「收尾」轮再压；超过硬上限才强制压，避免无限推迟撑爆窗口。
  * 更大的上下文还会碰到宿主自己的 pressure 压缩（轮内 step 边界触发、保留近期尾部），
@@ -12,6 +11,20 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { ChatScope } from '../types.ts';
+
+/** 多次内部请求共用一次结算时，末次请求的输入已含缓存读写。 */
+export interface ContextUsage {
+  promptTokens: number;
+  outputTokens: number;
+}
+
+export function readContextUsage(value: unknown): ContextUsage | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { promptTokens, outputTokens } = value as Partial<ContextUsage>;
+  if (typeof promptTokens !== 'number' || !Number.isSafeInteger(promptTokens) || promptTokens < 0
+    || typeof outputTokens !== 'number' || !Number.isSafeInteger(outputTokens) || outputTokens < 0) return undefined;
+  return { promptTokens, outputTokens };
+}
 
 export interface CompactPolicyConfig {
   /** 群聊（及取不到窗口时私聊）的阈值；0 = 插件不自动压缩 */
@@ -161,6 +174,8 @@ export function latestContextTokens(
       | Record<string, unknown>
       | undefined;
     if (!raw || typeof raw !== 'object') continue;
+    const current = readContextUsage(raw.contextUsage);
+    if (current) return current.promptTokens + current.outputTokens;
     const total = num(raw.inputTokens ?? raw.input)
       + num(raw.cacheReadTokens ?? raw.cacheRead)
       + num(raw.cacheWriteTokens ?? raw.cacheWrite)
@@ -269,14 +284,15 @@ export class ContextLockManager {
 }
 
 /**
- * 最近一个已结束的轮次（最后一个 turn/end 到它的 turn/start）有没有工具调用。
+ * 默认看最近一个已结束的轮次。群聊在 turn-stopping 时检查尚未写入 turn/end 的当前轮。
  * 只看事件类型，不依赖 data 结构；倒序扫描，遇到本轮开头或上一轮结尾就停。
  */
-export function lastTurnUsedTools(events: readonly { type: string }[] | undefined): boolean {
+export function lastTurnUsedTools(events: readonly { type: string }[] | undefined, stopping = false): boolean {
   if (!events) return false;
-  let i = events.length - 1;
-  // turn/end 之后可能还有压缩标记等非对话事件，先跳到它
-  while (i >= 0 && events[i]!.type !== 'turn/end') i -= 1;
+  let i = events.length;
+  if (!stopping) {
+    do { i -= 1; } while (i >= 0 && events[i]!.type !== 'turn/end');
+  }
   for (i -= 1; i >= 0; i -= 1) {
     const type = events[i]!.type;
     if (type === 'turn/start' || type === 'turn/end') return false;

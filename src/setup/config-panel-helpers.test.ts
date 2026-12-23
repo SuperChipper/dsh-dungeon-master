@@ -19,6 +19,7 @@ import {
   formatRoleVoices,
   normalizeChangedConfig,
   parseRoleVoices,
+  patchConfigField,
   shallowEqual,
   SPEAK_WIRE_DEFAULTS,
   summarizeDndAdvanced,
@@ -28,6 +29,16 @@ import {
 } from '../client/config-panel/types.ts';
 
 describe('config-panel helpers', () => {
+  it('关闭私聊后台压缩不提交隐藏比例，重新打开仍是已保存的值', () => {
+    const initial = { autoCompactPrivate: true, autoCompactPrivateRatio: 0.33 };
+    const edited = patchConfigField(initial, initial, 'autoCompactPrivateRatio', 1);
+    const off = patchConfigField(edited, initial, 'autoCompactPrivate', false);
+    expect(normalizeChangedConfig(off, initial)).toEqual({ autoCompactPrivate: false });
+    expect(patchConfigField(off, initial, 'autoCompactPrivate', true)).toEqual(initial);
+    const legacy = { autoCompactPrivate: false };
+    expect(patchConfigField(edited, legacy, 'autoCompactPrivate', false)).toEqual(legacy);
+  });
+
   it('字段绑定读写同一键，更新不修改原对象或相邻字段', () => {
     const initial = { enabled: true, maxMB: 200, paths: ['A'] };
     Object.freeze(initial);

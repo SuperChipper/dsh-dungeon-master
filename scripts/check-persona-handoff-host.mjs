@@ -10,7 +10,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const hostRoot = process.argv[2] ?? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'npm/node_modules/@deepseek-ai/dsh');
 const host = (name) => pathToFileURL(join(hostRoot, 'node_modules/@deepseek-ai', name, 'lib/index.js')).href;
 if (!existsSync(join(root, 'dist/shared/message-source.js'))) throw new Error('请先 npm run build');
-const { createPersonaHandoffMessage } = await import(pathToFileURL(join(root, 'dist/shared/message-source.js')).href);
+const { createPersonaHandoffMessage, MEDIA_REVIEW_SOURCE } = await import(pathToFileURL(join(root, 'dist/shared/message-source.js')).href);
+const { collectRestartInput } = await import(pathToFileURL(join(root, 'dist/features/session-handoff.js')).href);
 const { generatePersonaHandoff } = await import(pathToFileURL(join(root, 'dist/features/persona-handoff.js')).href);
 const { releasedV4SessionFormatCodec: codec, restoreReleasedV4Artifact } = await import(host('dsh-session-format-v3-to-v4'));
 const { KNOWN_SESSION_EVENT_TYPES, Session, SessionId } = await import(host('dsh-session'));
@@ -35,7 +36,16 @@ function roundtrip(session) {
 const ctx = new Context();
 const fibers = [];
 let modelRequests = 0;
+let compactionRequest;
 ctx.provide('llm', {
+  imageRequestPricing: () => undefined,
+  async *stream(options) {
+    assert.equal(options.purpose, 'compaction');
+    assert.equal(compactionRequest, undefined);
+    compactionRequest = options;
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'offline native checkpoint' } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  },
   prepareCall: async config => ({ config, async *stream(options) {
     modelRequests++;
     assert(options.messages.some(message => message.role === 'system'));
@@ -45,9 +55,10 @@ ctx.provide('llm', {
 });
 let handles = [];
 try {
-  for (const name of ['dsh-session', 'dsh-agent', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-agent-loop']) {
+  for (const name of ['dsh-session', 'dsh-agent', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent-loop']) {
+    if (name === 'dsh-tool-executor-native' && !existsSync(new URL(host(name)))) continue;
     const plugin = await import(host(name));
-    const fiber = ctx.plugin(plugin.default, { agents: [], includeRuntimeContext: false, personaPrefix: 'Isolated regression system.', maxParallelToolCalls: 1 });
+    const fiber = ctx.plugin(plugin.default ?? plugin, { agents: [], includeRuntimeContext: false, personaPrefix: 'Isolated regression system.', maxParallelToolCalls: 1 });
     fibers.push(fiber);
     await fiber.await();
   }
@@ -89,6 +100,26 @@ try {
   assert.equal(history.length, 4);
   assert.equal(history[2].source.kind, 'qqbot-persona-handoff');
   assert.match(JSON.stringify(history[3]), /second new request/);
+
+  // 离线模拟用户先手动压缩，验证交接只提取已有摘要和未压缩的尾部。
+  fresh.followup(user('long history '.repeat(600)));
+  await fresh.whenIdle();
+  for (const name of ['dsh-token-meter', 'dsh-compaction-basic']) {
+    const plugin = await import(host(name));
+    const fiber = ctx.plugin(plugin.default, name === 'dsh-compaction-basic' ? { auto: false } : {});
+    fibers.push(fiber);
+    await fiber.await();
+  }
+  await ctx.compaction.compactNow(fresh, new AbortController().signal);
+  const before = fresh.session.snapshotEvents();
+  const restart = collectRestartInput(fresh.session.id, before, fresh.session.surface.nodes);
+  assert.equal(restart.window.summary, 'offline native checkpoint');
+  assert.equal(restart.toSummarize, undefined);
+  assert.doesNotMatch(restart.fallback, /long history/);
+  assert.equal(restart.fallback.match(/offline native checkpoint/g)?.length, 1);
+  assert.deepEqual(fresh.session.snapshotEvents(), before);
+  fresh.send(createUserMessage({ source: MEDIA_REVIEW_SOURCE, content: [{ type: 'text', text: 'offline correction' }] }), 'next-step', false);
+  roundtrip(fresh.session);
 } finally {
   for (const handle of handles.reverse()) await handle.dispose();
   for (const fiber of fibers.reverse()) await fiber.dispose();
@@ -104,4 +135,4 @@ const llm = {
   },
 };
 assert.equal(await generatePersonaHandoff(llm, { provider: 'offline', model: 'offline' }, '', '最后一句纠正', new AbortController().signal), '已验证的交接');
-console.log(JSON.stringify({ rejectedRetiredPluginSource: true, reproducedDirectAppendRestoreFailure: true, restoredQueuedInbox: true, restoredFreshAndExistingHistoryTurns: true, actualHostModelRequests: modelRequests, handoffRequestsValidated: handoffRequests, touchedRealChats: false }, null, 2));
+console.log(JSON.stringify({ rejectedRetiredPluginSource: true, reproducedDirectAppendRestoreFailure: true, restoredQueuedInbox: true, restoredFreshAndExistingHistoryTurns: true, actualHostModelRequests: modelRequests, handoffRequestsValidated: handoffRequests, reusedHostCheckpoint: !!compactionRequest, touchedRealChats: false }, null, 2));

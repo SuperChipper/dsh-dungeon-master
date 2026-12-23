@@ -6,7 +6,9 @@
 
 ## 快速开始
 
-当前版本 `0.14.0`。从旧版本升级到 `0.14.0` 时，按[迁移指南](./docs/AGENT_GUIDE.md)核对配置与玩家讲义/探索地图清单；各版本改动见[更新日志](./CHANGELOG.md)。
+当前版本 `0.14.1`。从 `0.14.0` 升级无需迁移数据。私聊默认由 DSH 管理压缩，群聊轮末压缩保留近期原文，手动 `/compact` 不变。恢复旧策略及跨版本升级步骤见[迁移指南](./docs/AGENT_GUIDE.md)，各版本改动见[更新日志](./CHANGELOG.md)。
+
+要加载当前工具或应用新预设，发 `/new`。新会话先带上近期原话和已有的 DSH 摘要，较早的要点整理好后再补。发 `/new blank` 则从空白开始，之后换人设也不接回旧会话。两者都不会删除聊天归档。
 
 ### 方式一：复制提示词交给 AI Agent 安装或升级
 
@@ -14,7 +16,7 @@
 请帮我安装或升级本地 DSH 插件 dsh-dungeon-master（ID：im-qqbot）。
 1. 先读 docs/AGENT_GUIDE.md 并遵守其中的操作限制。没有仓库时看 https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md；npm 包内也有 node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md。
 2. 向我确认目标 profile（默认 web），检查 Node >=20.3.0、DSH >=0.1.0-rc.6 且 <1.0.0。若同一 profile 已安装 @tencent-connect/dsh-qqbot，先备份 ~/.dsh/profiles/<profile>/cordis.patch.yml，再卸载冲突包，保留已有凭据。
-3. 运行 dsh plugin --profile <profile> add dsh-dungeon-master；用源码时先构建再挂载。从旧版升到 0.14.0 时逐项执行迁移检查表。改配置前先备份，用 YAML 解析器仅合并 im-qqbot 的 config，不覆盖其他条目或权限名单。
+3. 运行 dsh plugin --profile <profile> add dsh-dungeon-master；用源码时先构建再挂载。从旧版升到 0.14.1 时逐项执行迁移检查表。改配置前先备份，用 YAML 解析器仅合并 im-qqbot 的 config，不覆盖其他条目或权限名单。
 4. 不在聊天或日志中显示 appSecret、apiKey 或私人 voice_id。第三方网关、模型 ID 和密钥环境变量名须经我确认。
 5. 按指南检查插件加载结果，只有宿主要求重启或不支持热替换时才征得我同意后重启。在 DSH Web「插件 → QQ 机器人」扫码绑定，用 /bot-me 配好主人 openid，再运行 /bot-doctor 和群内 /dnd start 验收。旧定时任务仍绑在旧人设时，用 /bot-doctor fix-schedules 修复。
 ```

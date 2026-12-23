@@ -6,6 +6,8 @@
  * 这里把可识别的事件解析为 discriminated union，未知类型或字段缺失返回 undefined。
  */
 
+import { readContextUsage, type ContextUsage } from '../features/compact-policy.ts';
+
 /** 原始 dsh 事件（弱类型，来自 ctx.on('session/event')） */
 export interface RawSessionEvent {
   type: string;
@@ -28,8 +30,9 @@ export interface ChunkEvent {
   text: string;
 }
 
-/** 一次模型请求的 token 用量（inputTokens 不含缓存读取与缓存写入部分） */
+/** 一次结算的累计用量，inputTokens 不含缓存读取与缓存写入部分。 */
 export interface MessageUsage {
+  contextUsage?: ContextUsage;
   inputTokens: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -47,6 +50,7 @@ export interface MessageEvent {
 
 /** 本次请求之后的会话上下文大小：请求输入（含缓存命中与缓存写入）+ 本次输出 */
 export function contextTokensOf(usage: MessageUsage): number {
+  if (usage.contextUsage) return usage.contextUsage.promptTokens + usage.contextUsage.outputTokens;
   return usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0) + (usage.outputTokens ?? 0);
 }
 
@@ -61,8 +65,9 @@ export function usageLogLine(sessionKey: string, usage: MessageUsage, content: M
   const hit = total === 0 ? 0 : Math.round((cache / total) * 100);
   const tools = content.filter((b) => b.type === 'tool-call' && b.name).map((b) => b.name);
   const cacheWritePart = cacheWrite > 0 ? ` cacheWrite=${cacheWrite}` : '';
+  const context = usage.contextUsage ? ` context=${contextTokensOf(usage)}` : '';
   return `im-qqbot: usage key=${sessionKey} input=${usage.inputTokens} cache=${cache}${cacheWritePart} hit=${hit}% `
-    + `output=${usage.outputTokens ?? 0} reasoning=${usage.reasoningTokens ?? 0} tools=${tools.join(',') || '-'}`;
+    + `output=${usage.outputTokens ?? 0} reasoning=${usage.reasoningTokens ?? 0} tools=${tools.join(',') || '-'}${context}`;
 }
 
 /** tool/call 事件 */
@@ -120,6 +125,7 @@ export function parseEvent(raw: RawSessionEvent): OutboundEvent | undefined {
       const message = data.message;
       if (message === undefined || !Array.isArray(message.content)) return undefined;
       const usage = data.usage;
+      const contextUsage = readContextUsage(usage?.contextUsage);
       return {
         type: 'assistant/message',
         content: message.content,
@@ -128,6 +134,7 @@ export function parseEvent(raw: RawSessionEvent): OutboundEvent | undefined {
           ? {
             usage: {
               inputTokens: usage.inputTokens,
+              ...(contextUsage ? { contextUsage } : {}),
               ...(typeof usage.outputTokens === 'number' ? { outputTokens: usage.outputTokens } : {}),
               ...(typeof usage.cacheReadTokens === 'number' ? { cacheReadTokens: usage.cacheReadTokens } : {}),
               ...(typeof usage.cacheWriteTokens === 'number' ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),

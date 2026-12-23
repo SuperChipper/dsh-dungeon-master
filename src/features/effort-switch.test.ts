@@ -215,6 +215,7 @@ describe('/effort 与 /model 联动命令', () => {
         : { ok: false as const, reason: 'invalid' as const, message: '不支持该档位', available: ['low', 'high'] },
     );
     const manager = {
+      getPersonaSwitchState: () => 'idle',
       getEffectiveModel: () => ({ provider: 'deepseek-official', model: 'deepseek-v4' }),
       listProviders: () => ['deepseek-official', 'hapi'],
       listAvailableModels: async () => [

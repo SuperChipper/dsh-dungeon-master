@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { contextTokensOf, parseEvent, usageLogLine } from '../transport/events.ts';
 import {
   ContextLockManager,
   compactThreshold,
@@ -47,6 +48,25 @@ describe('deferCeiling', () => {
 describe('decideAutoCompact', () => {
   const base = { threshold: 500000, contextWindow: 1_000_000, lastTurnUsedTools: false, deferOnTools: true };
 
+  it('视频多轮累计 76 万，实时事件和恢复会话均按末次请求决定是否压缩', () => {
+    const policy = { ...base, contextWindow: 800000, threshold: compactThreshold('c2c', 800000, cfg) };
+    for (const [promptTokens, decision] of [[190000, 'skip'], [399900, 'compact']] as const) {
+      const usage = {
+        inputTokens: 116000, cacheReadTokens: 640000, cacheWriteTokens: 4000, outputTokens: 220,
+        contextUsage: { promptTokens, outputTokens: 100 },
+      };
+      const raw = { type: 'assistant/message', data: { message: { content: [] }, usage } };
+      const parsed = parseEvent(raw);
+      if (parsed?.type !== 'assistant/message' || !parsed.usage) throw new Error('missing usage');
+      const live = contextTokensOf(parsed.usage);
+      expect(live).toBe(promptTokens + 100);
+      expect(latestContextTokens([JSON.parse(JSON.stringify(raw))])).toBe(live);
+      expect(decideAutoCompact({ ...policy, contextTokens: live })).toBe(decision);
+      expect(usageLogLine('test', parsed.usage, [])).toContain('input=116000 cache=640000 cacheWrite=4000');
+      expect(latestContextTokens([raw, { type: 'compaction/end' }])).toBeUndefined();
+    }
+  });
+
   it('未到阈值 / 大小未知 / 关闭 → skip', () => {
     expect(decideAutoCompact({ ...base, contextTokens: 499999 })).toBe('skip');
     expect(decideAutoCompact({ ...base, contextTokens: undefined })).toBe('skip');
@@ -74,6 +94,12 @@ describe('lastTurnUsedTools', () => {
 
   it('最近一轮有 tool/call → true', () => {
     expect(lastTurnUsedTools(ev('turn/start', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'assistant/message', 'turn/end'))).toBe(true);
+  });
+
+  it('收尾检查只看打开的本轮，不把上一轮的工具调用算进来', () => {
+    const events = ev('turn/start', 'tool/call', 'tool/result', 'turn/end', 'turn/start', 'assistant/message');
+    expect(lastTurnUsedTools(events, true)).toBe(false);
+    expect(lastTurnUsedTools(events)).toBe(true);
   });
 
   it('只看最近一轮：之前轮次的工具调用不算', () => {

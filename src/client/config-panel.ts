@@ -25,6 +25,7 @@ import { UpdateChecker } from './config-panel/update-checker.ts';
 import {
   formatRoleVoices,
   normalizeChangedConfig,
+  patchConfigField,
   shallowEqual,
   summarizeDndAdvanced,
   summarizeExtrasDrawer,
@@ -67,9 +68,10 @@ export function ConfigPanel(): ReactNode {
   }, []);
 
   const patch = useCallback<PatchFn>((key, value) => {
-    setForm((current) => current === null ? current : { ...current, [key]: value });
+    if (initial === null) return;
+    setForm((current) => current === null ? current : patchConfigField(current, initial, key, value));
     setResult(null);
-  }, []);
+  }, [initial]);
 
   const submit = useCallback((event: FormEvent): void => {
     event.preventDefault();

@@ -5,18 +5,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import { Session, SessionId } from '@deepseek-ai/dsh-session';
 import { newCommand } from '../commands/session.ts';
+import { modelCommand } from '../commands/model.ts';
 import { PersonaHandoffStore } from '../features/persona-handoff.ts';
+import { readHistoryCursor, writeHistoryCursor } from '../features/group-memory.ts';
 import { PersonaStore } from '../features/persona-store.ts';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import type { SessionEventLike, SessionRecord } from './types.ts';
 import type { ChatScope } from '../types.ts';
 
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolean; gate?: Promise<void>; selected?: { provider: string; model: string } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'persona-handoff-integration-'));
   dirs.push(dir);
+  vi.stubEnv('DSH_HOME', dir);
   const scope = options.scope ?? 'group';
   const key = `qqbot:app:${scope}:peer`;
   const handoffs = new PersonaHandoffStore(dir);
@@ -68,6 +71,11 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
     sessions.set(key, record);
     return record;
   });
+  const resolver = {
+    getSessionId: () => currentSession, setSessionId: (_key: string, id: string) => { currentSession = id; },
+    getEffectiveRoute: vi.fn((): { provider: string; model: string } | undefined => ({ provider: 'p', model: 'm' })),
+    setOverride: modelPin, clearOverride: vi.fn(() => true), getFailover: () => undefined, isFollowingHostDefault: () => true,
+  };
   const manager = createSessionManagerHarness({
     sessions,
     personaStore: {
@@ -75,17 +83,24 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
       rememberSession: (_peer: string, id: string, sid: string) => remembered.set(id, sid),
       select, sessionFor: (_peer: string, id: string) => remembered.get(id),
     },
-    modelResolver: { getSessionId: () => currentSession, setSessionId: (_key: string, id: string) => { currentSession = id; }, getEffectiveRoute: () => ({ provider: 'p', model: 'm' }), setOverride: modelPin },
+    modelResolver: resolver,
     retiredSessionIds: new Map(),
     captureScheduleMigrations: vi.fn(), openSession,
     config: { appId: 'app' },
     ctx: { get: (name: string) => name === 'llm' ? llm : name === 'sessionController' && options.selected ? { agents: { selectionFor: (agent: unknown) => agent === source.agent ? { current: options.selected } : undefined } } : undefined },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   });
-  return { manager, handoffs, key, calls, source, target, fromEvents, toEvents, select, openSession, modelPin };
+  return { manager, handoffs, key, calls, source, target, fromEvents, toEvents, select, openSession, modelPin, resolver };
 }
 
 describe('人格交接生命周期', () => {
+  it('群聊切换人设延续已读位置，不重复注入已交接的原话', async () => {
+    const h = harness();
+    writeHistoryCursor('app', 'peer', { sessionId: h.source.sessionId, messageId: 'seen' });
+    expect(await h.manager.switchPersona('peer', 'dragon')).toBe('ok');
+    expect(readHistoryCursor('app', 'peer')).toEqual({ sessionId: h.target.sessionId, messageId: 'seen' });
+  });
+
   it.each(['group', 'c2c'] as const)('%s 切换前生成落盘，恢复自身历史后接收一次，再接新消息', async (scope) => {
     const h = harness({ scope });
     expect(await h.manager.switchPersona('peer', 'dragon', scope)).toBe('ok');
@@ -103,7 +118,8 @@ describe('人格交接生命周期', () => {
     expect(JSON.stringify(h.toEvents[0])).toContain('肥龙自己的聊天历史');
     expect(JSON.stringify(h.toEvents[1])).toContain('同一聊天的跨人格交接');
     expect(h.target.agent.send).toHaveBeenCalledWith(expect.objectContaining({ source: { kind: 'qqbot-persona-handoff', form: 'recall' } }), 'next-step', false);
-    expect(h.handoffs.read(h.key).received.dragon).toEqual({ sessionId: 'dragon-session', version: 1 });
+    expect(h.handoffs.read(h.key).received.dragon).toEqual({ sessionId: 'dragon-session', version: 1, priorSeq: 1 });
+    expect(h.handoffs.read(h.key).covered['dragon-session']).toBeUndefined();
     await h.manager.getOrCreate(scope, 'peer', 'owner', { scope, targetId: 'peer' });
     expect(h.toEvents).toHaveLength(2);
     // 新消息随后由入站 followup 提交，交接不能跑到它后面。
@@ -208,7 +224,7 @@ describe('人格交接生命周期', () => {
     const h = harness({ gate });
     const switching = h.manager.switchPersona('peer', 'dragon');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
-    const start = vi.spyOn(h.manager, 'startNewSession').mockReturnValue(false);
+    const start = vi.spyOn(h.manager, 'startNewSession').mockResolvedValue(false);
     const command = newCommand({ manager: h.manager } as never);
     const response = command.handler({ message: { kind: 'group', groupOpenid: 'peer', senderId: 'owner' }, command: { raw: '' } } as never);
     await Promise.resolve();
@@ -219,18 +235,33 @@ describe('人格交接生命周期', () => {
     expect(start).toHaveBeenCalledWith('group', 'peer', { handoff: true });
   });
 
-  it('交接生成失败期间用户明确换了模型，不能再用旧模型快照覆盖这次决定', async () => {
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
-    const h = harness({ gate, fail: true });
+  it('交接期间修改或重置模型直接提示重试，不写偏好', async () => {
+    const gate = Promise.withResolvers<void>();
+    const h = harness({ gate: gate.promise });
     const switching = h.manager.switchPersona('peer', 'dragon');
+    const cmd = modelCommand({ manager: h.manager } as never);
+    try {
+      await vi.waitFor(() => expect(h.calls).toHaveLength(1));
+      for (const raw of ['reset', 'other/model']) {
+        const result = await cmd.handler({ message: { kind: 'group', groupOpenid: 'peer' }, command: { raw } } as never);
+        expect(result).toContain('稍后重试');
+      }
+      expect(h.resolver.clearOverride).not.toHaveBeenCalled();
+      expect(h.modelPin).not.toHaveBeenCalled();
+    } finally { gate.resolve(); }
+    expect(await switching).toBe('ok');
+  });
+
+  it('Web 选模写入新事件时中止切换，不覆盖新模型', async () => {
+    const gate = Promise.withResolvers<void>();
+    const h = harness({ gate: gate.promise, scope: 'c2c' });
+    const switching = h.manager.switchPersona('peer', 'dragon', 'c2c');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
-    const latest = { provider: 'google', model: 'explicit-new-choice' };
-    await h.manager.setModelOverride('group', 'peer', latest);
-    finish();
+    h.fromEvents.push({ type: 'model/selection', seq: 5, data: { provider: 'p', model: 'm' } });
+    gate.resolve();
     expect(await switching).toBe('busy');
+    expect(h.modelPin).not.toHaveBeenCalled();
     expect(h.select).not.toHaveBeenCalled();
-    expect(h.modelPin).toHaveBeenCalledExactlyOnceWith(h.key, latest);
   });
 
   it('落盘失败不切换，不把失败的交接标成已接收', async () => {
@@ -252,18 +283,22 @@ describe('人格交接生命周期', () => {
     await expect(h.manager.getOrCreate('group', 'peer', 'owner', { scope: 'group', targetId: 'peer' })).rejects.toThrow('receipt failed');
     expect(h.toEvents).toHaveLength(2);
     ack.mockRestore();
+    h.toEvents.push({ type: 'user/message', seq: 3, data: { content: '交付后才追加的纠正' } });
     await h.manager.getOrCreate('group', 'peer', 'owner', { scope: 'group', targetId: 'peer' });
-    expect(h.toEvents).toHaveLength(2);
+    expect(h.toEvents).toHaveLength(3);
     expect(h.handoffs.read(h.key).received.dragon?.version).toBe(1);
+    expect(h.handoffs.read(h.key).received.dragon?.priorSeq).toBe(1);
+    expect(h.handoffs.read(h.key).covered['dragon-session']).toBeUndefined();
   });
 
-  it('生成期间来源历史又增加时拒绝切换，不能声称覆盖新增消息', async () => {
+  it.each([false, true])('选模夹着真实消息时始终拒绝提交（生成失败=%s）', async fail => {
     let finish!: () => void;
     const gate = new Promise<void>((resolve) => { finish = resolve; });
-    const h = harness({ gate });
+    const h = harness({ gate, fail });
     const switching = h.manager.switchPersona('peer', 'dragon');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
     h.fromEvents.push({ type: 'user/message', seq: 5, data: { content: [{ type: 'text', text: 'Web 新增一句纠正' }] } });
+    await h.manager.setModelOverride('group', 'peer', { provider: 'p', model: 'other' });
     finish();
     expect(await switching).toBe('busy');
     expect(h.select).not.toHaveBeenCalled();

@@ -71,8 +71,8 @@ import { deriveProjectsFromCwd } from '../notes/note-metadata.ts';
 import type { NoteMetricsStore } from '../notes/note-metrics.ts';
 import type { NoteJudge } from '../features/note-judge.ts';
 import { renderNoteStats, type NoteStatsView } from '../features/note-stats.ts';
-import { formatHandoffHint, latestCompactionSummary } from '../features/session-handoff.ts';
-import { collectHandoffInput, generatePersonaHandoff } from '../features/persona-handoff.ts';
+import { advanceRestartCursor, collectRestartInput, RestartQueue, restartTranscript, type RestartInput } from '../features/session-handoff.ts';
+import { activeHandoff, collectHandoffInput, generatePersonaHandoff, handoffSince, previousWindow } from '../features/persona-handoff.ts';
 import type { JudgeLine, JudgeLlm } from '../features/reply-judge.ts';
 import { collectJudgeLines } from '../middleware/reply-decider.ts';
 import { sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
@@ -92,7 +92,7 @@ import { isVoiceFile, VOICE_REPLY_REMINDER } from '../media/voice-reply.ts';
 import { dirname, join } from 'node:path';
 import { readdirSync, statSync } from 'node:fs';
 import { qqbotMemoryDir, sanitizeStorageKey } from '../shared/paths.ts';
-import { compactAgent } from './session-compaction.ts';
+import { compactAgent, compactGroupPrefix } from './session-compaction.ts';
 import { ScheduleCoordinator } from './schedule-coordinator.ts';
 import { listScheduleMigrations, scheduleStorageHome, type PeerScheduleBinding, type ScheduleServiceLike } from './schedule-migration.ts';
 export type { PeerScheduleBinding } from './schedule-migration.ts';
@@ -238,10 +238,6 @@ function formatDndBusyMessage(reason: DndWaitBlockerReason, actionLabel: string)
       return `⏳ 当前正在处理跑团状态切换，请稍后再试${actionLabel}。`;
   }
 }
-
-/** ctx.llm 查模型窗口的最小接口 */
-/** 新会话的第一条消息最多等旧会话压缩这么久，再久就不带交接了（一次压缩通常十几秒） */
-const HANDOFF_WAIT_MS = 60_000;
 
 /** 登记了注入却迟迟没等到轮次结束时，多久之后作废 */
 const NOTE_INJECTION_TTL_MS = 30 * 60_000;
@@ -575,8 +571,7 @@ export class SessionManager {
   private readonly pendingNoteInjections = new Map<string, PendingNoteInjection>();
   private readonly operationRecalls = new Map<string, RecallTurnState>();
   private readonly stagedNoteRecalls = new Map<string, StagedNoteRecall & { stagedAt: number }>();
-  /** 会话 key → /new 时旧会话的压缩摘要（可能还在压缩）；新会话的第一条消息取走 */
-  private readonly pendingHandoffs = new Map<string, Promise<string | undefined>>();
+  private readonly restarts = new RestartQueue();
   /** 切换先完成落盘；期间到来的 QQ 消息等待，不得进入即将离开的人格历史。 */
   private readonly personaTransitions = new Map<string, Promise<SwitchPersonaOutcome>>();
   private readonly personaRoutes = new Map<string, ModelRoute>();
@@ -1213,8 +1208,8 @@ export class SessionManager {
     const key = this.sessionKey(scope, peerId);
     const normalized = normalizeModelRoute(route);
 
-    this.personaRoutes.delete(key);
     this.modelResolver.setOverride(key, normalized);
+    this.personaRoutes.delete(key);
 
     const targetAgent = this.findLiveMainAgent(key);
     if (!targetAgent) {
@@ -1346,7 +1341,7 @@ export class SessionManager {
     const latestSessionId = this.sessionIdFor(scope, peerId);
     const latestRoute = this.getEffectiveModel(scope, peerId);
     if (
-      latestSessionId !== initialSessionId
+      this.personaTransitions.has(key) || latestSessionId !== initialSessionId
       || latestRoute?.provider !== current.provider
       || latestRoute?.model !== current.model
     ) {
@@ -1557,9 +1552,9 @@ export class SessionManager {
    */
   async clearModelOverride(scope: ChatScope, peerId: string): Promise<ModelRoute | undefined> {
     const key = this.sessionKey(scope, peerId);
-    this.personaRoutes.delete(key);
     const had = this.modelResolver.clearOverride(key);
     const route = this.modelResolver.getEffectiveRoute(key);
+    this.personaRoutes.delete(key);
     const targetAgent = this.findLiveMainAgent(key);
     if (!had) {
       const currentLive = targetAgent ? this.modelSelection.read(this.ctx, targetAgent) : undefined;
@@ -2581,10 +2576,16 @@ export class SessionManager {
     const route = this.personaRoutes.get(record.sessionKey);
     if (route) {
       const current = this.routeOf(record);
-      if (current?.provider !== route.provider || current.model !== route.model) this.modelSelection.apply(this.ctx, record.agent, route);
+      if (!sameModelRoute(current, route)) this.modelSelection.apply(this.ctx, record.agent, route);
       this.personaRoutes.delete(record.sessionKey);
     }
+    const persona = this.personaStore?.currentId(record.peerId, record.scope) ?? 'default';
+    if (this.dndService?.active(record.sessionKey)) {
+      this.restarts.retire(record.sessionKey, persona, record.sessionId, this.personaStore?.handoffs);
+      return;
+    }
     await this.receivePersonaHandoff(record);
+    if (this.sessions.get(record.sessionKey) === record) this.restarts.receive(record, persona, this.personaStore?.handoffs);
   }
 
   async waitForPersonaSwitch(scope: ChatScope, peerId: string): Promise<void> {
@@ -2820,6 +2821,7 @@ export class SessionManager {
           });
           const alreadyActive = started.alreadyActive === true;
           if (!alreadyActive) {
+            this.retireChatRestart(scope, peerId);
             this.dndButtons?.resetSession(key);
           }
           return {
@@ -2870,6 +2872,7 @@ export class SessionManager {
         }
         try {
           const result = service.switchArchive(key, target);
+          this.retireChatRestart(scope, peerId);
           await this.combatAgents?.clearSessionState(key, {
             reason: 'dnd_switch',
             childIdleWaitMs: cancelWaitMs,
@@ -3116,6 +3119,7 @@ export class SessionManager {
   ): Promise<SessionRecord> {
     const route = this.modelResolver.getEffectiveRoute(key);
     const sessionId = SessionId(this.currentSessionId(key));
+    let replacement: string | undefined;
     this.logger.info(`getOrCreate: key=${key} route=${route ? `${route.provider}/${route.model}` : 'host-default'} sessionId=${sessionId}`);
 
     let agent: DshAgent;
@@ -3165,16 +3169,30 @@ export class SessionManager {
             const fresh = randomUUID();
             handle = await create(SessionId(fresh));
             agent = handle.agent;
-            this.modelResolver.setSessionId(key, fresh);
-            this.syncPersonaSessionBinding(scope, peerId, fresh);
-            this.logger.warn(
-              `session id 冲突且重挂失败，换新会话: key=${key} ${sessionId} -> ${fresh}（${retryErr instanceof Error ? retryErr.message : String(retryErr)}）`,
-            );
+            replacement = fresh;
           }
         }
       }
     }
 
+    // resume/create 等待期间绑定可能已切换。冲突换号也必须通过原绑定校验后再写入。
+    const raced = this.sessions.get(key);
+    if (this.disposing || this.currentSessionId(key) !== sessionId || raced) {
+      if (handle && raced?.agent !== agent) await this.releaseHandle(key, handle);
+      if (!this.disposing && raced?.sessionId === sessionId && this.sessions.get(key) === raced
+        && this.currentSessionId(key) === sessionId) {
+        raced.replyTarget = replyTarget;
+        raced.lastActivity = Date.now();
+        if (senderId) noteSender(raced, senderId);
+        return raced;
+      }
+      throw new SessionBusyError(sessionId);
+    }
+    if (replacement) {
+      this.modelResolver.setSessionId(key, replacement);
+      this.syncPersonaSessionBinding(scope, peerId, replacement);
+      this.logger.warn(`session id 冲突且重挂失败，换新会话: key=${key} ${sessionId} -> ${replacement}`);
+    }
     return this.attachSession({ sessionKey: key, scope, peerId, senderId, replyTarget, agent, agentPreset, handle }, 'inbound');
   }
 
@@ -3255,7 +3273,8 @@ export class SessionManager {
 
   switchPersona(peerId: string, personaId: string, scope: ChatScope = 'group'): Promise<SwitchPersonaOutcome> {
     const key = this.sessionKey(scope, peerId);
-    if (this.personaTransitions.has(key)) return Promise.resolve('busy');
+    if (this.personaTransitions.has(key) || this.activeCompactions.has(key)
+      || this.restarts.unfinished(key, this.sessionIdFor(scope, peerId))) return Promise.resolve('busy');
     // 下一微任务才开始，确保恢复旧会话之前，入站等待锁已经存在。
     const transition = Promise.resolve().then(() => this.performPersonaSwitch(peerId, personaId, scope));
     this.personaTransitions.set(key, transition);
@@ -3294,7 +3313,8 @@ export class SessionManager {
       let incomplete = false;
       let sourceRoute: ModelRoute | undefined;
       let sourceSessionId = record?.sessionId ?? this.currentSessionId(key);
-      const targetSessionId = store.sessionFor(peerId, personaId, scope) ?? randomUUID();
+      const blank = store.handoffs?.read(key).blank;
+      const targetSessionId = (blank ? blank.sessions[personaId] : store.sessionFor(peerId, personaId, scope)) ?? randomUUID();
 
       const ensureTransitionBegun = (): boolean => {
         if (transitionStarted) return true;
@@ -3325,31 +3345,52 @@ export class SessionManager {
           sourceRoute = this.routeOf(record);
           const events = [...readSessionEvents(record.agent.session)];
           const previous = store.handoffs.read(key);
-          const input = collectHandoffInput(record.sessionId, events, record.agent.session.surface?.nodes, previous.covered[record.sessionId]);
+          const latest = activeHandoff(previous);
+          const prior = previousWindow(previous, record.sessionId);
+          const input = collectHandoffInput(record.sessionId, events, record.agent.session.surface?.nodes,
+            handoffSince(previous, currentId!, record.sessionId), prior);
+          // /new 后首句之前，交接可能只在磁盘，或者只进入了待送收件箱，尚无 user/message。
+          const restart = previous.window?.sessionId === record.sessionId ? previous.window : undefined;
+          if (restart) input.transcript = restartTranscript(input.transcript, restart);
+          else if (previous.pending) input.incomplete = latest?.incomplete;
           input.schedules = await listScheduleMigrations(this.getScheduleService(), scheduleStorageHome(), record.sessionId);
-          if (input.transcript || previous.pending) {
-            const attempt = store.handoffs.begin(key, currentId!, input);
+          const attempt = input.transcript || previous.pending ? store.handoffs.begin(key, currentId!, input) : undefined;
+          let summary: string | undefined;
+          let failure: unknown;
+          let maintenance: AbortSignal | undefined;
+          if (attempt) {
             try {
-              const llm = this.ctx.get('llm') as JudgeLlm | undefined;
-              const provider = sourceRoute?.provider;
-              const model = sourceRoute?.model;
-              if (!llm || !provider || !model) throw new Error('交接模型不可用');
-              const summary = await record.agent.runMaintenance((signal) => generatePersonaHandoff(
-                llm, { provider, model }, previous.latest ? `版本 ${previous.latest.version}；时间 ${previous.latest.at}\n${previous.latest.summary}` : '', attempt.transcript,
-                signal,
-                { resume: attempt.progress, source: { fromPersona: attempt.fromPersona, at: attempt.at, cursor: attempt.cursor }, save: (chars, draft) => store.handoffs.checkpoint(key, attempt.id, chars, draft) },
-              ));
-              const after = readSessionEvents(record.agent.session);
-              if (after.length !== events.length || after.at(-1)?.seq !== events.at(-1)?.seq || record.agent.status !== 'idle') {
-                store.handoffs.fail(key, attempt.id, '生成期间历史发生变化，请重新切换');
-                abortTransition();
-                return 'busy';
-              }
-              store.handoffs.complete(key, attempt.id, summary);
+              summary = await record.agent.runMaintenance((signal) => {
+                maintenance = signal;
+                const llm = getHostService<JudgeLlm>(this.ctx, 'llm');
+                if (!llm || !sourceRoute?.provider || !sourceRoute.model) throw new Error('交接模型不可用');
+                const background = latest && !restart ? `版本 ${latest.version}；时间 ${latest.at}\n${latest.summary}` : '';
+                const { fromPersona, at, cursor } = attempt;
+                return generatePersonaHandoff(llm, { provider: sourceRoute.provider, model: sourceRoute.model },
+                  background, attempt.transcript, signal, {
+                    resume: attempt.progress, source: { fromPersona, at, cursor },
+                    save: (chars, draft) => store.handoffs.checkpoint(key, attempt.id, chars, draft),
+                  });
+              });
             } catch (err) {
+              failure = err;
+            }
+          }
+          const after = readSessionEvents(record.agent.session);
+          if (maintenance?.aborted || record.agent.status !== 'idle' || this.sessions.get(key) !== record
+            || after.length !== events.length || after.at(-1)?.seq !== events.at(-1)?.seq || !sameModelRoute(sourceRoute, this.routeOf(record))) {
+            if (attempt) store.handoffs.fail(key, attempt.id, maintenance?.aborted ? '人设切换已取消' : '生成期间历史发生变化，请重新切换');
+            abortTransition();
+            return 'busy';
+          }
+          if (attempt) {
+            if (summary !== undefined) {
+              store.handoffs.complete(key, attempt.id, summary);
+            } else {
               incomplete = true;
-              store.handoffs.fail(key, attempt.id, err instanceof Error ? err.message : String(err));
-              this.logger.warn(`persona handoff incomplete: key=${key} attempt=${attempt.id} err=${err instanceof Error ? err.message : String(err)}`);
+              const reason = failure instanceof Error ? failure.message : String(failure);
+              store.handoffs.fail(key, attempt.id, reason);
+              this.logger.warn(`persona handoff incomplete: key=${key} attempt=${attempt.id} err=${reason}`);
             }
           }
         } catch (err) {
@@ -3360,14 +3401,6 @@ export class SessionManager {
         }
       }
       if (!ensureTransitionBegun()) return 'failed';
-      if (sourceRoute && record) {
-        const current = this.routeOf(record);
-        if (record.agent.status !== 'idle' || this.sessions.get(key) !== record
-          || current?.provider !== sourceRoute.provider || current.model !== sourceRoute.model) {
-          abortTransition();
-          return 'busy';
-        }
-      }
       if (this.disposing || this.dndTransitions.has(key) || this.dndEndPreparing.has(key)) {
         abortTransition();
         return 'busy';
@@ -3391,6 +3424,10 @@ export class SessionManager {
       }
       const targetLive = this.agents.get(SessionId(targetSessionId));
       markLiveSelectionWatermark(targetLive);
+      this.restarts.retire(key, currentId!, sourceSessionId, store.handoffs);
+      if (scope === 'group' && store.handoffs) {
+        advanceRestartCursor(this.config.appId, peerId, sourceSessionId, targetSessionId, false);
+      }
       await this.remove(scope, peerId, targetSessionId);
       store.finishTransition?.(peerId, scope);
       return incomplete ? 'handoff-incomplete' : 'ok';
@@ -3435,12 +3472,17 @@ export class SessionManager {
     // 旧版曾在真正持久化前记接收；加载后没有交接事件时要补送，不能只信账本。
     // 收件箱的 inserted 是持久化输入；宿主在消费它时先建立 system head，
     // 不能在空 surface 上直接 append user/message。
-    const deliveredMessages = events.flatMap((event) => {
+    const deliveredMessages = events.flatMap((event, index) => {
+      if (event.type !== 'agent/inbox/spliced' && event.type !== 'user/message') return [];
       const data = (event.data ?? event.message ?? event) as { inserted?: unknown[] };
-      return event.type === 'agent/inbox/spliced' ? data.inserted ?? [] : event.type === 'user/message' ? [data] : [];
-    }) as Array<{ source?: unknown; content?: Array<{ text?: string }> }>;
-    const hasDurableDelivery = deliveredMessages.some((data) => {
-      return isPersonaHandoffSource(data.source) && data.content?.some((block) => {
+      const messages = event.type === 'agent/inbox/spliced' ? data.inserted ?? [] : [data];
+      return messages.flatMap(message => {
+        const m = message as { source?: unknown; content?: Array<{ text?: string }> };
+        return isPersonaHandoffSource(m?.source) ? [{ content: m.content, index }] : [];
+      });
+    });
+    const hasDurableDelivery = deliveredMessages.some(({ content }) => {
+      return content?.some((block) => {
         const text = block.text ?? '';
         return receipt !== undefined && (receipt.version === 0 || text.includes(`版本 ${receipt.version}；`))
           && (receipt.attemptId === undefined || text.includes(receipt.attemptId));
@@ -3450,64 +3492,95 @@ export class SessionManager {
     if (!delivery) return;
     if (!record.agent.send) throw new Error('当前宿主不支持交接持久化收件箱');
     // 会话已写入、接收账本尚未写入时崩溃：从正文识别已送达记录，避免再次追加。
-    const alreadyWritten = deliveredMessages.some((data) => {
-      return isPersonaHandoffSource(data.source) && data.content?.some((block) => block.text === delivery.text);
-    });
+    const alreadyWritten = deliveredMessages.find(({ content }) => content?.some(block => block.text === delivery.text));
+    // 补记账本时定位到当初的交付时刻，不跳过此后追加的真实消息。
+    const priorIndex = (alreadyWritten?.index ?? events.length) - 1;
+    const priorSeq = events[priorIndex]?.seq ?? priorIndex;
     if (!alreadyWritten) record.agent.send(createPersonaHandoffMessage(delivery.text), 'next-step', false);
-    store.handoffs.acknowledge(record.sessionKey, persona, record.sessionId, delivery.version, delivery.attemptId);
+    store.handoffs.acknowledge(record.sessionKey, persona, record.sessionId, delivery.version, delivery.attemptId,
+      priorSeq);
   }
 
-  /**
-   * /new：换新会话，并把旧会话的压缩摘要留给新会话的第一条消息。
-   *
-   * 旧会话先从表里摘掉再压缩：压缩要十几秒，期间进来的消息应该落到新会话（在 takeHandoff 里等摘要），
-   * 而不是继续写进马上要丢的旧会话。不等压缩完就返回，/new 的回执不该被拖住。
-   * 返回是否在准备交接（命令回执用）。
-   */
-  startNewSession(scope: ChatScope, peerId: string, options: { handoff: boolean }): boolean {
+  /** 开团成功后立刻撤销聊天补送，即使团内没有普通消息触发 getOrCreate。 */
+  private retireChatRestart(scope: ChatScope, peerId: string): void {
     const key = this.sessionKey(scope, peerId);
-    const record = this.sessions.get(key);
-    // 正在生成的会话压缩不了；团档有自己的停团交接，而且旧会话里全是 DM 机密
-    const carry = options.handoff && record !== undefined && record.agent.status === 'idle'
-      && this.dndService?.active(key) === undefined;
-    if (!carry) {
-      this.pendingHandoffs.delete(key);
-      void this.remove(scope, peerId);
-      return false;
+    const persona = this.personaStore?.currentId(peerId, scope) ?? 'default';
+    this.restarts.retire(key, persona, this.sessionIdFor(scope, peerId), this.personaStore?.handoffs);
+  }
+
+  /** 恢复已回收的旧会话只为取材，不新建，不把旧工具或预设挂到新会话。 */
+  async startNewSession(scope: ChatScope, peerId: string, options: { handoff: boolean }): Promise<boolean | 'busy' | 'unavailable'> {
+    const key = this.sessionKey(scope, peerId);
+    // 命令在消息串行队列之外。维护阶段的 agent 对外也是 idle，须单独看压缩占用。
+    const busy = () => this.disposing || this.isTransitioning(key) || this.openingSessions.has(key)
+      || this.scheduleResolving.has(key) || this.activeCompactions.has(key) || this.sessions.get(key)?.compacting;
+    if (busy()) return 'busy';
+    const oldId = this.sessionIdFor(scope, peerId);
+    const nextId = randomUUID();
+    const store = this.personaStore?.handoffs;
+    const persona = this.personaStore?.currentId(peerId, scope) ?? 'default';
+    const carry = options.handoff && !this.dndService?.active(key) && !this.isSessionArchived(oldId);
+    // 尚未领取的新人格交接比目标人格原来那份历史新。让新会话直接收它，不再搬旧话题。
+    const incoming = carry && store?.delivery(key, persona, oldId);
+    let input: RestartInput | undefined;
+    let route: ModelRoute | undefined;
+    let temp: DshAgentHandle | undefined;
+    try {
+      if (carry && !incoming) {
+        let state = store?.read(key);
+        const queued = state?.restarts?.[persona];
+        if (state && queued?.sessionId === oldId && !queued.supplement) {
+          input = { fallback: queued.text, window: previousWindow(state, oldId) ?? { lines: [queued.text] } };
+        }
+        let agent = this.findLiveMainAgent(key);
+        if (!agent && !input) {
+          await this.waitForReleasingHandle(key);
+          const preset = await this.sessionPreset(key, oldId);
+          if (busy() || this.sessionIdFor(scope, peerId) !== oldId) return 'busy';
+          try {
+            temp = await this.resumeWithOwnershipRetry(oldId, this.modelResolver.getResumeRoute(key), preset.setup);
+            agent = temp.agent;
+          } catch (err) {
+            if (classifySessionError(err) === 'session-busy') return 'busy';
+            if (!isSessionNotFoundError(err)) {
+              this.logger.warn('/new 无法恢复来源会话，保留原绑定: key=' + key);
+              return 'unavailable';
+            }
+          }
+          state = store?.read(key);
+        }
+        if (agent) {
+          if (agent.status !== 'idle' || busy()) return 'busy';
+          const prior = state && previousWindow(state, oldId);
+          const unfinished = this.restarts.unfinished(key, oldId);
+          route = this.resolveRoute(key, agent);
+          input = collectRestartInput(oldId, readSessionEvents(agent.session), agent.session.surface?.nodes,
+            prior, state && handoffSince(state, persona, oldId), unfinished) ?? input;
+        }
+      }
+      if (this.sessionIdFor(scope, peerId) !== oldId || busy()
+        || (carry && (this.dndService?.active(key) || this.sessions.get(key)?.agent.status === 'running'))) return 'busy';
+      // 先落盘保底内容，摘要完成时按目标 ID 更新，首句不等模型。
+      this.restarts.stage(key, persona, oldId, nextId, store, input, !options.handoff,
+        getHostService<JudgeLlm>(this.ctx, 'llm'), route, this.logger);
+      if (!options.handoff) {
+        this.unsent.delete(key);
+        this.skippedCalls.delete(key);
+      }
+      if (scope === 'group' && !this.dndService?.active(key) && (carry || !options.handoff)) {
+        advanceRestartCursor(this.config.appId, peerId, oldId, nextId, !options.handoff);
+      }
+      void this.remove(scope, peerId, nextId);
+      return Boolean(input || incoming);
+    } finally {
+      if (temp && this.sessions.get(key)?.agent !== temp.agent) await this.releaseHandle(key, temp);
     }
-    let settle!: (summary: string | undefined) => void;
-    this.pendingHandoffs.set(key, new Promise<string | undefined>((resolve) => { settle = resolve; }));
-    void this.remove(scope, peerId, undefined, async (old) => {
-      // 压缩被拒（历史太短、服务没挂）也照样往下读：会话以前压缩过的话还有旧摘要可用
-      const outcome = await this.compactRecord(key, old.agent);
-      const summary = latestCompactionSummary(tryReadSessionEvents(old.agent.session));
-      this.logger.info(`session handoff: key=${key} compact=${outcome.ok ? `ok(${outcome.shadowed ?? 0})` : outcome.reason} summary=${summary?.length ?? 0} chars`);
-      settle(summary);
-    }).finally(() => settle(undefined));
-    return true;
   }
 
-  /** 取走会话交接（只给新会话的第一条消息一次）；还在压缩就等它，等太久就不带了 */
-  async takeHandoff(scope: ChatScope, peerId: string): Promise<string | undefined> {
-    const key = this.sessionKey(scope, peerId);
-    const pending = this.pendingHandoffs.get(key);
-    if (pending === undefined) return undefined;
-    this.pendingHandoffs.delete(key);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), HANDOFF_WAIT_MS); });
-    const summary = await Promise.race([pending, timeout]);
-    clearTimeout(timer);
-    return summary === undefined ? undefined : formatHandoffHint(summary);
-  }
-
-  /**
-   * beforeDispose：旧会话已经从表里摘掉、还没销毁时跑（/new 用它压缩旧会话取摘要）。
-   */
   async remove(
     scope: ChatScope,
     peerId: string,
     nextSessionId: string = randomUUID(),
-    beforeDispose?: (record: SessionRecord) => Promise<void>,
   ): Promise<void> {
     const key = this.sessionKey(scope, peerId);
     const releaseCombat = this.combatAgents?.release(key);
@@ -3534,28 +3607,24 @@ export class SessionManager {
     if (record) {
       this.sessions.delete(key);
       markLiveSelectionWatermark(record.agent);
-      if (beforeDispose !== undefined) await beforeDispose(record).catch(() => {});
       record.agent.cancel({ kind: 'user' });
-      if (releaseCombat !== undefined) await releaseCombat;
-      // 仅当未换新 sessionId 时登记释放；/new 换新会话后旧句柄释放与新消息无关
-      if (oldSessionId === nextSessionId) {
-        await this.releaseHandle(key, record.handle);
-      } else {
-        await record.handle.dispose().catch(() => {});
-      }
-      this.modelSelection.release(record.agent, this.agents);
-      this.logger.info(`session removed: key=${key}`);
-    } else {
-      await releaseCombat;
     }
-
-    if (oldSessionId !== nextSessionId) {
-      await this.schedules.immediate(key, oldSessionId, nextSessionId, {
+    // 迁移只依赖新绑定。旧句柄、战斗子代理释放和后台交接都不能挡住调度目录的读取。
+    const migration = oldSessionId === nextSessionId ? undefined
+      : this.schedules.immediate(key, oldSessionId, nextSessionId, {
         service: () => this.getScheduleService(),
         currentId: () => this.currentSessionId(key),
         healthy: async () => await this.probeSessionHealth(nextSessionId) === 'ok',
       });
-    }
+    const release = async () => {
+      if (releaseCombat !== undefined) await releaseCombat;
+      if (!record) return;
+      if (oldSessionId === nextSessionId) await this.releaseHandle(key, record.handle);
+      else await record.handle.dispose().catch(() => {});
+      this.modelSelection.release(record.agent, this.agents);
+      this.logger.info(`session removed: key=${key}`);
+    };
+    await Promise.all([migration, release()]);
   }
 
   private isTransitioning(key: string): boolean {
@@ -3610,7 +3679,7 @@ export class SessionManager {
     }
   }
 
-  /** /new 交接时旧记录可能已移出会话表，始终压缩调用方指定的 agent。 */
+  /** 仅压缩调用方指定的 agent。 */
   private async compactRecord(key: string, agent: DshAgent): Promise<CompactOutcome> {
     if (this.activeCompactions.has(key) || agent.status !== 'idle') return { ok: false, reason: 'busy' };
     this.activeCompactions.add(key);
@@ -3621,19 +3690,23 @@ export class SessionManager {
     }
   }
 
-  private canCompactInBackground(record: SessionRecord): boolean {
+  private canAutoCompact(record: SessionRecord, turnSignal?: AbortSignal): boolean {
+    // 私聊默认只走宿主的保留尾部策略；手动 /compact 和交接不走此入口。
+    if (record.scope === 'c2c' && !this.config.autoCompactPrivate) return false;
     const key = record.sessionKey;
     return !this.isTransitioning(key)
       && this.sessions.get(key) === record
       && !this.combatAgents?.current(key)
       && !this.combatAgents?.isCombatAgent(record.agent)
-      && record.agent.status === 'idle';
+      && (turnSignal ? !turnSignal.aborted && record.agent.status === 'running' : record.agent.status === 'idle');
   }
 
-  /** 轮次结束时先占用标记，避免异步读取上下文窗口期间重复发起。 */
-  maybeAutoCompact(record: SessionRecord): void {
-    if (record.compacting || record.contextTokens === undefined || (this.config.autoCompactTokens ?? 0) <= 0) return;
-    if (this.canCompactInBackground(record)) void this.backgroundCompact(record);
+  /** 群聊仅在 turn-stopping 期间压前缀，私聊仅在显式启用且回合结束后走旧入口。 */
+  maybeAutoCompact(record: SessionRecord, turnSignal?: AbortSignal): Promise<void> | void {
+    if ((record.scope === 'group') !== (turnSignal !== undefined)) return;
+    const base = this.config.autoCompactTokens ?? 0;
+    if (record.compacting || record.contextTokens === undefined || base <= 0 || record.contextTokens < base) return;
+    if (this.canAutoCompact(record, turnSignal)) return this.autoCompact(record, { turnSignal });
   }
 
   /** 汇总事务租约、切换状态、待答问题/审批及未结算后台任务。 */
@@ -3657,7 +3730,7 @@ export class SessionManager {
     for (const record of this.sessions.values()) {
       const idleMs = now - record.lastActivity;
       if (idleMs < minIdleMs || record.compacting || record.idleCompactTriedAt === record.lastActivity) continue;
-      if (!this.canCompactInBackground(record)) continue;
+      if (!this.canAutoCompact(record)) continue;
       const lock = this.getContextLockStatus(record, now);
       const route = this.routeOf(record);
       const evaluation = evaluateIdleCompact({
@@ -3676,11 +3749,13 @@ export class SessionManager {
         continue;
       }
       record.idleCompactTriedAt = record.lastActivity;
-      void this.backgroundCompact(record, Math.round(idleMs / 60_000));
+      void this.autoCompact(record, { idleMinutes: Math.round(idleMs / 60_000) });
     }
   }
 
-  private async backgroundCompact(record: SessionRecord, idleMinutes?: number): Promise<void> {
+  private async autoCompact(
+    record: SessionRecord, { idleMinutes, turnSignal }: { idleMinutes?: number; turnSignal?: AbortSignal | undefined },
+  ): Promise<void> {
     const before = record.contextTokens;
     const label = idleMinutes === undefined ? '自动压缩' : '空闲压缩';
     const key = record.sessionKey;
@@ -3690,16 +3765,16 @@ export class SessionManager {
       if (idleMinutes === undefined) {
         const contextWindow = await this.contextWindowOf(record);
         // 等待期间可能换了会话、进入战斗或已经开始下一轮。
-        if (!this.canCompactInBackground(record) || before !== record.contextTokens) return;
+        if (!this.canAutoCompact(record, turnSignal) || before !== record.contextTokens) return;
         const threshold = compactThreshold(record.scope, contextWindow, this.config);
         const lock = this.getContextLockStatus(record);
         const decision = decideAutoCompact({
           contextTokens: before, threshold, contextWindow,
-          lastTurnUsedTools: lastTurnUsedTools(sessionEventsOf(record)),
+          lastTurnUsedTools: lastTurnUsedTools(sessionEventsOf(record), turnSignal !== undefined),
           deferOnTools: this.config.autoCompactDeferOnTools, contextLocked: lock.locked,
         });
         if (decision === 'defer') {
-          const reason = lock.locked ? `事务锁持有中（${lock.reasons.join('、')}）` : '上一轮还在调工具';
+          const reason = lock.locked ? `事务锁持有中（${lock.reasons.join('、')}）` : '本轮调用过工具';
           this.logger.info(
             `im-qqbot: 自动压缩推迟 key=${key} 上下文≈${before} tokens ≥ 阈值 ${threshold}，${reason}，等收尾轮或到 ${deferCeiling(threshold, contextWindow)} 再压`,
           );
@@ -3709,7 +3784,9 @@ export class SessionManager {
       } else {
         detail = `空闲 ${idleMinutes} 分钟，上下文≈${before} tokens`;
       }
-      const outcome = await this.compact(record.scope, record.peerId);
+      const outcome = turnSignal
+        ? await compactGroupPrefix(this.ctx, record.agent, this.config.autoCompactTokens, turnSignal)
+        : await this.compact(record.scope, record.peerId);
       if (outcome.ok) {
         if (record.contextTokens === before) record.contextTokens = undefined;
         this.logger.info(
@@ -3747,6 +3824,7 @@ export class SessionManager {
 
   async disposeAll(): Promise<void> {
     this.disposing = true;
+    this.restarts.dispose();
     this.evictor.dispose();
     clearInterval(this.idleCompactTimer);
     for (const entry of this.dndEndPreparing.values()) entry.resolveDone();

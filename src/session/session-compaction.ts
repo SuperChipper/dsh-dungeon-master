@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { getHostService } from '../host-adapter/index.ts';
+import { getHostService, readSessionEvents } from '../host-adapter/index.ts';
 import type { Logger } from '../types.ts';
 import type { ModelRoute } from '../model/types.ts';
 import type { AgentPresetsLike, CompactOutcome, CompactionServiceLike, DshAgent } from './types.ts';
@@ -32,13 +32,41 @@ function extractCompactionCause(err: unknown): { message: string; isNotSmaller: 
   return { message, isNotSmaller };
 }
 
-function compactionService(ctx: Context, agent: DshAgent): CompactionServiceLike | undefined {
+function agentService<T>(ctx: Context, agent: DshAgent, name: string): T | undefined {
   try {
     const presets = getHostService<AgentPresetsLike>(ctx, 'agentPresets');
-    const service = presets?.serviceFor(agent, 'compaction') as CompactionServiceLike | undefined;
+    const service = presets?.serviceFor(agent, name) as T | undefined;
     if (service) return service;
   } catch { /* 预设尚未装载，继续查 agent 和根上下文。 */ }
-  return getHostService<CompactionServiceLike>(agent.ctx, 'compaction') ?? getHostService(ctx, 'compaction');
+  return getHostService<T>(agent.ctx, name) ?? getHostService<T>(ctx, name);
+}
+
+interface TokenMeterLike {
+  measure(session: DshAgent['session']): { nodes: readonly { seq: number; tokens: number }[] };
+}
+
+/** 只选前缀；工具配对、摘要、并发校验和写回都由宿主处理。失败不退回全量 compactNow。 */
+export async function compactGroupPrefix(
+  ctx: Context, agent: DshAgent, threshold: number, signal: AbortSignal,
+): Promise<CompactOutcome> {
+  const service = agentService<CompactionServiceLike>(ctx, agent, 'compaction');
+  const meter = agentService<TokenMeterLike>(ctx, agent, 'tokenMeter');
+  if (!service?.compactRegion || !meter) return { ok: false, reason: 'unavailable' };
+  const { nodes } = meter.measure(agent.session);
+  if (nodes.length < 2) return { ok: false, reason: 'no-range' };
+  const events = readSessionEvents(agent.session);
+  const first = events[nodes[0]!.seq]?.type === 'system/message' ? 1 : 0;
+  // 小阈值部署给旧历史留出压缩空间。按表面顺序回退到用户消息，不能按 seq 排序（摘要会置换旧节点）。
+  const retain = Math.min(50_000, Math.ceil(threshold / 2));
+  let kept = 0;
+  for (let i = nodes.length - 1; i > first; i -= 1) {
+    const node = nodes[i]!;
+    kept += node.tokens;
+    if (kept < retain || events[node.seq]?.type !== 'user/message') continue;
+    const result = await service.compactRegion(nodes[first]!.seq, nodes[i - 1]!.seq, agent, signal);
+    return { ok: true, shadowed: result.shadowedSeqs.length, tokens: result.shadowedTokenCount };
+  }
+  return { ok: false, reason: 'no-range' };
 }
 
 /** 优先传递宿主 agent 本身，仅对缺少 options 或路由的旧会话补齐压缩所需字段。 */
@@ -60,7 +88,7 @@ function compactionTarget(agent: DshAgent, fallback: () => ModelRoute | undefine
 export async function compactAgent(
   ctx: Context, logger: Logger, key: string, agent: DshAgent, fallback: () => ModelRoute | undefined,
 ): Promise<CompactOutcome> {
-  const service = compactionService(ctx, agent);
+  const service = agentService<CompactionServiceLike>(ctx, agent, 'compaction');
   if (!service) return { ok: false, reason: 'unavailable' };
   const target = compactionTarget(agent, fallback);
   try {

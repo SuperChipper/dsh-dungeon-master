@@ -4,18 +4,32 @@ import { createSessionManagerHarness } from '../../tests/session-manager-harness
 import type { SessionRecord } from './types.ts';
 import type { CompactOutcome } from './types.ts';
 
-/** 只测触发逻辑：用最小的 this 调用 maybeAutoCompact，compact() 与窗口查询用桩替代 */
+const signal = new AbortController().signal;
+
+// 宿主计量只返回表面顺序。最后一组恰好 50k；系统头不能进摘要。
+function groupHost(outcome?: CompactOutcome) {
+  const compactRegion = vi.fn(async () => {
+    if (outcome && !outcome.ok) throw new Error('region failed');
+    return { shadowedSeqs: [1, 2], shadowedTokenCount: 80_000 };
+  });
+  const tokenMeter = { measure: () => ({ nodes: [100, 45_000, 35_000, 20_000, 30_000].map((tokens, seq) => ({ tokens, seq })) }) };
+  const services = new Map<string, unknown>([['tokenMeter', tokenMeter], ['compaction', { compactRegion }]]);
+  return { ctx: { get: (name: string) => services.get(name) }, compactRegion };
+}
+
 function harness(
   threshold: number,
   outcome: CompactOutcome = { ok: true, shadowed: 40, tokens: 90000 },
-  opts: { privateRatio?: number; deferOnTools?: boolean; contextWindow?: number } = {},
+  opts: { privateEnabled?: boolean; privateRatio?: number; deferOnTools?: boolean; contextWindow?: number } = {},
 ) {
   const compact = vi.fn(async () => outcome);
+  const { ctx, compactRegion } = groupHost(outcome);
   const sessions = new Map<string, SessionRecord>();
   const self = createSessionManagerHarness({
-    sessions,
+    sessions, ctx,
     config: {
       autoCompactTokens: threshold,
+      autoCompactPrivate: opts.privateEnabled ?? false,
       autoCompactPrivateRatio: opts.privateRatio ?? 0.5,
       autoCompactDeferOnTools: opts.deferOnTools ?? true,
     },
@@ -25,9 +39,9 @@ function harness(
   });
   const run = (record: SessionRecord) => {
     sessions.set(record.sessionKey, record);
-    self.maybeAutoCompact(record);
+    return self.maybeAutoCompact(record, record.scope === 'group' ? signal : undefined);
   };
-  return { run, compact };
+  return { run, compact, compactRegion, self };
 }
 
 const TOOL_TURN = [{ type: 'turn/start' }, { type: 'tool/call' }, { type: 'tool/result' }, { type: 'turn/end' }];
@@ -46,41 +60,101 @@ function record(overrides: Partial<SessionRecord> & { events?: unknown[] } = {})
   } as unknown as SessionRecord;
 }
 
+function stopping(overrides: Partial<SessionRecord> & { events?: unknown[] } = {}) {
+  const { events = QUIET_TURN, ...rest } = overrides;
+  const surface = ['system/message', 'user/message', 'assistant/message', 'user/message', 'assistant/message'];
+  return record({
+    agent: { status: 'running', session: { events: [
+      ...surface.map(type => ({ type })), ...events.slice(0, -1),
+    ] } } as never,
+    ...rest,
+  });
+}
+
 describe('SessionManager.maybeAutoCompact', () => {
-  it('超过阈值且空闲 → 压缩，完成后清空上下文计数', async () => {
-    const { run, compact } = harness(120000);
-    const r = record();
+  it('群聊只压旧前缀，保留系统头和最近 50k，轮后不再全压', async () => {
+    const { run, compact, compactRegion, self } = harness(120000);
+    const r = stopping();
     run(r);
     expect(r.compacting).toBe(true);
     await vi.waitFor(() => expect(r.compacting).toBe(false));
-    expect(compact).toHaveBeenCalledWith('group', 'g1');
+    expect(compactRegion).toHaveBeenCalledExactlyOnceWith(1, 2, r.agent, signal);
     expect(r.contextTokens).toBeUndefined();
+    r.contextTokens = 130000;
+    Object.assign(r.agent, { status: 'idle' });
+    await self.maybeAutoCompact(r);
+    expect(compact).not.toHaveBeenCalled();
+    expect(compactRegion).toHaveBeenCalledOnce();
   });
 
-  it('未超阈值 / 不知道大小 / 正忙 / 已在压缩 / 关闭 → 不压缩', async () => {
-    const { run, compact } = harness(120000);
+  it('未超阈值 / 不知道大小 / 已空闲 / 已在压缩 / 关闭 → 不压缩', async () => {
+    const { run, compact, compactRegion } = harness(120000);
     const records = [
-      record({ contextTokens: 100000 }),
-      record({ contextTokens: undefined }),
-      record({ agent: { status: 'running', session: { events: QUIET_TURN } } as never }),
-      record({ compacting: true }),
+      stopping({ contextTokens: 100000 }),
+      stopping({ contextTokens: undefined }),
+      record(),
+      stopping({ compacting: true }),
     ];
-    for (const r of records) run(r);
-    harness(0).run(record());
-    await vi.waitFor(() => expect(records[0]!.compacting).toBe(false));
+    for (const r of records) await run(r);
+    const disabled = harness(0);
+    await disabled.run(stopping());
+    expect(disabled.compactRegion).not.toHaveBeenCalled();
+    expect(compactRegion).not.toHaveBeenCalled();
     expect(compact).not.toHaveBeenCalled();
   });
 
+  it('缺少分段服务、没有可压前缀或已取消，均不回退到全量压缩', async () => {
+    const compact = vi.fn();
+    const { ctx, compactRegion } = groupHost();
+    const r = stopping({ contextTokens: 270_000 });
+    const warn = vi.fn();
+    const self = createSessionManagerHarness({
+      sessions: new Map([[r.sessionKey, r]]), compact, ctx,
+      logger: { debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() },
+      config: { autoCompactTokens: 270_000 }, contextWindowOf: async () => 800_000,
+    });
+    await self.maybeAutoCompact(r, AbortSignal.abort());
+    const original = ctx.get;
+    ctx.get = name => name === 'compaction' ? { compactNow: compact } : original(name);
+    await self.maybeAutoCompact(r, signal);
+    ctx.get = name => name === 'tokenMeter' ? { measure: () => ({ nodes: [
+      { seq: 1, tokens: 230_000 }, { seq: 2, tokens: 40_000 },
+    ] }) } : original(name);
+    await self.maybeAutoCompact(r, signal);
+    expect(compactRegion).not.toHaveBeenCalled();
+    expect(compact).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('reason=unavailable'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('reason=no-range'));
+    expect(r.contextTokens).toBe(270_000);
+  });
+
   it('压缩没成功时保留计数，下一轮还会再试', async () => {
-    const { run } = harness(120000, { ok: false, reason: 'busy' });
-    const r = record();
-    run(r);
-    await vi.waitFor(() => expect(r.compacting).toBe(false));
+    const { run, compact, compactRegion } = harness(120000, { ok: false, reason: 'busy' });
+    const r = stopping();
+    await run(r);
+    expect(compactRegion).toHaveBeenCalledOnce();
+    expect(compact).not.toHaveBeenCalled();
+    expect(r.compacting).toBe(false);
     expect(r.contextTokens).toBe(130000);
   });
 
-  it('私聊按窗口比例放宽：1M 窗口下 130k 不压，50 万才压', async () => {
-    const { run, compact } = harness(120000, undefined, { contextWindow: 1_000_000 });
+  it('默认不接管私聊，即使已到工具推迟上限；同一配置下群聊仍按阈值压缩', async () => {
+    const { run, compact, compactRegion } = harness(270_000, undefined, { contextWindow: 800_000 });
+    const quiet = record({ scope: 'c2c', contextTokens: 400_000 });
+    const busy = record({ scope: 'c2c', contextTokens: 600_000, events: TOOL_TURN });
+    for (const r of [quiet, busy]) {
+      run(r);
+      expect(r.compacting).toBeUndefined();
+    }
+    await run(stopping({ contextTokens: 269_999 }));
+    expect(compactRegion).not.toHaveBeenCalled();
+    await run(stopping({ contextTokens: 270_000 }));
+    expect(compactRegion).toHaveBeenCalledOnce();
+    expect(compact).not.toHaveBeenCalled();
+  });
+
+  it('显式开启私聊后按窗口比例放宽：1M 窗口下 130k 不压，50 万才压', async () => {
+    const { run, compact } = harness(120000, undefined, { privateEnabled: true, contextWindow: 1_000_000 });
     const small = record({ scope: 'c2c', peerId: 'u1' });
     run(small);
     await vi.waitFor(() => expect(small.compacting).toBe(false));
@@ -92,39 +166,38 @@ describe('SessionManager.maybeAutoCompact', () => {
     expect(compact).toHaveBeenCalledWith('c2c', 'u1');
   });
 
-  it('上一轮还在调工具 → 推迟；到 1.5 倍阈值强制压缩', async () => {
-    const { run, compact } = harness(120000);
-    const busy = record({ events: TOOL_TURN });
-    run(busy);
-    await vi.waitFor(() => expect(busy.compacting).toBe(false));
-    expect(compact).not.toHaveBeenCalled();
+  it('正在收尾的轮次调过工具 → 推迟；到 1.5 倍阈值仍只压前缀', async () => {
+    const { run, compactRegion } = harness(120000);
+    const busy = stopping({ events: TOOL_TURN });
+    await run(busy);
+    expect(compactRegion).not.toHaveBeenCalled();
     expect(busy.contextTokens).toBe(130000);
 
-    const overflowing = record({ events: TOOL_TURN, contextTokens: 180000 });
-    run(overflowing);
-    await vi.waitFor(() => expect(overflowing.compacting).toBe(false));
-    expect(compact).toHaveBeenCalledTimes(1);
+    await run(stopping({ events: TOOL_TURN, contextTokens: 180000 }));
+    expect(compactRegion).toHaveBeenCalledOnce();
   });
 
   it('查询模型窗口时会话被 /new 替换，旧记录不能触发新会话的压缩', async () => {
-    const old = record();
+    const old = stopping();
+    const { ctx, compactRegion } = groupHost();
     const sessions = new Map([[old.sessionKey, old]]);
     const compact = vi.fn();
     const manager = createSessionManagerHarness({
-      sessions, compact, config: { autoCompactTokens: 100_000 },
+      sessions, compact, ctx, config: { autoCompactTokens: 100_000 },
       contextWindowOf: async () => 200_000,
     });
-    manager.maybeAutoCompact(old);
+    const pending = manager.maybeAutoCompact(old, signal);
     sessions.set(old.sessionKey, record({ sessionId: 'new' }));
-    await vi.waitFor(() => expect(old.compacting).toBe(false));
+    await pending;
+    expect(compactRegion).not.toHaveBeenCalled();
     expect(compact).not.toHaveBeenCalled();
     expect(old.contextTokens).toBe(130_000);
   });
 
-  it('查窗口期间开始了新一轮 → 放弃这次压缩', async () => {
-    const { run, compact } = harness(120000);
+  it('私聊查窗口期间开始了新一轮 → 放弃这次压缩', async () => {
+    const { run, compact } = harness(120000, undefined, { privateEnabled: true });
     const agent = { status: 'idle', session: { events: QUIET_TURN } };
-    const r = record({ agent: agent as never });
+    const r = record({ scope: 'c2c', agent: agent as never });
     run(r);
     agent.status = 'running';
     await vi.waitFor(() => expect(r.compacting).toBe(false));
@@ -156,6 +229,21 @@ describe('SessionManager.checkIdleCompact', () => {
     const run = (now = NOW) => self.checkIdleCompact(now);
     return { add, run, compact, logger };
   }
+
+  it('空闲规则命中也不默认压缩私聊；显式开启后沿用原规则', async () => {
+    const dm = () => record({ scope: 'c2c', peerId: 'u1', lastActivity: NOW - 21 * MIN });
+    const off = idleHarness();
+    const r = off.add(dm());
+    off.run();
+    expect(off.compact).not.toHaveBeenCalled();
+    expect(r.idleCompactTriedAt).toBeUndefined();
+
+    const on = idleHarness({ autoCompactPrivate: true });
+    const active = on.add(dm());
+    on.run();
+    await vi.waitFor(() => expect(active.compacting).toBe(false));
+    expect(on.compact).toHaveBeenCalledExactlyOnceWith('c2c', 'u1');
+  });
 
   it('空闲够久、上下文过下限、provider 在名单 → 压一次，同一段空闲不重试', async () => {
     const { add, run, compact } = idleHarness();
@@ -215,7 +303,9 @@ describe('SessionManager.checkIdleCompact', () => {
     const compact = vi.fn(async () => ({ ok: true, shadowed: 10, tokens: 50000 } as CompactOutcome));
     const sessions = new Map<string, SessionRecord>();
     const pendingQuestions = new Set<string>();
+    const { ctx, compactRegion } = groupHost();
     const self = createSessionManagerHarness({
+      ctx,
       config: {
         appId: 'app',
         autoCompactTokens: 120000,
@@ -235,10 +325,11 @@ describe('SessionManager.checkIdleCompact', () => {
     });
     // 1. 显式事务租约期间：130k 不压缩（< 180k 硬上限），idleCompact 也跳过且不记录 triedAt
     const release = contextLocks.acquire('k', 'multi-step', 60_000);
-    const r = record({ contextTokens: 130000, lastActivity: NOW - 30 * MIN });
+    const r = stopping({ contextTokens: 130000, lastActivity: NOW - 30 * MIN });
     sessions.set('k', r);
-    self.maybeAutoCompact(r);
-    await vi.waitFor(() => expect(r.compacting).toBe(false));
+    await self.maybeAutoCompact(r, signal);
+    expect(compactRegion).not.toHaveBeenCalled();
+    Object.assign(r.agent, { status: 'idle' });
     expect(compact).not.toHaveBeenCalled();
 
     self.checkIdleCompact(NOW);
@@ -268,11 +359,11 @@ describe('SessionManager.checkIdleCompact', () => {
 
     // 4. 上下文顶到 1.5x 硬上限（180k）即使持有租约仍强制 autoCompact
     const keepLock = contextLocks.acquire('k', 'multi-step', 60_000);
-    const overflow = record({ contextTokens: 180000 });
+    const overflow = stopping({ contextTokens: 180000 });
     sessions.set('k', overflow);
-    self.maybeAutoCompact(overflow);
-    await vi.waitFor(() => expect(overflow.compacting).toBe(false));
-    expect(compact).toHaveBeenCalledTimes(2);
+    await self.maybeAutoCompact(overflow, signal);
+    expect(compactRegion).toHaveBeenCalledOnce();
+    expect(compact).toHaveBeenCalledOnce();
     keepLock();
   });
 

@@ -402,7 +402,7 @@ export function FieldRow({ label, help, value, placeholder, onChange }: {
 
 /** 数字行（label 上 + number 输入下） */
 export function NumberRow({ label, help, value, min, max, step, onChange }: {
-  label: string; help?: string; value: number; min?: number; max?: number; step?: number;
+  label: string; help?: string; value: number; min?: number; max?: number; step?: number | 'any';
   onChange: (next: number) => void;
 }): ReactNode {
   return createElement('div', { className: 'imqb2-field' },

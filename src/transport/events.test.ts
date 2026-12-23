@@ -7,6 +7,16 @@ function payload(frame: unknown, agentId = 'sess-qq'): unknown {
 }
 
 describe('usageLogLine', () => {
+  it('保留有效的单次用量，缺失或损坏时仍按旧事件字段计算', () => {
+    for (const contextUsage of [undefined, null, { promptTokens: 1 }, { promptTokens: -1, outputTokens: 2 },
+      { promptTokens: 20, outputTokens: NaN }, { promptTokens: '10', outputTokens: 1 }, { promptTokens: 0, outputTokens: 0 }]) {
+      const event = parseEvent({ type: 'assistant/message', data: {
+        message: { content: [] }, usage: { inputTokens: 7, cacheReadTokens: 13, outputTokens: 3, contextUsage },
+      } });
+      if (event?.type !== 'assistant/message' || !event.usage) throw new Error('missing usage');
+      expect(contextTokensOf(event.usage)).toBe(contextUsage?.promptTokens === 0 ? 0 : 23);
+    }
+  });
   it('算缓存命中率，列出这次请求调用的工具', () => {
     const line = usageLogLine('k', { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 200, reasoningTokens: 50 }, [
       { type: 'text', text: '好' },

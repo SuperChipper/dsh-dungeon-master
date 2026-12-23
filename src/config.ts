@@ -495,6 +495,8 @@ export interface ImQQBotConfig {
   historyLimit: number;
   /** QQ 会话上下文超过这么多 token 时，在轮次结束后自动压缩（0=关闭，交给 dsh 默认阈值） */
   autoCompactTokens: number;
+  /** 私聊也参与 QQ 的轮末及空闲压缩；默认由宿主管理，仍可手动压缩 */
+  autoCompactPrivate: boolean;
   /** 私聊自动压缩阈值 = 模型上下文窗口 × 该比例（不低于 autoCompactTokens；0=私聊也用固定阈值） */
   autoCompactPrivateRatio: number;
   /** 上一轮调用过工具（多步任务进行中）时推迟自动压缩，直到收尾轮或阈值 1.5 倍 */
@@ -967,7 +969,9 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   processingTimeoutMs: Schema.number().default(30 * 60 * 1000).description('处理超时(ms)，超时中断当前 LLM 调用'),
   askTimeoutMs: Schema.number().default(5 * 60 * 1000).description('待答问题超时(ms)，超时自动拒绝并提示'),
   historyLimit: Schema.number().default(10).description('群历史缓冲条数'),
-  autoCompactTokens: Schema.number().default(160000).description('上下文超过此 token 数时自动压缩（0=关闭）；私聊另见 autoCompactPrivateRatio'),
+  autoCompactTokens: Schema.number().default(160000).description('群聊及已开启后台压缩的私聊达到阈值后在轮末压缩（0=关闭轮末压缩）'),
+  autoCompactPrivate: Schema.boolean().default(false)
+    .description('私聊也使用 QQ 的轮末和空闲压缩；默认交给 DSH，不影响手动压缩'),
   autoCompactPrivateRatio: Schema.number().min(0).max(0.9).default(0.5)
     .description('私聊自动压缩阈值占模型上下文窗口的比例（不低于 autoCompactTokens；0=私聊也用固定阈值）'),
   autoCompactDeferOnTools: Schema.boolean().default(true)

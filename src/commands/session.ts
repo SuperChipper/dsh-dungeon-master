@@ -15,13 +15,16 @@ export function newCommand({ manager }: CommandDeps): CategorizedCommand {
   return {
     name: ['new', 'reset', 'clear'],
     category: 'agent',
-    description: '开始新会话（清空上下文，之前的要点会带过来；/new blank 完全从头）',
+    description: '换新会话加载工具和预设，带上要点和近期原话；/new blank 不带交接',
     handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
       await manager.waitForPersonaSwitch?.(scope, peerId);
       const blank = /^(blank|clean|空白)$/i.test((cmdCtx.command?.raw ?? '').trim());
-      const handoff = manager.startNewSession(scope, peerId, { handoff: !blank });
-      return handoff ? '已开启新会话 ✓（正在整理之前的内容，会带进新会话；/new blank 完全从头）' : '已开启新会话 ✓';
+      const handoff = await manager.startNewSession(scope, peerId, { handoff: !blank });
+      if (handoff === 'busy') return '当前会话正在处理消息或切换中，尚未重开，请稍后重试。';
+      if (handoff === 'unavailable') return '旧会话读取失败，尚未重开。请重试；确认不需要交接时可用 /new blank。';
+      if (blank) return '已开启空白会话 ✓（不带交接）';
+      return handoff ? '已开启新会话 ✓（近期原话先带过来，较早的要点按需补充；/new blank 不带交接）' : '已开启新会话 ✓';
     },
   };
 }

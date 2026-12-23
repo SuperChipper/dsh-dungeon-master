@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DshAgent } from '../session/types.ts';
 import type { OutboundHandlers } from '../transport/outbound.ts';
 import type { OperationEvidence } from '../notes/operation-recall.ts';
-import { QQBOT_MESSAGE_SOURCE } from '../shared/message-source.ts';
+import { MEDIA_REVIEW_SOURCE } from '../shared/message-source.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { qqbotMediaReviewDir } from '../shared/paths.ts';
 import { combineVideo, firstGap, missingMedia, progressOf, videoHint } from './video-coverage.ts';
@@ -114,7 +114,7 @@ export class MediaReviewCoordinator {
         this.warn('im-qqbot: media correction unavailable; keeping buffered fallback');
         return;
       }
-      agent.steer(createUserMessage({ content: [{ type: 'text', text: decision.instruction }], source: QQBOT_MESSAGE_SOURCE }));
+      agent.steer(createUserMessage({ content: [{ type: 'text', text: decision.instruction }], source: MEDIA_REVIEW_SOURCE }));
     }
   }
 

@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
-import { collectHandoffInput, generatePersonaHandoff, PersonaHandoffStore, PERSONA_HANDOFF_SYSTEM, HANDOFF_CHUNK_CHARS } from './persona-handoff.ts';
+import { collectHandoffInput, generatePersonaHandoff, PersonaHandoffStore, PERSONA_HANDOFF_SYSTEM, HANDOFF_CHUNK_CHARS, handoffTimeoutMs } from './persona-handoff.ts';
+import { TOOL_RESULT_CHARS } from './handoff-transcript.ts';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -30,6 +31,63 @@ function fakeLlm(reason: 'stop' | 'max-tokens' = 'stop') {
 }
 
 describe('交接输入覆盖', () => {
+  it('长工具记录保留首尾、标注截断，先抽取中段任务号且不截后续用户纠正', () => {
+    const long = '开始执行' + 'a'.repeat(100_000) + ' Job ID: job-middle ' + 'b'.repeat(100_000) + '结束报错';
+    const collected = collectHandoffInput('s', [
+      { type: 'tool/call', seq: 0, data: { callId: 'c', name: 'pwsh' } },
+      { type: 'tool/result', seq: 1, data: { message: { callId: 'c', content: long } } },
+      user(2, '应该先修压缩'),
+    ], [1, 2]);
+    expect(collected.transcript.length).toBeLessThan(TOOL_RESULT_CHARS + 100);
+    expect(collected.transcript).toMatch(/开始执行[\s\S]*省略中段[\s\S]*结束报错[\s\S]*应该先修压缩/);
+    expect(collected.transcript).not.toContain('job-middle');
+    expect(collected.tasks?.map(t => t.id)).toEqual(['job-middle']);
+  });
+
+  it('新版和旧版媒体纠错不进入原文或摘要，保留用户自己引用的提示', () => {
+    const result = collectHandoffInput('s', [
+      { type: 'user/message', data: { source: { kind: 'qqbot-media-review' }, content: '内部指示' } },
+      { type: 'user/message', data: { source: { kind: 'im-qqbot' }, content: '[全片观看未完成] 旧版指示' } },
+      user(2, '[全片观看未完成] 这是什么意思'),
+    ]);
+    expect(result.recent).toBe('[user/message #2]\n[全片观看未完成] 这是什么意思');
+    expect(result.transcript).toBe(result.recent);
+  });
+
+  it('宿主同时写摘要事件和可见 checkpoint 时只取一次；没有摘要事件时保留替代节点', () => {
+    const checkpoint = { type: 'user/message', seq: 8, data: {
+      source: { kind: 'compact-checkpoint', compactionId: 'id' },
+      content: [{ type: 'text', text: 'checkpoint 前言：共同事实' }],
+    } };
+    const summary = { type: 'compaction/summary', seq: 7, data: {
+      compactionId: 'id', summary: [{ type: 'text', text: '共同事实' }], shadowedSeqs: [1],
+    } };
+    const result = collectHandoffInput('s', [user(1, '旧内容'), user(3, '新结论'), summary, checkpoint], [8, 3]);
+    expect(result.transcript.match(/共同事实/g)).toHaveLength(1);
+    expect(result.transcript).not.toContain('旧内容');
+    expect(result.recent).toBe('[user/message #3]\n新结论');
+    const fallback = collectHandoffInput('s', [checkpoint], [8]);
+    expect(fallback.transcript).toContain('共同事实');
+    expect(fallback.recent).toBe('');
+  });
+
+  it('最近 20 条对话只含正文，保留新纠正，不让纯工具或附件挤掉原话', () => {
+    const messages = Array.from({ length: 21 }, (_, i) => user(i, '第' + i + '条'));
+    const input = collectHandoffInput('s', [...messages,
+      { type: 'assistant/message', seq: 21, data: { message: { content: [{ type: 'tool-call', name: 'DO_NOT_REPLAY' }] } } },
+      { type: 'user/message', seq: 22, data: { content: [{ type: 'image', data: 'NOT_TEXT' }] } },
+    ]);
+    expect(input.recent).not.toContain('第0条');
+    expect(input.recent).toContain('第1条');
+    expect(input.recent).toContain('第20条');
+    expect(input.recent).not.toMatch(/DO_NOT_REPLAY|NOT_TEXT/);
+    expect(input.transcript).toContain('DO_NOT_REPLAY');
+    const long = collectHandoffInput('s', [user(1, '甲'.repeat(25_000)), assistant(2, '最新原话')]);
+    expect(long.recent.length).toBeGreaterThan(19_900);
+    expect(long.recent.length).toBeLessThanOrEqual(20_000);
+    expect(long.recent.endsWith('最新原话')).toBe(true);
+  });
+
   it('已有摘要、摘要之前保留的尾部、之后的最新纠正和工具证据都保留', () => {
     const result = collectHandoffInput('source', [
       user(1, '已压缩的旧要求'),
@@ -87,6 +145,26 @@ describe('交接输入覆盖', () => {
 });
 
 describe('共同交接落盘与接收账本', () => {
+  it('旧失败批次保留分段草稿和首尾，有明确时序，同一来源追加多次仍复用前缀', () => {
+    const { store } = storage();
+    const old = store.begin('chat', 'a', { ...input('旧', 'old'), transcript: '已总结段' + '早期' + '旧'.repeat(500_000) + '最后的旧决定' });
+    store.checkpoint('chat', old.id, 4, '已整理的草稿');
+    store.fail('chat', old.id, 'offline');
+    let transcript = '新的决定';
+    for (let i = 0; i < 5; i++) {
+      const retry = store.begin('chat', 'b', { ...input('新', 'new'), transcript });
+      expect(retry.transcript.length).toBeLessThan(49_000);
+      expect(retry.transcript).toContain(old.at);
+      expect(retry.transcript).toMatch(/已整理的草稿[\s\S]*早期[\s\S]*省略中段[\s\S]*最后的旧决定[\s\S]*本次记录[\s\S]*新的决定/);
+      expect(retry.transcript.match(/新的决定/g)).toHaveLength(1);
+      expect(retry.incomplete).toBe(true);
+      if (i > 0) expect(retry.progress?.summary).toBe('续写检查点');
+      store.checkpoint('chat', retry.id, 100, '续写检查点');
+      store.fail('chat', retry.id, 'offline');
+      transcript += '\n\n纠正' + i;
+    }
+  });
+
   it('按 app、群和私聊隔离，重启后保留版本、覆盖范围与每个人格的接收情况', () => {
     const { dir, store } = storage();
     const key = 'qqbot:app:group:same';
@@ -237,10 +315,39 @@ describe('交接摘要生成', () => {
   it('根据模型窗口调整分段，大窗口不把六十万字符拆成几十次，小窗口缩短输入', async () => {
     const large = { ...fakeLlm(), resolveModelInfo: async () => ({ context: { contextWindow: 400_000 } }) };
     await generatePersonaHandoff(large, { provider: 'p', model: 'm' }, '', '字'.repeat(600_000) + '最后纠正', new AbortController().signal);
-    expect(large.calls).toHaveLength(3);
+    expect(large.calls).toHaveLength(5);
+    expect(JSON.stringify(large.calls[0]?.messages)).toContain('1-128000 /');
     expect(JSON.stringify(large.calls.at(-1)?.messages)).toContain('最后纠正');
     const small = { ...fakeLlm(), resolveModelInfo: async () => ({ context: { contextWindow: 64_000 } }) };
     await generatePersonaHandoff(small, { provider: 'p', model: 'm' }, '', '字'.repeat(40_000), new AbortController().signal);
     expect(small.calls).toHaveLength(2);
+  });
+
+  it('总时限按实际剩余块数计算，单块 180s，即使流忽略信号也能退出且不发布迟到草稿', async () => {
+    expect(handoffTimeoutMs(96_000, 96_000)).toBe(195_000);
+    expect(handoffTimeoutMs(96_001, 96_000)).toBe(375_000);
+    expect(handoffTimeoutMs(9_000_000, 96_000)).toBe(1_800_000);
+    const slow = Promise.withResolvers<void>();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === 180_000 ? deadline.signal : new AbortController().signal);
+    const save = vi.fn();
+    const llm = { async *stream(): AsyncIterable<StreamChunk> {
+      await slow.promise;
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '迟到' } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    } };
+    try {
+      const pending = generatePersonaHandoff(llm, { provider: 'p', model: 'm' }, '', '字'.repeat(96_001),
+        new AbortController().signal, { resume: { chars: 96_000, summary: '前段' }, save });
+      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([195_000, 180_000]);
+      deadline.abort(new Error('模拟分段超时'));
+      await expect(pending).rejects.toThrow('模拟分段超时');
+    } finally {
+      timeout.mockRestore();
+      slow.resolve();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(save).not.toHaveBeenCalled();
   });
 });

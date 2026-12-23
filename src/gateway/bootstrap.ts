@@ -186,7 +186,11 @@ export async function bootstrapGateway(
   wireHostSessionEvents(ctx, manager, outbound, mediaReview);
   onHostAgentTurnStopping<DshAgent>(ctx, async ({ agent, signal }) => {
     if (outbound.isSilentCapturing(agent.session.id)) return;
-    if (manager.findByAgent(agent)) await mediaReview.stopping(agent, signal);
+    const record = manager.findByAgent(agent);
+    if (!record) return;
+    await mediaReview.stopping(agent, signal);
+    // compactRegion 要求 turn 仍处于打开状态；必须等待事务结束再让宿主写 turn/end。
+    if (record.scope === 'group') await manager.maybeAutoCompact(record, signal);
   });
 
   // ── 出站流式：agent/assistant-stream → 流式帧路由 ──

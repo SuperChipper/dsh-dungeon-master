@@ -67,6 +67,8 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
         return { kind: 'noop' as const };
       }
 
+      const busy = '正在切换人设，模型未更改，请稍后重试。';
+      if (manager.getPersonaSwitchState(scope, peerId) === 'transitioning') return busy;
       // /model reset：清掉这个会话的覆盖，回到配置默认路由。
       // 没有这一步，/model 写进去的 per-chat 覆盖就是单向的，永远回不去。
       if (args === 'reset' || args === 'clear' || args === '默认') {
@@ -154,6 +156,7 @@ ${sameProvider.length > 0 ? `${provider} 下可选` : '全部可选'}: ${near ||
         }
       }
 
+      if (manager.getPersonaSwitchState(scope, peerId) === 'transitioning') return busy;
       await manager.setModelOverride(scope, peerId, {
         provider,
         model,

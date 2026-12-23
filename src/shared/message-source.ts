@@ -4,12 +4,22 @@ import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm';
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'im-qqbot': { kind: 'im-qqbot' };
+    'qqbot-media-review': { kind: 'qqbot-media-review' };
     'qqbot-persona-handoff': { kind: 'qqbot-persona-handoff'; form: 'recall' };
+    'qqbot-session-handoff': { kind: 'qqbot-session-handoff'; form: 'recall'; supplement?: true };
     'qqbot-notes-recall': { kind: 'qqbot-notes-recall'; form: 'notice'; summary: string };
   }
 }
 
 export const QQBOT_MESSAGE_SOURCE = { kind: 'im-qqbot' } as const;
+export const MEDIA_REVIEW_SOURCE = { kind: 'qqbot-media-review' } as const;
+
+export function createSessionHandoffMessage(text: string, supplement = false) {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: 'qqbot-session-handoff', form: 'recall', ...(supplement ? { supplement: true as const } : {}) },
+  });
+}
 
 export function createPersonaHandoffMessage(text: string) {
   return createUserMessage({

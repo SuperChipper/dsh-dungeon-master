@@ -87,6 +87,7 @@ describe('video watch scope', () => {
     const h = watching();
     h.add(call(0, 120)); h.add(call(900, 1148));
     await h.finish('只看了前面。');
+    expect(h.steer.mock.calls[0]?.[0].source).toEqual({ kind: 'qqbot-media-review' });
     expect(JSON.stringify(h.steer.mock.calls[0])).toContain('start_seconds=120, end_seconds=900');
     h.add(call(110, 410)); h.add(call(410, 710));
     await h.finish('挺好。');

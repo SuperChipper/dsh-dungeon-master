@@ -649,6 +649,22 @@ describe('bind-routes', () => {
     }
   });
 
+  it('旧配置中的比例不启用私聊后台压缩，显式打开才启用', () => {
+    const legacy = { autoCompactTokens: 270000, autoCompactPrivateRatio: 0.5 };
+    expect(ConfigSchema(legacy as never)).toMatchObject({ ...legacy, autoCompactPrivate: false });
+    expect(ConfigSchema({ ...legacy, autoCompactPrivate: true } as never).autoCompactPrivate).toBe(true);
+  });
+
+  it.each([true, false])('POST config：私聊后台压缩开关 %s 可单独保存', async (autoCompactPrivate) => {
+    const update = vi.fn(() => true);
+    const { routes } = createHarness({ onUpdateConfig: update });
+    const res = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' },
+      JSON.stringify({ autoCompactPrivate })), res);
+    expect(res.statusCode).toBe(200);
+    expect(update).toHaveBeenCalledWith({ autoCompactPrivate });
+  });
+
   it('POST config：私聊压缩比例与工具链推迟开关通过校验并写入', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (value) => { updates.push(value); return true; } });
@@ -673,7 +689,7 @@ describe('bind-routes', () => {
     { idleCompactMinutes: -1 }, { idleCompactMinutes: 1441 }, { idleCompactMinutes: '20' },
     { idleCompactTokens: 1.5 }, { idleCompactTokens: 1_000_001 }, { idleCompactProviders: 5 },
     { autoCompactPrivateRatio: -0.1 }, { autoCompactPrivateRatio: 0.95 }, { autoCompactPrivateRatio: '0.5' },
-    { autoCompactDeferOnTools: 'yes' },
+    { autoCompactPrivate: 'false' }, { autoCompactDeferOnTools: 'yes' },
   ])('POST config：压缩配置非法值被拒 %j', async (body) => {
     const update = vi.fn(() => true);
     const { routes } = createHarness({ onUpdateConfig: update });

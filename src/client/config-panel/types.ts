@@ -115,7 +115,7 @@ export type ConfigWire = Partial<Pick<Config.ImQQBotConfig,
   'groupTriggerMode' | 'requireMention' | 'streaming' | 'showToolResults' | 'debug'
   | 'provider' | 'model' | 'preset' | 'groupPrompt' | 'directPrompt' | 'groupReplyProbability'
   | 'historyLimit' | 'sessionIdleTimeout' | 'textChunkLimit' | 'maxQueue' | 'steerWindowMs'
-  | 'processingTimeoutMs' | 'askTimeoutMs' | 'autoCompactTokens' | 'autoCompactPrivateRatio'
+  | 'processingTimeoutMs' | 'askTimeoutMs' | 'autoCompactTokens' | 'autoCompactPrivate' | 'autoCompactPrivateRatio'
   | 'autoCompactDeferOnTools' | 'idleCompactMinutes' | 'idleCompactTokens' | 'idleCompactProviders'
   | 'tmpDir' | 'tmpTtlHours' | 'tmpMaxTotalMB' | 'ownerOpenid' | 'adminOpenids' | 'cwd'
 >> & {
@@ -141,6 +141,18 @@ export type ConfigWire = Partial<Pick<Config.ImQQBotConfig,
 };
 
 export type PatchFn = <K extends keyof ConfigWire>(key: K, value: ConfigWire[K]) => void;
+
+export function patchConfigField<K extends keyof ConfigWire>(
+  form: ConfigWire, initial: ConfigWire, key: K, value: ConfigWire[K],
+): ConfigWire {
+  const next = { ...form, [key]: value };
+  // 比例输入框隐藏时丢弃未保存的编辑，避免不可见的越界值挡住整个表单。
+  if (key === 'autoCompactPrivate' && value === false) {
+    if (initial.autoCompactPrivateRatio === undefined) delete next.autoCompactPrivateRatio;
+    else next.autoCompactPrivateRatio = initial.autoCompactPrivateRatio;
+  }
+  return next;
+}
 
 /** 让控件读写同一字段。需要换算单位、清理文本或联动其他字段时仍显式传 onChange。 */
 export function bindFields<T extends object>(group: T, update: (next: T) => void) {
