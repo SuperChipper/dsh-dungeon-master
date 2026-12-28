@@ -8,6 +8,7 @@
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import { getScopePeer, sendMarkdownChunked, PLUGIN_VERSION } from '../shared/index.ts';
 import { renderHostCommandCatalogLines } from '../features/host-commands.ts';
+import { QUEUE_PREFIX } from './queue.ts';
 
 /** /bot-help — 分组查看所有指令 */
 export function helpCommand(
@@ -27,7 +28,7 @@ export function helpCommand(
         (cmd.category === 'agent' ? agentCmds : qqbotCmds).push(cmd);
       }
 
-      const render = (cmds: CategorizedCommand[]): string[] => {
+      const render = (cmds: Pick<CategorizedCommand, 'name' | 'description'>[]): string[] => {
         const out: string[] = [];
         for (const cmd of cmds) {
           const name = Array.isArray(cmd.name) ? cmd.name[0] : cmd.name;
@@ -43,7 +44,7 @@ export function helpCommand(
       const lines: string[] = ['### 🤖 QQ 机器人指令', ''];
 
       if (agentCmds.length > 0) {
-        lines.push('**通用能力**', '', ...render(agentCmds), '');
+        lines.push('**通用能力**', '', ...render([...agentCmds, QUEUE_PREFIX]), '');
       }
       if (hostLines.length > 0) {
         lines.push('**DSH 宿主命令（动态发现）**', '', ...hostLines, '');

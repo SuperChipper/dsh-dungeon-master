@@ -1,4 +1,5 @@
 import type { Middleware, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
+import { shouldSteerTurn, type TurnMessageMode } from '../features/turn-message.ts';
 import { setTurnSlot, type SteerableTurn } from '../transport/turn-steer.ts';
 
 interface Waiter {
@@ -22,7 +23,7 @@ interface TargetQueue {
   windowAnchorAt: number;
   submitChain: Promise<void>;
   activeTurn?: SteerableTurn;
-  inFlightSteers: number;
+  inFlightSteers: Set<MiddlewareContext>;
   closing: boolean;
   extraRuns: Promise<void>[];
   refreshTimeout?: () => void;
@@ -37,9 +38,13 @@ export interface SerialMergeOptions {
   maxQueue: number;
   maxProcessingMs: number;
   onMerge: (buffered: MiddlewareContext[]) => MiddlewareContext;
+  /** 轮中新消息的默认处理方式，缺省保留短时插话 */
+  turnMessageMode?: TurnMessageMode;
+  /** 仅在真正确认入队或队满拒绝时通知，空闲直接开轮不通知 */
+  onQueue?: (ctx: MiddlewareContext, status: 'queued' | 'full') => void;
   /** 短时自动 steer 时间窗（毫秒，支持函数动态读取最新配置；<=0 关闭） */
   steerWindowMs?: number | (() => number);
-  /** 判断当前入站消息是否允许触发短时自动 steer（群聊显式 @bot / 私聊连发） */
+  /** 判断当前入站消息是否允许触发自动 steer（群聊显式 @bot / 私聊连发） */
   canSteer?: (ctx: MiddlewareContext) => boolean;
   /**
    * 查询目标会话当前是否存在“队列外正在运行的回合”（如 Web 端输入、/dnd end 后台备团、按钮唤醒）。
@@ -87,7 +92,7 @@ async function drainSteers(queue: TargetQueue): Promise<void> {
       queue.submitChain === chain
       && queue.extraRuns.length === 0
       && !queue.activeTurn?.isRunning()
-      && queue.inFlightSteers === 0
+      && queue.inFlightSteers.size === 0
     ) {
       break;
     }
@@ -98,7 +103,7 @@ async function drainSteers(queue: TargetQueue): Promise<void> {
 /**
  * SDK 1.0.5 的 merge 分支在唤醒 survivor 后就释放锁，survivor 也没有 watchdog。
  * 把同一把锁直接交给下一批，直到它自己的下游链收敛，避免慢工具期间并发 followup；
- * 同时支持短时间窗口内的显式 @bot / 私聊补充消息通过 submitChain 有序打断并 steer 当前回合，
+ * 同时支持显式 @bot / 私聊补充消息通过 submitChain 有序打断并 steer 当前回合，
  * 并在检测到队列外活跃回合时先等其收敛再把期间新增消息合并为一轮。
  */
 export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandle {
@@ -144,6 +149,7 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
       waitingQueue.pending.push(waiter);
       ctx.signal.addEventListener('abort', abort, { once: true });
       onEnqueued?.();
+      options.onQueue?.(ctx, 'queued');
     });
   }
 
@@ -151,6 +157,14 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
     if (ctx.signal.aborted) return;
     const target = ctx.message.replyTarget;
     const key = `${target.scope}:${target.targetId}`;
+    // 群记忆在入队之前已写入。等附件下载完再读队列，排除尚待独立处理的后续输入。
+    const pendingMessageIds = () => {
+      const current = queues.get(key);
+      return current ? [
+        ...current.pending.map(waiter => waiter.ctx.message.messageId),
+        ...Array.from(current.inFlightSteers, item => item.message.messageId),
+      ] : [];
+    };
     let queue = queues.get(key);
     if (queue === undefined) {
       const external = options.getExternalTurn?.({ scope: target.scope, targetId: target.targetId });
@@ -160,7 +174,7 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
           pending: [],
           windowAnchorAt: Date.now(),
           submitChain: Promise.resolve(),
-          inFlightSteers: 0,
+          inFlightSteers: new Set(),
           closing: true,
           extraRuns: [],
         };
@@ -176,27 +190,26 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
           pending: [],
           windowAnchorAt: Date.now(),
           submitChain: Promise.resolve(),
-          inFlightSteers: 0,
+          inFlightSteers: new Set(),
           closing: false,
           extraRuns: [],
         };
         queues.set(key, queue);
       }
     } else {
-      const windowMs = resolveSteerWindowMs(options.steerWindowMs);
-      const steerable = windowMs > 0
-        && !queue.closing
-        && (options.canSteer?.(ctx) ?? false)
-        && Date.now() - queue.windowAnchorAt <= windowMs;
+      if (queue.pending.length + queue.inFlightSteers.size >= options.maxQueue) {
+        ctx.log.warn?.(`[concurrency:merge] queue full for ${key}`);
+        ctx.stop('concurrency:merge-full');
+        options.onQueue?.(ctx, 'full');
+        return;
+      }
+      const steerable = !queue.closing
+        && shouldSteerTurn(options.turnMessageMode, resolveSteerWindowMs(options.steerWindowMs), Date.now() - queue.windowAnchorAt)
+        && (options.canSteer?.(ctx) ?? false);
 
       if (steerable) {
-        if (queue.pending.length + queue.inFlightSteers >= options.maxQueue) {
-          ctx.log.warn?.(`[concurrency:merge] queue full for ${key}`);
-          ctx.stop('concurrency:merge-full');
-          return;
-        }
         const activeQueue = queue;
-        activeQueue.inFlightSteers++;
+        activeQueue.inFlightSteers.add(ctx);
         const prevSubmit = activeQueue.submitChain;
         const currentSubmit = createDeferred();
         activeQueue.submitChain = currentSubmit.promise;
@@ -206,7 +219,7 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
           if (activeQueue.activeTurn !== undefined && activeQueue.activeTurn.isRunning()) {
             activeQueue.windowAnchorAt = Date.now();
             activeQueue.refreshTimeout?.();
-            setTurnSlot(ctx, { role: 'steer', target: activeQueue.activeTurn });
+            setTurnSlot(ctx, { role: 'steer', target: activeQueue.activeTurn, pendingMessageIds });
             await next();
           } else {
             // 前序消息未进入 agent 回合（如空消息提前返回）或刚巧结束：升级为当前锁内的 owner 执行
@@ -214,6 +227,7 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
             activeQueue.refreshTimeout?.();
             setTurnSlot(ctx, {
               role: 'owner',
+              pendingMessageIds,
               attach(turn) {
                 activeQueue.activeTurn = turn;
                 activeQueue.windowAnchorAt = Date.now();
@@ -225,17 +239,12 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
             await run;
           }
         } finally {
-          activeQueue.inFlightSteers--;
+          activeQueue.inFlightSteers.delete(ctx);
           currentSubmit.resolve();
         }
         return;
       }
 
-      if (queue.pending.length + queue.inFlightSteers >= options.maxQueue) {
-        ctx.log.warn?.(`[concurrency:merge] queue full for ${key}`);
-        ctx.stop('concurrency:merge-full');
-        return;
-      }
       const admitted = await enqueueWaiter(queue, ctx);
       if (!admitted) return;
     }
@@ -249,6 +258,7 @@ export function createSerialMerge(options: SerialMergeOptions): SerialMergeHandl
     activeQueue.extraRuns = [];
     setTurnSlot(ctx, {
       role: 'owner',
+      pendingMessageIds,
       attach(turn) {
         activeQueue.activeTurn = turn;
         activeQueue.windowAnchorAt = Date.now();

@@ -1,5 +1,6 @@
 import { createElement, Fragment, type ReactNode } from 'react';
 import type { GroupTriggerMode } from '../../config.ts';
+import { DEFAULT_STEER_WINDOW_MS, DEFAULT_TURN_MESSAGE_MODE, type TurnMessageMode } from '../../features/turn-message.ts';
 import { AreaRow, FieldRow, ListRow, NumberRow, SegmentedRow, SelectRow, SwitchRow } from './controls.ts';
 import type { ModelCatalogState } from './model-catalog.ts';
 import { ModelRoutePicker } from './model-picker.ts';
@@ -8,7 +9,9 @@ import {
   GROUP_TRIGGER_OPTIONS,
   MODE_OPTIONS,
   REPLY_JUDGE_DEFAULTS,
+  TURN_MESSAGE_OPTIONS,
   type AccessControlWire,
+  type AccessMode,
   type CleanupWire,
   bindFields,
   type ConfigWire,
@@ -54,7 +57,7 @@ export function QuickStartCoreSection({
 
   return createElement(Fragment, null,
     createElement('div', { className: 'imqb2-group-title' }, '快速上手'),
-    createElement(SegmentedRow, {
+    createElement(SegmentedRow<AccessMode>, {
       label: '私聊权限', value: access.c2cMode, options: MODE_OPTIONS,
       help: '白名单模式下若名单为空将默认拒绝全部私聊（fail-closed）；主人 openid 始终不受限',
       onChange: (v) => { patch('access', { ...access, c2cMode: v }); },
@@ -66,7 +69,7 @@ export function QuickStartCoreSection({
           onChange: (v) => { patch('access', { ...access, c2cAllow: v.split('\n').map((s) => s.trim()) }); },
         })
       : null,
-    createElement(SegmentedRow, {
+    createElement(SegmentedRow<AccessMode>, {
       label: '群聊权限', value: access.groupMode, options: MODE_OPTIONS,
       help: '控制哪些 QQ 群可与机器人互动；白名单为空时默认不放行任何群',
       onChange: (v) => { patch('access', { ...access, groupMode: v }); },
@@ -126,7 +129,7 @@ export function QuickStartCoreSection({
         model: judge.model,
         reasoningEffort: judge.reasoningEffort,
         supportsReasoning: true,
-        highlightImageCapable: true,
+        highlightInput: 'image',
         emptyLabel: '跟随当前群主模型',
         inheritedRoute: inheritedPrimaryRoute,
         emptyEffortLabel: '自动选最低档',
@@ -174,6 +177,7 @@ export function AdvancedSessionSection({
   modelCatalog: ModelCatalogState;
 }): ReactNode {
   const fileAccess = form.fileAccess ?? { sensitivePaths: [] };
+  const turnMessageMode = form.turnMessageMode ?? DEFAULT_TURN_MESSAGE_MODE;
   const toolAccess: ToolAccessWire = form.toolAccess ?? {
     enabled: true, fullAccessGroups: [], fullAccessUsers: [], readRoots: [],
   };
@@ -250,6 +254,21 @@ export function AdvancedSessionSection({
       help: 'QQ 单条约 5000 字符上限，长回复会拆成多条',
       onChange: (v) => { patch('textChunkLimit', v); },
     }),
+    createElement(SegmentedRow<TurnMessageMode>, {
+      label: '轮中收到新消息', value: turnMessageMode, options: TURN_MESSAGE_OPTIONS,
+      help: ({
+        queue: '等本轮结束后合并处理。想立即补充时，发送 /steer 内容。',
+        steer: '整轮都可插话，正在执行的工具会先完成。想留到下一轮时，发送 /queue 内容。',
+        window: '短时间内连发会插入当前轮，超时后排队。可用 /queue 内容 或 /steer 内容 单独指定。',
+      })[turnMessageMode] + '群聊需明确 @ 机器人才能插话。',
+      onChange: (v) => { patch('turnMessageMode', v); },
+    }),
+    turnMessageMode === 'window' && createElement(NumberRow, {
+      label: '插话窗口（毫秒）', value: form.steerWindowMs ?? DEFAULT_STEER_WINDOW_MS,
+      min: 0, max: 300000, step: 1,
+      help: '从上次提交消息起计算，默认 10000 毫秒（10 秒）。设为 0 时始终排队。',
+      onChange: (v) => { patch('steerWindowMs', v); },
+    }),
     createElement(NumberRow, {
       label: '并发队列上限', value: form.maxQueue ?? 20,
       min: 1, max: 100, step: 1,
@@ -257,20 +276,14 @@ export function AdvancedSessionSection({
       onChange: (v) => { patch('maxQueue', v); },
     }),
     createElement(NumberRow, {
-      label: '短时插话打断窗口（毫秒）', value: form.steerWindowMs ?? 10000,
-      min: 0, max: 300000, step: 1000,
-      help: '该时间窗内群聊显式 @bot 或私聊连发会自动打断当前思考并追加（steer）；0 = 关闭',
-      onChange: (v) => { patch('steerWindowMs', v); },
-    }),
-    createElement(NumberRow, {
       label: '单次处理超时（毫秒）', value: form.processingTimeoutMs ?? 1800000,
-      min: 10000, max: 21600000, step: 60000,
+      min: 10000, max: 21600000, step: 10000,
       help: '超时中断当前 LLM 调用',
       onChange: (v) => { patch('processingTimeoutMs', v); },
     }),
     createElement(NumberRow, {
       label: '待答问题超时（毫秒）', value: form.askTimeoutMs ?? 300000,
-      min: 10000, max: 21600000, step: 30000,
+      min: 10000, max: 21600000, step: 10000,
       help: 'ask_user_question 等待用户回答的上限',
       onChange: (v) => { patch('askTimeoutMs', v); },
     }),
@@ -334,7 +347,7 @@ export function AdvancedSessionSection({
     }),
     createElement(NumberRow, {
       label: '单张表情大小上限（字节）', ...stickersFields.value('maxBytes'),
-      min: 1024, max: 104857600, step: 1048576,
+      min: 1024, max: 104857600, step: 1024,
       help: '默认 8388608（8 MB）；超限图片不会自动收藏',
     }),
     createElement(NumberRow, {
@@ -351,7 +364,8 @@ export function AdvancedSessionSection({
       model: form.model ?? '',
       emptyLabel: '继承宿主默认',
       inheritedRoute: modelCatalog.data?.default ?? null,
-      help: 'QQ 会话默认使用的宿主模型（直接读取 DSH 已配置的 Provider 目录）；主人/管理员可在 QQ 用 /model 按会话临时切换，切换人设时会保留当前会话实际选用的模型',
+      highlightInput: 'audio',
+      help: '「支持音频」表示宿主目录声明该模型能接收音频。主人或管理员可用 /model 按会话切换，切换人设时保留会话选用的模型。',
       onChange: ({ provider, model }) => {
         patch('provider', provider);
         patch('model', model);

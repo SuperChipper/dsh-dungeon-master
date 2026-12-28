@@ -1,4 +1,5 @@
 import type * as Config from '../../config.ts';
+import { DEFAULT_TURN_MESSAGE_MODE, TURN_MESSAGE_MODES, type TurnMessageMode } from '../../features/turn-message.ts';
 
 // 表单只显式选取可见字段。嵌套配置单独投影，保留旧配置可能缺组的兼容性。
 export type AccessControlWire = Pick<Config.AccessControlConfig,
@@ -22,7 +23,7 @@ export type AsrFallbackWire = Pick<Config.AsrFallbackConfig,
   'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'timeoutMs'
 >;
 export type AsrWire = Pick<Config.AsrConfig,
-  'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'chatBaseUrl' | 'chatModel' | 'chatApiKeyEnv'
+  'native' | 'enabled' | 'baseUrl' | 'apiKeyEnv' | 'model' | 'chatBaseUrl' | 'chatModel' | 'chatApiKeyEnv'
   | 'chatReasoningEffort' | 'preferQQ' | 'timeoutMs'
 > & {
   /** 允许旧配置中未识别的模式原样回显。 */
@@ -115,7 +116,7 @@ export type DndWire = Pick<Config.DndConfig,
 export type ConfigWire = Partial<Pick<Config.ImQQBotConfig,
   'groupTriggerMode' | 'requireMention' | 'streaming' | 'showToolResults' | 'debug'
   | 'provider' | 'model' | 'preset' | 'groupPrompt' | 'directPrompt' | 'groupReplyProbability'
-  | 'historyLimit' | 'sessionIdleTimeout' | 'textChunkLimit' | 'maxQueue' | 'steerWindowMs'
+  | 'historyLimit' | 'sessionIdleTimeout' | 'textChunkLimit' | 'maxQueue' | 'turnMessageMode' | 'steerWindowMs'
   | 'processingTimeoutMs' | 'askTimeoutMs' | 'autoCompactTokens' | 'autoCompactPrivate' | 'autoCompactPrivateRatio'
   | 'autoCompactDeferOnTools' | 'idleCompactMinutes' | 'idleCompactTokens' | 'idleCompactProviders'
   | 'tmpDir' | 'tmpTtlHours' | 'tmpMaxTotalMB' | 'ownerOpenid' | 'adminOpenids' | 'cwd'
@@ -151,6 +152,10 @@ export function patchConfigField<K extends keyof ConfigWire>(
   if (key === 'autoCompactPrivate' && value === false) {
     if (initial.autoCompactPrivateRatio === undefined) delete next.autoCompactPrivateRatio;
     else next.autoCompactPrivateRatio = initial.autoCompactPrivateRatio;
+  }
+  if (key === 'turnMessageMode' && value !== 'window') {
+    if (initial.steerWindowMs === undefined) delete next.steerWindowMs;
+    else next.steerWindowMs = initial.steerWindowMs;
   }
   return next;
 }
@@ -197,6 +202,14 @@ export const MODE_OPTIONS: ReadonlyArray<{ value: AccessMode; label: string }> =
   { value: 'allowlist', label: '白名单' },
   { value: 'disabled', label: '禁用' },
 ];
+
+const TURN_MESSAGE_LABELS = { queue: '排队', steer: '插话', window: '短时插话' } satisfies Record<TurnMessageMode, string>;
+export const TURN_MESSAGE_OPTIONS = TURN_MESSAGE_MODES.map(value => ({ value, label: TURN_MESSAGE_LABELS[value] }));
+
+export function summarizeTurnMessages(form: ConfigWire): string {
+  const mode = form.turnMessageMode ?? DEFAULT_TURN_MESSAGE_MODE;
+  return mode === 'window' && form.steerWindowMs === 0 ? '排队' : TURN_MESSAGE_LABELS[mode];
+}
 
 export const GROUP_TRIGGER_OPTIONS: Array<{ value: Config.GroupTriggerMode; label: string }> = [
   { value: 'mention', label: '仅 @ 回复（mention）' },
@@ -358,7 +371,8 @@ export function summarizeDndAdvanced(form: ConfigWire): string {
 export function summarizeMediaDrawer(form: ConfigWire): string {
   const active: string[] = [];
   if (form.vision?.enabled || form.vision?.native) active.push('视觉');
-  if (form.asr?.enabled) active.push('语音识别');
+  if (form.media?.enabled !== false && form.asr?.native !== false) active.push('原生语音优先');
+  if (form.asr?.enabled) active.push('在线转写');
   if (form.speak?.enabled) active.push('语音合成');
   if (form.imageGen?.enabled) active.push('生图');
   return active.length > 0 ? active.join(' · ') : '默认仅基础下载';

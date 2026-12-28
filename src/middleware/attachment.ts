@@ -1,15 +1,15 @@
 /**
- * 富媒体下载中间件 — 在中间件链中下载 image/video/file 附件，并按 asr 配置转写语音
+ * 富媒体下载中间件 — 在中间件链中下载 image/video/file 附件。
+ * QQ 语音留给 handleInbound 在选定实际会话后决定是否需要转写。
  *
- * 结果写入 ctx.state.downloadedFiles / processedAttachments，供 handleInbound 读取。
+ * 结果写入 ctx.state.downloadedFiles / downloadedQuoteFiles，供 handleInbound 读取。
  * 下载失败不阻断消息（记录告警后放行），确保附件异常不影响正常文本处理。
  */
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
-import { classifyContentType, downloadMediaAttachments } from '../transport/attachment.ts';
-import { transcribeVoice } from '../media/asr.ts';
+import { downloadMediaAttachments } from '../transport/attachment.ts';
 import { downloadForwardImages, extractForwardImages } from '../media/forward-images.ts';
-import type { AsrConfig, ImQQBotConfig } from '../config.ts';
-import type { Logger, ProcessedAttachment, QuotedAttachment, RawAttachment } from '../types.ts';
+import type { ImQQBotConfig } from '../config.ts';
+import type { Logger, QuotedAttachment, RawAttachment } from '../types.ts';
 
 export function attachmentProcessor(config: ImQQBotConfig, logger: Logger) {
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
@@ -46,13 +46,6 @@ export function attachmentProcessor(config: ImQQBotConfig, logger: Logger) {
         .catch((err: unknown) => {
           if (!signal?.aborted) logger.warn(`im-qqbot: attachment download failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
-      config.asr.enabled
-        ? transcribeVoices(msg.attachments, config.asr, logger, transcribeVoice, signal)
-            .then((processed) => { ctx.state.processedAttachments = processed; })
-            .catch((err: unknown) => {
-              if (!signal?.aborted) logger.warn(`im-qqbot: voice transcription failed: ${err instanceof Error ? err.message : String(err)}`);
-            })
-        : Promise.resolve(),
       quoteAttachments && quoteAttachments.length > 0
         ? (() => {
             const rawQuote = quoteAttachments
@@ -81,43 +74,4 @@ export function attachmentProcessor(config: ImQQBotConfig, logger: Logger) {
 
     await next();
   };
-}
-
-/**
- * 转写当前消息的语音附件：preferQQ 时 QQ 自带 asr_refer_text 直接采用，否则调用在线 ASR。
- * 服务连不上且没有 QQ 文本时记 asrOffline，handleInbound 据此让模型直接告知用户；其它失败不入结果，回退为语音链接。
- */
-export async function transcribeVoices(
-  attachments: RawAttachment[] | undefined,
-  asr: AsrConfig,
-  logger: Logger,
-  transcribe: typeof transcribeVoice = transcribeVoice,
-  signal?: AbortSignal,
-): Promise<ProcessedAttachment[]> {
-  const results: ProcessedAttachment[] = [];
-  for (const att of attachments ?? []) {
-    if (signal?.aborted) break;
-    if (classifyContentType(att.content_type) !== 'voice') continue;
-    const qqText = att.asr_refer_text?.trim();
-    if (qqText && asr.preferQQ) {
-      results.push({ type: 'voice', filename: att.filename, url: att.url, voiceText: qqText, voiceSource: 'asr' });
-      continue;
-    }
-    const transcript = await transcribe(att, asr, logger, signal);
-    if (transcript && 'text' in transcript) {
-      results.push({
-        type: 'voice',
-        filename: att.filename,
-        url: att.url,
-        voiceText: transcript.text,
-        voiceSource: 'stt',
-        duration: transcript.duration,
-      });
-    } else if (qqText) {
-      results.push({ type: 'voice', filename: att.filename, url: att.url, voiceText: qqText, voiceSource: 'asr' });
-    } else if (transcript?.offline) {
-      results.push({ type: 'voice', filename: att.filename, url: att.url, voiceSource: 'fallback', asrOffline: true });
-    }
-  }
-  return results;
 }

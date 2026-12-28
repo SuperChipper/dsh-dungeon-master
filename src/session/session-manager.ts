@@ -41,8 +41,10 @@ import {
 } from '../host-adapter/index.ts';
 import { loadNativeImageBlock, type AttachmentStoreLike } from '../media/native-image.ts';
 import {
+  canStoreNativeFiles,
   resolveNativeMediaLimits,
   saveLocalFileAttachment,
+  saveVoiceAttachment,
   toFileContentBlock,
   type FileAttachmentStoreLike,
   type NativeMediaLimits,
@@ -2116,23 +2118,29 @@ export class SessionManager {
     provider: string,
     model: string,
     kind: 'audio' | 'video',
+    signal?: AbortSignal,
   ): Promise<NativeMediaLimits | undefined> {
-    const llm = this.ctx.get('llm') as NativeMediaLlmLike | undefined;
-    return resolveNativeMediaLimits(llm, provider, model, kind);
+    if (!canStoreNativeFiles(getHostService<FileAttachmentStoreLike>(this.ctx, 'attachments'))) return undefined;
+    const llm = getHostService<NativeMediaLlmLike>(this.ctx, 'llm');
+    return resolveNativeMediaLimits(llm, provider, model, kind, signal, { requireAdapterLimits: kind === 'audio' });
   }
 
-  /** 原生读音视频：把本地音频/视频提交为持久化 FileBlock，失败或超限时返回 undefined 回退文本路径 */
-  async createNativeMediaBlock(path: string, maxBytes: number): Promise<ContentBlock | undefined> {
-    const attachments = this.ctx.get('attachments') as FileAttachmentStoreLike | undefined;
+  /** 原生音视频文件或已解码的 QQ 语音。失败或超限时由入站层回退。 */
+  async createNativeMediaBlock(
+    source: string | { data: Uint8Array; name: string },
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<ContentBlock | undefined> {
+    const attachments = getHostService<FileAttachmentStoreLike>(this.ctx, 'attachments');
     if (attachments === undefined) return undefined;
     try {
-      const ref = await saveLocalFileAttachment(attachments, path, {
-        maxBytes,
-        verifySignature: true,
-      });
+      const ref = typeof source === 'string'
+        ? await saveLocalFileAttachment(attachments, source, { maxBytes, verifySignature: true, signal })
+        : await saveVoiceAttachment(attachments, source, maxBytes, signal);
+      if (signal?.aborted) return undefined;
       return ref === undefined ? undefined : toFileContentBlock(ref);
     } catch (err) {
-      this.logger.warn(`im-qqbot: 原生音视频附件创建失败，回退到本地路径: ${err instanceof Error ? err.message : String(err)}`);
+      if (!signal?.aborted) this.logger.warn(`im-qqbot: 原生音视频附件创建失败: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
     }
   }

@@ -1,9 +1,8 @@
 /**
- * 在线语音识别 — 把 QQ 语音转成文本，供纯文本模型理解。
+ * QQ 语音下载与解码。原生输入和在线转写共用同一份音频。
  *
  * 两种协议（`asr.mode`）：
- * - `chat`（默认）：POST {baseUrl}/chat/completions + input_audio，端点/凭证取自 `QQBOT_TRANSCRIBE_*`，
- *   默认是 opencode-go 的 mimo-v2.6-flash。订阅额度覆盖，不需要单独的 ASR key，本机 whisper 已退役。
+ * - `chat`（默认）：POST {baseUrl}/chat/completions + input_audio，端点/凭证取自配置或 `QQBOT_TRANSCRIBE_*`。
  * - `openai`：POST {baseUrl}/audio/transcriptions（multipart: file + model），
  *   SiliconFlow / Groq / OpenAI / 自建 whisper 服务都能直接换用。
  * 两种都能再配一个 `fallback`，主接口连不上或 5xx 时改走它。
@@ -17,7 +16,7 @@ import type { Logger, RawAttachment } from '../types.ts';
 import { fetchSafe } from '../transport/attachment.ts';
 
 /** 语音下载上限：QQ 语音最长 60s，10MB 足够 */
-const MAX_VOICE_BYTES = 10 * 1024 * 1024;
+export const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 /** SILK 解码采样率（QQ 语音为 24kHz） */
 const SILK_SAMPLE_RATE = 24000;
 
@@ -47,17 +46,41 @@ export function pcmToWav(pcm: Uint8Array, sampleRate: number): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
-/** 把语音字节转成 ASR 接口能吃的音频（SILK → WAV，WAV 原样，其他格式按原文件名上传） */
+export interface VoiceAudio { data: Buffer; name: string; duration?: number }
+
+/** SILK → WAV，WAV 原样，其他格式保留原文件名供转写接口判断。 */
 export async function toUploadableAudio(
   bytes: Buffer,
   filename: string,
-): Promise<{ data: Buffer; name: string; duration?: number }> {
+): Promise<VoiceAudio> {
   if (isWav(bytes)) return { data: bytes, name: 'voice.wav' };
   if (isSilk(bytes)) {
     const { data, duration } = await decode(bytes, SILK_SAMPLE_RATE);
     return { data: pcmToWav(data, SILK_SAMPLE_RATE), name: 'voice.wav', duration: Math.round(duration / 1000) };
   }
   return { data: bytes, name: filename || 'voice.amr' };
+}
+
+/** QQ 的 WAV 链接可能已过期或返回错误页，此时仍可从原语音解码。 */
+export async function downloadVoiceAudio(
+  att: RawAttachment,
+  signal?: AbortSignal,
+  maxBytes = MAX_VOICE_BYTES,
+): Promise<VoiceAudio | undefined> {
+  const wav = typeof att.voice_wav_url === 'string' ? att.voice_wav_url.trim() : '';
+  const sources = new Set([wav, att.url].filter(Boolean));
+  for (const url of sources) {
+    try {
+      const bytes = await fetchSafe(url, maxBytes, { signal });
+      if (!bytes.length || (url === wav && url !== att.url && !isWav(bytes))) continue;
+      const audio = await toUploadableAudio(bytes, att.filename);
+      signal?.throwIfAborted();
+      return audio;
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+  return undefined;
 }
 
 /** 转写服务连不上（拒绝连接 / 找不到主机），区别于超时和 HTTP 错误 */
@@ -256,28 +279,22 @@ export async function requestTranscription(
 }
 
 /**
- * 转写一条语音附件；服务连不上返回 { offline: true }，其它失败或识别为空返回 undefined。
+ * 转写一段已下载的语音，直传失败时复用解码结果。服务连不上返回 { offline: true }。
  */
 export async function transcribeVoice(
-  att: RawAttachment,
+  audio: VoiceAudio,
   asr: AsrConfig,
   logger: Logger,
   signal?: AbortSignal,
 ): Promise<VoiceTranscript | { offline: true } | undefined> {
-  const wavUrl = typeof att.voice_wav_url === 'string' ? att.voice_wav_url : '';
-  const url = wavUrl || att.url;
-  if (!url || signal?.aborted) return undefined;
-
   try {
-    const bytes = await fetchSafe(url, MAX_VOICE_BYTES, { signal });
-    const audio = await toUploadableAudio(bytes, att.filename);
     const text = await requestTranscription(audio, asr, logger, signal);
     if (!text) return undefined;
-    logger.debug(`im-qqbot: voice transcribed (${text.length} chars): ${att.filename}`);
+    logger.debug(`im-qqbot: voice transcribed (${text.length} chars)`);
     return { text, duration: audio.duration };
   } catch (err) {
     if (signal?.aborted) throw err;
-    logger.warn(`im-qqbot: voice transcription failed: ${att.filename} — ${err instanceof Error ? err.message : String(err)}`);
+    logger.warn(`im-qqbot: voice transcription failed: ${err instanceof Error ? err.message : String(err)}`);
     return err instanceof AsrOfflineError ? { offline: true } : undefined;
   }
 }

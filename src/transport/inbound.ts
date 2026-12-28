@@ -3,23 +3,22 @@ import { inboundOperations } from '../notes/operation-recall.ts';
  * 入站处理器 — 经 SDK 中间件链处理后的消息 → dsh Agent followup
  *
  * 内容组装逻辑：
- * - Layer 1: userContent（文本 + 语音转录）
+ * - Layer 1: userContent（文本 + 语音编号或转写）
  * - Layer 2: quotePart（引用消息块）
  * - Layer 3: userMessage（带发送者标签）
  * - Layer 4: dynamicCtx（媒体元数据）
  * - Layer 5: agentBody（history + base 拼合）
  */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { classifySessionError } from '../session/errors.ts';
 import type { SessionManager } from '../session/index.ts';
 import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
 import type { ImQQBotConfig } from '../config.ts';
-import type { ChatScope, Logger, ProcessedAttachment, QuotedAttachment, RawAttachment, ReplyTarget } from '../types.ts';
+import type { ChatScope, Logger, QuotedAttachment, RawAttachment, ReplyTarget } from '../types.ts';
 import {
   classifyContentType,
-  isVoiceContentType,
   type DownloadedFile,
   type MediaKind,
 } from './attachment.ts';
@@ -42,7 +41,8 @@ import {
 import { createForwardTagger, extractForwardImages, type ForwardImage, type TaggedForwardImage } from '../media/forward-images.ts';
 import { registerMediaRef, shortenQqMediaUrls } from '../media/media-ref-store.ts';
 import { ASR_OFFLINE_HINT } from '../media/asr.ts';
-import { nativeMediaKindForPath, type NativeMediaLimits } from '../media/native-media.ts';
+import type { VoiceInput } from '../media/voice-input.ts';
+import { appendVoiceBlocks, inboundMedia } from './inbound-media.ts';
 import { buildGifSheetNote, countGifFrames, isGifBytes, makeGifSheet, type GifSheet } from '../media/gif-sheet.ts';
 import { formatMessageTime, makeSenderLabeler, MENTION_MARK, quoteHeader, type SenderLabeler } from '../features/message-format.ts';
 import { SELF_SENDER_ID } from './self-sent.ts';
@@ -52,7 +52,7 @@ import { isSelfMention, rememberSelfMentions, renderInboundMentions } from '../f
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { runInboundTurn } from './agent-turn.ts';
 import { getTurnSlot, isSteeredContext } from './turn-steer.ts';
-import type { QqLearnTextRange } from '../features/learn-inbox.ts';
+import { isLearnRequest, type QqLearnTextRange } from '../features/learn-inbox.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -104,7 +104,7 @@ interface MiddlewareState {
   isGroupCommand?: (content: string) => boolean;
   envelope?: string;
   mention?: MentionState;
-  processedAttachments?: ProcessedAttachment[];
+  voices?: VoiceInput[];
   downloadedFiles?: DownloadedFile[];
   downloadedQuoteFiles?: DownloadedFile[];
   /** 合并转发（聊天记录）里的图片（attachmentProcessor 已下载） */
@@ -183,10 +183,13 @@ export async function handleInbound(
     : undefined;
   const excludedMessageIds = [msg.messageId, ...(mwState.mergedMessageIds ?? [])]
     .filter((id): id is string => typeof id === 'string' && id !== '');
+  const turnSlot = getTurnSlot(ctx);
+  // 尚未提交的消息也要从群历史和近期群文件中排除，但不能据此推进已读游标。
+  const historyExclusions = () => [...excludedMessageIds, ...(turnSlot?.pendingMessageIds?.() ?? [])];
   const includeHistory = (entry: HistoryEntry): boolean =>
     isBotMemoryEntry(entry) || mwState.isGroupCommand?.(entry.content ?? '') !== true;
   const history: HistoryEntry[] | undefined = isGroupTrigger
-    ? readGroupMessagesAfter(config.appId, peerId, config.historyLimit, cursorMessageId, excludedMessageIds, {
+    ? readGroupMessagesAfter(config.appId, peerId, config.historyLimit, cursorMessageId, historyExclusions(), {
       includeSelf: cursorMessageId === undefined,
       includeEntry: includeHistory,
     })
@@ -224,7 +227,6 @@ export async function handleInbound(
 
   // ── 组装 agentBody（下载结果经 mwState.downloadedFiles 提供） ──
   // 群里给模型看的发送者标签用群内短别名（#U3）；私聊只有一个对话者，引用块里称「对方」
-  const turnSlot = getTurnSlot(ctx);
   const steered = isSteeredContext(ctx);
   const aliasOf = (id: string): string => getSenderAliases().aliasFor(config.appId, peerId, id);
   const label: SenderLabeler = scope === 'group' ? makeSenderLabeler(aliasOf) : () => '对方';
@@ -233,20 +235,11 @@ export async function handleInbound(
     && !stateQuotesOf(mwState).some(q => q.attachments?.some(a => classifyContentType(a.contentType) === 'file'))) {
     bodyState.historyFileHint = await historyFileContext({
       appId: config.appId, groupId: peerId, limit: config.historyLimit, text: msg.content ?? '',
-      exclude: excludedMessageIds, fresh: history ?? [], label, media: config.media, logger, signal: ctx.signal,
+      exclude: historyExclusions(), fresh: history ?? [], label, media: config.media, logger, signal: ctx.signal,
     });
     if (ctx.signal.aborted) return;
   }
-  const assembled = await assembleAgentBody(bodyMsg, bodyState, scope, manager, history, historyImages, forwardImages, label, steered);
-  // 正文、历史、引用里的 <@openid> 统一换成 #U 编号，模型才认得出 @ 的是谁，也能照着 @ 回去
-  if (scope === 'group') rememberSelfMentions((msg as { mentions?: unknown }).mentions);
-  const agentBody = scope === 'group' && assembled
-    ? renderInboundMentions(assembled, aliasOf, (id) => isSelfMention(id, config.appId))
-    : assembled;
-
-  if (!agentBody) return;
-
-  logger.info(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
+  if (isEmptyMessage(bodyMsg.content.trim(), bodyMsg.attachments, scope === 'group', mwState.mention?.wasMentioned === true)) return;
 
   // ── 获取或创建会话 ──
   let record;
@@ -282,6 +275,21 @@ export async function handleInbound(
     return;
   }
 
+  // 会话已恢复，Web 选模、人设和战斗分流均已生效。此时才决定原生语音或在线转写。
+  const media = inboundMedia(manager, record, config, ctx.signal);
+  bodyState.voices = await media.voices(msg.attachments, logger);
+  if (ctx.signal.aborted) return;
+  const assembled = assembleAgentBody(bodyMsg, bodyState, scope, manager, history, historyImages, forwardImages, label, steered);
+  // 正文、历史、引用里的 <@openid> 统一换成 #U 编号，模型才认得出 @ 的是谁，也能照着 @ 回去
+  if (scope === 'group') rememberSelfMentions((msg as { mentions?: unknown }).mentions);
+  const agentBody = scope === 'group' && assembled
+    ? renderInboundMentions(assembled, aliasOf, (id) => isSelfMention(id, config.appId))
+    : assembled;
+
+  if (!agentBody) return;
+
+  logger.info(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
+
   // Arm before any assistant stream frame; late tool-result hooks cannot retract QQ output.
   const mediaOperations = inboundOperations(msg.content ?? '', [
     ...(msg.attachments ?? []).map(a => a.type),
@@ -302,20 +310,19 @@ export async function handleInbound(
   // For eligible private input, assembleAgentBody puts the original current text at the end.
   // Record its range before appending any media hints; never search for rendered delimiters.
   const learnTextRange = directText && scope === 'c2c' && manager.learnInbox?.allows(record)
+    // /queue 的参数是普通正文，不能因去掉前缀而把嵌套的 /learn 当作直接授权。
+    && !(ctx.state.explicitQueue && isLearnRequest(directText))
     && !mwState.senderTagged && !msg.attachments?.length
     && (mwState.mergedMessageIds?.length ?? 0) <= 1 && !manager.dndService?.active(record.sessionKey)
     // The middleware's forwardImages includes references too; only check the current input.
     && (!mwState.forwardImages?.length || extractForwardImages(directText).length === 0)
     && bodyMsg.content.trim() === directText && text === bodyWithMigration && agentBody.endsWith(directText)
     ? { start: text.length - directText.length, end: text.length } : undefined;
-  const header = (record.agent as unknown as {
-    session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } };
-  }).session?.requestHeader?.()?.config;
-  const activeProvider = header?.provider ?? config.provider ?? '';
-  const activeModel = header?.model ?? config.model ?? '';
+  const files = [...(mwState.downloadedFiles ?? []), ...(mwState.downloadedQuoteFiles ?? [])];
+  const hasImages = files.some(file => file.contentType === 'image');
   let nativeImages = false;
-  if (config.vision.native) {
-    // 旧会话可能仍是 text-only 路由；按会话实际 requestHeader 判断，不能只看全局 config。
+  if (config.vision.native && (hasImages || historyImages.length || forwardImages.length)) {
+    const { provider: activeProvider, model: activeModel } = media.currentRoute();
     nativeImages = await manager.supportsImageInput(activeProvider, activeModel);
     if (!nativeImages) {
       text += `\n[图片未原生注入：当前会话模型 ${activeProvider}/${activeModel} 不支持 image 输入；需要看图请调用 qqbot_describe_image。]`;
@@ -336,12 +343,11 @@ export async function handleInbound(
         msg.content ?? '',
         ...stateQuotesOf(mwState).map((q) => q.text ?? q.entry?.content ?? ''),
       ].join('\n'),
-      [...(mwState.downloadedFiles ?? []), ...(mwState.downloadedQuoteFiles ?? [])].some((file) => file.contentType === 'image'),
+      hasImages,
     );
     const hasNativeImage = (attachHistory && historyImages.some((image) => image.localPath !== undefined))
       || forwardImages.some((image) => image.localPath !== undefined)
-      || [...(mwState.downloadedFiles ?? []), ...(mwState.downloadedQuoteFiles ?? [])]
-        .some((file) => file.contentType === 'image');
+      || hasImages;
     if (hasNativeImage) {
       content.push({
         type: 'text' as const,
@@ -363,12 +369,8 @@ export async function handleInbound(
       historyAttached++;
     }
 
-    const images = [
-      ...(mwState.downloadedFiles ?? []),
-      ...(mwState.downloadedQuoteFiles ?? []),
-    ];
     let currentLabeled = false;
-    for (const file of images) {
+    for (const file of files) {
       if (file.contentType !== 'image' || seen.has(file.localPath)) continue;
       seen.add(file.localPath);
       // 动图先抽帧拼宫格：宿主的图片归一化只留单帧，动画会整个丢掉
@@ -396,71 +398,8 @@ export async function handleInbound(
     }
   }
 
-  // 原生读音视频：当主模型路由声明 video/audio 输入（如 Google Gemini）时，
-  // 直接把 QQ 下载到本地的音频/视频作为 FileBlock 交给模型，省去额外转述/转写调用；
-  // 超过路由上限（如代理路由 >15 MiB）的视频留给 qqbot_describe_video 压缩/分段处理。
-  const mediaCandidates = [
-    ...(mwState.downloadedFiles ?? []),
-    ...(mwState.downloadedQuoteFiles ?? []),
-  ].filter((file) => file.contentType !== 'image');
-  if (mediaCandidates.length > 0 && activeProvider && activeModel && typeof manager.nativeMediaLimits === 'function') {
-    const seenMedia = new Set<string>();
-    let videoLimitsPromise: Promise<NativeMediaLimits | undefined> | undefined;
-    let audioLimitsPromise: Promise<NativeMediaLimits | undefined> | undefined;
-    const getVideoLimits = () => (videoLimitsPromise ??= manager.nativeMediaLimits(activeProvider, activeModel, 'video'));
-    const getAudioLimits = () => (audioLimitsPromise ??= manager.nativeMediaLimits(activeProvider, activeModel, 'audio'));
-    const nativeMediaBlocks: ContentBlock[] = [];
-    let attachedVideos = 0;
-    let onDemandVideo = false;
-    let attachedAudios = 0;
-    let oversizedVideoLimitMb: number | undefined;
-
-    for (const file of mediaCandidates) {
-      if (seenMedia.has(file.localPath)) continue;
-      seenMedia.add(file.localPath);
-      const kind = file.contentType === 'video' ? 'video' : nativeMediaKindForPath(file.localPath);
-      if (kind === undefined) continue;
-      // For a full watch use the same range-aware tool as links, not a second untracked attachment.
-      if (kind === 'video' && fullViewing && manager.videoToolRegistered) continue;
-      const limits = kind === 'video' ? await getVideoLimits() : await getAudioLimits();
-      if (limits === undefined) continue;
-      const fileStat = await stat(file.localPath).catch(() => undefined);
-      if (fileStat === undefined || !fileStat.isFile() || fileStat.size <= 0) continue;
-      if (fileStat.size > limits.maxBytes) {
-        if (kind === 'video') oversizedVideoLimitMb = Math.max(1, Math.round(limits.maxBytes / (1024 * 1024)));
-        continue;
-      }
-      const block = await manager.createNativeMediaBlock(file.localPath, limits.maxBytes);
-      if (block === undefined) continue;
-      nativeMediaBlocks.push(block);
-      if (kind === 'video') {
-        attachedVideos++;
-        onDemandVideo = limits.videoRead === 'client';
-      } else attachedAudios++;
-    }
-
-    if (attachedVideos > 0) {
-      content.push({
-        type: 'text' as const,
-        text: onDemandVideo
-          ? '[视频附件可按需读取。请用随附的读取工具看画面和听原声；随手分享时自行判断是否续看，只描述实际读取的内容。]'
-          : '[视频已原生附上（含原音轨），可直接看画面和听声音。]',
-      });
-    }
-    if (attachedAudios > 0) {
-      content.push({
-        type: 'text' as const,
-        text: '[音频已原生附上，可直接听原声，不用调用 qqbot_transcribe。]',
-      });
-    }
-    if (oversizedVideoLimitMb !== undefined) {
-      content.push({
-        type: 'text' as const,
-        text: `[部分视频超过当前路由 ${oversizedVideoLimitMb} MB 原生直传上限，请调用 qqbot_describe_video 查看。]`,
-      });
-    }
-    content.push(...nativeMediaBlocks);
-  }
+  await media.appendFiles(content, files, fullViewing);
+  appendVoiceBlocks(content, bodyState.voices);
 
   const message = createUserMessage({
     content,
@@ -491,7 +430,7 @@ export async function handleInbound(
     });
   }
 
-  // 阻塞等待本轮 turn 收敛，避免后续消息在 turn 运行期间被 followup 打断（短时消息经 turnSlot 自动 steer）
+  // 等本轮收敛再交接队列，插话消息经 turnSlot 接入正在运行的回合。
   let submitted = false;
   try {
     await runInboundTurn(
@@ -505,12 +444,16 @@ export async function handleInbound(
           clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
         }
         if (isGroupTrigger) {
+          // /queue 命令本身不记入群历史，不能把游标改到不存在或更早的消息。
           const cursorCandidates = [
+            ...(cursorMessageId ? [cursorMessageId] : []),
             ...excludedMessageIds,
             ...(history ?? []).map((h) => h.messageId),
           ];
-          const nextCursorId = latestGroupMessageId(config.appId, peerId, cursorCandidates) ?? msg.messageId;
-          writeHistoryCursor(config.appId, peerId, { sessionId: historySessionId ?? record.sessionId, messageId: nextCursorId });
+          const nextCursorId = latestGroupMessageId(config.appId, peerId, cursorCandidates);
+          if (nextCursorId && nextCursorId !== cursorMessageId) {
+            writeHistoryCursor(config.appId, peerId, { sessionId: historySessionId ?? record.sessionId, messageId: nextCursorId });
+          }
         }
       },
       { slot: turnSlot, tracker: manager.turnSteer },
@@ -534,7 +477,7 @@ export async function handleInbound(
 /**
  * 组装 agentBody — AI 实际看到的完整上下文
  */
-async function assembleAgentBody(
+function assembleAgentBody(
   msg: ProcessedMessage,
   state: MiddlewareState,
   scope: ChatScope,
@@ -544,14 +487,12 @@ async function assembleAgentBody(
   forwardImages: readonly TaggedForwardImage[],
   label: SenderLabeler,
   steered = false,
-): Promise<string | null> {
+): string {
   const isGroup = scope === 'group';
   const wasMentioned = state.mention?.wasMentioned ?? false;
   const implicit = state.mention?.implicit ?? false;
 
   const userContent = buildUserContent(msg, state);
-
-  if (isEmptyMessage(userContent, msg.attachments, isGroup, wasMentioned)) return null;
 
   const quotePart = buildQuotesPart(state, label, isGroup);
   const userMessage = buildUserMessage(userContent, quotePart, {
@@ -616,6 +557,7 @@ const NOTES_QUERY_NOISE: readonly RegExp[] = [
   /（平台没给内容[^）]*）/g,
   /（平台没给被引用的原文[^）]*）/g,
   /\[Voice message(?:\s*\(\d+s\))?\]\s*/g,
+  /\[语音(?:#\d+)?\]/g,
   /\[[^\]\n]*#[Uu]\d{1,4}\]\s*/g,
   /\(@you\)/g,
   /\[(?:图片|视频|文件|表情包|表情|动画表情)\]/g,
@@ -715,11 +657,13 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState): string
     parts.push(text);
   }
 
-  const voiceTexts = extractVoiceTexts(msg.attachments, state.processedAttachments);
-  if (voiceTexts.length > 0) {
-    for (const vt of voiceTexts) {
-      const durationTag = vt.duration ? ` (${vt.duration}s)` : '';
-      parts.push(`[Voice message${durationTag}] ${vt.text}`);
+  for (const [index, voice] of (state.voices ?? []).entries()) {
+    const tag = `[语音#${index + 1}]`;
+    if (voice.source === 'native' || voice.source === 'unavailable') {
+      if (!state.senderTagged) parts.push(tag);
+    } else {
+      const durationTag = voice.duration ? ` (${voice.duration}s)` : '';
+      parts.push(`${state.senderTagged ? tag + ' ' : ''}[Voice message${durationTag}] ${voice.text}`);
     }
   }
 
@@ -817,34 +761,18 @@ function buildDynamicCtx(msg: ProcessedMessage, state: MiddlewareState): string 
 
   if (msg.attachments && msg.attachments.length > 0) {
     const downloadedByFilename = new Map((state.downloadedFiles ?? []).map(d => [d.filename, d]));
-    const voices: RawAttachment[] = [];
 
     // 一次遍历归类 + 生成媒体行
     for (const att of msg.attachments) {
       const kind = classifyContentType(att.content_type);
-      if (kind === 'voice') {
-        voices.push(att);
-        continue;
-      }
+      if (kind === 'voice') continue;
       const d = downloadedByFilename.get(att.filename);
       lines.push(`- ${renderMediaLine(kind, att.filename, d?.localPath, att.url, att.size)}`);
     }
 
-    // 语音：有 ASR 文本才带文本，否则只带链接（纯文本模型无法消费音频）
-    if (voices.length > 0) {
-      const transcribed = (state.processedAttachments ?? [])
-        .filter(pa => pa.type === 'voice' && pa.voiceText)
-        .map(pa => pa.voiceText);
-      const asrTexts = transcribed.length > 0 ? transcribed : voices.map(a => a.asr_refer_text).filter(Boolean);
-      if (asrTexts.length > 0) {
-        lines.push(`- ASR: ${asrTexts.join(' | ')}`);
-      } else if ((state.processedAttachments ?? []).some(pa => pa.type === 'voice' && pa.asrOffline)) {
-        lines.push(`- Voice: (${ASR_OFFLINE_HINT})`);
-      } else {
-        if (voices.some((a) => Boolean(a.url))) {
-          lines.push(`- Voice: (未转写，${voices.length} 条语音，音频链接已省略)`);
-        }
-      }
+    for (const [index, voice] of (state.voices ?? []).entries()) {
+      if (voice.source !== 'unavailable') continue;
+      lines.push(`- 语音#${index + 1}：${voice.offline ? ASR_OFFLINE_HINT : '未能读取原声或转写，请提示用户重发或改用文字。'}`);
     }
   }
 
@@ -983,44 +911,6 @@ export function buildAgentBody(
 // 辅助函数
 // ══════════════════════════════════════════════════════════════
 
-interface VoiceText {
-  text: string;
-  duration?: number;
-  source: 'stt' | 'asr' | 'fallback';
-}
-
-function extractVoiceTexts(
-  attachments?: RawAttachment[],
-  processed?: ProcessedAttachment[],
-  _logger?: Logger,
-): VoiceText[] {
-  const results: VoiceText[] = [];
-
-  if (processed) {
-    for (const pa of processed) {
-      if (pa.type === 'voice' && pa.voiceText) {
-        results.push({
-          text: pa.voiceText,
-          duration: pa.duration,
-          source: pa.voiceSource ?? 'stt',
-        });
-      }
-    }
-  }
-
-  if (results.length === 0 && attachments) {
-    for (const att of attachments) {
-      if (isVoiceContentType(att.content_type) && att.asr_refer_text) {
-        results.push({
-          text: att.asr_refer_text.trim(),
-          source: 'asr',
-        });
-      }
-    }
-  }
-
-  return results;
-}
 
 /**
  * 附件类型标签（Layer 1 用户消息主体里的轻量提示）。

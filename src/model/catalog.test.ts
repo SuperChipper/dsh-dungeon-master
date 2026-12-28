@@ -15,6 +15,17 @@ function fakeSettingsReader(data: {
 }
 
 describe('buildHostModelCatalog', () => {
+  it('精确路由补充的音频模态优先于静态模型目录', async () => {
+    const llm = {
+      listProviders: () => ['test'],
+      listModels: () => [{ id: 'm', inputModalities: ['text'] }],
+      resolveModelInfo: async () => ({ provider: 'test', id: 'm', inputModalities: ['text', 'audio'] }),
+    };
+    const ctx = { get: (name: string) => name === 'llm' ? llm : undefined } as unknown as Context;
+    const catalog = await buildHostModelCatalog(ctx, { settingsReader: fakeSettingsReader() });
+    expect(catalog.groups[0]?.models[0]?.inputModalities).toEqual(['text', 'audio']);
+  });
+
   it('按宿主规则排序 Provider 并组装模型、角标、模态、推理档位与默认路由', async () => {
     const llm = {
       listProviders: () => [

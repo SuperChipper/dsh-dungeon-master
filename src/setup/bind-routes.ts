@@ -50,6 +50,7 @@ import {
   SpeakSchema,
   StickersSchema,
   ToolAccessSchema,
+  TurnMessageModeSchema,
   VideoSchema,
   VisionSchema,
 } from '../config.ts';
@@ -205,6 +206,10 @@ const EDITABLE_CONFIG_SCHEMAS = {
   idleCompactProviders: stringSchema('idleCompactProviders'),
   textChunkLimit: (v) => integerSchema(v, 'textChunkLimit', 200, 5000),
   maxQueue: (v) => integerSchema(v, 'maxQueue', 1, 100),
+  turnMessageMode: (v) => {
+    if (typeof v !== 'string') throw new TypeError('turnMessageMode 必须是字符串');
+    return TurnMessageModeSchema(v as never);
+  },
   steerWindowMs: (v) => integerSchema(v, 'steerWindowMs', 0, 300_000),
   processingTimeoutMs: (v) => integerSchema(v, 'processingTimeoutMs', 10_000, 6 * 60 * 60 * 1000),
   askTimeoutMs: (v) => integerSchema(v, 'askTimeoutMs', 10_000, 6 * 60 * 60 * 1000),
@@ -250,6 +255,7 @@ const EDITABLE_CONFIG_SCHEMAS = {
   vision: (v) => VisionSchema(v as never),
   asr: (v) => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('asr 必须是对象');
+    if ('native' in v) booleanSchema(v.native, 'asr.native');
     return AsrSchema(v as never);
   },
   video: (v) => {

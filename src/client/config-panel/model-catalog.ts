@@ -1,7 +1,7 @@
 /**
  * 设置面板共享宿主模型目录状态与搜索/排序纯工具。
  *
- * - 整个 ConfigPanel 仅发起一次 `GET /qqbot/im-qqbot/models`（全表单 5 处模型选择器共用）；
+ * - 整个 ConfigPanel 仅发起一次 `GET /qqbot/im-qqbot/models`（所有模型选择器共用）；
  * - 支持宿主目录变更事件（`llm/*` / `settings/*` / `credentials/*` / 重连）自动无感重拉；
  * - 所有排序、模糊匹配与推理档位和解均为纯函数，可直接 Vitest 单测。
  */
@@ -191,9 +191,10 @@ export function findCatalogModel(
   return entry === undefined ? undefined : { group, model: entry };
 }
 
-/** 模型是否在宿主目录中明确声明支持图像输入。 */
-export function modelSupportsImage(model: ModelCatalogModelWire | undefined): boolean {
-  return Array.isArray(model?.inputModalities) && model.inputModalities.includes('image');
+/** 只标记宿主目录明确声明的输入能力，不根据模型名推断。 */
+export function modelInputLabel(model: ModelCatalogModelWire | undefined, input?: 'image' | 'audio'): string | undefined {
+  if (!input || !Array.isArray(model?.inputModalities) || !model.inputModalities.includes(input)) return undefined;
+  return input === 'image' ? '支持看图' : '支持音频';
 }
 
 /** 模型是否明确声明了输入模态且不包含图像（未声明模态视为未知，不误报）。 */

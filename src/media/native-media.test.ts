@@ -8,6 +8,7 @@ import {
   nativeMediaKindForPath,
   resolveNativeMediaRoute,
   saveLocalFileAttachment,
+  saveVoiceAttachment,
   toFileContentBlock,
 } from './native-media.ts';
 
@@ -46,6 +47,23 @@ describe('native-media helpers', () => {
     expect(matchesNativeMediaSignature(makeWavBytes(), 'audio/wav')).toBe(true);
     expect(matchesNativeMediaSignature(Buffer.from('not a real mp4'), 'video/mp4')).toBe(false);
     expect(matchesNativeMediaSignature(Buffer.from('plain text'), 'audio/wav')).toBe(false);
+  });
+
+  it('stores a voice using a stream-only host and drops any original filename or path', async () => {
+    const data = makeWavBytes();
+    const saveFileStream = vi.fn(async (input: { data: AsyncIterable<Uint8Array>; name?: string }) => {
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of input.data) chunks.push(chunk);
+      expect(Buffer.concat(chunks)).toEqual(data);
+      return { attachmentId: 'id', bytes: data.byteLength, name: input.name! };
+    });
+    const clip = { data, name: 'private/original.WAV' };
+    expect(await saveVoiceAttachment({ saveFileStream }, clip, 1024)).toEqual({
+      attachmentId: 'id', name: 'voice.wav', bytes: data.byteLength,
+    });
+    expect(await saveVoiceAttachment({ saveFileStream }, clip, 12)).toBeUndefined();
+    expect(await saveVoiceAttachment({ saveFileStream }, { ...clip, name: 'file.mp4' }, 1024)).toBeUndefined();
+    expect(saveFileStream).toHaveBeenCalledOnce();
   });
 
   it('resolves native media routes and limits from llm runtime', async () => {

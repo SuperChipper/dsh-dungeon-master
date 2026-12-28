@@ -1,5 +1,5 @@
 /**
- * 短时入站自动 Steer（打断当前思考并追加新消息）状态跟踪与协调器
+ * 入站自动 Steer（打断当前思考并追加新消息）状态跟踪与协调器
  *
  * 解决的问题：
  * - `@deepseek-ai/dsh-agent` 的 `agent.steer(msg)` 仅投递到 `next-step` 边界，不会主动中止正在进行的慢思考流；
@@ -44,6 +44,8 @@ export interface SteerableTurn {
 
 export interface TurnSlot {
   readonly role: 'owner' | 'steer';
+  /** 尚待串行队列处理的同群消息，不提前注入群历史 */
+  pendingMessageIds?(): string[];
   /** owner 专用：首条消息提交给 agent 后注册活跃回合控制器 */
   attach?(turn: SteerableTurn): void;
   /** steer 专用：要打断/追加的目标回合控制器 */
@@ -210,7 +212,7 @@ export class TurnSteerTracker {
       return;
     }
 
-    this.submitIntoTurn(targetAgent, message, true);
+    this.submitIntoTurn(targetAgent, message);
     onSubmitted();
   }
 
@@ -228,11 +230,11 @@ export class TurnSteerTracker {
 
     const phase = this.phaseOf(sessionId);
     if (phase === 'closing' || (wasPreparing && phase === 'idle')) return false;
-    this.submitIntoTurn(agent, message, phase === 'streaming');
+    this.submitIntoTurn(agent, message);
     return true;
   }
 
-  private submitIntoTurn(agent: SteerableAgent, message: unknown, canInterrupt: boolean): void {
+  private submitIntoTurn(agent: SteerableAgent, message: unknown): void {
     const sessionId = agent.session?.id;
     const phase = this.phaseOf(sessionId);
     if (phase === 'closing') {
@@ -240,12 +242,13 @@ export class TurnSteerTracker {
       agent.followup(message);
       return;
     }
-    if (phase === 'tools' || !canInterrupt) {
+    // 准备超时或阶段未知时也走下一步边界，避免取消尚未落表的输入或正在执行的工具。
+    if (phase !== 'streaming') {
       submitNextStep(agent, message);
       return;
     }
 
-    // streaming（或保护超时后的兜底）：打断当前思考并保留队列，紧接提交补充消息
+    // 只在确认开始流式输出时打断当前思考并保留队列，紧接提交补充消息
     if (sessionId) {
       this.steeredAborts.add(sessionId);
       this.setPhase(sessionId, 'preparing');

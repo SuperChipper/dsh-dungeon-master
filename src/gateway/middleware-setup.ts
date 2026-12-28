@@ -27,6 +27,8 @@ import { classifyContentType, isImageContentType } from '../transport/attachment
 import { collectGroupFiles } from '../media/history-files.ts';
 import { SELF_SENDER_ID, type SelfSentIndex } from '../transport/self-sent.ts';
 import { buildCommandList } from '../commands/index.ts';
+import { notifyExplicitQueue, QUEUE_PREFIX, withQueuePrefix } from '../commands/queue.ts';
+import { DEFAULT_STEER_WINDOW_MS } from '../features/turn-message.ts';
 import { attachmentProcessor } from '../middleware/attachment.ts';
 import { questionAnswer } from '../middleware/question-answer.ts';
 import { createSerialMerge } from '../middleware/serial-merge.ts';
@@ -57,7 +59,7 @@ function extractResolvedQuote(ctx: MiddlewareContext): ResolvedQuote | undefined
   return hasContent ? quote : undefined;
 }
 
-function inlineAttachmentTags(attachments: readonly RawAttachment[] | undefined): string {
+function inlineAttachmentTags(attachments: readonly RawAttachment[] | undefined, nextVoice: () => number): string {
   if (!attachments || attachments.length === 0) return '';
   const tags: string[] = [];
   const seen = new Set<string>();
@@ -68,7 +70,7 @@ function inlineAttachmentTags(attachments: readonly RawAttachment[] | undefined)
       seen.add(kind);
       tags.push(kind === 'image' ? '[图片]' : '[视频]');
     } else if (kind === 'voice') {
-      tags.push('[语音]');
+      tags.push(`[语音#${nextVoice()}]`);
     } else {
       tags.push(att.filename ? `[文件: ${att.filename}]` : '[文件]');
     }
@@ -102,6 +104,8 @@ export function mergeWithSenders(buffered: MiddlewareContext[], label: SenderLab
   const multiSender = new Set(effective.map((ctx) => ctx.message.senderId)).size > 1;
 
   const lines: string[] = [];
+  // 与下游按附件顺序排列的原声或转写一一对应，避免多人排队时认错说话人。
+  let voiceIndex = 0;
   for (const ctx of effective) {
     const msg = ctx.message as {
       senderId: string;
@@ -115,7 +119,7 @@ export function mergeWithSenders(buffered: MiddlewareContext[], label: SenderLab
       continue;
     }
     const mentioned = (ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned === true;
-    const attTag = inlineAttachmentTags(msg.attachments);
+    const attTag = inlineAttachmentTags(msg.attachments, () => ++voiceIndex);
     const body = [rawContent.trim(), attTag].filter(Boolean).join(' ');
     const prefix = label(msg.senderId, msg.senderName);
     const suffix = mentioned ? ` ${MENTION_MARK}` : '';
@@ -227,8 +231,9 @@ export function pendingReactionReply(
   return { note: reactionReplyNote(campaign, reply) };
 }
 
-/** 短时间窗口内允许自动打断当前思考（steer）的入站消息：私聊连发 + 群聊显式 @bot（隐式冒泡/欲望接话不打断） */
+/** 只有私聊和显式 @bot 的消息允许自动插话，隐式接话和显式排队除外。 */
 export function canAutoSteer(ctx: MiddlewareContext): boolean {
+  if (ctx.state.explicitQueue === true) return false;
   if (ctx.message.kind === 'c2c') return true;
   if (ctx.message.kind === 'group') {
     return (ctx.state.mention as { wasMentioned?: boolean } | undefined)?.wasMentioned === true;
@@ -282,6 +287,7 @@ export function setupMiddlewares(
 ): (peer: string, scope?: 'group' | 'c2c') => boolean {
   const commands = buildCommandList({ manager, config, logger });
   const localCommandNames = new Set(commands.flatMap(({ name }) => name).map((name) => name.toLowerCase()));
+  localCommandNames.add(QUEUE_PREFIX.name);
 
   // 1. 错误兜底（最外层洋葱皮）
   bot.use(errorHandler());
@@ -358,8 +364,10 @@ export function setupMiddlewares(
   const serial = createSerialMerge({
     maxQueue: config.maxQueue,
     maxProcessingMs: config.processingTimeoutMs,
-    steerWindowMs: () => config.steerWindowMs ?? 10_000,
+    get turnMessageMode() { return config.turnMessageMode; },
+    steerWindowMs: () => config.steerWindowMs ?? DEFAULT_STEER_WINDOW_MS,
     canSteer: canAutoSteer,
+    onQueue: notifyExplicitQueue,
     getExternalTurn: ({ scope, targetId }) => {
       if (scope !== 'c2c' && scope !== 'group') return undefined;
       const running = manager.getRunningAgent?.(scope, targetId);
@@ -450,22 +458,21 @@ export function setupMiddlewares(
     autoHelp: false,
     commands,
   });
-  bot.use(slash.middleware);
-
-  // 8.2. DSH 宿主原生命令桥接（接管未命中本地命令的 `/goal` `/plan` `/permission` 等宿主斜杠命令）
-  bot.use(createHostCommandBridgeMiddleware({ manager, config, logger }));
-
-  // SDK 未接管的已知群命令（例如群友漏了 @bot）也不进入问答、排队和模型输入。
-  bot.use(async (ctx, next) => {
-    if (ctx.state.groupCommand === true) {
-      ctx.stop('command:unhandled');
-      return;
-    }
-    await next();
-  });
-
-  // 8.5. 待答问题截获（在 concurrencyGuard 之前，答案消息不排队直接作答）
-  bot.use(questionAnswer(manager));
+  // /queue 后的正文直接进普通入站管线，避免被当成命令或正在等待的问题答案。
+  bot.use(withQueuePrefix(
+    slash.middleware,
+    createHostCommandBridgeMiddleware({ manager, config, logger }),
+    // SDK 未接管的已知群命令（例如群友漏了 @bot）也不进入问答、排队和模型输入。
+    async (ctx, next) => {
+      if (ctx.state.groupCommand === true) {
+        ctx.stop('command:unhandled');
+        return;
+      }
+      await next();
+    },
+    // 普通答案仍在 concurrencyGuard 之前直接作答，避免回合等待答案时死锁。
+    questionAnswer(manager),
+  ));
 
   // 经过准入、限流、命令及问答拦截后逐条记录，不混入引用、合并消息或模型提示。
   bot.use(async (ctx, next) => {
@@ -503,7 +510,7 @@ export function setupMiddlewares(
       await next();
     });
   }
-  // 9. 并发串行 + 消息合并（同 peer 排队，避免 session 冲突；短时显式 @bot / 私聊连发自动 steer 打断当前思考）
+  // 9. 并发串行 + 消息合并，按轮中消息设置处理私聊与显式 @bot。
   bot.use(serial.middleware);
 
   // 10. C2C 输入状态指示

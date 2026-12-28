@@ -4,7 +4,7 @@ import {
   findCatalogModel,
   formatEffortDisplay,
   modelExplicitlyLacksImage,
-  modelSupportsImage,
+  modelInputLabel,
   notifyHostModelCatalogInvalidated,
   orderCatalogGroups,
   reconcileEffortForModel,
@@ -25,10 +25,29 @@ import {
   summarizeDndAdvanced,
   summarizeExtrasDrawer,
   summarizeMediaDrawer,
+  summarizeTurnMessages,
+  TURN_MESSAGE_OPTIONS,
   type ConfigWire,
 } from '../client/config-panel/types.ts';
 
 describe('config-panel helpers', () => {
+  it('轮中消息策略仅在短时插话模式下提交编辑的窗口，切换后沿用原值', () => {
+    expect(TURN_MESSAGE_OPTIONS.map(o => o.value)).toEqual(['queue', 'steer', 'window']);
+    expect(summarizeTurnMessages({})).toBe('短时插话');
+    expect(summarizeTurnMessages({ steerWindowMs: 0 })).toBe('排队');
+    const initial: ConfigWire = { turnMessageMode: 'window', steerWindowMs: 3_500 };
+    const edited = patchConfigField(initial, initial, 'steerWindowMs', 10_000);
+    expect(normalizeChangedConfig(edited, initial)).toEqual({ steerWindowMs: 10_000 });
+    for (const mode of ['queue', 'steer'] as const) {
+      const switched = patchConfigField(edited, initial, 'turnMessageMode', mode);
+      expect(normalizeChangedConfig(switched, initial)).toEqual({ turnMessageMode: mode });
+      expect(patchConfigField(switched, initial, 'turnMessageMode', 'window')).toEqual(initial);
+    }
+    const legacy = patchConfigField(edited, {}, 'turnMessageMode', 'steer');
+    expect(legacy).toEqual({ turnMessageMode: 'steer' });
+    expect(summarizeTurnMessages(legacy)).toBe('插话');
+  });
+
   it('关闭私聊后台压缩不提交隐藏比例，重新打开仍是已保存的值', () => {
     const initial = { autoCompactPrivate: true, autoCompactPrivateRatio: 0.33 };
     const edited = patchConfigField(initial, initial, 'autoCompactPrivateRatio', 1);
@@ -122,11 +141,14 @@ describe('config-panel helpers', () => {
     expect(summarizeDndAdvanced({})).toBe('数据目录 · 快照间隔 · 战斗代理');
     expect(summarizeDndAdvanced({ dnd: { enabled: true, root: '', turnButtons: true, interjections: true, combatAgent: { enabled: true, provider: 'p', model: 'm', reasoningEffort: '', contextChars: 8000 } } })).toBe('战斗代理已开启');
 
-    expect(summarizeMediaDrawer({})).toBe('默认仅基础下载');
+    expect(summarizeMediaDrawer({})).toBe('原生语音优先');
+    expect(summarizeMediaDrawer({
+      media: { enabled: false, maxMB: 10, ttlHours: 24, maxTotalMB: 100 },
+    })).not.toContain('原生语音');
     expect(summarizeMediaDrawer({
       vision: { enabled: false, native: true, provider: '', model: '', defaultPrompt: '', maxBytes: 1, maxTokens: 1, timeoutMs: 1 },
       speak: { ...SPEAK_WIRE_DEFAULTS, enabled: true },
-    })).toBe('视觉 · 语音合成');
+    })).toBe('视觉 · 原生语音优先 · 语音合成');
 
     expect(summarizeExtrasDrawer({})).toBe('笔记 · 故障切换 · 搜图/以图搜图');
     expect(summarizeExtrasDrawer({
@@ -220,16 +242,19 @@ describe('model-catalog helpers', () => {
   it('findCatalogModel、图像模态判定与推理档位和解准确处理边界情况', () => {
     const sonnet = findCatalogModel(catalog, 'third-party', 'claude-sonnet-4');
     expect(sonnet?.group.name).toBe('OpenRouter');
-    expect(modelSupportsImage(sonnet?.model)).toBe(true);
+    expect(modelInputLabel(sonnet?.model, 'image')).toBe('支持看图');
+    expect(modelInputLabel(sonnet?.model, 'audio')).toBeUndefined();
+    expect(modelInputLabel({ id: 'a', name: 'A', inputModalities: ['text', 'audio'] }, 'audio')).toBe('支持音频');
     expect(modelExplicitlyLacksImage(sonnet?.model)).toBe(false);
 
     const textOnly = findCatalogModel(catalog, 'third-party', 'text-only-fast');
-    expect(modelSupportsImage(textOnly?.model)).toBe(false);
+    expect(modelInputLabel(textOnly?.model, 'image')).toBeUndefined();
     expect(modelExplicitlyLacksImage(textOnly?.model)).toBe(true);
 
     // 未声明 inputModalities 视为未知，不误报缺少看图能力
     const unknownModality = findCatalogModel(catalog, 'deepseek-official', 'deepseek-v4-flash');
-    expect(modelSupportsImage(unknownModality?.model)).toBe(false);
+    expect(modelInputLabel(unknownModality?.model, 'image')).toBeUndefined();
+    expect(modelInputLabel(unknownModality?.model, 'audio')).toBeUndefined();
     expect(modelExplicitlyLacksImage(unknownModality?.model)).toBe(false);
 
     expect(formatEffortDisplay('', sonnet?.model.reasoning, '沿用默认')).toBe('沿用默认 (中)');

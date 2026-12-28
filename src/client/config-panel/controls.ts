@@ -1,5 +1,4 @@
 import { createElement, useEffect, type CSSProperties, type ChangeEvent, type ReactNode } from 'react';
-import type { AccessMode } from './types.ts';
 
 /** 样式注入标记（幂等） */
 const STYLE_ID = 'im-qqbot-config-panel-styles';
@@ -106,6 +105,7 @@ export function useConfigPanelStyles(): void {
   color: var(--dsw-alias-label-primary);
 }
 .imqb2-drawer-badge {
+  max-width: 55%; overflow: hidden; text-overflow: ellipsis;
   font-size: 12px; color: var(--dsw-alias-label-tertiary); white-space: nowrap;
 }
 .imqb2-drawer-body {
@@ -354,10 +354,10 @@ export function Switch({ checked, label, onChange }: {
   }, createElement('span', { className: 'imqb2-switch-thumb' }));
 }
 
-/** 访问模式分段选择（官方 SegmentedControl 结构：CSS 变量定位滑动指示器） */
-export function Segmented({ value, options, onChange, label }: {
-  value: AccessMode; options: ReadonlyArray<{ value: AccessMode; label: string }>;
-  onChange: (next: AccessMode) => void; label: string;
+/** 分段选择（官方 SegmentedControl 结构：CSS 变量定位滑动指示器） */
+export function Segmented<T extends string>({ value, options, onChange, label }: {
+  value: T; options: ReadonlyArray<{ value: T; label: string }>;
+  onChange: (next: T) => void; label: string;
 }): ReactNode {
   const index = Math.max(0, options.findIndex((o) => o.value === value));
   const trackStyle = {
@@ -443,15 +443,15 @@ export function ListRow({ label, help, value, rows, onChange }: {
   });
 }
 
-/** 访问模式分段选择行 */
-export function SegmentedRow({ label, help, value, options, onChange }: {
-  label: string; help?: string; value: AccessMode;
-  options: ReadonlyArray<{ value: AccessMode; label: string }>; onChange: (next: AccessMode) => void;
+/** 分段选择行 */
+export function SegmentedRow<T extends string>({ label, help, value, options, onChange }: {
+  label: string; help?: string; value: T;
+  options: ReadonlyArray<{ value: T; label: string }>; onChange: (next: T) => void;
 }): ReactNode {
   return createElement('div', { className: 'imqb2-field' },
     createElement('div', { className: 'imqb2-head' },
       createElement('span', { className: 'imqb2-label' }, label),
-      createElement(Segmented, { value, options, onChange, label }),
+      createElement(Segmented<T>, { value, options, onChange, label }),
     ),
     help === undefined ? null : createElement('p', { className: 'imqb2-hint' }, help),
   );

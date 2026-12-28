@@ -4,7 +4,7 @@
  * 与宿主 `@deepseek-ai/dsh-api-session-controller` 的 `buildModelCatalog` 同构：
  * - 优先从 `ctx.llm` 实时读取 Provider、模型、推理强度（`resolveModelInfo`）、角标与输入模态；
  * - 单个 Provider 查询失败隔离到 `failures`，不影响其余可用渠道；
- * - 单个模型 `resolveModelInfo` 失败仅忽略其推理元数据，不丢弃该模型；
+ * - 单个模型 `resolveModelInfo` 失败时保留列表项和原有输入模态；
  * - `ctx.llm` 不可用时自动回退只读 `~/.dsh/settings.yaml`；
  * - 绝不暴露任何 baseURL / apiKey 等敏感连接凭据。
  */
@@ -197,9 +197,12 @@ export async function buildHostModelCatalog(
           const rawModels = await llm.listModels(provider.id);
           const models = (await Promise.all(rawModels.map(async (rawModel) => {
             let reasoning: ModelCatalogReasoningWire | undefined;
+            let inputModalities = rawModel.inputModalities;
             if (typeof llm.resolveModelInfo === 'function' && typeof rawModel.id === 'string' && rawModel.id.trim() !== '') {
               try {
                 const resolved = await llm.resolveModelInfo(provider.id, rawModel.id);
+                // 适配器可在路由解析时补齐音频等输入能力，和入站判定使用同一份元数据。
+                inputModalities = resolved?.inputModalities ?? inputModalities;
                 reasoning = normalizeReasoning(resolved?.reasoning);
               } catch (err) {
                 options.logger?.debug?.(
@@ -207,7 +210,7 @@ export async function buildHostModelCatalog(
                 );
               }
             }
-            return normalizeModelEntry(rawModel, reasoning);
+            return normalizeModelEntry({ ...rawModel, inputModalities }, reasoning);
           }))).filter((entry): entry is ModelCatalogModelWire => entry !== null);
 
           return {

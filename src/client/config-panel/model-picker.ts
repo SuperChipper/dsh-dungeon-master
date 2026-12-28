@@ -31,7 +31,7 @@ import {
   findCatalogModel,
   formatEffortDisplay,
   modelExplicitlyLacksImage,
-  modelSupportsImage,
+  modelInputLabel,
   reconcileEffortForModel,
   type ModelCatalogState,
 } from './model-catalog.ts';
@@ -60,8 +60,8 @@ export interface ModelRoutePickerProps {
   inheritedRoute?: { provider: string; model: string } | null;
   /** 推理强度留空时的说明文案 */
   emptyEffortLabel?: string;
-  /** 为支持 image 输入的模型标注「看图」标签 */
-  highlightImageCapable?: boolean;
+  /** 标注该选择器关心的输入能力 */
+  highlightInput?: 'image' | 'audio';
   /** 当选中了目录中明确不支持 image 的模型时显示温和提示 */
   warnIfNoImage?: boolean;
   onChange: (next: ModelRouteChange) => void;
@@ -151,6 +151,11 @@ function IconClose(): ReactNode {
   );
 }
 
+function renderInputBadge(model: ModelCatalogModelWire | undefined, input: ModelRoutePickerProps['highlightInput']): ReactNode {
+  const text = modelInputLabel(model, input);
+  return text ? renderBadge({ text, tone: 'info' }) : null;
+}
+
 function renderBadge(badge: ModelCatalogBadgeWire | undefined): ReactNode {
   if (badge === undefined) return null;
   return createElement('span', { className: `imqb2-mp-tag imqb2-mp-tag--${badge.tone}` }, badge.text);
@@ -200,7 +205,7 @@ export function ModelRoutePicker({
   emptyLabel,
   inheritedRoute = null,
   emptyEffortLabel = '模型默认',
-  highlightImageCapable = false,
+  highlightInput,
   warnIfNoImage = false,
   onChange,
 }: ModelRoutePickerProps): ReactNode {
@@ -575,7 +580,6 @@ export function ModelRoutePicker({
           ...group.models.map((entry) => {
             const idx = flatIdx++;
             const selected = trimmedProvider === group.id && trimmedModel === entry.id;
-            const canSeeImage = highlightImageCapable && modelSupportsImage(entry);
             return createElement('button', {
               key: `${group.id}/${entry.id}`,
               ref: (node: HTMLButtonElement | null): void => { optionRefs.current[idx] = node; },
@@ -591,9 +595,7 @@ export function ModelRoutePicker({
                 createElement('span', { className: 'imqb2-mp-option-title-row' },
                   createElement('span', { className: 'imqb2-mp-option-title' }, entry.name),
                   renderBadge(entry.badge),
-                  canSeeImage
-                    ? createElement('span', { className: 'imqb2-mp-tag imqb2-mp-tag--info' }, '支持看图')
-                    : null,
+                  renderInputBadge(entry, highlightInput),
                 ),
                 entry.name !== entry.id
                   ? createElement('span', { className: 'imqb2-mp-option-sub' }, entry.id)
@@ -866,9 +868,7 @@ export function ModelRoutePicker({
       createElement('span', { className: 'imqb2-mp-trigger-main' },
         createElement('span', { className: 'imqb2-mp-trigger-name' }, triggerMainText),
         matchedCurrent !== undefined ? renderBadge(matchedCurrent.model.badge) : null,
-        highlightImageCapable && matchedCurrent !== undefined && modelSupportsImage(matchedCurrent.model)
-          ? createElement('span', { className: 'imqb2-mp-tag imqb2-mp-tag--info' }, '支持看图')
-          : null,
+        renderInputBadge((hasExplicitRoute ? matchedCurrent : matchedInherited)?.model, highlightInput),
         isUnavailableStored
           ? createElement('span', { className: 'imqb2-mp-tag imqb2-mp-tag--warning' }, '未在宿主目录')
           : null,

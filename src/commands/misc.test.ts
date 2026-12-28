@@ -68,6 +68,7 @@ describe('/stop', () => {
 
     expect(bot.sendMarkdown).toHaveBeenCalledWith(replyTarget, expect.stringContaining('<qqbot-cmd-input text="/stop"'));
     expect(bot.sendMarkdown).toHaveBeenCalledWith(replyTarget, expect.stringContaining('<qqbot-cmd-input text="/steer"'));
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(replyTarget, expect.stringContaining('<qqbot-cmd-input text="/queue"'));
   });
 });
 

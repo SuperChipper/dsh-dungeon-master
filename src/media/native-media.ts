@@ -170,8 +170,8 @@ function normalizeLimits(raw: NativeMediaLimits | undefined): NativeMediaLimits 
       ? raw.inlineMaxBytes
       : DEFAULT_NATIVE_MEDIA_INLINE_MAX_BYTES;
     return {
-      inlineMaxBytes,
-      maxBytes: Math.max(inlineMaxBytes, raw.maxBytes),
+      inlineMaxBytes: Math.min(inlineMaxBytes, raw.maxBytes),
+      maxBytes: raw.maxBytes,
       supportsFilesApi: raw.supportsFilesApi === true,
     };
   }
@@ -189,12 +189,16 @@ export async function resolveNativeMediaLimits(
   model: string,
   kind: 'audio' | 'video',
   signal?: AbortSignal,
+  options?: { requireAdapterLimits?: boolean },
 ): Promise<NativeMediaLimits | undefined> {
   if (!provider || !model || typeof llm?.resolveModelInfo !== 'function') return undefined;
   try {
     const info = await llm.resolveModelInfo(provider, model, signal);
     if (info?.inputModalities?.includes(kind) !== true) return undefined;
-    return normalizeLimits(llm.nativeMediaLimits?.(provider, model));
+    const limits = llm.nativeMediaLimits?.(provider, model);
+    // 未打补丁的宿主会把 FileBlock 投影成路径文本，即使模型本身声明了 audio。
+    if (options?.requireAdapterLimits && (!limits || !Number.isFinite(limits.maxBytes) || limits.maxBytes <= 0)) return undefined;
+    return normalizeLimits(limits);
   } catch {
     return undefined;
   }
@@ -247,6 +251,27 @@ export interface SaveLocalFileOptions {
   readonly displayName?: string;
   readonly verifySignature?: boolean;
   readonly signal?: AbortSignal;
+}
+
+/** QQ 语音解码后已经在内存里。只向宿主写一次，附件名不带 QQ 文件名、签名参数或本机路径。 */
+export async function saveVoiceAttachment(
+  attachments: FileAttachmentStoreLike | undefined,
+  audio: { data: Uint8Array; name: string },
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<NativeFileAttachmentRef | undefined> {
+  signal?.throwIfAborted();
+  if (!attachments || !audio.data.byteLength || audio.data.byteLength > maxBytes) return undefined;
+  const spec = nativeMediaSpecForPath(audio.name);
+  if (spec?.kind !== 'audio' || !matchesNativeMediaSignature(audio.data.subarray(0, 512), spec.mimeType)) return undefined;
+  const name = 'voice' + extname(audio.name).toLowerCase();
+  if (attachments.saveFile) return attachments.saveFile({ data: audio.data, name });
+  if (!attachments.saveFileStream) return undefined;
+  async function* chunks() {
+    signal?.throwIfAborted();
+    yield audio.data;
+  }
+  return attachments.saveFileStream({ data: chunks(), name, signal });
 }
 
 /**

@@ -140,7 +140,7 @@ describe('serialMerge', () => {
     expect(seen).toEqual(['b', 'c']);
   });
 
-  describe('短时自动 steer（打断当前思考）', () => {
+  describe('轮中排队与自动 steer', () => {
     function groupCtx(id: string, mention: { wasMentioned?: boolean; implicit?: boolean }, peer = 'g1'): MiddlewareContext {
       const controller = new AbortController();
       return {
@@ -160,6 +160,64 @@ describe('serialMerge', () => {
       const c2c = context('4');
       (c2c.message as unknown as { kind: string }).kind = 'c2c';
       expect(canAutoSteer(c2c)).toBe(true);
+      c2c.state.explicitQueue = true;
+      expect(canAutoSteer(c2c)).toBe(false);
+    });
+
+    it.each([
+      ['queue', 10_000, 0, false],
+      ['steer', 0, 360_000, true],
+      ['window', 0, 0, false],
+      ['window', 1_500, 1_500, true],
+      ['window', 1_500, 1_501, false],
+    ] as const)('%s 模式，窗口 %i 毫秒，间隔 %i 毫秒', async (turnMessageMode, steerWindowMs, delay, interrupts) => {
+      vi.useFakeTimers();
+      const tracker = new TurnSteerTracker();
+      const idle = deferred();
+      const agent = {
+        session: { id: 'session' }, followup: vi.fn(), cancel: vi.fn(), whenIdle: () => idle.promise,
+      };
+      const middleware = serialMerge({
+        maxQueue: 20, maxProcessingMs: 0, turnMessageMode, steerWindowMs,
+        canSteer: canAutoSteer, onMerge: cs => cs[0]!,
+      });
+      const run = (c: MiddlewareContext) =>
+        middleware(c, () => runInboundTurn(agent, c.message.content, c.signal, () => {}, { slot: getTurnSlot(c), tracker }));
+      const first = run(groupCtx('first', { wasMentioned: true }));
+      tracker.onStreamStart('session');
+      await vi.advanceTimersByTimeAsync(delay);
+      const next = groupCtx('next', { wasMentioned: true });
+      const second = run(next);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(agent.cancel).toHaveBeenCalledTimes(interrupts ? 1 : 0);
+      expect(agent.followup).toHaveBeenCalledTimes(interrupts ? 2 : 1);
+      idle.resolve();
+      await Promise.all([first, second]);
+      expect(agent.followup.mock.calls).toEqual([['first'], ['next']]);
+      expect(getTurnSlot(next)?.role).toBe(interrupts ? 'steer' : 'owner');
+    });
+
+    it('整轮插话时准备阶段超时仅投递到下一步，保留已认领、尚未写入会话的消息', async () => {
+      vi.useFakeTimers();
+      const tracker = new TurnSteerTracker();
+      const idle = deferred();
+      const agent = {
+        session: { id: 'preparing' }, followup: vi.fn(), steer: vi.fn(), cancel: vi.fn(), whenIdle: () => idle.promise,
+      };
+      const middleware = serialMerge({
+        maxQueue: 20, maxProcessingMs: 0, turnMessageMode: 'steer', canSteer: () => true, onMerge: cs => cs[0]!,
+      });
+      const run = (c: MiddlewareContext) =>
+        middleware(c, () => runInboundTurn(agent, c.message.content, c.signal, () => {}, { slot: getTurnSlot(c), tracker }));
+      const first = run(context('未落表'));
+      const second = run(context('补充'));
+      await vi.advanceTimersByTimeAsync(5_001);
+      await second;
+      expect(agent.cancel).not.toHaveBeenCalled();
+      expect(agent.followup).toHaveBeenCalledExactlyOnceWith('未落表');
+      expect(agent.steer).toHaveBeenCalledExactlyOnceWith('补充');
+      idle.resolve();
+      await first;
     });
 
     it('时间窗内显式 @bot 自动打断当前思考并追加，隐式消息与超时 @bot 照常排队合并', async () => {
@@ -314,7 +372,7 @@ describe('serialMerge', () => {
   });
 
   describe('外部活跃回合检测与忙态追踪', () => {
-    it('队列外活跃回合运行期间到达的多条入站消息会等待其收敛并合并为一轮，期间不触发 steer', async () => {
+    it('整轮插话模式仍等待队列外活跃回合收敛，再将多条入站消息合并为一轮', async () => {
       const extIdle = deferred();
       let extRunning = true;
       const seen: string[] = [];
@@ -322,7 +380,7 @@ describe('serialMerge', () => {
       const handle = createSerialMerge({
         maxQueue: 20,
         maxProcessingMs: 0,
-        steerWindowMs: 10_000,
+        turnMessageMode: 'steer',
         canSteer: () => true,
         getExternalTurn: () => (extRunning ? { isRunning: () => extRunning, whenIdle: () => extIdle.promise } : undefined),
         onMerge: (contexts) => {

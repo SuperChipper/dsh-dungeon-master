@@ -739,6 +739,28 @@ describe('bind-routes', () => {
     expect((updates[0]?.asr as { apiKey?: string }).apiKey).toBe('sk-secret');
   });
 
+  it('asr.native 默认开启，可独立关闭，保留转写密钥并拒绝非布尔值', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({ asr: { native: false, apiKey: 'stored', chatApiKey: 'stored-chat' } }),
+      onUpdateConfig: (config) => { updates.push(config); return true; },
+    });
+    const get = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), get);
+    expect(json(get)).toMatchObject({ config: { asr: { native: false, apiKey: '', chatApiKey: '' } } });
+    for (const native of [undefined, false, true, 'false', 1, null]) {
+      const res = fakeRes();
+      await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST',
+        { host: '127.0.0.1:3080', 'content-type': 'application/json' },
+        JSON.stringify({ asr: { enabled: false, native } })), res);
+      expect(res.statusCode).toBe(native === undefined || typeof native === 'boolean' ? 200 : 400);
+    }
+    expect(updates).toHaveLength(3);
+    for (const [i, native] of [true, false, true].entries()) {
+      expect(updates[i]).toMatchObject({ asr: { native, enabled: false, apiKey: 'stored', chatApiKey: 'stored-chat' } });
+    }
+  });
+
   it('POST config：asr.mode 接受 chat/openai，其它值被拒', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({
@@ -1096,6 +1118,34 @@ describe('bind-routes', () => {
       expect(badRes.statusCode, JSON.stringify(bad)).toBe(400);
     }
     expect(updates).toHaveLength(1);
+  });
+
+  it('轮中消息策略默认兼容旧窗口，GET 回显且 POST 只写用户指定的键', async () => {
+    const legacy = ConfigSchema({ steerWindowMs: 0 } as never);
+    expect(legacy).toMatchObject({ turnMessageMode: 'window', steerWindowMs: 0 });
+    expect(ConfigSchema({} as never)).toMatchObject({ turnMessageMode: 'window', steerWindowMs: 10_000 });
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({ ...legacy }),
+      onUpdateConfig: (patch) => { updates.push(patch); return true; },
+    });
+    const route = routes.get(BIND_CONFIG_PATH);
+    const headers = { host: '127.0.0.1:3080' };
+    const get = fakeRes();
+    await invoke(route, fakeReq('GET', headers), get);
+    expect(json(get)).toMatchObject({ config: { turnMessageMode: 'window', steerWindowMs: 0 } });
+    for (const turnMessageMode of ['queue', 'steer', 'window']) {
+      const res = fakeRes();
+      await invoke(route, fakeReq('POST', headers, JSON.stringify({ turnMessageMode })), res);
+      expect(res.statusCode).toBe(200);
+      expect(updates.at(-1)).toEqual({ turnMessageMode });
+    }
+    for (const turnMessageMode of ['auto', '', 1, true, null, ['queue']]) {
+      const res = fakeRes();
+      await invoke(route, fakeReq('POST', headers, JSON.stringify({ turnMessageMode })), res);
+      expect(res.statusCode, JSON.stringify(turnMessageMode)).toBe(400);
+    }
+    expect(updates).toHaveLength(3);
   });
 
   it('POST config：groupTriggerMode 合法值通过、非法枚举或类型被拒绝', async () => {

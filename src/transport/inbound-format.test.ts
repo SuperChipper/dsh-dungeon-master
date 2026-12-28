@@ -236,6 +236,16 @@ describe('mergeWithSenders 与多引用组装', () => {
     expect(merged.state.replyDesire).toBeUndefined();
   });
 
+  it('多人排队的同名语音按附件顺序编号，保留每条语音的说话人', () => {
+    const voice = { content_type: 'voice', filename: 'voice.amr' };
+    const m1 = mkCtx('m1', 'u1', '甲', '', { attachments: [voice, voice] });
+    const m2 = mkCtx('m2', 'u2', '乙', '我也试试', { attachments: [{ ...voice, content_type: 'audio/silk' }] });
+    const merged = mergeWithSenders([m1, m2], label);
+    expect(merged.message.content).toBe('[甲 #U1] [语音#1] [语音#2]\n[乙 #U2] 我也试试 [语音#3]');
+    expect(merged.message.attachments).toHaveLength(3);
+    expect(sanitizeNotesQuery(merged.message.content)).toBe('我也试试');
+  });
+
   it('同人先文字后纯图：不丢后一条纯图附件，且保留前面消息的 @bot 标记与最新 msgId', () => {
     const imgAtt = { content_type: 'image/png', filename: 'b.png', url: 'https://img/b.png', size: 99 };
     const m1 = mkCtx('m1', 'u1', '甲', '帮我看下这张图', { mention: { wasMentioned: true }, mentions: [{ id: 'bot', is_you: true }] });

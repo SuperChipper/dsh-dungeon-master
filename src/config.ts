@@ -4,6 +4,9 @@
 import Schema from '@deepseek-ai/schemastery';
 import type { ModelRoute } from './model/types.ts';
 import {
+  DEFAULT_STEER_WINDOW_MS, DEFAULT_TURN_MESSAGE_MODE, TURN_MESSAGE_MODES, type TurnMessageMode,
+} from './features/turn-message.ts';
+import {
   GROUP_TRIGGER_MODES,
   resolveGroupTriggerMode,
   resolveGroupTriggerPolicy,
@@ -120,7 +123,9 @@ export type AsrMode =
   | 'openai';
 
 export interface AsrConfig {
-  /** 是否启用在线语音识别（QQ 未给出识别文本时转写语音） */
+  /** 会话支持音频时优先把 QQ 语音交给当前模型，独立于在线转写开关。 */
+  native?: boolean;
+  /** 允许在线转写无法原生附上的语音和视频音轨 */
   enabled: boolean;
   /**
    * 走哪种协议。`chat` 时优先读下面的 `chat*` 配置，留空退回 `QQBOT_TRANSCRIBE_*` 环境变量与默认网关；
@@ -145,7 +150,7 @@ export interface AsrConfig {
   chatApiKey?: string;
   /** chat 转写 reasoning_effort（默认 none 防思考耗尽 token；填 omit 表示不传该字段） */
   chatReasoningEffort?: string;
-  /** QQ 自带 asr_refer_text 存在时优先使用，不再调用接口 */
+  /** 需要转写时优先使用 QQ 自带 asr_refer_text，避免调用在线接口 */
   preferQQ: boolean;
   /** 转写调用超时(ms) */
   timeoutMs: number;
@@ -490,7 +495,9 @@ export interface ImQQBotConfig {
   sessionIdleTimeout: number;
   /** 并发队列最大长度 */
   maxQueue: number;
-  /** 短时间窗口(ms)内显式 @bot（及私聊连发）自动打断当前思考并 steer 追加；0=关闭 */
+  /** QQ 轮中新消息的默认处理方式，缺省保留旧版短时插话 */
+  turnMessageMode?: TurnMessageMode;
+  /** 仅 window 模式使用的插话窗口（毫秒），0 = 关闭自动插话 */
   steerWindowMs?: number;
   /** 处理超时(ms)，超时中断当前 LLM 调用 */
   processingTimeoutMs: number;
@@ -798,7 +805,8 @@ export const AsrFallbackSchema: Schema<AsrFallbackConfig> = Schema.object({
 });
 
 export const AsrSchema: Schema<AsrConfig> = Schema.object({
-  enabled: Schema.boolean().default(false).description('是否启用在线语音识别（QQ 未给出识别文本时转写语音）'),
+  native: Schema.boolean().default(true).description('开启富媒体理解时，支持音频的会话优先接收 QQ 语音原声'),
+  enabled: Schema.boolean().default(false).description('允许在线转写未能直接附上的语音和视频音轨'),
   mode: Schema.union([
     Schema.const('chat').description('chat/completions + input_audio（多模态对话网关）'),
     Schema.const('openai').description('POST {baseUrl}/audio/transcriptions（任何 OpenAI 兼容 ASR 服务）'),
@@ -812,10 +820,11 @@ export const AsrSchema: Schema<AsrConfig> = Schema.object({
   chatApiKeyEnv: Schema.string().default('').description('chat 转写凭证名/环境变量（空=读取环境变量 QQBOT_TRANSCRIBE_KEY_REF）'),
   chatApiKey: Schema.string().default('').description('chat 转写直填密钥（优先于环境变量，不上表单回显）'),
   chatReasoningEffort: Schema.string().default('none').description('chat 转写 reasoning_effort（默认 none 防思考耗尽 token；填 omit 表示不传）'),
-  preferQQ: Schema.boolean().default(true).description('QQ 自带识别文本存在时优先使用'),
+  preferQQ: Schema.boolean().default(true).description('需要转写时优先使用 QQ 自带识别文本'),
   timeoutMs: Schema.number().default(30000).description('转写调用超时(ms)'),
   fallback: AsrFallbackSchema.description('备用接口：主接口连不上或 5xx 时改用'),
 }).default({
+  native: true,
   enabled: false,
   mode: 'chat',
   baseUrl: 'https://api.siliconflow.cn/v1',
@@ -948,6 +957,10 @@ export const GroupTriggerModeSchema: Schema<GroupTriggerMode> = Schema.union([
   Schema.const('all'),
 ]);
 
+export const TurnMessageModeSchema: Schema<TurnMessageMode> = Schema.union(
+  TURN_MESSAGE_MODES.map((mode) => Schema.const(mode)),
+).default(DEFAULT_TURN_MESSAGE_MODE);
+
 export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   appId: Schema.string().default('').description('QQ 机器人 AppID'),
   appSecret: Schema.string().default('').description('QQ 机器人 AppSecret'),
@@ -978,8 +991,9 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   streaming: Schema.boolean().default(true).description('是否启用流式输出（群聊始终不启用）'),
   sessionIdleTimeout: Schema.number().default(30 * 60 * 1000).description('会话闲置超时(ms)，<=0 不回收'),
   maxQueue: Schema.number().default(20).description('并发队列最大长度'),
-  steerWindowMs: Schema.number().min(0).max(300000).default(10000)
-    .description('短时间内新消息自动打断当前思考并追加(steer)的时间窗(ms)，群聊仅显式@bot生效、私聊连发生效；0=关闭'),
+  turnMessageMode: TurnMessageModeSchema.description('轮中收到新消息时，queue 排队，steer 插入当前轮，window 仅短时间内插话。群聊只有显式 @ 机器人才能插话'),
+  steerWindowMs: Schema.number().min(0).max(300000).default(DEFAULT_STEER_WINDOW_MS)
+    .description('仅 window 模式使用的插话窗口（毫秒），0 表示关闭自动插话'),
   processingTimeoutMs: Schema.number().default(30 * 60 * 1000).description('处理超时(ms)，超时中断当前 LLM 调用'),
   askTimeoutMs: Schema.number().default(5 * 60 * 1000).description('待答问题超时(ms)，超时自动拒绝并提示'),
   historyLimit: Schema.number().default(10).description('群历史缓冲条数'),

@@ -22,9 +22,9 @@ export const TRANSCRIBE_TOOL_NAME = 'qqbot_transcribe';
 
 const DESCRIPTION =
   'Transcribe speech from a local audio or video file into timestamped text (speaker-labelled). '
-  + 'Use it when you must know what was SAID: voice notes, video dialogue, meeting clips. '
-  + 'It runs ffmpeg locally to extract audio, then a multimodal model that accepts audio input. '
-  + 'Returns segments like "12.50-18.20 | SPEAKER_01: ...". Read-only, no uploads beyond the model call. '
+  + 'For a QQ voice message with a native audio attachment, listen and respond directly. '
+  + 'This tool extracts a local file’s audio with ffmpeg and sends it to the configured transcription service. '
+  + 'Returns segments like "12.50-18.20 | SPEAKER_01: ...". '
   + 'The transcript is material for your own reply, not something to relay: unless the user asked for a '
   + 'transcript, translation or summary, do not quote lines or retell what was said; react the way a friend '
   + 'who just watched it would.';

@@ -96,6 +96,7 @@ export interface HostResolvedModelInfo {
   readonly provider: string;
   readonly id: string;
   readonly name?: string;
+  readonly inputModalities?: readonly string[];
   readonly context?: { readonly contextWindow?: number };
   readonly reasoning?: HostModelReasoningInfo;
 }

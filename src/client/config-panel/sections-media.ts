@@ -39,6 +39,7 @@ export function MediaConfigSections({
     defaultPrompt: 'Describe this image in detail.', maxBytes: 10 * 1024 * 1024, maxTokens: 1024, timeoutMs: 120000,
   };
   const asr: AsrWire = {
+    native: true,
     enabled: false,
     mode: 'chat',
     baseUrl: 'https://api.siliconflow.cn/v1',
@@ -107,10 +108,10 @@ export function MediaConfigSections({
     createElement('div', { className: 'imqb2-group-title' }, '图片与媒体'),
     createElement(SwitchRow, {
       label: '启用富媒体理解', ...mediaFields.toggle('enabled'),
-      help: '下载聊天里的图片/视频并交给模型或工具分析；关闭后只保留文本',
+      help: '允许下载图片、视频和文件，也允许将 QQ 语音原声交给会话模型。在线语音识别单独设置。',
     }),
     createElement(NumberRow, {
-      label: '单个媒体大小上限（MB）', ...mediaFields.value('maxMB'), min: 1, max: 2048, step: 10,
+      label: '单个媒体大小上限（MB）', ...mediaFields.value('maxMB'), min: 1, max: 2048, step: 1,
       help: '超过上限的图片/视频不下载',
     }),
     createElement(NumberRow, {
@@ -137,7 +138,7 @@ export function MediaConfigSections({
       provider: vision.provider,
       model: vision.model,
       emptyLabel: '未指定（留空）',
-      highlightImageCapable: true,
+      highlightInput: 'image',
       warnIfNoImage: true,
       help: '调用 qqbot_describe_image 识图或视频抽帧兜底时使用的多模态宿主模型（主模型已原生读图时可留空）；支持图像输入的模型会带「支持看图」标记',
       onChange: ({ provider, model }) => {
@@ -149,7 +150,7 @@ export function MediaConfigSections({
       help: '调用 qqbot_describe_image 未指定 prompt 时使用的默认识图提问',
     }),
     createElement(NumberRow, {
-      label: '图片字节上限', ...visionFields.value('maxBytes'), min: 1024, max: 104857600, step: 1048576,
+      label: '图片字节上限', ...visionFields.value('maxBytes'), min: 1024, max: 104857600, step: 1024,
       help: '单张图片送审及视频高清抽帧的单图大小上限（默认 10 MB）',
     }),
     createElement(NumberRow, {
@@ -208,10 +209,18 @@ export function MediaConfigSections({
       help: '长视频单段切分时长与 B 站长片单次按需拉段上限（秒，默认与封顶均为 300）',
     }),
 
-    createElement('div', { className: 'imqb2-group-title' }, '语音识别'),
+    createElement('div', { className: 'imqb2-group-title' }, '语音输入与转写'),
+    createElement(SwitchRow, {
+      label: '优先把 QQ 语音直接交给会话模型',
+      checked: asr.native !== false,
+      onChange: asrFields.toggle('native').onChange,
+      help: media.enabled
+        ? '当前会话支持音频时直接听原声，跳过 QQ 识别文本和在线转写。宿主会把原声存为会话附件。'
+        : '请先开启「启用富媒体理解」，才能把 QQ 语音作为会话附件发送。',
+    }),
     createElement(SwitchRow, {
       label: '启用在线语音识别', ...asrFields.toggle('enabled'),
-      help: 'QQ 没给识别文本时，把语音与视频音轨转成文字（qqbot_transcribe 同步跟随这里的协议与网关）',
+      help: '语音无法直传时，允许调用下方接口转写。关闭后仍可直接听原声或用 QQ 自带文本。此开关也控制视频音轨的自动转写。',
     }),
     createElement(SelectRow, {
       label: '转写协议', ...asrFields.value('mode'),
@@ -261,7 +270,7 @@ export function MediaConfigSections({
     }) : null,
     createElement(SwitchRow, {
       label: '优先用 QQ 自带识别文本', ...asrFields.toggle('preferQQ'),
-      help: '开启时优先采用 QQ 平台附带的语音识别结果，缺失或关闭时再调用上方在线转写接口',
+      help: '需要转写时，有 QQ 识别文本就跳过在线接口。此选项不影响原生语音。',
     }),
     createElement(NumberRow, {
       label: '转写超时（毫秒）', ...asrFields.value('timeoutMs'), min: 5000, max: 120000, step: 5000,
@@ -434,7 +443,7 @@ export function MediaConfigSections({
       onChange: (v) => { patch('speak', { ...speak, rate: v.trim() }); },
     }),
     createElement(NumberRow, {
-      label: '单条字数上限', ...speakFields.value('maxChars'), min: 10, max: 5000, step: 50,
+      label: '单条字数上限', ...speakFields.value('maxChars'), min: 10, max: 5000, step: 10,
       help: '默认 1500 字（约 4～5 分钟）；QQ 语音单条上限 20MB，超过字数上限会被拒绝',
     }),
     createElement(FieldRow, {

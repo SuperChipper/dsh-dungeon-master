@@ -8,6 +8,7 @@ import { appendGroupMessage, readAllGroupMessages, readDirectMessages } from '..
 import { clearGroupHistory, getHistoryStore, historyGroupKey } from '../features/history-store.ts';
 import { registerFetchFileTool } from '../media/history-files.ts';
 import { handleInbound } from '../transport/inbound.ts';
+import { getTurnSlot, TurnSteerTracker } from '../transport/turn-steer.ts';
 import { setupMiddlewares, type GroupTurnHooks } from './middleware-setup.ts';
 
 // 只替换下载目录与 HTTP 响应；走真实中间件、群记忆、下载器及入站组装。
@@ -32,16 +33,21 @@ function setupGroup(
   extras?: {
     isPeerBusy?: (scope: string, peerId: string) => boolean;
     groupTurnHooks?: GroupTurnHooks;
+    maxQueue?: number;
   },
 ) {
   dir = mkdtempSync(join(tmpdir(), 'qqbot-command-history-'));
   vi.stubEnv('DSH_HOME', dir);
   const middlewares: Middleware[] = [];
-  const bot = { appId, use: (mw: Middleware) => middlewares.push(mw), sendText: vi.fn() };
+  const bot = { appId, use: (mw: Middleware) => middlewares.push(mw), sendText: vi.fn(), sendTyping: vi.fn(async () => {}) };
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const followup = vi.fn();
-  const agent = { followup, whenIdle: async () => {}, session: { id: 'session-1' } };
+  const agent = { followup, cancel: vi.fn(), whenIdle: vi.fn(async () => {}), session: { id: 'session-1' } };
+  const turnSteer = new TurnSteerTracker();
+  const tryAnswer = vi.fn(() => false);
   const manager = {
+    turnSteer,
+    questionChannel: { tryAnswer },
     dndService: { active: () => undefined },
     getRunningAgent: () => undefined,
     isPeerBusy: extras?.isPeerBusy ?? (() => false),
@@ -56,7 +62,7 @@ function setupGroup(
     routeDndRecord: async (record: unknown) => record,
     maybeAutoCompact: vi.fn(),
   };
-  const config = ConfigSchema({ appId, groupTriggerMode, groupReplyProbability: 1, historyLimit } as never);
+  const config = ConfigSchema({ appId, groupTriggerMode, groupReplyProbability: 1, historyLimit, maxQueue: extras?.maxQueue } as never);
   setupMiddlewares(bot as never, config, manager as never, logger, undefined, undefined, extras?.groupTurnHooks);
 
   async function dispatch(content: string, messageId: string, mentioned = true, extra: object = {}) {
@@ -72,8 +78,8 @@ function setupGroup(
         ...extra,
       },
     } as unknown as MiddlewareContext;
-    await runMiddlewareChain(middlewares, ctx);
-    if (!ctx.stopped) await handleInbound(ctx, manager as never, config, logger);
+    // 与 SDK 一样让最终消息处理成为链尾，serialMerge 的锁须覆盖整个 Agent 回合。
+    await runMiddlewareChain([...middlewares, (m) => handleInbound(m, manager as never, config, logger)], ctx);
     return ctx;
   }
   async function direct(content: string, id: string, extra: object = {}) {
@@ -86,8 +92,127 @@ function setupGroup(
     } as unknown as MiddlewareContext;
     await runMiddlewareChain(middlewares, ctx);
   }
-  return { dispatch, bot, followup, direct, logger, config };
+  return { dispatch, bot, followup, direct, logger, config, turnSteer, agent, tryAnswer };
 }
+
+it('整轮插话时 /queue 只排这一条，后续插话看不到排队中的内容，下一轮保留引用', async () => {
+  const { dispatch, bot, followup, config, turnSteer, agent, tryAnswer } = setupGroup('all', 10);
+  config.turnMessageMode = 'steer';
+  config.steerWindowMs = 0;
+  let release!: () => void;
+  agent.whenIdle.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+  const first = dispatch('先处理这个', 'first');
+  await vi.waitFor(() => expect(followup).toHaveBeenCalledOnce());
+  turnSteer.onStreamStart(agent.session.id);
+  tryAnswer.mockClear();
+  const queued = dispatch('<@!123> /queue 等会再处理', 'queued', true, {
+    refMsgIdx: 'ref-queued',
+    msgElements: [{ content: ['=== 消息 1 ===', '[消息类型] 引用消息', '=== 消息 2 ===', '[消息内容] 要引用的原文'].join('\n') }],
+  });
+  try {
+    await vi.waitFor(() => expect(bot.sendText).toHaveBeenCalledWith(
+      expect.objectContaining({ msgId: 'queued' }), expect.stringContaining('已排队'),
+    ));
+    expect(tryAnswer).not.toHaveBeenCalled();
+    expect(followup).toHaveBeenCalledOnce();
+    const correction = await dispatch('先补充这个', 'steer');
+    expect(getTurnSlot(correction)?.role).toBe('steer');
+    expect(agent.cancel).toHaveBeenCalledOnce();
+    expect(followup).toHaveBeenCalledTimes(2);
+    const steered = followup.mock.calls[1]![0].content[0].text;
+    expect(steered).toContain('先补充这个');
+    expect(steered).not.toMatch(/queue|等会再处理|要引用的原文/);
+  } finally {
+    release();
+  }
+  const [, next] = await Promise.all([first, queued]);
+  expect(getTurnSlot(next)?.role).toBe('owner');
+  expect(followup).toHaveBeenCalledTimes(3);
+  const text = followup.mock.calls[2]![0].content[0].text;
+  expect(text).toContain('等会再处理');
+  expect(text).toContain('要引用的原文');
+  expect(text).not.toMatch(/\/queue|补充消息/);
+  expect(readAllGroupMessages(appId, groupId).map(row => row.messageId)).toEqual(['first', 'steer']);
+  await dispatch('新问题', 'next');
+  expect(followup.mock.calls[3]![0].content[0].text).not.toMatch(/先补充这个|先处理这个|等会再处理/);
+});
+
+it('/queue 服从群聊点名要求，空闲直接发送，正文中的 /stop 不会被二次解析', async () => {
+  const { dispatch, bot, followup, tryAnswer } = setupGroup('all');
+  await dispatch('/queue 群里漏了点名', 'unmentioned', false);
+  expect(followup).not.toHaveBeenCalled();
+  expect(bot.sendText).not.toHaveBeenCalled();
+  await dispatch('<@!123> /QUEUE /stop', 'literal');
+  expect(bot.sendText).not.toHaveBeenCalled();
+  expect(followup).toHaveBeenCalledOnce();
+  expect(followup.mock.calls[0]![0].content[0].text).toContain('/stop');
+  await dispatch('<@!123> /queue', 'usage');
+  expect(bot.sendText).toHaveBeenCalledExactlyOnceWith(expect.anything(), '用法：/queue <消息内容>');
+  expect(tryAnswer).not.toHaveBeenCalled();
+  expect(readAllGroupMessages(appId, groupId)).toEqual([]);
+});
+
+it('排队模式下连发不打断，已排队的普通消息和 /queue 共用容量，队满可见', async () => {
+  const { dispatch, bot, followup, config, agent, turnSteer, tryAnswer } = setupGroup('all', 10, { maxQueue: 1 });
+  config.turnMessageMode = 'queue';
+  let release!: () => void;
+  agent.whenIdle.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+  const first = dispatch('先处理这个', 'one');
+  await vi.waitFor(() => expect(followup).toHaveBeenCalledOnce());
+  turnSteer.onStreamStart(agent.session.id);
+  const second = dispatch('普通连发', 'two');
+  await vi.waitFor(() => expect(tryAnswer).toHaveBeenCalledWith('group', groupId, '普通连发'));
+  const overflow = dispatch('<@!123> /queue 不能放进来', 'three');
+  try {
+    await vi.waitFor(() => expect(bot.sendText).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ msgId: 'three' }), expect.stringContaining('已满'),
+    ));
+    expect(agent.cancel).not.toHaveBeenCalled();
+    expect(followup).toHaveBeenCalledOnce();
+  } finally {
+    release();
+  }
+  await Promise.all([first, second, overflow]);
+  expect(followup).toHaveBeenCalledTimes(2);
+  expect(followup.mock.calls[1]![0].content[0].text).toContain('普通连发');
+});
+
+it('私聊 /queue 只把正文写入归档，普通答案仍能立即送达', async () => {
+  const { direct, tryAnswer } = setupGroup('mention');
+  tryAnswer.mockReturnValue(true);
+  await direct('/queue 这是下一轮', 'queued-c2c');
+  await direct('立即作答', 'answer-c2c');
+  expect(tryAnswer).toHaveBeenCalledExactlyOnceWith('c2c', 'user-1', '立即作答');
+  expect(readDirectMessages(appId, 'user-1')).toMatchObject([{ messageId: 'queued-c2c', content: '这是下一轮' }]);
+});
+
+it.each(['queue', 'steer'] as const)('%s 首条附件下载期间，后发消息和文件不会经群历史提前传入本轮', async mode => {
+  const { dispatch, config, followup, tryAnswer, turnSteer, agent } = setupGroup('mention', 10);
+  config.turnMessageMode = mode;
+  followup.mockImplementation(() => { turnSteer.onStreamStart(agent.session.id); });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const fetcher = vi.fn(async (url: URL) => {
+    if (url.pathname === '/first') await blocked;
+    return new Response(url.pathname);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  await dispatch('先前的讨论', 'history', false);
+  const first = dispatch('先看这份附件', 'first', true, { attachments: [groupFile('首份.pdf', 'first')] });
+  await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+  const second = dispatch('下一轮再看这个', 'second', true, { attachments: [groupFile('排队.pdf', 'second')] });
+  try {
+    await vi.waitFor(() => expect(tryAnswer).toHaveBeenCalledWith('group', groupId, '下一轮再看这个'));
+    expect(fetcher).toHaveBeenCalledOnce();
+  } finally {
+    release();
+  }
+  await Promise.all([first, second]);
+  const body = followup.mock.calls[0]![0].content[0].text;
+  expect(body).toContain('先前的讨论');
+  expect(body).not.toMatch(/下一轮再看这个|排队.pdf/);
+  expect(followup.mock.calls[1]![0].content[0].text).toMatch(/排队.*\.pdf[\s\S]*下一轮再看这个/);
+});
 
 it('私聊归档只记用户原话，不写入同名群归档', async () => {
   const { direct } = setupGroup('mention');

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encode } from 'silk-wasm';
 import { AsrOfflineError, pcmToWav, requestTranscription, toUploadableAudio } from './asr.ts';
 import { setChatKeyResolver } from './chat-gateway.ts';
-import { transcribeVoices } from '../middleware/attachment.ts';
+import { prepareVoiceInputs } from './voice-input.ts';
 import type { AsrConfig } from '../config.ts';
 import type { RawAttachment } from '../types.ts';
 
@@ -325,38 +325,38 @@ describe('ASR cancellation', () => {
   });
 });
 
-describe('transcribeVoices', () => {
+describe('prepareVoiceInputs', () => {
+  const download = async () => ({ data: pcmToWav(new Uint8Array(4), 16000), name: 'voice.wav' });
   it('prefers QQ asr_refer_text and only calls ASR when missing', async () => {
     const transcribe = vi.fn(async () => ({ text: '在线结果', duration: 3 }));
-    const out = await transcribeVoices(
+    const out = await prepareVoiceInputs(
       [voice({ asr_refer_text: 'QQ结果' }), voice({ filename: 'b.amr' }), { ...voice(), content_type: 'image/png' }],
       asr,
       logger,
-      transcribe,
+      { transcribe, download },
     );
     expect(transcribe).toHaveBeenCalledTimes(1);
-    expect(out.map(p => [p.voiceText, p.voiceSource])).toEqual([['QQ结果', 'asr'], ['在线结果', 'stt']]);
+    expect(out).toEqual([{ text: 'QQ结果', source: 'qq' }, { text: '在线结果', source: 'asr', duration: 3 }]);
   });
 
-  it('marks voices with no QQ text as asrOffline when the server is down', async () => {
+  it('marks voices with no QQ text as offline when the server is down', async () => {
     const transcribe = vi.fn(async () => ({ offline: true as const }));
-    const out = await transcribeVoices(
+    const out = await prepareVoiceInputs(
       [voice(), voice({ filename: 'b.amr', asr_refer_text: 'QQ结果' })],
       { ...asr, preferQQ: false },
       logger,
-      transcribe,
+      { transcribe, download },
     );
     expect(out).toEqual([
-      expect.objectContaining({ filename: 'a.amr', asrOffline: true, voiceSource: 'fallback' }),
-      expect.objectContaining({ filename: 'b.amr', voiceText: 'QQ结果', voiceSource: 'asr' }),
+      { source: 'unavailable', offline: true },
+      { source: 'qq', text: 'QQ结果' },
     ]);
-    expect(out[0].voiceText).toBeUndefined();
   });
 
   it('falls back to QQ text when online ASR fails and preferQQ is off', async () => {
     const transcribe = vi.fn(async () => undefined);
-    const out = await transcribeVoices([voice({ asr_refer_text: 'QQ结果' })], { ...asr, preferQQ: false }, logger, transcribe);
+    const out = await prepareVoiceInputs([voice({ asr_refer_text: 'QQ结果' })], { ...asr, preferQQ: false }, logger, { transcribe, download });
     expect(transcribe).toHaveBeenCalledTimes(1);
-    expect(out).toEqual([expect.objectContaining({ voiceText: 'QQ结果', voiceSource: 'asr' })]);
+    expect(out).toEqual([{ text: 'QQ结果', source: 'qq' }]);
   });
 });
