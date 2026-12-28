@@ -5,14 +5,16 @@
  * 这一条读取路径，等于写得多、读得少。这个工具把归档变成可检索的档案：
  * 关键词 + 时间范围 + 发言人，想不起某件事时主动查一次。
  *
- * 只读：不写、不删、不改游标。跨会话查询必须显式给 chat，避免随手翻别人的私聊。
+ * 只读。普通 QQ 消息限本会话，主人私聊和可信本地交互可检索群归档。
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { existsSync, readFileSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import type { Logger } from '../types.ts';
-import type { SessionManager } from '../session/session-manager.ts';
+import type { DshAgent, DshAgentRegistry, SessionManager } from '../session/index.ts';
+import { getHostService, tryReadSessionEvents } from '../host-adapter/index.ts';
+import { isOwnerUserSource } from './learn-inbox.ts';
 import { senderAliasesPath } from '../shared/paths.ts';
 import { isBotMemoryEntry, listMemoryChats, readAllGroupMessages, readDirectMessages } from './group-memory.ts';
 
@@ -22,7 +24,8 @@ const DESCRIPTION =
   'Search archived group history or the current private chat, including earlier sessions. '
   + 'Read-only. Use it when you half-remember something said earlier: a repo name, a promise, a running joke, '
   + 'who said what. Filters: keywords (all must appear), optional regex, sender name/id substring, date range, chat. '
-  + 'Only the current private chat can read its own private history. Wildcard search covers groups only. '
+  + 'QQ searches are scoped to the current chat. Owner DMs and local owner prompts can search other groups. '
+  + 'Private history is always limited to the current DM. Wildcard search covers groups only. '
   + 'Returns matched messages oldest-first with timestamps.';
 
 /** 单条命中里保留的正文字符数，避免一次把整段聊天拉进上下文 */
@@ -159,11 +162,53 @@ function aliasMap(appId: string, chat: string): Map<string, string> {
   return map;
 }
 
+/** A registered root Agent and a live owner RPC distinguish Web/Desktop from an unbound QQ child or a timer. */
+function trustedTurn(agent: DshAgent, local: boolean): boolean {
+  const events = tryReadSessionEvents<{ type: string; data?: { source?: { kind?: string; rpcId?: string } } }>(agent.session);
+  if (!events) return false;
+  let human = false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    if (event.type === 'turn/end') return false;
+    if (event.type === 'turn/start') return human;
+    if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') continue;
+    const source = event.data.source;
+    if (!isOwnerUserSource(source)) return false;
+    if (local && !(typeof source.rpcId === 'string' && source.rpcId.trim())) return false;
+    human = true;
+  }
+  return false;
+}
+
+function historyScope(ctx: Context, manager: SessionManager, agent: DshAgent | undefined,
+  owner: string, wanted: string | undefined): { direct: string } | { group: string } | undefined {
+  const session = agent?.session;
+  const header = session?.header;
+  if (!agent || !session?.id || !header || header.parentSession !== undefined || (header.delegationDepth ?? 0) !== 0) return;
+  if (getHostService<DshAgentRegistry>(ctx, 'agents')?.get(session.id) !== agent) return;
+  const record = manager.findByAgent(agent);
+  if (!record) {
+    // An active or retired QQ id alone cannot attest a local call.
+    if (manager.findBySessionId(session.id) || !trustedTurn(agent, true)) return;
+    return { group: wanted || '*' };
+  }
+  const { peerId, scope } = record;
+  if (record.agent !== agent || record.sessionId !== session.id || !peerId || peerId === '*') return;
+  if (!trustedTurn(agent, false)) return;
+  if (!wanted || wanted === peerId) {
+    if (scope === 'c2c') return { direct: peerId };
+    if (scope === 'group') return { group: peerId };
+    return;
+  }
+  if (scope === 'c2c' && owner && peerId === owner) return { group: wanted };
+}
+
 export function registerHistorySearchTool(
   ctx: Context,
   appId: string,
   manager: SessionManager,
   logger: Logger,
+  options: { ownerOpenid?: string } = {},
 ): void {
   const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
   if (!tools?.register) {
@@ -187,7 +232,7 @@ export function registerHistorySearchTool(
         },
         chat: {
           type: 'string',
-          description: 'Omit for the current chat. Explicit group openid or * searches group archives. Private history is restricted to the current peer.',
+          description: 'Omit for the current chat. Only owner DMs or local owner prompts can select another group or * (all groups).',
         },
         sender: { type: 'string', description: 'Sender name or id substring, e.g. "薯条", "U3", or "bot".' },
         since: { type: 'string', description: 'Inclusive start: "YYYY-MM-DD" or "YYYY-MM-DD HH:mm" (local time).' },
@@ -227,19 +272,16 @@ export function registerHistorySearchTool(
         try { new RegExp(pattern, 'iu'); }
         catch { throw new Error('qqbot_history_search: 正则表达式语法无效，请检查括号、字符组和转义。'); }
       }
-      const record = exec.agent !== undefined ? manager.findByAgent(exec.agent as never) : undefined;
-      const currentChat = record?.peerId;
-      const wanted = a.chat?.trim();
-      // Never derive the private partition from a tool argument.
-      const directPeer = record?.scope === 'c2c' && wanted !== '*' && (!wanted || wanted === currentChat)
-        ? record.peerId : undefined;
-      const chats = wanted === '*'
-        ? listMemoryChats(appId)
-        : wanted !== undefined && wanted.length > 0
-          ? [wanted]
-          : currentChat !== undefined
-            ? [currentChat]
-            : listMemoryChats(appId);
+      if (a.chat !== undefined && typeof a.chat !== 'string') throw new Error('qqbot_history_search: chat 须为字符串。');
+      const scopeAccess = historyScope(ctx, manager, exec.agent as DshAgent | undefined,
+        options.ownerOpenid?.trim() ?? '', a.chat?.trim());
+      if (!scopeAccess) {
+        return { chat: '(无)', count: 0, truncated: false, message: '当前会话无权检索该范围的归档。' };
+      }
+      // Resolve access before listing files, reading aliases or creating the regex worker.
+      const directPeer = 'direct' in scopeAccess ? scopeAccess.direct : undefined;
+      const chats = 'direct' in scopeAccess ? [scopeAccess.direct]
+        : scopeAccess.group === '*' ? listMemoryChats(appId) : [scopeAccess.group];
       if (chats.length === 0) {
         return { chat: '(无)', count: 0, truncated: false, message: '还没有任何聊天归档。' };
       }

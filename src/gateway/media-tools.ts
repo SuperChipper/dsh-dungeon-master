@@ -150,6 +150,6 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
   }
 
   // ── 历史归档检索（qqbot_history_search）：归档写得多、读得少，这里补一个查询口 ──
-  registerHistorySearchTool(ctx, config.appId, manager, logger);
+  registerHistorySearchTool(ctx, config.appId, manager, logger, { ownerOpenid: config.ownerOpenid });
   registerFetchFileTool(ctx, config, manager, logger);
 }

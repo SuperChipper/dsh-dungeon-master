@@ -35,7 +35,7 @@ export interface DshAgent {
   /** 底层 session（events / snapshotEvents 用于统计/导出） */
   readonly session: {
     readonly id: string;
-    readonly header?: { cwd?: string; agentPreset?: string };
+    readonly header?: { cwd?: string; agentPreset?: string; parentSession?: string; delegationDepth?: number };
     readonly events?: readonly SessionEventLike[];
     /** 0.2.x 的 Session 只有 snapshotEvents()，没有 events 字段 */
     snapshotEvents?(): readonly SessionEventLike[];
