@@ -10,6 +10,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { existsSync, readFileSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
 import type { Logger } from '../types.ts';
 import type { SessionManager } from '../session/session-manager.ts';
 import { senderAliasesPath } from '../shared/paths.ts';
@@ -20,13 +21,50 @@ export const HISTORY_SEARCH_TOOL_NAME = 'qqbot_history_search';
 const DESCRIPTION =
   'Search archived group history or the current private chat, including earlier sessions. '
   + 'Read-only. Use it when you half-remember something said earlier: a repo name, a promise, a running joke, '
-  + 'who said what. Filters: keywords (all must appear), sender name/id substring, date range, chat. '
+  + 'who said what. Filters: keywords (all must appear), optional regex, sender name/id substring, date range, chat. '
   + 'Only the current private chat can read its own private history. Wildcard search covers groups only. '
   + 'Returns matched messages oldest-first with timestamps.';
 
 /** 单条命中里保留的正文字符数，避免一次把整段聊天拉进上下文 */
 const SNIPPET_CHARS = 200;
 const MAX_LIMIT = 200;
+const MAX_PATTERN = 256;
+const MAX_REGEX_CHARS = 16 * 1024 * 1024;
+
+// Only fixed module code runs. Patterns and prefiltered message bodies are data, never source.
+// One disposable worker per search keeps regex backtracking off the QQ gateway thread.
+const MATCHER = new URL('data:text/javascript,' + encodeURIComponent(`
+  import { parentPort, workerData } from 'node:worker_threads';
+  const re = new RegExp(workerData.pattern, 'iu');
+  const positions = Int32Array.from(workerData.messages, text => re.exec(text)?.index ?? -1);
+  parentPort.postMessage(positions, [positions.buffer]);
+`));
+
+async function matchOffsets(pattern: string, hits: HistoryHit[]): Promise<Int32Array> {
+  const worker = new Worker(MATCHER, {
+    workerData: { pattern, messages: hits.map(h => h.text) }, execArgv: [],
+  });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await new Promise<Int32Array>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('qqbot_history_search: 正则匹配超时，请简化表达式或缩小时间范围。')), 1000);
+      worker.once('message', resolve);
+      const fail = () => reject(new Error('qqbot_history_search: 正则匹配未完成，请简化表达式。'));
+      worker.once('error', fail);
+      worker.once('exit', fail);
+    });
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+  }
+}
+
+function snippet(text: string, index: number): string {
+  if (text.length <= SNIPPET_CHARS) return text;
+  const start = Math.max(0, Math.min(index - 48, text.length - SNIPPET_CHARS));
+  const end = start + SNIPPET_CHARS;
+  return (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
+}
 
 interface ToolsRegistryLike {
   register(definition: unknown): unknown;
@@ -34,6 +72,7 @@ interface ToolsRegistryLike {
 
 interface SearchArgs {
   query?: string;
+  regex?: string;
   chat?: string;
   sender?: string;
   since?: string;
@@ -73,6 +112,7 @@ function parseTime(raw: string, endOfDay: boolean): number | undefined {
 function renderHits(args: SearchArgs, hits: HistoryHit[], chat: string, truncated: boolean): string {
   const filter = [
     args.query !== undefined ? `关键词「${args.query}」` : '',
+    args.regex !== undefined ? `正则「${args.regex}」` : '',
     args.sender !== undefined ? `发言人「${args.sender}」` : '',
     args.since !== undefined ? `起 ${args.since}` : '',
     args.until !== undefined ? `止 ${args.until}` : '',
@@ -141,6 +181,10 @@ export function registerHistorySearchTool(
           type: 'string',
           description: 'Keywords; every whitespace-separated term must appear in the message (case-insensitive).',
         },
+        regex: {
+          type: 'string', minLength: 1, maxLength: MAX_PATTERN,
+          description: 'Optional JavaScript pattern on the whole message (iu, no / delimiters), e.g. (博士|PhD).*申请. AND with query and other filters.',
+        },
         chat: {
           type: 'string',
           description: 'Omit for the current chat. Explicit group openid or * searches group archives. Private history is restricted to the current peer.',
@@ -175,6 +219,14 @@ export function registerHistorySearchTool(
         ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(a.limit)))
         : 20;
 
+      const pattern = a.regex;
+      if (pattern !== undefined) {
+        if (typeof pattern !== 'string' || !pattern.trim() || pattern.length > MAX_PATTERN) {
+          throw new Error('qqbot_history_search: 正则表达式须非空且不超过 ' + MAX_PATTERN + ' 个字符。');
+        }
+        try { new RegExp(pattern, 'iu'); }
+        catch { throw new Error('qqbot_history_search: 正则表达式语法无效，请检查括号、字符组和转义。'); }
+      }
       const record = exec.agent !== undefined ? manager.findByAgent(exec.agent as never) : undefined;
       const currentChat = record?.peerId;
       const wanted = a.chat?.trim();
@@ -200,7 +252,7 @@ export function registerHistorySearchTool(
       if (a.until !== undefined && to === undefined) throw new Error('qqbot_history_search: `until` 要写成 YYYY-MM-DD');
 
       const hits: HistoryHit[] = [];
-      let total = 0;
+      let chars = 0;
       for (const chat of chats) {
         // sender 写成 U3 / #u3 时先翻成 openid，再按 openid 精确匹配
         const aliases = !directPeer && sender !== undefined ? aliasMap(appId, chat) : undefined;
@@ -226,7 +278,9 @@ export function registerHistorySearchTool(
               if (!who.includes(sender)) continue;
             }
           }
-          total += 1;
+          if (pattern !== undefined && (chars += content.length) > MAX_REGEX_CHARS) {
+            throw new Error('qqbot_history_search: 正则搜索范围过大，请加时间、关键词或发言人过滤。');
+          }
           const trimmedName = entry.senderName?.trim();
           const botDisplay = trimmedName && trimmedName.toLowerCase() !== 'bot'
             ? `${trimmedName}(bot)`
@@ -235,13 +289,24 @@ export function registerHistorySearchTool(
             chat,
             time: new Date(ts).toISOString().replace('T', ' ').slice(0, 16),
             sender: isBot ? botDisplay : (entry.senderName ?? entry.senderId ?? '(未知)'),
-            text: content.length > SNIPPET_CHARS ? `${content.slice(0, SNIPPET_CHARS)}…` : content,
+            text: content,
           });
         }
       }
 
-      const truncated = hits.length > limit;
-      const kept = truncated ? hits.slice(-limit) : hits;
+      const offsets = pattern !== undefined && hits.length ? await matchOffsets(pattern, hits) : undefined;
+      const kept: HistoryHit[] = [];
+      let total = 0;
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const offset = offsets?.[i] ?? 0;
+        if (offset < 0) continue;
+        total++;
+        if (kept.length >= limit) continue;
+        const hit = hits[i]!;
+        kept.push({ ...hit, text: snippet(hit.text, offset) });
+      }
+      kept.reverse();
+      const truncated = total > limit;
       const scope = chats.length === 1 ? chats[0]! : `${chats.length} 个会话`;
       logger.info(`qqbot_history_search: scope=${directPeer ? 'c2c' : 'group'} terms=${terms.length} hits=${total}/${limit}`);
       return {

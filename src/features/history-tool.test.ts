@@ -57,10 +57,14 @@ describe('qqbot_history_search', () => {
     expect(listMemoryChats('app1')).toEqual(['same']);
     expect(await tool.execute({}, me)).toMatchObject({ count: 1, message: expect.stringContaining('私聊 暗号') });
     expect((await tool.execute({ query: '暗号 私聊', chat: 'same' }, me)).count).toBe(1);
+    expect((await tool.execute({ regex: '^私聊\\s+暗号$' }, me)).count).toBe(1);
+    expect((await tool.execute({ regex: '另一个人|其他应用' }, me)).count).toBe(0);
     expect((await tool.execute({}, group)).message).toContain('公开记录');
     for (const ctx of [me, other, group, {}]) {
+      expect((await tool.execute({ regex: '暗号', chat: '*' }, ctx)).count).toBe(0);
       expect((await tool.execute({ chat: '*', query: '暗号' }, ctx)).count).toBe(0);
       if (ctx !== me) {
+        expect((await tool.execute({ regex: '暗号', chat: 'same' }, ctx)).count).toBe(0);
         expect((await tool.execute({ query: '暗号' }, ctx)).count).toBe(0);
         expect((await tool.execute({ query: '暗号', chat: 'same' }, ctx)).count).toBe(0);
       }
@@ -80,6 +84,36 @@ describe('qqbot_history_search', () => {
 
     const miss = await tool.execute({ query: '模拟盘 不存在的词' }, {});
     expect(miss.count).toBe(0);
+  });
+
+  it('正则可跨段检索，组合发言人、日期和关键词，长消息展示实际命中位置', async () => {
+    const now = new Date(2026, 10, 20, 13, 45).getTime();
+    const tool = setup([
+      { id: '1', name: '甲', content: '配置 ' + '很长'.repeat(180) + 'PhD\n申请 2027', ts: now },
+      { id: '2', name: '甲', content: '配置 PhD 申请 2027', ts: now - 86400000 },
+      { id: '3', name: '乙', content: '配置 博士 申请 2027', ts: now },
+      { id: '4', name: '甲', content: '博士 申请 2027', ts: now },
+      { id: '5', name: '甲', content: '配置 这个是 a.b', ts: now },
+      { id: '6', name: '甲', content: '配置 这个是 aXb', ts: now },
+    ]);
+    const result = await tool.execute({ query: '配置', regex: '(phd|博士)\\s+申请 \\d{4}$', sender: '甲', since: '2026-11-20' }, {});
+    expect(result.count).toBe(1);
+    expect(result.message).toContain('PhD\n申请 2027');
+    expect((await tool.execute({ query: 'a.b' }, {})).count).toBe(1);
+    expect((await tool.execute({ regex: 'a.b' }, {})).count).toBe(2);
+    expect((await tool.execute({ regex: 'a.b', limit: 1 }, {}))).toMatchObject({ truncated: true, count: 1, message: expect.stringContaining('aXb') });
+    expect(logger.info.mock.calls.flat().join(' ')).not.toContain('phd|博士');
+  });
+
+  it('正则异常不返回无条件结果，慢表达式不阻塞其他搜索', async () => {
+    const tool = setup([{ id: 's', content: 'a'.repeat(160) + '!', ts: Date.now() }]);
+    for (const regex of ['[', ' ', 'x'.repeat(257), true]) {
+      await expect(tool.execute({ regex }, {})).rejects.toThrow(/正则/);
+    }
+    const slow = tool.execute({ regex: '^(a+)+$' }, {});
+    const fast = await tool.execute({ query: '!' }, {});
+    expect(fast.count).toBe(1);
+    await expect(slow).rejects.toThrow(/超时/);
   });
 
   it('时间范围和发言人能过滤', async () => {
