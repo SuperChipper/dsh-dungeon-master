@@ -7,6 +7,18 @@
  * 避免散落在业务代码里；后续宿主升级或官方提供对应钩子时，只需替换此适配器。
  */
 import { symbols, type Context } from '@deepseek-ai/cordis';
+import { installModelSelection, type ModelSelection } from '@deepseek-ai/dsh-agent';
+
+/** 0.1 选择器的可变引用。0.4 由 agent.model 持有选择，不再导出旧引用类型。 */
+export interface LegacyModelSelectionRef {
+  current: ModelSelection | undefined;
+  assembled: ModelSelection | undefined;
+}
+
+/** 仅用于无 agent.model 的旧宿主，保留双参数调用约定。 */
+export const installLegacyModelSelection: (
+  agentCtx: Context, selection: LegacyModelSelectionRef,
+) => () => void = installModelSelection;
 
 /** 宿主 Session 事件访问兼容接口（0.2.x 提供 snapshotEvents()，旧版暴露 events） */
 export interface SessionEventsHostLike<T = unknown> {
@@ -184,14 +196,14 @@ function registerHostEvent(
   event: string,
   handler: (...args: unknown[]) => unknown,
   options?: { global?: boolean; prepend?: boolean },
+  retainDisposer?: (off: () => void) => void,
 ): boolean {
   const on = (ctx as unknown as Partial<HostEventsContextLike>).on;
   if (typeof on !== 'function') return false;
-  if (options === undefined) {
-    on.call(ctx, event, handler);
-  } else {
-    on.call(ctx, event, handler, options);
-  }
+  const off = options === undefined
+    ? on.call(ctx, event, handler)
+    : on.call(ctx, event, handler, options);
+  if (typeof off === 'function') retainDisposer?.(() => { off(); });
   return true;
 }
 
@@ -429,6 +441,17 @@ export function onHostAgentLifecycle<TAgent = unknown>(
   handler: (payload: { agent?: TAgent }) => void,
 ): void {
   registerHostEvent(ctx, event, handler as (...args: unknown[]) => unknown, { global: true });
+}
+
+/** 将问答监听与卸载绑定到同一份 Cordis 注册，兼容旧版本的字符串事件接口。 */
+export function onHostQuestionRequest(
+  ctx: Context | HostEventsContextLike,
+  handler: (request: unknown, next: unknown) => unknown,
+): (() => void) | undefined {
+  let dispose: (() => void) | undefined;
+  registerHostEvent(ctx, 'user-questions/request', handler, { global: true, prepend: true },
+    (off) => { dispose = off; });
+  return dispose;
 }
 
 /** 以全局前置瀑布监听宿主 `approval/request` 审批请求。 */

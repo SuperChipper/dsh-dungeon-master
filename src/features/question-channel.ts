@@ -14,6 +14,8 @@
  *   - 逐题推进：多问题时一次问一题，答完一题再问下一题
  *   - 完成 / 中断（abort / 超时 / 会话回收）：reject(ASK_ABORTED)
  */
+import type { Context } from '@deepseek-ai/cordis';
+import { onHostQuestionRequest } from '../host-adapter/index.ts';
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { parseAnswer } from './answer-parser.ts';
@@ -148,12 +150,12 @@ export class QuestionChannel {
    * `prepend`：排在 Web 端 answerer 前面——route 会替换 request.signal，须先于其他 answerer 收到请求。
    * 不探测 userQuestions 服务：它可能晚于本插件挂载，没挂载时自然不会有请求到达。
    */
-  public install(ctx: QuestionChannelContext): void {
+  public install(ctx: Context | QuestionChannelContext): void {
     this.uninstalled = false;
     this.disposeListener?.();
-    this.disposeListener = ctx.on('user-questions/request', (req: unknown, next: unknown) => {
+    this.disposeListener = onHostQuestionRequest(ctx, (req: unknown, next: unknown) => {
       return this.route(req as UserQuestionRequest, next as () => Promise<UserQuestionResult>);
-    }, { global: true, prepend: true });
+    });
     this.logger.info('im-qqbot: QQ question channel installed');
   }
 

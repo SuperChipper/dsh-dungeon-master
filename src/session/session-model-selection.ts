@@ -1,8 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { installModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import { readAgentModelService, readLegacyWebModelSelection, readSessionEvents } from '../host-adapter/index.ts';
+import {
+  installLegacyModelSelection, readAgentModelService, readLegacyWebModelSelection, readSessionEvents,
+  type LegacyModelSelectionRef as ModelSelectionRef,
+} from '../host-adapter/index.ts';
 import { normalizeModelRoute, type ModelRoute } from '../model/types.ts';
 import type { DshAgent, DshAgentRegistry } from './types.ts';
 
@@ -102,7 +104,7 @@ export class SessionModelSelection {
       try { stale.dispose(); } catch { /* 旧上下文可能已销毁 */ }
     }
     const selection: ModelSelectionRef = { current: initial?.current, assembled: initial?.assembled };
-    const unsubscribe = installModelSelection(agent.ctx, selection);
+    const unsubscribe = installLegacyModelSelection(agent.ctx, selection);
     const entry = {
       selection,
       dispose() {
