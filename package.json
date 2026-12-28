@@ -1,6 +1,6 @@
 {
   "name": "dsh-dungeon-master",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "QQ Bot IM channel and D&D 5e Dungeon Master plugin for DeepSeek Harness (dsh)",
   "type": "module",
   "main": "./dist/index.js",
@@ -85,9 +85,10 @@
         "0.1.0-rc.8": "compatible",
         "0.2.0-rc.2": "compatible",
         "0.2.1-rc.5": "compatible",
-        "0.2.2-rc.5": "compatible"
+        "0.2.2-rc.5": "compatible",
+        "0.4.0-rc.1": "compatible"
       },
-      "note": "已在 DSH 0.1.0-rc.8（CLI / dsh web 扫码、手动、解绑全流程）、0.2.0-rc.2 / 0.2.1-rc.5 / 0.2.2-rc.5（Desktop 内嵌运行时、设置席位与侧栏 HMR 收敛）验证通过；宿主大版本升级后请重新验收席位行为。"
+      "note": "已验证 DSH 0.1.0-rc.8（CLI 和 Web 绑定流程）、0.2.0-rc.2、0.2.1-rc.5、0.2.2-rc.5（Desktop 加载、设置与侧栏热更新）。0.4.0-rc.1 已在 Web 验证插件加载、QQ 登录与心跳、会话恢复和模型目录。0.2.2-rc.5 与 0.4.0-rc.1 均通过宿主类型检查和问答、选模回归。"
     }
   },
   "dependencies": {

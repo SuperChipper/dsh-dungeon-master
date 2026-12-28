@@ -6,6 +6,16 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.15.0] - 2026-12-28
+
+- Added support for DSH `0.4.0-rc.1` model selection and question handling. Retained `0.2.2-rc.5` and legacy selector support. Reinstalling or unloading the question listener now releases its previous registration.
+- Scoped ordinary QQ archive searches to the current group or DM. Only an owner DM or verified local owner request may search across groups. Private messages remain visible only in their original DM.
+- QQ voice messages now go directly to the active conversation as audio attachments when the host and model support them (`asr.native`, on by default). Online transcription can be disabled independently. The default model picker labels models with audio input.
+- Choose whether mid-turn messages wait, steer, or follow the existing time window (`turnMessageMode`). Use `/queue text` or `/steer text` for one message. Pending messages no longer appear early in group history.
+- Fixed lost links to QQ messages containing `!` in draft and project evidence. Errors now distinguish turn, source, ID and permission failures.
+- Added independent model and reasoning controls for daily owner DM extraction and Sunday review (`notes.dailySummary`, off by default). Proposals still require manual review through `/learn`.
+- Added optional `regex` filtering to `qqbot_history_search` with match-centred excerpts.
+
 ## [0.14.1] - 2026-12-24
 
 - Group history now includes `qqfile:` references. If a file did not download automatically, `qqbot_fetch_file` can retrieve it from the current group without exposing signed URLs to the model.
