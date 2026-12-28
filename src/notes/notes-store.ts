@@ -19,6 +19,7 @@ import { writeTextAtomic } from '../shared/atomic-fs.ts';
 import { EXACT_STRONG_SCORE, scoreExact, type ExactScore } from '../features/exact-match.ts';
 import { fuseRankings, gateSimilarities, type SemanticGate } from '../features/rank-fusion.ts';
 import type { EmbeddingCache } from './embedding.ts';
+import { diaryReminder } from './diary-recall.ts';
 import {
   chatNotesDir,
   cloneNoteMeta,
@@ -91,7 +92,7 @@ export interface NoteChunk {
   heading: string;
   text: string;
   /** Shared by all retrieval chunks of one marked section. */
-  section?: { text: string; recall: string; cue?: string };
+  section?: { text: string; recall: string; cue?: string; diary?: true };
   /** 解析并继承后的结构化元数据 */
   meta?: NoteMeta;
 }
@@ -203,6 +204,8 @@ function formatIndexEntry(entry: NotesIndexEntry): string {
 }
 
 interface MarkdownChunk extends NoteChunk {
+  /** Local-only context; never exposed as a reminder or sent for embedding. */
+  diaryCue?: string;
   /** Heading that declared a distinct index entry; undefined groups inherited file metadata. */
   indexHeading?: string;
 }
@@ -238,12 +241,13 @@ export function tokenize(text: string): string[] {
 }
 
 /** 两条检索通道共享标题、条件和显式触发词，只有手动词面查询检索原始依据。 */
-function indexText(chunk: NoteChunk, body = chunk.text): string {
-  return [chunk.heading, chunk.meta?.when, body, chunk.meta?.triggers?.join(' ')].filter(Boolean).join('\n');
+function indexText(chunk: NoteChunk, body = chunk.text, automatic = false): string {
+  const heading = automatic && chunk.section?.diary ? chunk.heading.split(' › ').at(-1)!.replace(/^\d+\s+/u, '') : chunk.heading;
+  return [heading, chunk.meta?.when, body, chunk.meta?.triggers?.join(' ')].filter(Boolean).join('\n');
 }
 
 function embeddingText(chunk: NoteChunk): string {
-  return indexText(chunk, chunk.section?.cue ?? chunk.section?.recall ?? chunk.text);
+  return indexText(chunk, chunk.section?.cue ?? chunk.section?.recall ?? chunk.text, true);
 }
 
 function countTerms(tokens: string[]): Map<string, number> {
@@ -311,9 +315,12 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
     }
     const text = bodyLines.join('\n').trim();
     if (text.length === 0) return;
-    const section = readRecallSection(text) ?? tableConclusion(text);
+    const diary = meta.inject === 'index' ? undefined : diaryReminder(file, heading, text);
+    const section = diary === undefined ? readRecallSection(text) ?? tableConclusion(text)
+      : { text, recall: diary?.recall ?? '', diary: true as const };
     for (const part of splitLong(text)) {
-      chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }), ...(indexHeading === undefined ? {} : { indexHeading }) });
+      chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }),
+        ...(diary && { diaryCue: diary.cue }), ...(indexHeading === undefined ? {} : { indexHeading }) });
     }
   };
 
@@ -538,13 +545,18 @@ function buildCorpus(source: MarkdownChunk[], automatic: boolean) {
     const section = automatic ? chunk.section : undefined;
     if (section && section === previous) continue;
     previous = section;
-    const text = section?.cue ?? section?.recall ?? chunk.text;
+    const text = section?.diary ? chunk.diaryCue : section?.cue ?? section?.recall ?? chunk.text;
+    if (text === undefined) continue;
     const meta = chunk.meta ?? deriveDirMeta(chunk.file);
-    const tokens = tokenize(indexText(chunk, text));
+    // Only the automatic corpus gets a derived reminder, under the original scope and mute key.
+    // Do not promote the stored case or relax the general search-only filter.
+    const entry = section?.diary ? { ...chunk, section: { ...section, text: section.recall } } : chunk;
+    const effective = section?.diary ? { ...meta, inject: 'auto' as const } : meta;
+    const tokens = tokenize(indexText(entry, text, automatic));
     const terms = countTerms(tokens);
     for (const term of terms.keys()) docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
     totalLength += tokens.length;
-    chunks.push({ ...chunk, text, meta: cloneNoteMeta(meta), rawMeta: cloneNoteMeta(meta),
+    chunks.push({ ...entry, text, meta: cloneNoteMeta(effective), rawMeta: cloneNoteMeta(effective),
       replacedByIndices: [], terms, leafHeadingTerms: new Set(tokenize(chunk.heading.split(' › ').at(-1)!)), length: tokens.length });
   }
   resolveSupersessionLinks(chunks);
@@ -643,7 +655,7 @@ export class NotesStore {
   /** 低分榜只看索引里仍可参与常规自动注入的段；账本本身不跟随文件生命周期删除。 */
   public filterAutoInjectableSections<T extends { file: string; heading: string }>(rows: readonly T[]): T[] {
     this.refresh();
-    const active = new Set(this.chunks.filter((chunk) => allowsAutoInjection(chunk.meta))
+    const active = new Set(this.automatic.chunks.filter((chunk) => allowsAutoInjection(chunk.meta))
       .map((chunk) => `${chunk.file}\0${chunk.heading}`));
     return rows.filter((row) => active.has(`${row.file}\0${row.heading}`));
   }
@@ -788,7 +800,9 @@ export class NotesStore {
     // 含有它的段一定在 hits 里，这样被粗检索截断的段也能被捞回来
     const exact = scoreExact(
       query,
-      hits.filter((h) => h.matched > 0).map((hit) => ({ id: hit.id, text: indexText(hit.chunk), terms: hit.chunk.terms })),
+      hits.filter((h) => h.matched > 0).map((hit) => ({
+        id: hit.id, text: indexText(hit.chunk, hit.chunk.text, corpus === this.automatic), terms: hit.chunk.terms,
+      })),
       candidates.length,
     );
 
@@ -953,18 +967,21 @@ export class NotesStore {
       if (result.length >= Math.max(0, limit)) break;
       const cand = entry.item;
       const chunk = cand.chunk;
+      const reminder = chunk.section?.diary && corpus === this.automatic;
+      if (reminder && chunk.meta.status === 'superseded') continue;
       if (chunk.section && seenSections.has(chunk.section)) continue;
       if (chunk.section) seenSections.add(chunk.section);
       const key = (chunk.section?.text ?? chunk.text).replace(/\s+/g, ' ').trim();
       if (seenText.has(key)) continue;
       seenText.add(key);
 
-      const exactScore = exact.get(cand.id);
+      const rawScore = exact.get(cand.id);
+      const exactScore = reminder && rawScore ? { score: rawScore.score, matched: [] } : rawScore;
       const sim = entry.similarity;
       const conflicts = conflictsById.get(cand.id);
       const rescued = rescuedFrom.get(cand.id);
 
-      const why = buildTriggerReason({
+      const why = reminder ? '误判提醒' : buildTriggerReason({
         rescuedFrom: rescued,
         triggeredBy: cand.triggeredBy,
         exact: exactScore,
@@ -992,7 +1009,7 @@ export class NotesStore {
         scopeLabel: describeNoteScope(chunk.meta),
         ...(cand.operationMatches.length ? { why: `操作「${cand.operationMatches.slice(0, 2).join('、')}」${why ? ` + ${why}` : ''}`, operationMatches: cand.operationMatches } : why === undefined ? {} : { why }),
         ...(cand.triggeredBy.length === 0 ? {} : { triggeredBy: cand.triggeredBy }),
-        ...(cand.matchedTerms.length === 0 ? {} : { matchedTerms: cand.matchedTerms }),
+        ...(reminder || cand.matchedTerms.length === 0 ? {} : { matchedTerms: cand.matchedTerms }),
         hasDistinctiveTerm: cand.hasDistinctiveTerm,
         ...(rescuedQualifying.has(cand.id) ? { rescuedFromQualifying: true } : {}),
         ...(exactScore === undefined ? {} : { exact: exactScore }),
@@ -1467,7 +1484,8 @@ export function planNoteInjection(
     if (hit.section) {
       const conflict = formatConflictsSummary(hit.conflicts);
       const status = hit.meta?.status === 'superseded' ? '，已过期' : '';
-      return `- ${hit.heading}（适用:${scope}${status}）\n${conflict ? `  ⚠️ ${conflict}\n` : ''}  `;
+      const kind = hit.section.diary ? '误判提醒（仅供核对）· ' : '';
+      return `- ${kind}${hit.heading}（适用:${scope}${status}）\n${conflict ? `  ⚠️ ${conflict}\n` : ''}  `;
     }
     const owner = chatOwnerOf(hit.file);
     const name = owner === undefined ? hit.file : `[本会话] ${hit.file.split('/').slice(2).join('/')}`;

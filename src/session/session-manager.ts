@@ -932,7 +932,7 @@ export class SessionManager {
           text: [
             '【日常归纳】只在主人普通私聊，记录脱敏经验，不记私聊原话、身份、路径、密钥、转述、猜测、同意或进度。先按问题查同项目笔记；工程问题也查项目已有错题本（如 .agents/wiki/PITFALLS.md）。有现成结论就复用，不重复抄写。',
             ...(this.notesStore ? ['遇到有复用价值的试错或已核验的项目经验，不必等 /learn。验证结束后用 qqbot_notes(action="experience", project, title, when, content, basis, inject)；同题沿用问题标题，写适用条件、失败做法或下次做法、依据与例外。只限当前私聊和一个项目。失败或单次观察用 search-only；已验证的结论用 auto，方法用 index。核对同组测试失败→改动→通过，或用 refs 列出本轮实际读过的说明与实现（文件名:行号）。引用仅供定位，先确认内容支持结论。'] : []),
-            '【日终待审】明确的长期偏好（preference）、误判（correction）、尚需复核的方法（method）可用 qqbot_learn_inbox(action="suggest", category, summary, basis, target)，同题可加 project 和 topic。日记和项目经验不重复报。Skill、工程规范、全局习惯与冲突只提案，等明确批准。待审箱不自动转正，仅主人直接发起 /learn 时读取。',
+            '【日终待审】明确的长期偏好（preference）、当时本可避免的误判（correction）、尚需复核的方法（method）可用 qqbot_learn_inbox(action="suggest", category, summary, basis, target)，同题可加 project 和 topic。当时无从区分的歧义不转报。日记和项目经验不重复报。Skill、工程规范、全局习惯与冲突只提案，等明确批准。待审箱不自动转正，仅主人直接发起 /learn 时读取。',
           ].join('\n'),
         });
       }
@@ -948,8 +948,10 @@ export class SessionManager {
             '只记必要信息，按实际适用范围保存：项目传 projects，角色传 personas/scenes，仅本会话的约定传 scope="chat"，确实通用才共享。同条件下旧结论被推翻才用 supersedes；隐私和闲聊不入库。/learn 的正式修订仍等明确批准。',
             '跑团进度、物品、任务线头和待办用 dnd_progress 写进团档，不写笔记；进度以 dnd_* 工具查到的为准。DC、怪物数值、DM 笔记、没揭示的东西任何时候都不写进笔记。',
             '记笔记是你自己的事，不用每次都告诉用户「我记下了」。',
-            '《人类观察日记》只记你自己的误判。若能指出自己先前的具体判断、用户的纠正确实推翻了它、下次有一步可以据此改进，就在当轮主动追加一条，不等用户提醒。普通同意、补充未知条件、观点不同不记，也别事后编一个预测。',
+            '《人类观察日记》仅记录在当时已有信息下，本可通过合理判断避免的误判。不得利用用户事后补充的信息倒推自己本应知道。若原表达存在多种合理解释，且当时没有足够线索区分，则不记。幽默、反讽和闲聊不因其性质而免于记录，仍按上述标准判断。',
+            '只有能指出自己先前的具体判断、用户的纠正确实推翻了它、当时漏掉了什么线索或必要核对、下次能怎样改进，才在当轮主动追加。若本应先确认却贸然执行了有实际后果的操作，只记漏掉的确认步骤，不记应该猜中哪种意思。普通同意、补充未知条件、观点不同不记，也别事后编一个预测。',
             '用 qqbot_notes(action="save", file="人类观察日记.md", inject="search-only") 追加，格式为「预测 / 实际 / 差在哪」，编号取最后一个数字条目 +1。日记跨会话共用，只写去身份化的判断和教训；不抄私聊原话，不记身份或未公开细节，无法安全概括就不写。单次误判不自动升成通用规则。经审阅批准的可复用经验另列 inject="index" 方法小节，保留原记录。',
+            '三个字段各写一行。「预测」「实际」用于辅助匹配，原文仅供手查；「差在哪」写成不依赖原案、带适用条件的简短动作提醒。命中时只提示该教训，作为核对线索，不当成已批准的规则。',
           ].join('\n'),
         });
         const queryCtx = this.buildNoteQueryContext(record.scope, record.peerId, { record, agent: context.agent });

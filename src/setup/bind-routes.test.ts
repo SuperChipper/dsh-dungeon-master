@@ -843,6 +843,44 @@ describe('bind-routes', () => {
     }
   });
 
+  it('POST config：独立保存日终与周审模型，拒绝半条路由，允许清空', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({ notes: { semantic: { apiKey: 'existing' } } }),
+      onUpdateConfig: config => { updates.push(config); return true; },
+    });
+    const post = async (notes: object) => {
+      const res = fakeRes();
+      await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
+        JSON.stringify({ notes })), res);
+      return res.statusCode;
+    };
+    const dailySummaryModel = { provider: 'local', model: 'compact', reasoningEffort: 'medium' };
+    const weeklyReviewModel = { provider: 'other', model: 'full', reasoningEffort: '' };
+    expect(await post({ dailySummaryModel, weeklyReviewModel })).toBe(200);
+    expect(updates[0]?.notes).toMatchObject({ dailySummary: false, dailySummaryModel, weeklyReviewModel, semantic: { apiKey: 'existing' } });
+    for (const field of ['dailySummaryModel', 'weeklyReviewModel']) {
+      for (const value of [{ model: 'solo' }, { provider: 'api', model: '  ' }, { model: 1 }, 'invalid']) {
+        expect(await post({ [field]: value })).toBe(400);
+      }
+    }
+    expect(await post({ dailySummaryModel: { provider: '', model: '' } })).toBe(200);
+    expect(updates[1]?.notes).toMatchObject({ dailySummaryModel: { provider: '', model: '' } });
+  });
+
+  it('POST config：私聊归纳须明确传入布尔开关，打分本身不打开归纳', async () => {
+    for (const value of [undefined, true, false, 'true', 1]) {
+      const updates: Array<Record<string, unknown>> = [];
+      const { routes } = createHarness({ onUpdateConfig: config => { updates.push(config); return true; } });
+      const res = fakeRes();
+      await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
+        JSON.stringify({ notes: { dailySummary: value, judge: { enabled: true } } })), res);
+      const valid = value === undefined || typeof value === 'boolean';
+      expect(res.statusCode).toBe(valid ? 200 : 400);
+      if (valid) expect(updates[0]?.notes).toMatchObject({ dailySummary: value ?? false });
+    }
+  });
+
   it('POST config：notes.judge 合法值通过', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });

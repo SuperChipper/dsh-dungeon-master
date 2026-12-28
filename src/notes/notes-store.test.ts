@@ -249,6 +249,71 @@ describe('NotesStore methodology catalog', () => {
 });
 
 describe('NotesStore.searchHybrid', () => {
+  it('编号观察日记：预测和实际可匹配，自动只提示差在哪，手搜还原留档', async () => {
+    const file = '人类观察日记.md';
+    const store = new NotesStore(tempNotes({ [file]: '# 人类观察日记\n' }));
+    const raw = '预测：从拼写代号 PX917 反推译名。\n实际：称呼对应的代号是 ZY284。\n差在哪：先核对已经确认的称呼，不要猜译名。';
+    store.save({ file, title: '041 称呼选择', content: raw, inject: 'search-only' });
+    const auto = (q: string) => store.searchHybrid(q, 5, undefined, { forInjection: true });
+    for (const q of ['拼写代号 PX917', '称呼对应的代号 ZY284', '不要猜译名']) {
+      const hits = await auto(q);
+      const plan = planNoteInjection(hits, hintOptions);
+      expect(plan.items).toHaveLength(1);
+      expect(plan.items[0]?.snippet).toBe('先核对已经确认的称呼，不要猜译名。');
+      expect(plan.text).toContain('误判提醒');
+      expect(JSON.stringify(hits)).not.toMatch(/从拼写代号|称呼对应的代号/);
+      expect(plan.text).not.toMatch(/PX917|ZY284|预测：|实际：/);
+      expect(planNoteInjection(hits, { ...hintOptions, perNoteMaxChars: 8 }).text).toBe('');
+    }
+    expect(planNoteInjection(await auto('人类观察日记'), hintOptions).text).toBe('');
+    const manual = await store.searchHybrid('PX917');
+    expect(manual[0]?.text).toBe(raw);
+    expect(manual[0]?.meta?.inject).toBe('search-only');
+    expect(store.search('041')[0]?.text).toBe(raw);
+    expect(planNoteInjection(manual, hintOptions).text).toBe('');
+    expect(store.listIndexEntries()).toEqual([]);
+    expect(store.filterAutoInjectableSections(manual)).toHaveLength(1);
+  });
+
+  it('编号观察日记：兼容粗体与列表，不向向量通道发送原始案例，仍按范围和状态过滤', async () => {
+    const file = '人类观察日记.md';
+    // The semantic gate is relative to the median; a singleton cannot exceed itself.
+    const store = new NotesStore(tempNotes({ [file]: '# 人类观察日记\n', '其他.md': '# 水池\n室温与水位。\n## 茶壶\n沸水。' }));
+    const raw = '- **预测**：隐含代号 SRC857。\n- **实际**：另一个代号 DST276。\n- **差在哪**：先验证文件确实存在再发链接。';
+    store.save({ file, title: '038 交付提醒', content: raw, inject: 'search-only', projects: ['demo'], triggers: ['生成交付链接'] });
+    const inputs: string[] = [];
+    store.setSemantic(new EmbeddingCache({ model: 'test', async embed(texts) {
+      inputs.push(...texts);
+      return texts.map(t => /先验证文件|确认产物可访问/.test(t) ? [1, 0] : [0, 1]);
+    } }, 1000));
+    const auto = (q: string, project = 'demo') => store.searchHybrid(q, 5, undefined, { forInjection: true, projects: [project] });
+    await auto('生成交付链接');
+    await new Promise(r => setTimeout(r, 0));
+    expect(planNoteInjection(await auto('确认产物可访问'), hintOptions).text).toContain('先验证文件');
+    expect(inputs.join(' ')).not.toMatch(/SRC857|DST276/);
+    expect(await auto('生成交付链接', 'other')).toEqual([]);
+    store.supersede({ file, heading: '人类观察日记 › 038 交付提醒', supersededBy: '新案例' });
+    expect(planNoteInjection(await auto('以前生成交付链接'), hintOptions).text).toBe('');
+  });
+
+  it('编号观察日记：缺字段、非日记、私有同名、禁用预算与方法目录不获得提醒权限', async () => {
+    const file = '人类观察日记.md';
+    const raw = '预测：样本。\n实际：相反。\n差在哪：核对唯一编号再引用。';
+    const store = new NotesStore(tempNotes({ [file]: '# 人类观察日记\n' }));
+    const save = { file, content: raw, inject: 'search-only' as const, triggers: ['复核编号'] };
+    store.save({ ...save, title: '001 字段缺失', content: '预测：样本。\n差在哪：核对唯一编号再引用。' });
+    store.save({ ...save, title: '002 不可用', budgetChars: 0 });
+    store.save({ ...save, title: '003 其他文件', file: '独立观察日记.md' });
+    store.save({ ...save, title: '004 个人笔记', chatKey: 'c2c:demo' });
+    store.save({ ...save, title: '005 混杂', content: raw + '\n差在哪：第二份。' });
+    store.save({ ...save, title: '006 夹杂敏感数据', content: raw.replace('核对唯一编号再引用。', '请联系 sample@example.invalid 核对。') });
+    store.save({ ...save, title: '待观察' });
+    store.save({ file, title: '已批准的方法', content: '召回正文：确认后按需检索。', inject: 'index', when: '需要编号时' });
+    const hits = await store.searchHybrid('复核编号', 20, 'c2c:demo', { forInjection: true });
+    expect(planNoteInjection(hits, hintOptions).text).toBe('');
+    expect(store.listIndexEntries().map(e => e.heading)).toEqual(['人类观察日记 › 已批准的方法']);
+  });
+
   it('旧评测表格：案例名只供全文查，按结论召回时仍带后续限制', async () => {
     const store = new NotesStore(tempNotes({ 'a.md': [
       '# 转写评测', '|样本|结果|', '|---|---|', '|人物甲|正确|', '', '测试对象：人物乙', '',

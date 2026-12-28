@@ -233,7 +233,17 @@ const EDITABLE_CONFIG_SCHEMAS = {
     if ('root' in obj && typeof obj.root !== 'string') throw new TypeError('personas.root 必须是字符串');
     return PersonasSchema(v as never);
   },
-  notes: (v) => NotesSchema(v as never),
+  notes: (v) => {
+    const notes = NotesSchema(v as never);
+    for (const key of ['dailySummaryModel', 'weeklyReviewModel'] as const) {
+      const route = notes[key];
+      if (!route) continue;
+      const provider = route.provider.trim(), model = route.model.trim();
+      if (!!provider !== !!model) throw new TypeError('notes.' + key + ' 的渠道和模型须同时指定或同时留空');
+      notes[key] = { provider, model, reasoningEffort: route.reasoningEffort?.trim() ?? '' };
+    }
+    return notes;
+  },
   toolAccess: (v) => ToolAccessSchema(v as never),
   modelFailover: (v) => ModelFailoverSchema(v as never),
   media: (v) => MediaSchema(v as never),

@@ -51,7 +51,8 @@ export type NotesSemanticWire = Pick<Config.NotesSemanticConfig,
   'enabled' | 'baseUrl' | 'model' | 'minSimilarity' | 'minMargin' | 'timeoutMs'
 >;
 export type NotesWire = Pick<Config.NotesConfig,
-  'enabled' | 'root' | 'autoInject' | 'injectTopK' | 'injectMaxChars' | 'injectPerNoteChars'
+  'enabled' | 'dailySummary' | 'dailySummaryModel' | 'weeklyReviewModel'
+  | 'root' | 'autoInject' | 'injectTopK' | 'injectMaxChars' | 'injectPerNoteChars'
   | 'groupInjectMaxChars' | 'injectMinCoverage'
 > & {
   semantic?: NotesSemanticWire;
@@ -361,6 +362,16 @@ export function summarizeMediaDrawer(form: ConfigWire): string {
   if (form.speak?.enabled) active.push('语音合成');
   if (form.imageGen?.enabled) active.push('生图');
   return active.length > 0 ? active.join(' · ') : '默认仅基础下载';
+}
+
+export function summarizeArchiveDrawer(form: ConfigWire): string {
+  const notes = form.notes;
+  if (!notes?.dailySummary) return '已关闭';
+  if (!notes.enabled) return '需开启共享笔记';
+  if (!notes.dailySummaryModel?.model && !(notes.judge?.enabled && form.replyDesire?.judge?.provider && form.replyDesire.judge.model)) {
+    return '请选择日终模型';
+  }
+  return '日终：' + (notes.dailySummaryModel?.model || '跟随打分') + ' · 周审：' + (notes.weeklyReviewModel?.model || '跟随主模型');
 }
 
 /** 折叠抽屉徽标：共享笔记、上游监测与扩展工具 */

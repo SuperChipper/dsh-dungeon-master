@@ -19,7 +19,7 @@ import { BIND_CONFIG_PATH } from '../shared/bind-protocol.ts';
 import { CollapsibleSection, useConfigPanelStyles } from './config-panel/controls.ts';
 import { useModelCatalog } from './config-panel/model-catalog.ts';
 import { AdvancedSessionSection, QuickStartCoreSection } from './config-panel/sections-core.ts';
-import { DndAdvancedSection, DndCoreSection, NotesAndExtrasSection } from './config-panel/sections-features.ts';
+import { ArchiveReviewSection, DndAdvancedSection, DndCoreSection, NotesAndExtrasSection } from './config-panel/sections-features.ts';
 import { MediaConfigSections } from './config-panel/sections-media.ts';
 import { UpdateChecker } from './config-panel/update-checker.ts';
 import {
@@ -27,6 +27,7 @@ import {
   normalizeChangedConfig,
   patchConfigField,
   shallowEqual,
+  summarizeArchiveDrawer,
   summarizeDndAdvanced,
   summarizeExtrasDrawer,
   summarizeMediaDrawer,
@@ -136,6 +137,10 @@ export function ConfigPanel(): ReactNode {
       title: '共享笔记、上游监测与扩展工具',
       summary: summarizeExtrasDrawer(form),
     }, createElement(NotesAndExtrasSection, { form, patch, modelCatalog })),
+    createElement(CollapsibleSection, {
+      title: '私聊归档与周审',
+      summary: summarizeArchiveDrawer(form),
+    }, createElement(ArchiveReviewSection, { form, patch, modelCatalog })),
 
     form.cwd !== undefined
       ? createElement('div', { className: 'imqb2-field' },

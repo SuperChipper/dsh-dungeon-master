@@ -1,9 +1,10 @@
 /** Drafts are owner-private and never enter NotesStore. */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { disableSummary, reviewArchive, summaryDrafts, summaryStatus, type SummaryDraft, type SummaryOptions } from './learn-summary.ts';
 import { ReadEvidence, corroborated, parseExperience, experienceSeed, sameProject, type ExperienceInput,
   type Experience, type ExperienceDecision } from '../notes/project-experience.ts';
-import { collectDaily, dailyDrafts, diarySuggestion, digest, normalized, publishOnce, queueDaily, validSuggestion,
+import { collectDaily, dailyDrafts, diarySuggestion, digest, normalized, publishOnce, queueDaily, validSuggestion, QQ_MESSAGE_REF,
   type DailyDraft, type DailySeed, type LearnEvidence, type Suggestion } from './learn-daily.ts';
 export interface LearnScope { scope: string; peerId: string; sessionId: string }
 interface LearnDraft {
@@ -18,6 +19,7 @@ interface StagedInput { sessionId: string; messageId: string; agentMessageId: st
 interface LearnTurn {
   number: number;
   review: boolean;
+  bindingError?: string;
   user?: StagedInput;
   preferences: StagedInput[];
   revision: number;
@@ -112,11 +114,12 @@ function checkRun(exec: LearnExec, result: LearnResult): { key: string; target: 
 }
 
 export class LearnInbox {
-  private readonly staged = new Map<string, StagedInput>();
+  private readonly staged = new Map<string, StagedInput | { sessionId: string; rejected: true }>();
   private readonly turns = new Map<string, LearnTurn>();
 
   constructor(private readonly root: string, private readonly appId: string,
-    private readonly getOwner: () => string | undefined, private readonly warn: () => void = () => {}) {}
+    private readonly getOwner: () => string | undefined, private readonly warn: () => void = () => {},
+    private readonly useArchive: () => boolean = () => false) {}
 
   allows(chat: LearnScope): boolean {
     const owner = this.getOwner()?.trim();
@@ -124,11 +127,12 @@ export class LearnInbox {
   }
 
   stage(chat: LearnScope, agentId: string, qqMessageId: string, directText: string): void {
-    if (!this.allows(chat) || !SAFE_REF.test(agentId) || !SAFE_REF.test(qqMessageId)) return;
-    this.staged.set(agentId, {
-      sessionId: chat.sessionId, messageId: qqMessageId, agentMessageId: agentId,
-      preference: preferenceExcerpt(directText) !== undefined,
-    });
+    if (!this.allows(chat) || !SAFE_REF.test(agentId)) return;
+    const sessionId = chat.sessionId;
+    this.staged.set(agentId, typeof qqMessageId !== 'string' || !QQ_MESSAGE_REF.test(qqMessageId)
+      ? { sessionId, rejected: true }
+      : { sessionId, messageId: qqMessageId, agentMessageId: agentId,
+        preference: !this.useArchive() && preferenceExcerpt(directText) !== undefined });
     while (this.staged.size > MAX_PENDING) this.staged.delete(this.staged.keys().next().value!);
   }
 
@@ -153,7 +157,13 @@ export class LearnInbox {
       const selected = typeof event.data.id === 'string' ? this.staged.get(event.data.id) : undefined;
       // Authorization belongs to the committed human message, not a best-effort draft pointer.
       turn.review = input !== undefined && isLearnRequest(input);
-      turn.user = input !== undefined && selected?.sessionId === chat.sessionId ? selected : undefined;
+      turn.bindingError = !input ? '[NO_DIRECT_TEXT] 本轮没有可核验的 QQ 直发文本。'
+        : typeof event.data.id !== 'string' || !SAFE_REF.test(event.data.id) ? '[AGENT_REF] 宿主消息标识无效。'
+        : !selected ? '[UNBOUND] 未找到对应的 QQ 入站消息。'
+        : selected.sessionId !== chat.sessionId ? '[SESSION_MISMATCH] 入站消息与当前会话不匹配。'
+        : 'rejected' in selected ? '[QQ_REF] QQ 消息标识格式无效。' : undefined;
+      turn.user = !turn.bindingError && selected && !('rejected' in selected) ? selected : undefined;
+      if (selected?.sessionId === chat.sessionId && typeof event.data.id === 'string') this.staged.delete(event.data.id);
       turn.humanText = turn.user ? input : undefined;
       turn.experience = undefined;
       turn.reads.clear();
@@ -162,10 +172,7 @@ export class LearnInbox {
       turn.failed.clear();
       turn.verified = undefined;
       if (turn.review) turn.daily.clear();
-      if (turn.user) {
-        if (turn.user.preference && !turn.review) turn.preferences.push(turn.user);
-        this.staged.delete(turn.user.agentMessageId);
-      }
+      if (turn.user?.preference && !turn.review) turn.preferences.push(turn.user);
     }
     if (event.type !== 'turn/end' || event.data.turn !== turn.number) return;
     this.turns.delete(chat.sessionId);
@@ -197,20 +204,28 @@ export class LearnInbox {
     }
   }
 
+  private ordinaryTurn(chat: LearnScope) {
+    if (!this.allows(chat)) throw new Error('[OWNER_ONLY] 仅限主人私聊。');
+    if (!SAFE_REF.test(chat.sessionId)) throw new Error('[SESSION_REF] 会话标识格式无效。');
+    const turn = this.turns.get(chat.sessionId);
+    if (!turn) throw new Error('[NO_TURN] 未收到当前回合开始事件，或回合已结束。');
+    if (turn.review) throw new Error('[REVIEW] 仅普通回合可暂存，/learn 审阅期间不可用。');
+    if (turn.bindingError) throw new Error(turn.bindingError);
+    if (!turn.user || !turn.humanText) throw new Error('[NO_USER] 本轮尚未收到用户消息事件。');
+    return { turn, user: turn.user, humanText: turn.humanText };
+  }
+
   /** Bind an ordinary notes action to its own completed turn. No access to earlier drafts. */
   stageExperience(chat: LearnScope, input: ExperienceInput, workspace: string,
     writer: (item: Experience, proof: string, commit: boolean) => ExperienceDecision): ExperienceDecision {
-    const turn = this.turns.get(chat.sessionId);
-    if (!this.allows(chat) || !turn?.user || turn.review || !turn.humanText || !SAFE_REF.test(chat.sessionId)) {
-      throw new Error('项目归纳只在主人私聊的普通回合可用，不能用于审批草稿。');
-    }
+    const { turn, user, humanText } = this.ordinaryTurn(chat);
     if (turn.experience) throw new Error('本轮已有一条项目经验，请勿覆盖。');
-    const item = parseExperience(input, turn.humanText);
+    const item = parseExperience(input, humanText);
     const { ids: refs, local } = turn.reads.verify(item.refs, item.project, workspace);
     const matchedCheck = !refs.length && !!turn.verified && sameProject(item.project, turn.verification?.cwd, workspace);
     const ids = refs.length ? refs : turn.verified?.evidence.toolCallIds ?? (turn.failure ? [turn.failure] : turn.checks);
     if (!ids.length) throw new Error('没有本轮可核对的依据，不记录猜测。');
-    const { sessionId, messageId, agentMessageId } = turn.user;
+    const { sessionId, messageId, agentMessageId } = user;
     const evidence = { sessionId, messageId, agentMessageId, toolCallIds: [...ids] };
     const proof = refs.length ? item.refs.join('、') : matchedCheck ? turn.verification!.proof : '本轮试验观察，未确立通用做法';
     const strong = matchedCheck || (local && corroborated(item.refs));
@@ -222,21 +237,18 @@ export class LearnInbox {
 
   /** Write-only staging. No access to previously collected drafts, including this session's. */
   suggest(chat: LearnScope, input: Partial<Suggestion>): void {
-    const turn = this.turns.get(chat.sessionId);
-    if (!this.allows(chat) || !turn?.user || turn.review || !turn.humanText || !SAFE_REF.test(chat.sessionId)) {
-      throw new Error('只允许在主人私聊的普通对话中暂存候选。');
-    }
+    const { turn, user, humanText } = this.ordinaryTurn(chat);
     if (!validSuggestion(input)) throw new Error('候选须简短脱敏，包含做法、依据和建议位置。');
     const { category, summary, basis, target, project, topic } = input;
-    const raw = normalized(turn.humanText);
+    const raw = normalized(humanText);
     const proposed = [summary, basis, target, project ?? '', topic ?? ''].map(normalized);
     if (category !== 'method' && (/^(好|好的|行|可以|嗯|收到|没问题|对|yes|ok)$/u.test(raw)
-        || /转发|引用如下|举例|(?:^|\n)\s*>/u.test(turn.humanText))) throw new Error('请只提交本轮明确的纠正或偏好。');
+        || /转发|引用如下|举例|(?:^|\n)\s*>/u.test(humanText))) throw new Error('请只提交本轮明确的纠正或偏好。');
     if (proposed.some(s => (s.length >= 8 && raw.includes(s)) || (raw.length >= 6 && s.includes(raw)))) {
       throw new Error('请概括经验，不要摘录对话。');
     }
     if (category === 'method' && !turn.checks.length) throw new Error('尚无本轮可核对的验证结果。');
-    const { sessionId, messageId, agentMessageId } = turn.user;
+    const { sessionId, messageId, agentMessageId } = user;
     const toolCallIds = category === 'method' ? turn.verified?.evidence.toolCallIds ?? [...turn.checks] : undefined;
     turn.daily.set(category, { category, summary, basis, target, ...(project && { project }), ...(topic && { topic }),
       evidence: { sessionId, messageId, agentMessageId, toolCallIds } });
@@ -245,6 +257,13 @@ export class LearnInbox {
   collectDaily(covered: (seed: DailySeed) => boolean): void {
     const owner = this.getOwner()?.trim();
     if (owner) collectDaily(this.dir(owner), covered);
+  }
+
+  summarize(options?: SummaryOptions): Promise<void> | void {
+    const owner = this.getOwner()?.trim();
+    if (!owner || !this.appId) return;
+    if (!options) return disableSummary(this.dir(owner));
+    return reviewArchive(this.dir(owner), this.appId, owner, options);
   }
 
   observeTool(chat: LearnScope, exec: LearnExec, result: LearnResult): void {
@@ -327,12 +346,12 @@ export class LearnInbox {
     publishOnce(this.dir(chat.peerId), id + '.json', { id, ...input, createdAt: new Date().toISOString() });
   }
 
-  list(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean): (LearnDraft | DailyDraft)[] {
+  list(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean): (LearnDraft | DailyDraft | SummaryDraft)[] {
     return this.page(chat, limit, hostRequest).drafts;
   }
 
   page(chat: LearnScope | undefined, limit = 8, hostRequest?: boolean, offset = 0): {
-    drafts: (LearnDraft | DailyDraft)[]; total: number; nextOffset?: number;
+    drafts: (LearnDraft | DailyDraft | SummaryDraft)[]; total: number; nextOffset?: number; status?: string;
   } {
     const owner = this.getOwner()?.trim();
     if (!owner || (chat && !this.allows(chat)) || !(hostRequest ?? (chat && this.canReview(chat)))) {
@@ -360,9 +379,11 @@ export class LearnInbox {
       digest([d.category, evidence.sessionId, d.category === 'method' ? evidence.toolCallIds : evidence.messageId]))));
     const unmatched = found.filter(d => !refs.has(digest([d.kind === 'verified-check' ? 'method' : d.kind, d.evidence.sessionId,
       d.kind === 'verified-check' ? d.evidence.toolCallIds : d.evidence.messageId])));
-    const sorted = [...daily, ...unmatched].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+    const sorted = [...summaryDrafts(dir), ...daily, ...unmatched].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
     const from = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
     const to = from + (Number.isSafeInteger(limit) ? Math.max(1, Math.min(12, limit)) : 8);
-    return { drafts: sorted.slice(from, to), total: sorted.length, ...(to < sorted.length ? { nextOffset: to } : {}) };
+    const status = summaryStatus(dir);
+    return { drafts: sorted.slice(from, to), total: sorted.length, ...(to < sorted.length ? { nextOffset: to } : {}),
+      ...(status ? { status } : {}) };
   }
 }

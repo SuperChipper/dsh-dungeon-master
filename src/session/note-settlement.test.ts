@@ -1,4 +1,8 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { NotesStore } from '../notes/notes-store.ts';
 import * as groupMemory from '../features/group-memory.ts';
 import { getEngagementTracker } from '../features/reply-desire.ts';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
@@ -48,6 +52,25 @@ function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi
 }
 
 describe('SessionManager 笔记注入与完成回复后结算打分', () => {
+  it('日记提醒继承原小节的手动静音键，同轮不重复，未静音时只给短提醒', async () => {
+    const { stub } = makeManagerStub(vi.fn());
+    const store = new NotesStore(mkdtempSync(join(tmpdir(), 'diary-hint-')));
+    const file = '人类观察日记.md';
+    const title = '052 同名物品';
+    store.save({ file, title, content: '预测：旧代号 Y100。\n实际：仓位 B402。\n差在哪：搬运之前核对标签和货架编号。', inject: 'search-only' });
+    const { noteMuted: _stub, ...rest } = stub;
+    const mutedManually = vi.fn(() => true);
+    const manager = createSessionManagerHarness({ ...rest, notesStore: store, noteMetrics: { ...stub.noteMetrics, mutedManually } });
+    expect(await manager.notesHint('核对货架编号', 'c2c', 'OWNER')).toBe('');
+    expect(mutedManually).toHaveBeenCalledWith(file, title);
+    mutedManually.mockReturnValue(false);
+    const hint = await manager.notesHint('核对货架编号', 'c2c', 'OWNER');
+    expect(hint).toContain('搬运之前核对标签和货架编号。');
+    expect(hint).not.toMatch(/Y100|B402/);
+    expect(await manager.notesHint('核对货架编号', 'c2c', 'OWNER', undefined, true)).toBe('');
+    expect(store.search('Y100')[0]?.text).toContain('仓位 B402');
+  });
+
   it('主人零注入回合也有观测，失败和重复结束不计，旧评分不变', async () => {
     const { manager, stub, recordInjection } = makeManagerStub(vi.fn());
     const record = { sessionKey: stub.sessionKey('c2c', 'OWNER'), scope: 'c2c', peerId: 'OWNER' } as SessionRecord;

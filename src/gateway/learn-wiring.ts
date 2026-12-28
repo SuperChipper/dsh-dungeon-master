@@ -2,8 +2,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
+import type { ModelRoute } from '../model/types.ts';
 import { isLearnRequest, isOwnerUserSource, LearnInbox, preferenceExcerpt, qqLearnText } from '../features/learn-inbox.ts';
 import { categories, normalized, startDailyReview, type Suggestion } from '../features/learn-daily.ts';
+import { SummaryError } from '../features/learn-summary.ts';
 import { onHostAgentLifecycle, onHostSessionEvent, onHostToolsResult, registerHostEffect, tryReadSessionEvents } from '../host-adapter/index.ts';
 import { chatKeyOf } from '../notes/notes-store.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
@@ -46,6 +48,14 @@ function hostRequestedReview(events: readonly ReviewEvent[], ownerChat: boolean)
   return false;
 }
 
+/** Inherit only when the entire model selection is empty. Do not switch providers on failure. */
+function summaryRoute(selection: ModelRoute | undefined, inherit: () => ModelRoute | undefined): ModelRoute | undefined {
+  const chosen = selection?.provider?.trim() || selection?.model?.trim() ? selection : inherit();
+  const provider = chosen?.provider?.trim(), model = chosen?.model?.trim();
+  if (!provider || !model) return;
+  return { provider, model, reasoningEffort: selection?.reasoningEffort?.trim() || chosen?.reasoningEffort };
+}
+
 export function wireLearnInbox(ctx: Context, manager: SessionManager, config: ImQQBotConfig,
   profileDir: string, logger: Logger): void {
   if (!config.ownerOpenid?.trim()) return;
@@ -53,20 +63,43 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
     when(context: { agent?: DshAgent }): boolean;
   }): unknown } | undefined;
   if (!tools?.register) return;
+  const optedIn = () => config.notes?.dailySummary === true && config.notes.enabled === true
+    && (config.notes.judge?.enabled === true || !!config.notes.dailySummaryModel?.model?.trim());
+  const dailyRoute = () => summaryRoute(config.notes?.dailySummaryModel, () => config.replyDesire?.judge);
+  const enabled = () => optedIn() && !!manager.noteJudge && !!dailyRoute();
   const inbox = new LearnInbox(join(profileDir, 'qqbot-learn-inbox'), config.appId,
-    () => config.ownerOpenid, () => logger.warn('im-qqbot: 无法保存经验草稿，正式笔记未改动'));
+    () => config.ownerOpenid, () => logger.warn('im-qqbot: 无法保存经验草稿，正式笔记未改动'), enabled);
   manager.learnInbox = inbox;
-  registerHostEffect(ctx, () => startDailyReview(() => {
+  registerHostEffect(ctx, () => startDailyReview(signal => {
     const owner = config.ownerOpenid?.trim();
     if (!owner) return;
     const key = chatKeyOf('c2c', owner);
-    inbox.collectDaily(seed => {
+    const covered = (seed: Suggestion) => {
       const text = normalized(seed.summary);
       const matches = manager.notesStore?.search(seed.summary, 8, key, { scenes: ['c2c'], ...(seed.project && { projects: [seed.project] }) }) ?? [];
       return matches.some(hit => hit.meta?.inject !== 'search-only' && hit.meta?.status !== 'superseded'
         && normalized(hit.section?.recall ?? hit.text).includes(text));
+    };
+    inbox.collectDaily(covered);
+    if (!optedIn()) return inbox.summarize();
+    const active = () => !signal.aborted && optedIn() && config.ownerOpenid?.trim() === owner;
+    return inbox.summarize({
+      covered, active,
+      generate: async (weekly, system, prompt) => {
+        if (!active() || !manager.noteJudge) throw new SummaryError('missing-route');
+        const route = weekly
+          ? summaryRoute(config.notes.weeklyReviewModel, () => manager.getEffectiveModel('c2c', owner))
+          : dailyRoute();
+        if (!route) throw new SummaryError('missing-route');
+        const timeout = AbortSignal.any([signal, AbortSignal.timeout(Math.max(60_000, config.notes.judge.timeoutMs))]);
+        const { text, finishReason } = await manager.noteJudge.generate(route, system, prompt, timeout);
+        timeout.throwIfAborted();
+        if (finishReason?.kind === 'error') throw new SummaryError('model-request');
+        if (finishReason?.kind !== 'stop') throw new SummaryError('incomplete');
+        return text;
+      },
     });
-  }, () => logger.warn('im-qqbot: 日终候选整理失败，仅保留待处理材料')), 'im-qqbot.learn-daily');
+  }, () => logger.warn('im-qqbot: 日终候选整理失败，保留已完成的批次，稍后重试')), 'im-qqbot.learn-daily');
   const recordFor = (agent: DshAgent) => manager.findByAgent(agent) ?? manager.findBySessionId(agent.session.id);
 
   onHostSessionEvent<SessionLike, RawSessionEvent>(ctx, (session, event) => {
@@ -106,14 +139,17 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
       schema: { type: 'object', additionalProperties: true },
       render: (_args: unknown, value: unknown): ContentBlock[] => {
         if ((value as { staged?: boolean })?.staged) return [{ type: 'text', text: '候选已暂存，正常结束后参加日终筛选；未写入正式笔记。' }];
-        const { drafts = [], total, nextOffset } = (value ?? {}) as { drafts?: unknown[]; total?: number; nextOffset?: number };
+        const { drafts = [], total, nextOffset, status } = (value ?? {}) as {
+          drafts?: unknown[]; total?: number; nextOffset?: number; status?: string;
+        };
+        const prefix = status ? status + '。' : '';
         if (drafts.length === 0) {
-          return [{ type: 'text', text: total ? '没有更多草稿。' : '暂无待审草稿。日终候选每天北京时间 23:50 整理，没有新经验时跳过。' }];
+          return [{ type: 'text', text: prefix + (total ? '没有更多草稿。' : '暂无待审草稿。日终候选每天北京时间 23:50 整理，没有新经验时跳过。') }];
         }
         const more = nextOffset === undefined ? '' : '，继续查看请传 offset=' + nextOffset;
         return [{
           type: 'text',
-          text: `待审草稿：本页 ${drafts.length} 条，共 ${total ?? drafts.length} 条${more}。occurrences 是同题回合数，related 是对照依据，重复不代表验证。先查同范围笔记与项目已有错题本（如 .agents/wiki/PITFALLS.md），日记方法经批准后用 index 和 when，原始记录仍仅检索。\n${JSON.stringify(drafts, null, 2)}`,
+          text: prefix + `待审草稿：本页 ${drafts.length} 条，共 ${total ?? drafts.length} 条${more}。occurrences 是同题回合数，related 是对照依据，重复不代表验证。周审只提供建议，涉及 Skill 或规则要核原文。先查同范围笔记与项目已有错题本（如 .agents/wiki/PITFALLS.md），日记方法经批准后用 index 和 when，原始记录仍仅检索。\n${JSON.stringify(drafts, null, 2)}`,
         }];
       },
     },
@@ -128,11 +164,11 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
         return { staged: true };
       }
       const events = tryReadSessionEvents<ReviewEvent>(agent.session);
-      const { drafts, total, nextOffset } = inbox.page(chat, args?.limit,
+      const { drafts, total, nextOffset, status } = inbox.page(chat, args?.limit,
         events && hostRequestedReview(events, !!chat && inbox.allows(chat)), args?.offset);
       // Existing log content, read only for a specifically identified preference from this active session.
-      const pending = new Set(drafts.filter(d => d.kind === 'preference' && d.evidence.sessionId === agent.session.id)
-        .map(d => d.evidence.agentMessageId));
+      const pending = new Set(drafts.flatMap(d => d.kind === 'preference' && d.evidence.sessionId === agent.session.id
+        ? [d.evidence.agentMessageId] : []));
       const source = new Map<string, string>();
       if (pending.size && events) for (const event of events) {
         const data = event.data;
@@ -141,7 +177,7 @@ export function wireLearnInbox(ctx: Context, manager: SessionManager, config: Im
         const excerpt = text === undefined ? undefined : preferenceExcerpt(text);
         if (excerpt) source.set(data.id, excerpt);
       }
-      return { ...(total ? { total } : {}), ...(nextOffset !== undefined ? { nextOffset } : {}),
+      return { ...(status ? { status } : {}), ...(total ? { total } : {}), ...(nextOffset !== undefined ? { nextOffset } : {}),
         drafts: drafts.map(d => ({ ...d, ...(d.kind === 'preference' && d.evidence.agentMessageId && source.has(d.evidence.agentMessageId)
         ? { sourceExcerpt: source.get(d.evidence.agentMessageId) } : {}) })) };
     },

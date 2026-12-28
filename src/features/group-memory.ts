@@ -222,13 +222,13 @@ export function readAllGroupMessages(appId: string, groupId: string): GroupMemor
   return readMemory(groupMemoryPath(appId, groupId));
 }
 
-export function readDirectMessages(appId: string, peerId: string): GroupMemoryEntry[] {
-  return appId && peerId ? readMemory(directMemoryPath(appId, peerId)) : [];
+export function readDirectMessages(appId: string, peerId: string, strict = false): GroupMemoryEntry[] {
+  return appId && peerId ? readMemory(directMemoryPath(appId, peerId), strict) : [];
 }
 
-function readMemory(p: string): GroupMemoryEntry[] {
+function readMemory(p: string, strict = false): GroupMemoryEntry[] {
   try {
-    if (!existsSync(p)) {
+    if (!strict && !existsSync(p)) {
       memoryCache.delete(p);
       return [];
     }
@@ -251,7 +251,8 @@ function readMemory(p: string): GroupMemoryEntry[] {
     }
     touchCache(p, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino, entries });
     return [...entries];
-  } catch {
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return [];
   }
 }

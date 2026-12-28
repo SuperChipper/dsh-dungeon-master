@@ -156,37 +156,34 @@ export class NoteJudge {
     return run;
   }
 
+  /** Single tool-free call. The caller decides what to log; private review never logs payloads. */
+  public async generate(route: Pick<NoteJudgeRequest, 'provider' | 'model' | 'reasoningEffort'>,
+    system: string, prompt: string, signal: AbortSignal) {
+    const { provider, model } = route;
+    const effort = await this.resolveEffort(provider, model, route.reasoningEffort?.trim() ?? '', signal);
+    signal.throwIfAborted();
+    const options: GenerateOptions = {
+      provider, model, system, signal, maxTokens: JUDGE_MAX_TOKENS,
+      ...(effort !== undefined ? { reasoningEffort: effort as GenerateOptions['reasoningEffort'] } : {}),
+      messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: QQBOT_MESSAGE_SOURCE })],
+    };
+    const assembler = new BlockAssembler();
+    let finishReason: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined;
+    for await (const chunk of this.llm.stream(options)) {
+      assembler.push(chunk);
+      if (chunk.type === 'finish') finishReason = chunk.reason;
+    }
+    const text = assembler.blocks().filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map(block => block.text).join(' ');
+    return { text, finishReason };
+  }
+
   /** 每段 0-1；超时、出错、解析不出都返回 undefined */
   public async score(request: NoteJudgeRequest): Promise<number[] | undefined> {
     const signal = AbortSignal.timeout(this.config().timeoutMs);
     try {
-      const configured = request.reasoningEffort?.trim() ?? '';
-      const effort = await this.resolveEffort(request.provider, request.model, configured, signal);
-      const options: GenerateOptions = {
-        provider: request.provider,
-        model: request.model,
-        ...(effort !== undefined ? { reasoningEffort: effort as GenerateOptions['reasoningEffort'] } : {}),
-        system: buildNoteJudgeSystem(),
-        messages: [createUserMessage({
-          content: [{
-            type: 'text',
-            text: buildNoteJudgePrompt(request.query, request.notes, {
-              contextLines: request.contextLines,
-              reply: request.reply,
-              toolsUsed: request.toolsUsed,
-            }),
-          }],
-          source: QQBOT_MESSAGE_SOURCE,
-        })],
-        maxTokens: JUDGE_MAX_TOKENS,
-        signal,
-      };
-      const assembler = new BlockAssembler();
-      let finishReason: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined;
-      for await (const chunk of this.llm.stream(options)) {
-        assembler.push(chunk);
-        if (chunk.type === 'finish') finishReason = chunk.reason;
-      }
+      const { text, finishReason } = await this.generate(request, buildNoteJudgeSystem(),
+        buildNoteJudgePrompt(request.query, request.notes, request), signal);
       if (finishReason?.kind === 'error') {
         this.logger.warn(`note-judge: 打分失败 (${finishReason.failure.code}): ${finishReason.failure.message}`);
         return undefined;
@@ -195,10 +192,6 @@ export class NoteJudge {
         this.logger.warn(`note-judge: 打分超时或中断: ${finishReason.failure.message}`);
         return undefined;
       }
-      const text = assembler.blocks()
-        .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
-        .map((block) => block.text)
-        .join(' ');
       const scores = parseNoteScores(text, request.notes.length);
       if (scores === undefined) {
         if (finishReason?.kind === 'max-tokens') {

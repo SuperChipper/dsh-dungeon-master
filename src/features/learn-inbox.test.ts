@@ -268,6 +268,56 @@ const botQuote = (text: string, image = false) => ({
   ...(image ? { attachments: [{ contentType: 'image/png', filename: 'quoted.png' }] } : {}),
 });
 
+const opaqueId = 'Q!' + 'a'.repeat(115);
+const idea = { category: 'preference', summary: '反馈时先交代实际解决的问题。', basis: '用户明确表达了长期偏好', target: '本私聊偏好' } as const;
+
+it('binds a real-shaped opaque QQ ID through handleInbound and the committed user event', async () => {
+  const h = qqHarness();
+  await h.dispatch('不用每次都重复我的问题', undefined, { messageId: opaqueId, commit: m => h.admit(m, 1) });
+  await expect(h.tool.execute({ action: 'suggest', ...idea }, { agent: h.agent })).resolves.toEqual({ staged: true });
+  h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  expect(list(h.inbox)).toMatchObject([{ evidence: { messageId: opaqueId } }]);
+});
+
+it('queued private text keeps its QQ source, but /queue /learn cannot authorize a review', async () => {
+  const h = qqHarness();
+  const state = { explicitQueue: true };
+  await h.dispatch('不用每次都重复我的问题', undefined, { state, messageId: opaqueId, commit: m => h.admit(m, 1) });
+  await expect(h.tool.execute({ action: 'suggest', ...idea }, { agent: h.agent })).resolves.toEqual({ staged: true });
+  h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const nested = await h.dispatch('/learn 复盘一下', undefined, { state, messageId: 'nested', commit: m => h.admit(m, 2) });
+  expect(nested.content[0]).toMatchObject({ text: '/learn 复盘一下' });
+  expect(nested.source).not.toHaveProperty('qqbotLearnText');
+  expect(h.inbox.canReview(owner)).toBe(false);
+  await expect(h.tool.execute({}, { agent: h.agent })).rejects.toThrow('/learn');
+  h.emit('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  expect(list(h.inbox)).toMatchObject([{ evidence: { messageId: opaqueId } }]);
+});
+
+it('reports the failed admission condition without returning private values', () => {
+  const box = make();
+  const submit = (chat: LearnScope = owner) => () => box.suggest(chat, idea);
+  expect(submit(guest)).toThrow('OWNER_ONLY');
+  expect(submit({ ...owner, sessionId: 'session!' })).toThrow('SESSION_REF');
+  expect(submit()).toThrow('NO_TURN');
+  box.observe(owner, { type: 'turn/start', data: { turn: 1 } });
+  expect(submit()).toThrow('NO_USER');
+  box.observe(owner, { type: 'user/message', data: { id: 'msg-1', source: { kind: 'user' } } });
+  expect(submit()).toThrow('NO_DIRECT_TEXT');
+  box.observe(owner, { type: 'user/message', data: qqInput('missing', '私密内容') });
+  expect(submit()).toThrow('UNBOUND');
+  start(box, '/learn'); expect(submit()).toThrow('REVIEW');
+  start(box, '一条消息', 2, owner, 'invalid id'); expect(submit()).toThrow('QQ_REF');
+  box.stage(owner, 'agent!1', 'qq-1', '一条消息');
+  box.observe(owner, { type: 'user/message', data: qqInput('agent!1', '一条消息') });
+  expect(submit()).toThrow('AGENT_REF');
+  box.stage({ ...owner, sessionId: 'elsewhere' }, 'different', 'qq-2', '不同会话');
+  box.observe(owner, { type: 'user/message', data: qqInput('different', '不同会话') });
+  expect(submit()).toThrow('SESSION_MISMATCH');
+  start(box, '单独一条消息', 3, owner, 'Q!' + 'a'.repeat(199));
+  expect(submit()).toThrow('QQ_REF');
+});
+
 it.each([false, true])('admits quoted QQ /learn in the committed log (reference attachments: %s)', async image => {
   const h = qqHarness();
   const message = await h.dispatch('/learn 总结下文档怎么写不会踩坑（', botQuote('上次回复', image));
@@ -392,6 +442,14 @@ describe('ordinary project experience is independent from /learn review', () => 
     collect();
     expect(list(inbox)).toMatchObject([{ kind: 'daily', project: 'widget', topic: task.title, occurrences: 2, related: [expect.anything()] }]);
     expect(search().every(h => h.meta?.inject === 'search-only')).toBe(true);
+  });
+  it('shares the QQ turn binding with experience and retains the evidence check', async () => {
+    const { inbox, record, search } = setup();
+    await expect(record()).rejects.toThrow('NO_TURN');
+    start(inbox, '排查一下同步问题', 1, owner, opaqueId);
+    await expect(record()).rejects.toThrow('依据');
+    fail(inbox); await record(); end(inbox);
+    expect(search()).toHaveLength(1);
   });
   it('matches recurring failures over successive evenings without promoting the first one', async () => {
     const { inbox, record, collect, search } = setup();

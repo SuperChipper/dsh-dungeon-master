@@ -146,6 +146,48 @@ export function DndAdvancedSection({
   );
 }
 
+function formNotes(form: ConfigWire): NotesWire {
+  return form.notes ?? {
+    enabled: true, root: '', autoInject: true, injectTopK: 2, injectMaxChars: 600, injectPerNoteChars: 0, groupInjectMaxChars: 0, injectMinCoverage: 0.4,
+  };
+}
+
+export function ArchiveReviewSection({ form, patch, modelCatalog }: {
+  form: ConfigWire; patch: PatchFn; modelCatalog: ModelCatalogState;
+}): ReactNode {
+  const notes = formNotes(form);
+  const judge = form.replyDesire?.judge;
+  const inheritJudge = notes.judge?.enabled && judge?.provider && judge.model ? judge : null;
+  return createElement(Fragment, null,
+    createElement(SwitchRow, {
+      label: '主人私聊日终提炼与周审', checked: notes.dailySummary ?? false,
+      onChange: (v: boolean) => patch('notes', { ...notes, dailySummary: v }),
+      help: '默认关闭。开启后将筛选过的主人私聊片段发给下方模型，仅生成待审建议。过滤不能保证完全匿名；选择模型不会自行打开开关。',
+    }),
+    createElement(ModelRoutePicker, {
+      label: '日终归档模型与推理强度', catalog: modelCatalog, supportsReasoning: true,
+      provider: notes.dailySummaryModel?.provider ?? '', model: notes.dailySummaryModel?.model ?? '',
+      reasoningEffort: notes.dailySummaryModel?.reasoningEffort, inheritedRoute: inheritJudge,
+      emptyLabel: inheritJudge ? '跟随打分模型' : '未指定（日终暂停）',
+      emptyEffortLabel: notes.dailySummaryModel?.model ? '自动选最低档' : '跟随打分档位',
+      help: '北京时间每天 23:50 提炼候选。可直接指定模型，不必开启笔记打分；留空仅继承已启用并明确配置的打分模型。',
+      onChange: route => patch('notes', { ...notes, dailySummaryModel: route }),
+    }),
+    createElement(ModelRoutePicker, {
+      label: '周审模型与推理强度', catalog: modelCatalog, supportsReasoning: true,
+      provider: notes.weeklyReviewModel?.provider ?? '', model: notes.weeklyReviewModel?.model ?? '',
+      reasoningEffort: notes.weeklyReviewModel?.reasoningEffort,
+      emptyLabel: '跟随主人私聊主模型',
+      emptyEffortLabel: notes.weeklyReviewModel?.model ? '自动选最低档' : '跟随主模型档位',
+      help: '周日复核候选和对应片段。留空使用当时的私聊主模型。若只想在本地处理，请两处都选本地模型。',
+      onChange: route => patch('notes', { ...notes, weeklyReviewModel: route }),
+    }),
+    notes.dailySummary && (!notes.enabled || (!notes.dailySummaryModel?.model && !inheritJudge))
+      ? createElement('p', { className: 'imqb2-hint' }, notes.enabled ? '请指定日终归档模型，或启用笔记打分并配置打分渠道和模型。' : '请先在「共享笔记」中启用笔记库。')
+      : null,
+  );
+}
+
 /** 折叠抽屉 4：共享笔记、上游模型故障切换与默认关闭的扩展工具。 */
 export function NotesAndExtrasSection({
   form,
@@ -156,9 +198,7 @@ export function NotesAndExtrasSection({
   patch: PatchFn;
   modelCatalog: ModelCatalogState;
 }): ReactNode {
-  const notes: NotesWire = form.notes ?? {
-    enabled: true, root: '', autoInject: true, injectTopK: 2, injectMaxChars: 600, injectPerNoteChars: 0, groupInjectMaxChars: 0, injectMinCoverage: 0.4,
-  };
+  const notes = formNotes(form);
   const injectPerNoteChars = notes.injectPerNoteChars ?? 0;
   const groupInjectMaxChars = notes.groupInjectMaxChars ?? 0;
   const semantic: NotesSemanticWire = notes.semantic ?? {

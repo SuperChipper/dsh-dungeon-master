@@ -55,6 +55,11 @@ describe('人设提示词注入', () => {
     expect(memory[0]!.text).toContain('正式结论默认自动召回');
     expect(memory[0]!.text).toContain('inject="index"，并用 when');
     expect(memory[0]!.text).toContain('用户的纠正确实推翻了它');
+    expect(memory[0]!.text).toContain('当时已有信息');
+    expect(memory[0]!.text).toContain('不得利用用户事后补充的信息倒推');
+    expect(memory[0]!.text).toContain('多种合理解释，且当时没有足够线索区分，则不记');
+    expect(memory[0]!.text).toContain('幽默、反讽和闲聊不因其性质而免于记录');
+    expect(memory[0]!.text).toContain('只记漏掉的确认步骤');
     expect(memory[0]!.text).toContain('普通同意、补充未知条件、观点不同不记');
     expect(memory[0]!.text).toContain('file="人类观察日记.md", inject="search-only"');
     expect(memory[0]!.text).toContain('不抄私聊原话');
@@ -90,6 +95,7 @@ describe('人设提示词注入', () => {
     const entry = sections.find(s => s.name === 'qqbot:learn-candidates')!.text;
     expect(entry).toContain('action="experience"');
     expect(entry).toContain('PITFALLS.md');
+    expect(entry).toContain('当时本可避免的误判（correction）');
     expect(entry).toContain('待审箱不自动转正');
   });
 

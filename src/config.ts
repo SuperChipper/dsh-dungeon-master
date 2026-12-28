@@ -2,6 +2,7 @@
  * dsh-im-qqbot 插件配置 Schema
  */
 import Schema from '@deepseek-ai/schemastery';
+import type { ModelRoute } from './model/types.ts';
 import {
   GROUP_TRIGGER_MODES,
   resolveGroupTriggerMode,
@@ -418,6 +419,10 @@ export interface NoteJudgeConfig {
 }
 
 export interface NotesConfig {
+  /** 允许向选定的归纳模型发送筛选后的主人私聊片段。 */
+  dailySummary?: boolean;
+  dailySummaryModel?: ModelRoute;
+  weeklyReviewModel?: ModelRoute;
   /** 是否启用共享笔记库（检索/记录工具 + 自动召回） */
   enabled: boolean;
   /** 笔记目录；空字符串表示 agent 工作目录（cwd）下的 notes/ */
@@ -651,8 +656,17 @@ export const NoteJudgeSchema: Schema<NoteJudgeConfig> = Schema.object({
   muteBelow: Schema.number().min(0).max(1).default(0).description('平均相关分低于它就停止自动注入(0-1)，0=只打分不静音'),
 }).default(NOTE_JUDGE_DEFAULTS);
 
+const SummaryRouteSchema: Schema<ModelRoute> = Schema.object({
+  provider: Schema.string().default(''),
+  model: Schema.string().default(''),
+  reasoningEffort: Schema.string().default(''),
+});
+
 /** 共享笔记库子 Schema */
 export const NotesSchema: Schema<NotesConfig> = Schema.object({
+  dailySummary: Schema.boolean().default(false).description('主人私聊日终提炼与周审（会发送筛选后的文本给模型，默认关闭）'),
+  dailySummaryModel: SummaryRouteSchema.description('日终归档模型（留空用已配置的打分模型）'),
+  weeklyReviewModel: SummaryRouteSchema.description('周审模型（留空用主人私聊主模型）'),
   enabled: Schema.boolean().default(true).description('是否启用共享笔记库'),
   root: Schema.string().default('').description('笔记目录（空=工作目录/notes）'),
   autoInject: Schema.boolean().default(true).description('是否自动在消息前注入相关笔记'),
@@ -1030,6 +1044,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   }).description('表情自动收藏配置'),
   personas: PersonasSchema.description('外置聊天人设目录配置'),
   notes: NotesSchema.default({
+    dailySummary: false,
     enabled: true,
     root: '',
     autoInject: true,

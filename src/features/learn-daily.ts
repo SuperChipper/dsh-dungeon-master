@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+// QQ uses opaque IDs containing '!'. These are JSON evidence, never file names or host IDs.
+export const QQ_MESSAGE_REF = /^[\p{L}\p{N}_.:@/+=!-]{1,200}$/u;
 export interface LearnEvidence {
   sessionId: string;
   messageId?: string;
@@ -48,22 +50,33 @@ export function publishOnce(dir: string, file: string, data: unknown): void {
   } finally { try { unlinkSync(temp); } catch { /* already removed */ } }
 }
 
-const DAY = 86_400_000;
+export const DAY = 86_400_000;
 // China Standard Time 23:50 = UTC 15:50. An observation at the boundary belongs to the next batch.
 const CUTOFF = (15 * 60 + 50) * 60_000;
-function lastCut(now: number): number { return Math.floor((now - CUTOFF) / DAY) * DAY + CUTOFF; }
-function dateOf(ms: number): string { return new Date(ms).toISOString().slice(0, 10); }
+export function lastCut(now: number): number { return Math.floor((now - CUTOFF) / DAY) * DAY + CUTOFF; }
+export function dateOf(ms: number): string { return new Date(ms).toISOString().slice(0, 10); }
 
-export function startDailyReview(run: () => void, warn: () => void): () => void {
-  let timer: NodeJS.Timeout;
-  const tick = () => {
-    try { run(); } catch { warn(); }
+export function startDailyReview(run: (signal: AbortSignal) => void | Promise<void>, warn: () => void): () => void {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const tick = async () => {
+    const started = Date.now();
+    let retry = false;
+    try {
+      const pending = run(controller.signal);
+      if (pending) await pending;
+    } catch {
+      if (controller.signal.aborted) return;
+      warn(); retry = true;
+    }
+    if (controller.signal.aborted) return;
     const now = Date.now();
-    timer = setTimeout(tick, lastCut(now) + DAY - now);
+    const next = Math.max(0, lastCut(started) + DAY - now);
+    timer = setTimeout(tick, retry ? Math.min(next, 30 * 60_000) : next);
     timer.unref();
   };
-  tick(); // Recover an interrupted or missed cutoff after a reload.
-  return () => clearTimeout(timer);
+  void tick(); // Recover an interrupted or missed cutoff after a reload.
+  return () => { controller.abort(); clearTimeout(timer); };
 }
 
 export function normalized(text: string): string {

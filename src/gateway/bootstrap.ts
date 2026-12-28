@@ -120,7 +120,6 @@ export async function bootstrapGateway(
   if (notesStore !== undefined) manager.noteMetrics = new NoteMetricsStore(undefined, logger);
 
   const profileDir = resolveProfileDir(ctx.baseUrl);
-  if (profileDir) wireLearnInbox(ctx, manager, config, profileDir, logger);
 
   const dndService = createDndService(config, logger);
   manager.dndService = dndService;
@@ -149,6 +148,7 @@ export async function bootstrapGateway(
   if (manager.noteMetrics !== undefined && llm?.stream !== undefined) {
     manager.noteJudge = new NoteJudge(llm, () => config.notes?.judge ?? NOTE_JUDGE_DEFAULTS, logger);
   }
+  if (profileDir) wireLearnInbox(ctx, manager, config, profileDir, logger);
   // 自己发出去的消息不进 SDK 的 ref 索引，这里单独记一份，引用解析时才能认出「你自己」
   const selfSent = new SelfSentIndex();
   // 所有文字发送（回复、DnD 卡片、审批、提问……）都经 messageApi，在这里统一按 ref_idx 记
