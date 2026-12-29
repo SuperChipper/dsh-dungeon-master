@@ -2,6 +2,23 @@ import { describe, it, expect, vi } from 'vitest';
 import { boundedRecall, inboundOperations, noteRevisionKey, operationQueryTerms, RecallTurnState, toolOperationEvidence } from './operation-recall.ts';
 
 describe('operation recall', () => {
+  it.each([['failed', '失败'], ['partial', '部分完成']])('将图搜图 %s 视为未完成，排除诊断文字', (status, outcome) => {
+    const result = toolOperationEvidence('qqbot_reverse_image', {
+      isError: false, value: { status, found: false, text: 'trace.moe HTTP 429' },
+    });
+    expect(result?.incomplete).toBe(true);
+    expect(result?.facts).toContain('结果:' + outcome);
+    expect(result?.query).toBe('');
+  });
+
+  it('正常无匹配和转写截断分别标注', () => {
+    const none = toolOperationEvidence('qqbot_reverse_image', { value: { status: 'no_match', found: false } });
+    expect(none?.incomplete).toBe(false);
+    expect(none?.facts).toContain('结果:无匹配');
+    const part = toolOperationEvidence('qqbot_transcribe', { value: { text: 'first', partial: true } });
+    expect(part?.incomplete).toBe(true);
+    expect(part?.query).toBe('first');
+  });
   it.each(['看完再随便回一句', '帮我从头看到尾', '请完整看一遍', '看完这个视频', '看完整个视频', '整条看完',
     '这个给我看完', '看完以后你觉得怎么样？', '看完，不要总结', '看完不用总结', '不用总结直接看完', '看完这段视频就好', '把这个视频完整看完', 'watch the whole thing'])('requires full coverage: %s', text => {
     expect(inboundOperations(text + ' https://b23.tv/test', [])).toContain('media.video.full');

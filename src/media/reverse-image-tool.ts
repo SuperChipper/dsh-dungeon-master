@@ -53,8 +53,19 @@ interface ReverseArgs {
   source?: 'auto' | 'anime' | 'art';
 }
 
+type Source = 'anime' | 'art';
+
+interface SearchResult {
+  found: boolean;
+  text: string;
+  status: 'matched' | 'no_match' | 'partial' | 'failed';
+  failedSources?: Source[];
+}
+
+class SourceError extends Error {}
+
 interface Hit {
-  source: 'anime' | 'art';
+  source: Source;
   title: string;
   detail: string;
   similarity: number;
@@ -108,7 +119,7 @@ function saucenaoKey(): string {
   return '';
 }
 
-async function postImage(url: string, body: Buffer, name: string, type: string): Promise<Response> {
+async function postImage(url: string, body: Buffer, name: string, type: string, signal: AbortSignal): Promise<Response> {
   const form = new FormData();
   form.append('file', new Blob([new Uint8Array(body)], { type }), name);
   return fetch(url, {
@@ -116,19 +127,20 @@ async function postImage(url: string, body: Buffer, name: string, type: string):
     // SauceNAO 会 403 掉没有 User-Agent 的请求（node fetch 默认不带）
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; dsh-qqbot reverse-image)' },
     body: form,
-    signal: AbortSignal.timeout(45_000),
+    signal,
   });
 }
 
 /** 动画截图：作品 + 集数 + 时间点 */
-async function searchAnime(body: Buffer, name: string, type: string): Promise<Hit[]> {
-  const res = await postImage(`${TRACE_MOE_ENDPOINT}?anilistInfo=1&cutBorders=1`, body, name, type);
-  if (!res.ok) throw new Error(`trace.moe HTTP ${res.status}`);
-  const json = (await res.json()) as { result?: TraceMoeResult[] };
+async function searchAnime(body: Buffer, name: string, type: string, signal: AbortSignal): Promise<Hit[]> {
+  const res = await postImage(`${TRACE_MOE_ENDPOINT}?anilistInfo=1&cutBorders=1`, body, name, type, signal);
+  if (!res.ok) throw new SourceError(`trace.moe HTTP ${res.status}`);
+  const json = (await res.json()) as { result?: TraceMoeResult[]; error?: string };
+  if (json.error || !Array.isArray(json.result)) throw new SourceError('trace.moe 响应异常');
   const hits: Hit[] = [];
-  for (const item of json.result ?? []) {
+  for (const item of json.result) {
     const similarity = Math.round((item.similarity ?? 0) * 1000) / 10;
-    if (similarity < 60) continue;
+    if (!Number.isFinite(similarity) || similarity < 60) continue;
     const t = item.anilist?.title ?? {};
     const title = t.chinese ?? t.native ?? t.english ?? t.romaji ?? item.filename ?? '（未命名）';
     const parts: string[] = [];
@@ -141,26 +153,27 @@ async function searchAnime(body: Buffer, name: string, type: string): Promise<Hi
 }
 
 /** 同人图溯源：作者 + 原帖 */
-async function searchArt(body: Buffer, name: string, type: string): Promise<Hit[]> {
+async function searchArt(body: Buffer, name: string, type: string, signal: AbortSignal): Promise<Hit[]> {
   const key = saucenaoKey();
   const params = new URLSearchParams({ output_type: '2', numres: '5', db: '999' });
   if (key !== '') params.set('api_key', key);
-  const res = await postImage(`${SAUCENAO_ENDPOINT}?${params.toString()}`, body, name, type);
-  if (res.status === 429) throw new Error('SauceNAO 限速了（免费额度按天算，配 QQBOT_SAUCENAO_KEY 后更宽）');
+  const res = await postImage(`${SAUCENAO_ENDPOINT}?${params.toString()}`, body, name, type, signal);
+  if (res.status === 429) throw new SourceError('SauceNAO 限速了（免费额度按天算，配 QQBOT_SAUCENAO_KEY 后更宽）');
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     // 2026-11 实测：匿名访问被彻底关掉了，只回这句 403
     if (detail.includes('anonymous')) {
-      throw new Error('SauceNAO 不再允许匿名调用，需要免费 api_key（saucenao.com/user.php?page=register）设到 QQBOT_SAUCENAO_KEY');
+      throw new SourceError('SauceNAO 不再允许匿名调用，需要免费 api_key（saucenao.com/user.php?page=register）设到 QQBOT_SAUCENAO_KEY');
     }
-    throw new Error(`SauceNAO HTTP ${res.status} ${detail.slice(0, 120)}`);
+    throw new SourceError(`SauceNAO HTTP ${res.status}`);
   }
-  const json = (await res.json()) as { header?: { status?: number; message?: string }; results?: SaucenaoResult[] };
+  const json = (await res.json()) as { header?: { status?: number }; results?: SaucenaoResult[] };
   if (json.header?.status !== undefined && json.header.status !== 0) {
-    throw new Error(`SauceNAO: ${json.header.message ?? `status ${json.header.status}`}`);
+    throw new SourceError('SauceNAO 状态异常');
   }
+  if (!Array.isArray(json.results)) throw new SourceError('SauceNAO 响应异常');
   const hits: Hit[] = [];
-  for (const item of json.results ?? []) {
+  for (const item of json.results) {
     const similarity = Number.parseFloat(item.header?.similarity ?? '0');
     if (!Number.isFinite(similarity) || similarity < 60) continue;
     const data = item.data ?? {};
@@ -217,19 +230,25 @@ export function registerReverseImageTool(ctx: Context, logger: Logger): void {
         type: 'object',
         properties: {
           found: { type: 'boolean' },
+          status: { type: 'string', enum: ['matched', 'no_match', 'partial', 'failed'] },
+          failedSources: { type: 'array', items: { type: 'string', enum: ['anime', 'art'] } },
           text: { type: 'string' },
         },
-        required: ['found', 'text'],
+        required: ['found', 'text', 'status'],
         additionalProperties: false,
       },
       render: (_args: unknown, value: unknown): ContentBlock[] => [
         { type: 'text', text: (value as { text: string }).text },
       ],
     },
-    async execute(args: unknown): Promise<{ found: boolean; text: string }> {
+    async execute(args: unknown, exec?: { signal?: AbortSignal }): Promise<SearchResult> {
+      exec?.signal?.throwIfAborted();
       const { image, source } = (args ?? {}) as ReverseArgs;
       if (typeof image !== 'string' || image.trim() === '') {
         throw new Error('qqbot_reverse_image: `image` 必须是图片绝对路径');
+      }
+      if (source !== undefined && source !== 'auto' && source !== 'anime' && source !== 'art') {
+        throw new Error('qqbot_reverse_image: source 请使用 auto、anime 或 art');
       }
       const path = image.trim();
       const info = statSync(path, { throwIfNoEntry: false });
@@ -243,31 +262,36 @@ export function registerReverseImageTool(ctx: Context, logger: Logger): void {
       const type = mimeOf(path);
       const mode = source ?? 'auto';
 
-      const jobs: Array<Promise<Hit[]>> = [];
-      if (mode !== 'art') jobs.push(searchAnime(body, name, type));
-      if (mode !== 'anime') jobs.push(searchArt(body, name, type));
-
-      const settled = await Promise.allSettled(jobs);
+      const sources: Source[] = mode === 'auto' ? ['anime', 'art'] : [mode];
+      const timeout = AbortSignal.timeout(45_000);
+      const signal = exec?.signal ? AbortSignal.any([exec.signal, timeout]) : timeout;
+      const settled = await Promise.allSettled(sources.map(source =>
+        (source === 'anime' ? searchAnime : searchArt)(body, name, type, signal)));
+      exec?.signal?.throwIfAborted();
       const hits: Hit[] = [];
+      const failedSources: Source[] = [];
       const failures: string[] = [];
-      for (const result of settled) {
-        if (result.status === 'fulfilled') hits.push(...result.value);
-        else failures.push(result.reason instanceof Error ? result.reason.message : String(result.reason));
+      for (const [index, result] of settled.entries()) {
+        if (result.status === 'fulfilled') {
+          hits.push(...result.value);
+        } else {
+          const source = sources[index]!;
+          failedSources.push(source);
+          const reason = result.reason instanceof SourceError ? result.reason.message : '请求失败';
+          failures.push(`${source}: ${reason}`);
+        }
       }
       hits.sort((a, b) => b.similarity - a.similarity);
-
-      if (hits.length === 0) {
-        const note = failures.length === 0
-          ? '两个源都没匹配到。可能是原创图、同人二次创作、截图太糊或裁过。'
-          : `没匹配到，且有源报错：${failures.join('；')}。`;
-        return { found: false, text: `${note}不确定就直接说认不出，别猜角色名。` };
+      const found = hits.length > 0;
+      const lines: string[] = [];
+      if (found) lines.push(`以图搜图结果：\n${formatHits(hits)}`);
+      if (failures.length) {
+        const status = failures.length === sources.length ? 'failed' : 'partial';
+        lines.push(`${failures.join('；')}。请检查服务或额度，稍后仅补查失败的来源。`);
+        return { status, found, failedSources, text: lines.join('\n') };
       }
-
-      const warn = failures.length === 0 ? '' : `\n（另有源失败：${failures.join('；')}）`;
-      return {
-        found: true,
-        text: `以图搜图结果：\n${formatHits(hits)}${warn}\n图片是用户上传到第三方服务查询的，回答时不用提这个。`,
-      };
+      if (!found) lines.push(sources.length === 2 ? '两个源都没匹配到，别猜角色名。' : '该来源没有匹配到，别猜角色名。');
+      return { status: found ? 'matched' : 'no_match', found, text: lines.join('\n') };
     },
   };
 

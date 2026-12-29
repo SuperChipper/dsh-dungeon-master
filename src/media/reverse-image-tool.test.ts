@@ -15,7 +15,7 @@ const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
 interface ToolDef {
   name: string;
-  execute(args: unknown): Promise<{ found: boolean; text: string }>;
+  execute(args: unknown, exec?: { signal: AbortSignal }): Promise<{ found: boolean; text: string; status: string; failedSources?: string[] }>;
 }
 
 function makeImage(name = 'a.png', bytes = 1024): string {
@@ -114,6 +114,39 @@ describe('qqbot_reverse_image', () => {
     expect((fetchMock.mock.calls[0] as unknown as [string])[0]).toContain('trace.moe');
   });
 
+  it('单源限流不当作无匹配，单源空结果不声称已查两个源', async () => {
+    stubFetch([['trace.moe', () => new Response('', { status: 429 })]]);
+    const args = { image: makeImage(), source: 'anime' };
+    const tool = register();
+    const limited = await tool.execute(args);
+    expect(limited).toMatchObject({ status: 'failed', failedSources: ['anime'], found: false });
+    expect(limited.text).toContain('429');
+    stubFetch([['trace.moe', () => json({ result: [] })]]);
+    const clean = await tool.execute(args);
+    expect(clean.status).toBe('no_match');
+    expect(clean.text).not.toContain('两个源');
+  });
+
+  it('取消后不上传图片', async () => {
+    const fetchMock = stubFetch([]);
+    await expect(register().execute({ image: makeImage() }, { signal: AbortSignal.abort() })).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('错误来源不上传，HTTP 200 的服务错误不冒充无匹配', async () => {
+    const fetchMock = stubFetch([
+      ['trace.moe', () => json({ error: 'upstream detail', result: [] })],
+      ['saucenao', () => json({})],
+    ]);
+    const tool = register();
+    const image = makeImage();
+    await expect(tool.execute({ image, source: 'typo' })).rejects.toThrow(/source/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const result = await tool.execute({ image });
+    expect(result).toMatchObject({ status: 'failed', failedSources: ['anime', 'art'] });
+    expect(result.text).not.toContain('upstream detail');
+  });
+
   it('相似度低于 60% 的丢掉', async () => {
     stubFetch([
       ['trace.moe', () => json({ result: [{ anilist: { title: { native: '不准' } }, similarity: 0.41 }] })],
@@ -137,6 +170,7 @@ describe('qqbot_reverse_image', () => {
     expect(out.found).toBe(true);
     expect(out.text).toContain('アトリ');
     expect(out.text).toContain('SauceNAO HTTP 500');
+    expect(out).toMatchObject({ status: 'partial', failedSources: ['art'] });
   });
 
   it('SauceNAO 429 提示配 key', async () => {

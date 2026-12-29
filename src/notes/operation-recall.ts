@@ -44,8 +44,9 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   auxiliary?: 'frames' | 'text'): OperationEvidence | undefined {
   const operation = TOOL_OPERATIONS[name];
   if (!operation) return undefined;
-  const failed = result.isError === true;
   const value = result.value && typeof result.value === 'object' ? result.value as Record<string, unknown> : {};
+  const reverse = name === 'qqbot_reverse_image';
+  const failed = result.isError === true || (reverse && value.status === 'failed');
   const error = result.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : {};
   const isFrameExtract = name === 'qqbot_describe_video' && (failed ? auxiliary === 'frames'
     : value.mode === 'extract' || Array.isArray(value.extractedFrames));
@@ -57,8 +58,8 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
       ? 'media.audio.transcribe'
       : operation;
   const video = !failed && name === 'qqbot_describe_video' && !isFrameExtract && !isTextOnly ? videoWindow(value) : undefined;
-  const partial = value.partial === true || value.truncated === true || value.textTruncated === true;
-  const outcome = failed ? '失败' : video ? '本次区间已返回' : partial ? '部分完成' : '成功';
+  const partial = (reverse && value.status === 'partial') || value.partial === true || value.truncated === true || value.textTruncated === true;
+  const outcome = failed ? '失败' : reverse && value.status === 'no_match' ? '无匹配' : video ? '本次区间已返回' : partial ? '部分完成' : '成功';
   const facts = [`工具:${name}`, `结果:${outcome}`];
   if (typeof value.analyzedStart === 'number' && typeof value.analyzedEnd === 'number') {
     const label = value.availableOnly ? '附件可读（非已看）' : video ? '本次区间' : '实际覆盖';
@@ -72,7 +73,7 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   const errorMessage = typeof error.message === 'string' ? error.message : '';
   const operations = [effectiveOperation];
   if (failed && /凭证|credential|api.?key|unauthorized/i.test(errorMessage)) operations.push('credentials.resolve.missing');
-  const allowed = failed ? '' : [value.text, value.title].filter((x): x is string => typeof x === 'string').join('\n');
+  const allowed = failed || (reverse && partial) ? '' : [value.text, value.title].filter((x): x is string => typeof x === 'string').join('\n');
   const query = allowed.replace(/(?:https?:\/\/|[A-Za-z]:[\\/])\S+/g, ' ').slice(0, 4000);
   return { operations, query, media: true, incomplete: failed || partial || missingSpeech || !!(video && firstGap(video, video.usable)), facts,
     ...(video && { video }), ...(failed && !auxiliary && name === 'qqbot_describe_video' && { videoFailed: true }) };

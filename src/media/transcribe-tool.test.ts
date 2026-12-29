@@ -15,7 +15,8 @@ const realExecFile = vi.mocked(execFile);
 
 interface ToolDef {
   name: string;
-  execute(args: unknown): Promise<{ text: string; segments: number; chunks: number; model: string; message: string }>;
+  output: { render(args: unknown, result: unknown): { text: string }[] };
+  execute(args: unknown): Promise<{ text: string; segments: number; chunks: number; model: string; partial?: boolean }>;
 }
 
 /** 假的 ffmpeg/ffprobe：ffprobe 报时长，ffmpeg 往 out 路径写个假 mp3 */
@@ -145,9 +146,11 @@ describe('qqbot_transcribe', () => {
     expect(body.model).toBe('mimo-v2.6-flash');
     expect(out.segments).toBe(1);
     expect(out.chunks).toBe(1);
-    expect(out.message).toContain('SPEAKER_01');
+    expect(out).not.toHaveProperty('message');
+    const rendered = tool.output.render({}, out)[0]!.text;
+    expect(rendered).toContain('SPEAKER_01');
     // 给模型看的结果末尾提醒别引台词；text 字段保持纯转写
-    expect(out.message).toContain('别引台词');
+    expect(rendered).toContain('别引台词');
     expect(out.text).not.toContain('别引台词');
   });
 
@@ -157,6 +160,27 @@ describe('qqbot_transcribe', () => {
     const tool = register();
 
     await expect(tool.execute({ file: sourceFile() })).rejects.toThrow(/空正文/);
+  });
+
+  it('未知时长不把首段当作完整转写', async () => {
+    stubMediaBinaries('N/A');
+    const fetchMock = stubFetch('第一段');
+    const tool = register();
+    const out = await tool.execute({ file: sourceFile() });
+    expect(out).toMatchObject({ chunks: 1, partial: true, incompleteReason: 'duration_unknown' });
+    expect(tool.output.render({}, out)[0]!.text).toContain('总时长未知');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('后续块出错保留已转写部分，提供断点', async () => {
+    stubMediaBinaries('1500');
+    const fetchMock = stubFetch('成功的一段');
+    fetchMock.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '首段' } }] }))
+      .mockRejectedValueOnce(new Error('timeout'));
+    const out = await register().execute({ file: sourceFile() });
+    expect(out.text).toContain('首段');
+    expect(out).toMatchObject({ partial: true, incompleteReason: 'chunk_failed', nextStartSeconds: 600 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('超过 10 分钟按块切分，并标注每块的起点', async () => {
