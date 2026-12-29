@@ -15,6 +15,82 @@ import { removeLegacyReplyNames } from './config-projection.ts';
 export interface SetupCredentials {
   appId: string;
   appSecret: string;
+  /** 仅由扫码服务在操作者确认后填入，不接受手填凭据请求中的同名字段。 */
+  confirmedOwnerOpenid?: string;
+}
+
+/** QQ SDK 将 "*" 解释为允许所有人，绝不能把它当作扫码者身份。 */
+export function scannerOpenid(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = value.trim();
+  return id && id.length <= 256 && !/[\s*\p{Cc}]/u.test(id) ? id : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date);
+}
+
+/** Cordis 的新 config 覆盖整个下层配置。只继承已有身份和访问限制，不拷贝密钥或空的默认名单。 */
+function inheritedAccessConfig(effective: Record<string, unknown>): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  const { ownerOpenid, adminOpenids, access } = effective;
+  if (ownerOpenid !== undefined && typeof ownerOpenid !== 'string') throw new Error('invalid owner');
+  if (ownerOpenid?.trim()) config.ownerOpenid = ownerOpenid;
+  if (adminOpenids !== undefined) {
+    if (!Array.isArray(adminOpenids) || !adminOpenids.every((id) => typeof id === 'string')) throw new Error('invalid admins');
+    if (adminOpenids.length) config.adminOpenids = adminOpenids;
+  }
+  if (access === undefined) return config;
+  if (!isRecord(access)) throw new Error('invalid access');
+  const policy: Record<string, unknown> = {};
+  for (const scope of ['c2c', 'group']) {
+    const mode = access[`${scope}Mode`];
+    const allow = access[`${scope}Allow`];
+    if (mode !== undefined && mode !== 'open') {
+      if (mode !== 'disabled' && mode !== 'allowlist') throw new Error('invalid access mode');
+      policy[`${scope}Mode`] = mode;
+    }
+    if (allow !== undefined) {
+      if (!Array.isArray(allow) || !allow.every((id) => typeof id === 'string')) throw new Error('invalid access list');
+      if (allow.length) policy[`${scope}Allow`] = allow;
+    }
+  }
+  if (Object.keys(policy).length) config.access = policy;
+  return config;
+}
+
+/**
+ * 确认时再看一次磁盘上的主人和名单，重绑不改变既有主人或权限。
+ * 只有内存启动需要返回完整的生效 access，写 profile 时不固化其他默认值。
+ */
+export function confirmedOwnerPatch(
+  confirmedOwnerOpenid: string | undefined,
+  effectiveConfig: Record<string, unknown>,
+  storedConfig?: Record<string, unknown>,
+): Record<string, unknown> {
+  const ownerOpenid = scannerOpenid(confirmedOwnerOpenid);
+  if (!ownerOpenid) return {};
+  for (const owner of [effectiveConfig.ownerOpenid, storedConfig?.ownerOpenid]) {
+    if (owner !== undefined && (typeof owner !== 'string' || owner.trim())) return {};
+  }
+
+  const effective = effectiveConfig.access === undefined ? {} : effectiveConfig.access;
+  const stored = storedConfig?.access === undefined ? {} : storedConfig.access;
+  if (!isRecord(effective) || !isRecord(stored)) throw new Error('invalid access');
+  const allow = stored.c2cAllow === undefined ? effective.c2cAllow ?? [] : stored.c2cAllow;
+  if (!Array.isArray(allow) || !allow.every((id) => typeof id === 'string')) throw new Error('invalid c2cAllow');
+  const mode = stored.c2cMode === undefined ? effective.c2cMode : stored.c2cMode;
+  if (mode !== undefined && mode !== 'open' && mode !== 'allowlist' && mode !== 'disabled') {
+    throw new Error('invalid c2cMode');
+  }
+  return {
+    ownerOpenid,
+    access: {
+      ...(storedConfig === undefined ? effective : stored),
+      c2cMode: mode === 'disabled' || effective.c2cMode === 'disabled' ? 'disabled' : 'allowlist',
+      c2cAllow: [...new Set([...allow, ownerOpenid])],
+    },
+  };
 }
 
 /** cordis.patch.yml 中的 patch 条目 */
@@ -35,12 +111,13 @@ export function persistCredentialsToProfile(
   credentials: SetupCredentials,
   profileDir?: string,
   logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void },
+  effectiveConfig: Record<string, unknown> = {},
 ): boolean {
   const log = logger ?? console;
   const dir = profileDir;
   if (!dir) {
     // 开发模式：插件从源码加载、不在 node_modules 下，无法定位 profile 目录
-    printEnvInstructions(credentials);
+    log.warn('未定位到 profile 目录。下次启动请配置 QQBOT_APPID 和 QQBOT_SECRET。');
     return false;
   }
 
@@ -56,34 +133,26 @@ export function persistCredentialsToProfile(
     // 2. 查找已有 im-qqbot 条目
     const existing = entries.find((e) => e.id === 'im-qqbot');
 
-    if (existing) {
-      // 更新已有条目的 config
-      existing.config = {
-        ...(existing.config ?? {}),
-        appId: credentials.appId,
-        appSecret: credentials.appSecret,
-      };
-    } else {
-      // 追加新条目
-      entries.push({
-        id: 'im-qqbot',
-        config: {
-          appId: credentials.appId,
-          appSecret: credentials.appSecret,
-        },
-      });
-    }
+    const saved = existing?.config ?? inheritedAccessConfig(effectiveConfig);
+    const config = {
+      ...saved,
+      appId: credentials.appId,
+      appSecret: credentials.appSecret,
+      ...confirmedOwnerPatch(credentials.confirmedOwnerOpenid, effectiveConfig, saved),
+    };
+    if (existing) existing.config = config;
+    else entries.push({ id: 'im-qqbot', config });
 
     // 3. dump 写回（保证合法 YAML）
     //    先确保 profile 目录存在（文件不存在时也能正常创建，而非误入 ENOENT）
     const output = `# QQ 机器人凭据（扫码绑定自动生成）\n${yaml.dump(entries)}`;
-    writeTextAtomic(patchPath, output);
+    writeTextAtomic(patchPath, output, { mode: 0o600, exclusive: true });
     log.info(`✔ 凭据已写入: ${patchPath}`);
     log.info(`  下次启动将自动使用保存的凭据`);
     return true;
-  } catch (err) {
-    log.warn(`写入配置失败: ${err instanceof Error ? err.message : String(err)}`);
-    printYamlInstructions(credentials, patchPath);
+  } catch {
+    // YAML 的解析错误可能包含相邻凭据行，不能直接记录错误正文。
+    log.warn('写入凭据失败，原文件已保留。请检查 profile 的 cordis.patch.yml 格式和写入权限。');
     return false;
   }
 }
@@ -119,12 +188,12 @@ export function removeCredentialsFromProfile(
     // 无条件写回：幂等场景（凭据字段已不存在）也更新 mtime——
     // 宿主 HMR 靠文件变化触发重载，不写则 bound fiber 永不卸载，
     // 解绑后状态会一直停留在 bound
-    writeTextAtomic(patchPath, yaml.dump(entries));
+    writeTextAtomic(patchPath, yaml.dump(entries), { mode: 0o600, exclusive: true });
     log.info(`✔ 凭据已移除: ${patchPath}`);
     log.info(`  插件将重新进入绑定流程`);
     return true;
-  } catch (err) {
-    log.warn(`移除凭据失败: ${err instanceof Error ? err.message : String(err)}`);
+  } catch {
+    log.warn('移除凭据失败。请检查 profile 的 cordis.patch.yml 格式和写入权限。');
     return false;
   }
 }
@@ -181,8 +250,8 @@ export function updateProfileConfig(
     log.info(`✔ 配置已保存: ${patchPath}`);
     log.info(`  插件将自动重载`);
     return true;
-  } catch (err) {
-    log.warn(`保存配置失败: ${err instanceof Error ? err.message : String(err)}`);
+  } catch {
+    log.warn('保存配置失败。请检查 profile 的 cordis.patch.yml 格式和写入权限。');
     return false;
   }
 }
@@ -234,8 +303,8 @@ export function updateProfileAllowedGroups(
  * 解析 cordis.patch.yml 为条目数组
  *
  * - 空内容 / 仅注释（yaml.load 返回 null/undefined）→ 空数组（允许安全重建）
- * - 空数组 `[]` / 条目列表 → 过滤出含 id 的对象
- * - 非空但过滤后无任何可识别条目（如 bundle patch 的 `- insert: [...]`
+ * - 空数组 `[]` / 条目列表 → 识别含 id 的对象，原样保留混合的 insert 等操作
+ * - 非空但无任何可识别条目（如 bundle patch 的 `- insert: [...]`
  *   结构）→ 抛错（由调用方保留原文件——此类文件不是 profile 用户 patch，
  *   整体重写会破坏其原有内容）
  * - 非数组结构 / YAML 语法错误 → 抛错（由调用方保留原文件，避免覆盖用户其他配置）
@@ -249,36 +318,12 @@ function parsePatchEntries(content: string): PatchEntry[] {
   if (!Array.isArray(parsed)) {
     throw new Error('cordis.patch.yml 顶层必须是 YAML 数组');
   }
-  const entries = parsed.filter(
-    (e): e is PatchEntry =>
-      typeof e === 'object' && e !== null && typeof (e as Record<string, unknown>).id === 'string',
-  );
-  if (parsed.length > 0 && entries.length === 0) {
+  if (!parsed.every(isRecord) || (parsed.length > 0 && !parsed.some((e) => typeof e.id === 'string'))) {
     throw new Error('cordis.patch.yml 含条目但无带 id 的 patch 行（可能是 bundle patch，拒绝写入以保留原文件）');
   }
-  return entries;
-}
-
-/** 开发模式引导：未定位到 profile 目录，引导用环境变量配置（console.log 确保可见） */
-function printEnvInstructions(credentials: SetupCredentials): void {
-  console.log('未检测到 profile 目录（开发模式），请通过环境变量配置凭据:');
-  if (process.platform === 'win32') {
-    // Windows CMD 语法（PowerShell 请用 $env:QQBOT_APPID="xxx"）
-    console.log(`  set QQBOT_APPID=${credentials.appId}`);
-    console.log(`  set QQBOT_SECRET=${credentials.appSecret}`);
-  } else {
-    console.log(`  export QQBOT_APPID="${credentials.appId}"`);
-    console.log(`  export QQBOT_SECRET="${credentials.appSecret}"`);
+  const matches = parsed.filter((row) => row.id === 'im-qqbot');
+  if (matches.length > 1 || (matches[0]?.config !== undefined && !isRecord(matches[0].config))) {
+    throw new Error('im-qqbot 配置重复或格式异常');
   }
-}
-
-/** 正式安装引导：自动写入失败，引导手动在 cordis.patch.yml 配置（console.log 确保可见） */
-function printYamlInstructions(credentials: SetupCredentials, patchPath: string): void {
-  console.log('无法自动保存凭据，请手动打开以下文件添加配置:');
-  console.log(`  ${patchPath}`);
-  console.log('');
-  console.log('  - id: im-qqbot');
-  console.log('    config:');
-  console.log(`      appId: "${credentials.appId}"`);
-  console.log(`      appSecret: "${credentials.appSecret}"`);
+  return parsed;
 }
