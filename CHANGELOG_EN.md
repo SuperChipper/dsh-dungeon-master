@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] Based on 0.15.0
 
+- On first QR binding, confirm the scanning account to set it as owner and add it to the private chat allowlist. Rebinding preserves the existing owner and allowlist. If the scanner ID is unavailable, the page explains how to use `/bot-me`.
+
 Review the [persona and media migration checklist](./docs/AGENT_GUIDE.md#persona-migration) before upgrading.
 
 - Group name detection, archive attribution and note matching use the active persona or the default for that chat type. Saving settings removes `replyDesire.names`. Persona IDs still match notes. To use an ID as a wake word, list it explicitly in `name` or `names`.

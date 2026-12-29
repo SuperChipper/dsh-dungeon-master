@@ -17,13 +17,12 @@ Current version `0.15.0` (requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`
 ### Option 1: Give this installation prompt to your AI agent
 
 ```text
-Install or upgrade the local DSH plugin dsh-dungeon-master (ID: im-qqbot).
-1. Read docs/AGENT_GUIDE.md and follow its safeguards. Without a checkout, use https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md. The npm package also includes node_modules/dsh-dungeon-master/docs/AGENT_GUIDE.md.
-2. Confirm the target profile with me (default: web) and check for Node >=20.3.0 and DSH >=0.1.0-rc.6 and <1.0.0. If that profile has @tencent-connect/dsh-qqbot, back up ~/.dsh/profiles/<profile>/cordis.patch.yml before removing the conflicting package. Preserve existing credentials.
-3. Run dsh plugin --profile <profile> add dsh-dungeon-master, or build the source before mounting it. When upgrading to 0.15.0, follow each migration checklist item. Back up the profile before editing. Use a YAML parser to merge only the im-qqbot config; preserve other entries and access lists.
-4. Keep appSecret, apiKey and private voice_id values out of chat and logs. Confirm third-party endpoints, model IDs and key environment variable names with me.
-5. Check that the plugin is active. Ask before restarting dsh, and only restart if required or hot replacement is unavailable. Scan the binding QR code in DSH Web under Plugins → QQ Bot. Use /bot-me to set my owner openid, then verify with /bot-doctor and a group /dnd start. Use /bot-doctor fix-schedules if scheduled tasks still point to an old persona.
+Follow docs/AGENT_GUIDE.md to install or upgrade dsh-dungeon-master (im-qqbot).
+Confirm the target profile and version. Back up the configuration and preserve credentials, the owner and access lists. Keep secrets out of chat and logs.
+Check that the plugin loaded. Ask me before restarting or when a QR scan or owner confirmation is needed. Verify with /bot-ping and /bot-doctor.
 ```
+
+Without a checkout, share the [installation guide](https://github.com/SuperChipper/dsh-dungeon-master/blob/main/docs/AGENT_GUIDE.md) with the agent.
 
 ### Option 2: Install from the command line
 
@@ -46,8 +45,8 @@ After an upgrade or rebuild, follow the [activation check](./docs/AGENT_GUIDE.md
 ### Start a game
 
 1. In DSH Web under Plugins → QQ Bot, scan the binding QR code or enter the AppID and AppSecret in settings.
-2. Invite the bot to your group. For owner access, send `/bot-me` and copy your personal `openid` into the owner setting (in a group, the command also returns the group ID).
-3. Send `/dnd start` in the group. With buttons enabled, the game starts once everyone checks in or someone presses Start. Mention the bot to act: "I sneak up to the door and listen." There is no need to switch presets.
+2. In the unreleased source build, confirm the account that scanned the QR code to set it as owner and add it to the private chat allowlist. Disabled private chats stay disabled. Rebinding keeps the existing owner and allowlist. With `0.15.0`, manual credentials or no scanner ID, use `/bot-me` to set your personal `openid` and review private chat access.
+3. Invite the bot to the group and mention it in the same message as `/dnd start`. With buttons enabled, the game starts once everyone checks in or someone presses Start. Mention the bot to act: "I sneak up to the door and listen." There is no need to switch presets.
 
 ## Campaigns
 
