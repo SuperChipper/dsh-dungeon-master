@@ -13,6 +13,9 @@ export const BIND_STATE_PATH = '/qqbot/im-qqbot/bind';
 /** 刷新二维码（绑定页按钮） */
 export const BIND_REFRESH_PATH = '/qqbot/im-qqbot/bind/refresh';
 
+/** 仅确认当前扫码请求，浏览器不能指定主人 ID。 */
+export const BIND_CONFIRM_PATH = '/qqbot/im-qqbot/bind/confirm';
+
 /** 手动填写/编辑凭据（绑定页表单） */
 export const BIND_MANUAL_PATH = '/qqbot/im-qqbot/bind/manual';
 
@@ -65,11 +68,13 @@ export interface BotConnectionInfo {
 export type BindStateWire =
   | { phase: 'starting' }
   | { phase: 'waiting'; url: string; qrSvg?: string; issuedAt: number }
+  | { phase: 'confirm-owner'; requestId: string; scannerHint: string; restricted: boolean }
   | { phase: 'saving' }
   | { phase: 'failed'; reason: string }
   | {
     phase: 'bound';
     appId: string;
+    ownerMissing?: boolean;
     /** 网关连接详情；未提供时不展示（兼容旧服务端 / 非运行时 fiber） */
     connection?: BotConnectionInfo;
   };

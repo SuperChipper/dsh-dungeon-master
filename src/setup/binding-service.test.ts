@@ -35,13 +35,14 @@ class FakeConnect {
   }
 }
 
-function createService(fake: FakeConnect) {
+function createService(fake: FakeConnect, options: Partial<ConstructorParameters<typeof BindingService>[0]> = {}) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const service = new BindingService({
     source: 'test',
     logger,
     connect: fake.connect as unknown as typeof import('@tencent-connect/qqbot-connector').startQrConnect,
     renderQr: async () => 'data:image/svg+xml;base64,TEST',
+    ...options,
   });
   return { service, logger };
 }
@@ -53,6 +54,69 @@ function flush(microtasks = 3): Promise<void> {
 }
 
 describe('BindingService', () => {
+  const sample = { appId: 'test-app', appSecret: 'fixture' };
+  const scanned = { ...sample, userOpenid: 'test-scanner' };
+  it.each([{ hasOwner: true, id: 'test-scanner' }, { hasOwner: false, id: '*' }, { hasOwner: false, id: ' ' }])(
+    '已有主人或缺少有效 ID 时不请求授权 $id', async ({ hasOwner, id }) => {
+      const fake = new FakeConnect();
+      const { service } = createService(fake, { hasOwner });
+      const result = service.start();
+      fake.latest.callbacks.onSuccess([{ ...sample, userOpenid: id }]);
+      expect(await result).toEqual(sample);
+    },
+  );
+
+  it('确认前不保存，允许取消重扫，旧确认无效，跳过时不附加授权', async () => {
+    const fake = new FakeConnect();
+    const { service } = createService(fake, { privateDisabled: true });
+    const promise = service.start();
+    fake.latest.callbacks.onSuccess([scanned]);
+    await flush();
+    const first = service.wireState();
+    if (first.phase !== 'confirm-owner') throw new Error('no prompt');
+    expect(first.restricted).toBe(true);
+    expect(service.refresh(first.requestId)).toBe(true);
+    await flush();
+    fake.latest.callbacks.onSuccess([{ ...scanned, userOpenid: 'another-scanner' }]);
+    await flush();
+    const second = service.wireState();
+    if (second.phase !== 'confirm-owner') throw new Error('no new prompt');
+    expect(service.refresh(first.requestId)).toBe(false);
+    expect(service.confirmOwner(first.requestId, 'confirm')).toBe(false);
+    expect(service.confirmOwner(second.requestId, 'skip')).toBe(true);
+    expect(await promise).toEqual(sample);
+  });
+
+  it('确认超时重新扫码，HMR 卸载不会保存待确认账号', async () => {
+    const fake = new FakeConnect();
+    const timeout = new AbortController();
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeout.signal);
+    try {
+      const { service } = createService(fake);
+      const result = service.start();
+      fake.latest.callbacks.onSuccess([scanned]);
+      await flush();
+      expect(service.wireState().phase).toBe('confirm-owner');
+      timeout.abort();
+      await flush();
+      expect(fake.sessions.length).toBe(2);
+      fake.latest.callbacks.onSuccess([scanned]);
+      await flush();
+      service.dispose();
+      expect(await result).toBeNull();
+    } finally { spy.mockRestore(); }
+  });
+
+  it('纯终端也需要确认才能带入主人，提示不含完整身份', async () => {
+    const fake = new FakeConnect();
+    const terminalPrompt = vi.fn(async () => 'confirm' as const);
+    const { service } = createService(fake, { terminalPrompt });
+    const promise = service.start();
+    fake.latest.callbacks.onSuccess([scanned]);
+    expect(await promise).toEqual({ ...sample, confirmedOwnerOpenid: scanned.userOpenid });
+    expect(JSON.stringify(terminalPrompt.mock.calls)).not.toContain(scanned.userOpenid);
+  });
+
   it('二维码就绪后进入 waiting 相位并通知呈现策略', async () => {
     const fake = new FakeConnect();
     const { service } = createService(fake);

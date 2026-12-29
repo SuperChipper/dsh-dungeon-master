@@ -59,7 +59,7 @@ export function QuickStartCoreSection({
     createElement('div', { className: 'imqb2-group-title' }, '快速上手'),
     createElement(SegmentedRow<AccessMode>, {
       label: '私聊权限', value: access.c2cMode, options: MODE_OPTIONS,
-      help: '白名单模式下若名单为空将默认拒绝全部私聊（fail-closed）；主人 openid 始终不受限',
+      help: '启用白名单时，请把主人也加入名单。空名单会拒绝全部私聊。',
       onChange: (v) => { patch('access', { ...access, c2cMode: v }); },
     }),
     access.c2cMode === 'allowlist'
@@ -84,7 +84,7 @@ export function QuickStartCoreSection({
     createElement(FieldRow, {
       label: '主人 openid', value: form.ownerOpenid ?? '',
       placeholder: '私聊或群里给机器人发 /bot-me 获取，留空表示未设置',
-      help: '给机器人发 /bot-me 可查看自己的 openid（群里同时返回群 openid）；主人私聊不受工具限制，也只有主人能批准权限申请',
+      help: '首次扫码可确认主人。手动设置时发 /bot-me 获取个人 OpenID，请勿填群 ID。主人私聊可调用终端，也能审批群权限申请。',
       onChange: (v) => { patch('ownerOpenid', v); },
     }),
     createElement(SelectRow, {

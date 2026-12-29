@@ -1,6 +1,11 @@
 import { isValidElement, type FormEvent, type ReactElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BIND_CONFIG_PATH, BIND_MANUAL_PATH, BIND_STATE_PATH, BIND_UNBIND_PATH } from '../shared/bind-protocol.ts';
+import {
+  BIND_CONFIG_PATH, BIND_CONFIRM_PATH, BIND_MANUAL_PATH, BIND_MODELS_PATH,
+  BIND_REFRESH_PATH, BIND_STATE_PATH, BIND_UNBIND_PATH,
+} from '../shared/bind-protocol.ts';
+
+vi.mock('react-dom', () => ({ createPortal: vi.fn() }));
 
 const hookRuntime = vi.hoisted(() => ({
   active: null as null | {
@@ -43,9 +48,15 @@ vi.mock('react', async (importOriginal) => {
       if (!(idx in rt.refs)) rt.refs[idx] = { current: init };
       return rt.refs[idx];
     },
-    useCallback: (fn: unknown) => {
+    useCallback: (fn: unknown, deps: unknown[]) => {
       const rt = hookRuntime.active;
-      if (!rt) return actual.useCallback(fn as never, []);
+      if (!rt) return actual.useCallback(fn as never, deps);
+      const idx = rt.refIdx++;
+      const previous = rt.refs[idx]?.current as { fn: unknown; deps: unknown[] } | undefined;
+      if (previous && previous.deps.length === deps.length && deps.every((d, i) => Object.is(previous.deps[i], d))) {
+        return previous.fn;
+      }
+      rt.refs[idx] = { current: { fn, deps } };
       return fn;
     },
     useEffect: (effect: () => (() => void) | void, deps?: unknown[]) => {
@@ -70,7 +81,9 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import {
+  BindPanelBody,
   BoundView,
+  ConfirmOwnerView,
   ManualForm,
   OpenPrivateChatConfirmDialog,
   fetchPrivateChatMode,
@@ -81,6 +94,9 @@ import {
   submitManualCredentials,
   useBindState,
 } from './bind-page.ts';
+import { ConfigPanel } from './config-panel.ts';
+import { QuickStartCoreSection } from './config-panel/sections-core.ts';
+import type { ConfigWire, PatchFn } from './config-panel/types.ts';
 
 function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElement[] {
   if (Array.isArray(node)) {
@@ -385,6 +401,135 @@ describe('bind-page', () => {
           const titles = collectElements(mounted.current()).filter((el) => hasClass(el, 'imqb-status-title'));
           expect(titles.some((el) => (el.props as { children?: unknown }).children === '凭据已保存')).toBe(true);
         });
+      } finally {
+        mounted.unmount();
+      }
+    });
+  });
+
+  describe('首次扫码确认主人', () => {
+    const state = { phase: 'confirm-owner', requestId: 'scan-1', scannerHint: 'A***9', restricted: false } as const;
+    function button(node: ReactNode, label: string) {
+      const button = collectElements(node).find(el => el.type === 'button' && (el.props as { children?: string }).children === label);
+      return button!.props as { onClick: () => void; disabled: boolean };
+    }
+
+    it.each([
+      ['确认设为主人', BIND_CONFIRM_PATH, { requestId: state.requestId, decision: 'confirm' }],
+      ['仅绑定机器人', BIND_CONFIRM_PATH, { requestId: state.requestId, decision: 'skip' }],
+      ['取消并重新扫码', BIND_REFRESH_PATH, { requestId: state.requestId }],
+    ] as const)('「%s」仅发送本次请求和选择，成功后等候新状态', async (label, path, expected) => {
+      const recheck = vi.fn();
+      const post = vi.fn(async () => Response.json(path === BIND_REFRESH_PATH ? { phase: 'starting' } : { ok: true }));
+      vi.stubGlobal('fetch', post);
+      const mounted = mountHookComponent(() => ConfirmOwnerView({ state, recheck }));
+      try {
+        const rendered = JSON.stringify(mounted.current());
+        expect(rendered).toContain(state.scannerHint);
+        expect(rendered).toContain('终端命令');
+        expect(rendered).toContain('原白名单');
+        expect(rendered).not.toContain(state.requestId);
+        expect(post).not.toHaveBeenCalled();
+        const click = button(mounted.current(), label).onClick;
+        click();
+        click();
+        button(mounted.current(), '仅绑定机器人').onClick();
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledWith(path, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(expected),
+        });
+        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+        expect(button(mounted.current(), '确认设为主人').disabled).toBe(true);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('禁用私聊时提示仍保持关闭。过期或网络异常不回显服务端原文、不自动重试', async () => {
+      const recheck = vi.fn();
+      const post = vi.fn()
+        .mockResolvedValueOnce(Response.json({ ok: false, error: 'PRIVATE_TEST_MARKER' }, { status: 409 }))
+        .mockRejectedValueOnce(new Error('PRIVATE_TEST_MARKER'));
+      vi.stubGlobal('fetch', post);
+      const mounted = mountHookComponent(() => ConfirmOwnerView({ state: { ...state, restricted: true }, recheck }));
+      try {
+        expect(JSON.stringify(mounted.current())).toContain('私聊仍保持关闭');
+        button(mounted.current(), '确认设为主人').onClick();
+        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
+        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
+        expect(post).toHaveBeenCalledTimes(1);
+        button(mounted.current(), '取消并重新扫码').onClick();
+        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到确认结果'));
+        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
+        expect(recheck).toHaveBeenCalledTimes(2);
+        expect(post).toHaveBeenCalledTimes(2);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('不同扫码请求切换卡片，进入已绑定时只通知一次，未设置主人时传递提示标志', async () => {
+      vi.useFakeTimers();
+      const onBound = vi.fn();
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json(state))
+        .mockResolvedValueOnce(Response.json({ ...state, requestId: 'scan-2' }))
+        .mockImplementation(async () => Response.json({ phase: 'bound', appId: 'app', ownerMissing: true }));
+      vi.stubGlobal('fetch', fetchMock);
+      const mounted = mountHookComponent(() => BindPanelBody({ onBound }));
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-1' });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-2' });
+        expect(onBound).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(mounted.current()).toMatchObject({ type: BoundView, props: { ownerMissing: true } });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(onBound).toHaveBeenCalledTimes(1);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it.each([undefined, false, true])('只有明确未设主人时提示 /bot-me，ownerMissing=%s', ownerMissing => {
+      const mounted = mountHookComponent(() => BoundView({ appId: 'app', ownerMissing, offline: false, recheck: vi.fn() }));
+      try {
+        expect(JSON.stringify(mounted.current()).includes('/bot-me')).toBe(ownerMissing === true);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('同步扫码后的主人和私聊白名单，保留群权限等草稿，保存时不回写旧值', async () => {
+      const access = { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] } as const;
+      const bound = { ...access, c2cMode: 'allowlist', c2cAllow: ['scanner'] };
+      let revision = 0;
+      const submitted: unknown[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === BIND_MODELS_PATH) return Response.json({ groups: [] });
+        if (url !== BIND_CONFIG_PATH) throw new Error('unexpected URL');
+        if (init?.method === 'POST') {
+          submitted.push(JSON.parse(String(init.body)));
+          return Response.json({ ok: true });
+        }
+        return Response.json({ config: revision === 0 ? { access } : { ownerOpenid: 'scanner', access: bound } });
+      }));
+      const mounted = mountHookComponent(() => ConfigPanel({ bindingRevision: revision }));
+      const section = () => collectElements(mounted.current()).find(el => el.type === QuickStartCoreSection)?.props as
+        { form: ConfigWire; patch: PatchFn } | undefined;
+      try {
+        await vi.waitFor(() => expect(section()).toBeDefined());
+        section()!.patch('access', { ...section()!.form.access!, groupMode: 'allowlist', groupAllow: ['group'] });
+        section()!.patch('debug', true);
+        revision += 1;
+        mounted.rerender();
+        await vi.waitFor(() => expect(section()?.form.ownerOpenid).toBe('scanner'));
+        const expected = { ...bound, groupMode: 'allowlist', groupAllow: ['group'] };
+        expect(section()?.form.access).toEqual(expected);
+        const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
+        (form.props as { onSubmit: (event: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
+        expect(submitted).toEqual([{ access: expected, debug: true }]);
       } finally {
         mounted.unmount();
       }

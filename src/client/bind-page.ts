@@ -2,7 +2,7 @@
  * 端内绑定面板 — 扫码 / 手动填写 / 已绑定编辑
  *
  * 宿主插件注册 /qqbot/im-qqbot/bind 路由（待绑定与已绑定 fiber 均常驻）：
- * - 未绑定：waiting（二维码）/ starting / saving / failed 相位 + manual 提交
+ * - 未绑定：waiting（二维码）/ confirm-owner（核对扫码人）/ starting / saving / failed + manual 提交
  * - 已绑定：bound 相位（回显脱敏 appId，secret 不回传）+ manual 更换 + 解绑
  * 扫码成功或手动保存均写入 profile patch 并经 HMR 重载生效。
  *
@@ -17,10 +17,12 @@
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react';
 import {
   BIND_CONFIG_PATH,
+  BIND_CONFIRM_PATH,
   BIND_MANUAL_PATH,
   BIND_REFRESH_PATH,
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
+  type BindActionResponse,
   type BindStateWire,
   type BotConnectionInfo,
 } from '../shared/bind-protocol.ts';
@@ -420,7 +422,7 @@ export function OpenPrivateChatConfirmDialog({
         }, '×'),
       ),
       createElement('p', { className: 'imqb-hint' },
-        '保存后，任何 QQ 用户都可以直接私聊这台机器人并使用 Agent。如果只想让自己或指定的人使用，建议改用扫码绑定（会自动将扫码者加入私聊白名单），或在保存后前往设置页，将「私聊权限」切换为「白名单」。'),
+        '手动绑定会保留现有权限。私聊开放时，任何 QQ 用户都可以私聊机器人并使用 Agent。要限制访问，请先在「私聊权限」选择「白名单」并填写允许的用户。'),
       createElement('div', { className: 'imqb-modal-actions' },
         createElement('button', {
           type: 'button',
@@ -490,7 +492,7 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
     if (creds === null) return;
     setBusy(true);
     setResult(null);
-    // 手动填写不会像扫码那样把操作者写进私聊白名单：私聊为开放模式时先二次提醒。
+    // 手动填写不改动私聊白名单，私聊为开放模式时先二次提醒。
     // 读取失败按开放处理（访问模式的默认值就是开放），宁可多提醒一次。
     void requestManualCredentialsSave(creds.appId, creds.appSecret)
       .then((step) => {
@@ -569,9 +571,10 @@ function QqBotIcon({ size = 28 }: { size?: number }): ReactNode {
 }
 
 /** 已绑定视图：回显 appId 与网关连接状态 + 更换凭据 / 解绑入口 */
-export function BoundView({ appId, connection, offline, recheck }: {
+export function BoundView({ appId, connection, ownerMissing, offline, recheck }: {
   appId: string;
   connection?: BotConnectionInfo;
+  ownerMissing?: boolean;
   /** 本机断网：状态点立即显示异常 */
   offline: boolean;
   recheck: () => void;
@@ -658,6 +661,10 @@ export function BoundView({ appId, connection, offline, recheck }: {
           : null,
       ),
     ),
+    ownerMissing === true
+      ? createElement('p', { className: 'imqb-hint' },
+        '尚未设置主人。请在可用的私聊或群聊里向机器人发送 /bot-me，把个人 OpenID 填入「主人 openid」并保存。使用私聊白名单时也请添加自己的 OpenID。')
+      : null,
     createElement('div', { className: 'imqb-status-actions' },
       createElement('button', {
         type: 'button',
@@ -704,7 +711,7 @@ function UnboundView({ state }: { state: Extract<BindStateWire, { phase: 'waitin
       ? null
       : createElement('img', { src: state.qrSvg, alt: 'QQ 扫码二维码', width: 220, height: 220, className: 'imqb-qr' }),
     createElement('p', { className: 'imqb-title' }, '扫码绑定 QQ 机器人'),
-    createElement('p', { className: 'imqb-hint' }, '使用手机 QQ 扫描二维码完成绑定'),
+    createElement('p', { className: 'imqb-hint' }, '使用手机 QQ 扫码。首次绑定时，请在此页确认识别到的主人账号。'),
     createElement('a', { href: state.url, target: '_blank', rel: 'noreferrer noopener', className: 'imqb-link' }, '二维码显示异常？在浏览器中打开'),
     createElement('div', { className: 'imqb-row' },
       createElement('button', { className: 'imqb-pill', onClick: refresh }, '刷新二维码'),
@@ -713,21 +720,90 @@ function UnboundView({ state }: { state: Extract<BindStateWire, { phase: 'waitin
   );
 }
 
+/** 扫码凭据和完整 OpenID 留在宿主。每次扫码用 requestId 挂载新的确认卡片。 */
+export function ConfirmOwnerView({ state, recheck }: {
+  state: Extract<BindStateWire, { phase: 'confirm-owner' }>;
+  recheck: () => void;
+}): ReactNode {
+  const submitting = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function decide(decision: 'confirm' | 'skip' | 'refresh'): Promise<void> {
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError('');
+    const refresh = decision === 'refresh';
+    const requestId = state.requestId;
+    try {
+      const response = await fetch(refresh ? BIND_REFRESH_PATH : BIND_CONFIRM_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(refresh ? { requestId } : { requestId, decision }),
+      });
+      const body = await response.json() as BindActionResponse | { phase: 'starting' };
+      if (response.ok && ('ok' in body ? body.ok === true : refresh && body.phase === 'starting')) {
+        // 成功后保持锁定，直至轮询切换相位，避免 HMR 窗口内重复授权。
+        return;
+      }
+      setError(response.status === 409 || response.status === 410
+        ? '本次扫码已失效，请核对最新的绑定状态。'
+        : '操作未完成，请核对绑定状态后重试。');
+    } catch {
+      setError('未收到确认结果，请检查连接并核对绑定状态后重试。');
+    } finally {
+      recheck();
+    }
+    submitting.current = false;
+    setBusy(false);
+  }
+
+  return createElement('div', { className: 'imqb-panel', 'aria-busy': busy },
+    createElement('p', { className: 'imqb-title' }, '将扫码账号设为机器人主人？'),
+    createElement('code', { className: 'imqb-mono' }, `OpenID ${state.scannerHint}`),
+    createElement('p', { className: 'imqb-hint' },
+      '主人可以通过私聊在这台电脑上执行终端命令。请确认刚才扫码的是你信任的账号。'),
+    createElement('p', { className: 'imqb-hint' }, state.restricted
+      ? '确认后，扫码账号会加入私聊白名单，私聊仍保持关闭。'
+      : '确认后，私聊会切换为白名单模式。扫码账号将加入原白名单。'),
+    createElement('p', { className: 'imqb-status-sub' }, '确认会替换尚未保存的主人和私聊权限设置。'),
+    createElement('div', { className: 'imqb-row' },
+      createElement('button', {
+        type: 'button', className: 'imqb-btn imqb-btn--primary', disabled: busy, onClick: () => { void decide('confirm'); },
+      }, '确认设为主人'),
+      createElement('button', {
+        type: 'button', className: 'imqb-btn', disabled: busy, onClick: () => { void decide('skip'); },
+      }, '仅绑定机器人'),
+    ),
+    createElement('p', { className: 'imqb-hint' },
+      '仅绑定会保留当前权限。私聊原本对所有人开放时，任何人仍可私聊。稍后可用 /bot-me 手动设置主人。'),
+    createElement('button', {
+      type: 'button', className: 'imqb-ghost', disabled: busy, onClick: () => { void decide('refresh'); },
+    }, '取消并重新扫码'),
+    busy ? createElement('p', { className: 'imqb-hint', role: 'status' }, '正在更新绑定状态…') : null,
+    error ? createElement('p', { className: 'imqb-error', role: 'alert' }, error) : null,
+  );
+}
+
 /** 依据宿主相位渲染面板主体（各展示位共用） */
-export function BindPanelBody(): ReactNode {
+export function BindPanelBody({ onBound }: { onBound?: () => void }): ReactNode {
   usePanelStyles();
   const { state, gone, offline, recheck } = useBindState();
   // 扫码成功的连接过渡场景需要保留最后一帧二维码：waiting 相位持续记录，
   // bound 后清空（避免下次解绑重绑时旧码闪现）
   const [lastQr, setLastQr] = useState<string | null>(null);
+  const pending = useRef(false);
   useEffect(() => {
     if (state === null) return;
+    if (state.phase === 'bound' && pending.current) onBound?.();
+    pending.current = state.phase !== 'bound';
     if (state.phase === 'waiting') {
       if (state.qrSvg !== undefined) setLastQr(state.qrSvg);
-    } else if (state.phase === 'bound') {
+    } else if (state.phase !== 'saving') {
       setLastQr(null);
     }
-  }, [state]);
+  }, [state, onBound]);
 
   if (gone) {
     return createElement('div', { className: 'imqb-panel' },
@@ -740,6 +816,10 @@ export function BindPanelBody(): ReactNode {
     return createElement('div', { className: 'imqb-panel' },
       createElement('p', { className: 'imqb-hint' }, '正在获取绑定状态…'),
     );
+  }
+
+  if (state.phase === 'confirm-owner') {
+    return createElement(ConfirmOwnerView, { key: state.requestId, state, recheck });
   }
 
   if (state.phase === 'saving') {
@@ -782,6 +862,7 @@ export function BindPanelBody(): ReactNode {
       key: state.appId,
       appId: state.appId,
       connection: state.connection,
+      ownerMissing: state.ownerMissing,
       offline,
       recheck,
     });

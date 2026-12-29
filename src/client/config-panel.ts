@@ -36,13 +36,21 @@ import {
   type PatchFn,
 } from './config-panel/types.ts';
 
+/** 绑定与表单同时打开时，只同步绑定会修改的字段，保留群权限等其他编辑。 */
+function syncBoundIdentity(config: ConfigWire, bound: ConfigWire): ConfigWire {
+  const access = config.access && bound.access
+    ? { ...config.access, c2cMode: bound.access.c2cMode, c2cAllow: bound.access.c2cAllow }
+    : bound.access ?? config.access;
+  return { ...config, ownerOpenid: bound.ownerOpenid, access };
+}
+
 /**
  * 配置面板主体。
  *
  * 保存仅提交变更键（服务端按白名单合并），保存成功后提示
  * HMR 重载语义（进行中的机器人会话将重置）。
  */
-export function ConfigPanel(): ReactNode {
+export function ConfigPanel({ bindingRevision = 0 }: { bindingRevision?: number }): ReactNode {
   useConfigPanelStyles();
   const modelCatalog = useModelCatalog();
   const [initial, setInitial] = useState<ConfigWire | null>(null);
@@ -51,23 +59,37 @@ export function ConfigPanel(): ReactNode {
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [speakRoleVoicesText, setSpeakRoleVoicesText] = useState<string>('');
+  const [loadedRevision, setLoadedRevision] = useState(-1);
+  const refreshing = loadedRevision !== bindingRevision;
 
   useEffect(() => {
+    if (busy || !refreshing || loadError !== null) return;
     let stopped = false;
     void fetch(BIND_CONFIG_PATH, { cache: 'no-store' })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const body = (await res.json()) as { config: ConfigWire };
         if (stopped) return;
-        setInitial(body.config);
-        setForm(body.config);
-        setSpeakRoleVoicesText(formatRoleVoices(body.config.speak?.roleVoices ?? {}));
+        setLoadedRevision(bindingRevision);
+        if (initial === null) {
+          setInitial(body.config);
+          setForm(body.config);
+          setSpeakRoleVoicesText(formatRoleVoices(body.config.speak?.roleVoices ?? {}));
+        } else {
+          const next = syncBoundIdentity(initial, body.config);
+          // 普通重绑、跳过认领都不会修改身份，保留所有未保存的编辑。
+          if (!shallowEqual(next, initial)) {
+            setInitial(next);
+            setForm(current => current && syncBoundIdentity(current, body.config));
+            setResult({ ok: true, message: '已同步绑定后的主人和私聊权限。其他编辑已保留，请核对后再保存。' });
+          }
+        }
       })
       .catch((err: unknown) => {
         if (!stopped) setLoadError(err instanceof Error ? err.message : String(err));
       });
     return () => { stopped = true; };
-  }, []);
+  }, [bindingRevision, refreshing, busy, initial, loadError]);
 
   const patch = useCallback<PatchFn>((key, value) => {
     if (initial === null) return;
@@ -77,7 +99,7 @@ export function ConfigPanel(): ReactNode {
 
   const submit = useCallback((event: FormEvent): void => {
     event.preventDefault();
-    if (busy || initial === null || form === null) return;
+    if (busy || refreshing || initial === null || form === null) return;
     const changed = normalizeChangedConfig(form, initial);
     if (Object.keys(changed).length === 0) return;
 
@@ -100,13 +122,14 @@ export function ConfigPanel(): ReactNode {
         setResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
       })
       .finally(() => { setBusy(false); });
-  }, [busy, form, initial]);
+  }, [busy, refreshing, form, initial]);
 
   if (loadError !== null) {
     return createElement('p', { className: 'imqb2-hint', style: { padding: '12px 0' } },
-      `配置加载失败：${loadError}`);
+      `配置加载失败：${loadError}`,
+      createElement('button', { type: 'button', onClick: () => setLoadError(null) }, '重新加载'));
   }
-  if (initial === null || form === null) {
+  if (initial === null || form === null || refreshing) {
     return createElement('p', { className: 'imqb2-hint', style: { padding: '12px 0' } }, '正在加载配置…');
   }
 

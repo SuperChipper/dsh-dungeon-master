@@ -23,7 +23,7 @@ import { createBrowserPresenter, createTerminalPresenter, isDesktopHost } from '
 import { persistCredentialsToProfile, type SetupCredentials } from './persist.ts';
 
 export type { SetupCredentials } from './persist.ts';
-export { persistCredentialsToProfile } from './persist.ts';
+export { confirmedOwnerPatch, persistCredentialsToProfile } from './persist.ts';
 export { isDesktopHost } from './presenters.ts';
 
 /** 进程内活动绑定服务（HMR 接管用） */
@@ -61,7 +61,17 @@ export async function ensureCredentials(
   const source = options.source ?? 'dsh-qqbot';
 
   // 单例接管：HMR 双 fiber 窗口下，新实例终止旧实例的轮询
-  const service = new BindingService({ source, logger });
+  const { ownerOpenid, access } = options.config;
+  let panels = 0;
+  const service = new BindingService({
+    source, logger,
+    hasOwner: typeof ownerOpenid === 'string' && !!ownerOpenid.trim(),
+    privateDisabled: !!access && typeof access === 'object' && 'c2cMode' in access && access.c2cMode === 'disabled',
+    terminalPrompt: (prompt, signal) => {
+      if (panels || isDesktopHost() || !process.stdin.isTTY || !process.stdout.isTTY) return;
+      return confirmInTerminal(prompt.scannerHint, prompt.restricted, signal);
+    },
+  });
   if (activeService !== null && activeService !== service) {
     activeService.dispose();
   }
@@ -92,18 +102,38 @@ export async function ensureCredentials(
     const disposeRoutes = registerBindRoutes(webServer, service, logger, {
       // 未绑定流程中的手动提交：终止扫码轮询，走同一持久化路径
       onManualCredentials: (credentials) => {
-        service.dispose();
-        return persistCredentials(credentials, logger, options.profileDir);
+        const result = persistCredentials(credentials, logger, options.profileDir, options.config);
+        if (result.persisted) service.dispose();
+        return result;
       },
       currentConfig: () => options.config,
       profileDir: options.profileDir,
       listModelCatalog: () => buildHostModelCatalog(ctx, { logger }),
     });
-    // 回调作用域（服务卸载/替换、插件卸载）连带注销路由
-    registerHostEffect(scoped, () => disposeRoutes, 'im-qqbot.bind-routes');
+    panels++;
+    registerHostEffect(scoped, () => () => { panels--; disposeRoutes(); }, 'im-qqbot.bind-routes');
   });
 
   return service.start();
+}
+
+async function confirmInTerminal(hint: string, restricted: boolean, signal: AbortSignal): Promise<'confirm' | 'skip' | 'cancel'> {
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const policy = restricted ? '保留私聊禁用设置' : '私聊改用白名单';
+    const response = await rl.question(
+      `将扫码账号（${hint}）设为主人并加入私聊白名单？主人私聊可操作终端，${policy}。输入 y 确认，n 仅绑定，回车重新扫码。\n`,
+      { signal },
+    );
+    const answer = response.trim().toLowerCase();
+    return answer === 'y' ? 'confirm' : answer === 'n' ? 'skip' : 'cancel';
+  } catch (err) {
+    if (signal.aborted) return 'cancel';
+    throw err;
+  } finally {
+    rl.close();
+  }
 }
 
 /**
@@ -125,7 +155,7 @@ export function registerBoundCredentialRoutes(
     const disposeRoutes = registerBindRoutes(webServer, null, logger, {
       boundAppId: () => appId,
       ...(connection === undefined ? {} : { connection: () => connection.get() }),
-      onManualCredentials: (credentials) => persistCredentials(credentials, logger, profileDir),
+      onManualCredentials: (credentials) => persistCredentials(credentials, logger, profileDir, config),
       currentConfig: () => config,
       profileDir,
       listModelCatalog: () => buildHostModelCatalog(ctx, { logger }),
@@ -139,8 +169,9 @@ function persistCredentials(
   credentials: SetupCredentials,
   logger: Logger,
   profileDir?: string | null,
+  config?: Record<string, unknown>,
 ): { persisted: boolean; error?: string } {
-  const persisted = persistCredentialsToProfile(credentials, profileDir ?? undefined, logger);
+  const persisted = persistCredentialsToProfile(credentials, profileDir ?? undefined, logger, config);
   return persisted
     ? { persisted: true }
     : { persisted: false, error: '无法定位 profile 目录或写入失败，请改用环境变量配置' };

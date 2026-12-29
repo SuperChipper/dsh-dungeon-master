@@ -15,7 +15,7 @@
  * 声明访问（声明缺失时插件保持 inactive，不阻塞浏览器启动）。
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { createElement, type ReactNode } from 'react';
+import { createElement, useState, type ReactNode } from 'react';
 import { BIND_STATE_PATH } from '../shared/bind-protocol.ts';
 import { BindPanelBody } from './bind-page.ts';
 import { ConfigPanel } from './config-panel.ts';
@@ -59,9 +59,10 @@ function BindGuideIcon(): ReactNode {
 
 /** 设置页「QQ Bot」栏目：绑定状态 + 配置表单（与插件管理页同一份 ConfigPanel） */
 function QQBotSettingsSection(): ReactNode {
+  const [bindingRevision, setBindingRevision] = useState(0);
   return createElement('div', null,
-    createElement(BindPanelBody),
-    createElement(ConfigPanel),
+    createElement(BindPanelBody, { onBound: () => setBindingRevision(n => n + 1) }),
+    createElement(ConfigPanel, { bindingRevision }),
   );
 }
 
@@ -145,7 +146,7 @@ function watchAndPrompt(right: SidebarRightLike | undefined): () => void {
       const res = await fetch(BIND_STATE_PATH, { cache: 'no-store' });
       if (res.ok) {
         const body = (await res.json()) as { phase?: string };
-        if (body.phase === 'waiting' && !opened && right !== undefined) {
+        if ((body.phase === 'waiting' || body.phase === 'confirm-owner') && !opened && right !== undefined) {
           try {
             right.openTab(TAB_KIND);
             opened = true;

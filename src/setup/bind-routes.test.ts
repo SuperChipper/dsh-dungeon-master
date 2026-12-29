@@ -15,6 +15,7 @@ import yaml from 'js-yaml';
 import { ConfigSchema } from '../config.ts';
 import {
   BIND_CONFIG_PATH,
+  BIND_CONFIRM_PATH,
   BIND_MANUAL_PATH,
   BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
@@ -31,7 +32,7 @@ import {
   type BotConnectionInfo,
   type WebRoute,
 } from './bind-routes.ts';
-import type { BindingService } from './binding-service.ts';
+import { BindingService } from './binding-service.ts';
 import { parsePersona } from '../features/persona-store.ts';
 
 /** 默认 unbind/persist 实现依赖 getProfileDir：用可控 mock 替换（其余导出保留） */
@@ -79,7 +80,7 @@ function fakeRes(): ServerResponse & { statusCode: number; body: string; headers
   return res as unknown as ServerResponse & { statusCode: number; body: string; headers: Record<string, string> };
 }
 
-function createHarness(options: BindRoutesOptions = {}): {
+function createHarness(options: BindRoutesOptions = {}, liveService?: BindingService): {
   routes: Map<string, WebRoute>;
   service: { wireState: () => unknown; refresh: () => void };
   manualSubmits: unknown[];
@@ -93,7 +94,7 @@ function createHarness(options: BindRoutesOptions = {}): {
   };
   const service = {
     wireState: vi.fn(() => ({ phase: 'starting' })),
-    refresh: vi.fn(),
+    refresh: vi.fn(() => true),
   } as unknown as BindingService;
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const manualSubmits: unknown[] = [];
@@ -104,7 +105,7 @@ function createHarness(options: BindRoutesOptions = {}): {
       return options.onManualCredentials?.(credentials) ?? { persisted: true };
     },
   };
-  registerBindRoutes(webServer, service, logger, wrappedOptions);
+  registerBindRoutes(webServer, liveService ?? service, logger, wrappedOptions);
   return {
     routes,
     service: service as unknown as { wireState: () => unknown; refresh: () => void },
@@ -122,10 +123,11 @@ function json(res: { body: string }): unknown {
 }
 
 describe('bind-routes', () => {
-  it('注册状态、刷新与手动提交三条精确路由', () => {
+  it('注册状态、刷新、确认与手动提交路由', () => {
     const { routes } = createHarness();
     expect(routes.has(BIND_STATE_PATH)).toBe(true);
     expect(routes.has(BIND_REFRESH_PATH)).toBe(true);
+    expect(routes.has(BIND_CONFIRM_PATH)).toBe(true);
     expect(routes.has(BIND_MANUAL_PATH)).toBe(true);
     expect(routes.get(BIND_STATE_PATH)?.kind).toBe('exact');
   });
@@ -230,6 +232,58 @@ describe('bind-routes', () => {
     const res = fakeRes();
     await invoke(routes.get(BIND_REFRESH_PATH), fakeReq('GET', { host: 'x' }), res);
     expect(res.statusCode).toBe(405);
+  });
+
+  it('只接受当次扫码确认，拒绝跨站、过期、冒名与重放，回包不含凭据或完整扫码 ID', async () => {
+    const service = new BindingService({
+      source: 'test', logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      connect(cb) {
+        cb.onSuccess([{ appId: 'test-app', appSecret: 'fixture-secret', userOpenid: 'fixture-scanner-123456' }]);
+        return () => {};
+      },
+    });
+    const result = service.start();
+    await Promise.resolve(); // SDK success is consumed on the next microtask.
+    const { routes } = createHarness({}, service);
+    const call = async (path: string, method: string, input?: unknown, origin = 'http://localhost') => {
+      const res = fakeRes();
+      await invoke(routes.get(path), fakeReq(method, { host: 'localhost', origin }, JSON.stringify(input)), res);
+      expect(res.body).not.toMatch(/fixture-secret|fixture-scanner/);
+      return res;
+    };
+    const response = await call(BIND_STATE_PATH, 'GET');
+    const state = JSON.parse(response.body);
+    expect(state).toMatchObject({ phase: 'confirm-owner', scannerHint: '…123456', restricted: false });
+    const valid = { requestId: state.requestId, decision: 'confirm' };
+    expect((await call(BIND_CONFIRM_PATH, 'GET')).statusCode).toBe(405);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', valid, 'https://other.test')).statusCode).toBe(403);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', { ...valid, ownerOpenid: 'another' })).statusCode).toBe(400);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', { ...valid, decision: 'yes' })).statusCode).toBe(400);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', { ...valid, requestId: 'old' })).statusCode).toBe(409);
+    expect((await call(BIND_REFRESH_PATH, 'POST')).statusCode).toBe(409);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', valid)).statusCode).toBe(200);
+    expect((await call(BIND_CONFIRM_PATH, 'POST', valid)).statusCode).toBe(409);
+    expect(await result).toMatchObject({ confirmedOwnerOpenid: 'fixture-scanner-123456' });
+  });
+
+  it('仅在已知主人未设置时提示 /bot-me，不回传主人身份', async () => {
+    for (const ownerOpenid of ['', 'existing']) {
+      const { routes } = createHarness({ boundAppId: () => 'test', currentConfig: () => ({ ownerOpenid }) });
+      const res = fakeRes();
+      await invoke(routes.get(BIND_STATE_PATH), fakeReq('GET'), res);
+      expect(json(res)).toEqual({ phase: 'bound', appId: 'test', ...(ownerOpenid ? {} : { ownerMissing: true }) });
+    }
+  });
+
+  it('手填凭据无法指定主人，非法 JSON 不回显密钥片段', async () => {
+    const { routes, manualSubmits } = createHarness();
+    const res = fakeRes();
+    await invoke(routes.get(BIND_MANUAL_PATH), fakeReq('POST', {}, 'private-value'), res);
+    expect(res.body).not.toContain('private-value');
+    await invoke(routes.get(BIND_MANUAL_PATH), fakeReq('POST', {}, JSON.stringify({
+      appId: 'test', appSecret: 'fixture', confirmedOwnerOpenid: 'extra',
+    })), fakeRes());
+    expect(manualSubmits).toEqual([{ appId: 'test', appSecret: 'fixture' }]);
   });
 
   it('POST manual：合法凭据 → 提交处理并返回成功', async () => {

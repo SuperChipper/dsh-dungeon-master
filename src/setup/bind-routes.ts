@@ -56,6 +56,7 @@ import {
 } from '../config.ts';
 import {
   BIND_CONFIG_PATH,
+  BIND_CONFIRM_PATH,
   BIND_MANUAL_PATH,
   BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
@@ -75,6 +76,7 @@ import {
 // 协议单一来源：shared/bind-protocol.ts（类型 + 路径常量，客户端共用）
 export {
   BIND_CONFIG_PATH,
+  BIND_CONFIRM_PATH,
   BIND_MANUAL_PATH,
   BIND_MODELS_PATH,
   BIND_PERSONAS_OPEN_PATH,
@@ -375,7 +377,7 @@ export function registerBindRoutes(
   options: BindRoutesOptions = {},
 ): () => void {
   const defaultManual = (credentials: SetupCredentials): ManualSubmitResult => {
-    const persisted = persistCredentialsToProfile(credentials, options.profileDir ?? getProfileDir() ?? undefined, logger);
+    const persisted = persistCredentialsToProfile(credentials, options.profileDir ?? getProfileDir() ?? undefined, logger, options.currentConfig?.());
     return persisted ? { persisted: true } : { persisted: false, error: '无法定位 profile 目录或写入失败，请改用环境变量配置' };
   };
   const handleManualSubmit = options.onManualCredentials ?? defaultManual;
@@ -391,7 +393,12 @@ export function registerBindRoutes(
     webServer.register({
       kind: 'exact',
       path: BIND_REFRESH_PATH,
-      handler: (req, res) => { handleRefresh(req, res, service); },
+      handler: (req, res) => handleScanAction(req, res, service, 'refresh'),
+    }),
+    webServer.register({
+      kind: 'exact',
+      path: BIND_CONFIRM_PATH,
+      handler: (req, res) => handleScanAction(req, res, service, 'confirm'),
     }),
     webServer.register({
       kind: 'exact',
@@ -437,8 +444,7 @@ export function registerBindRoutes(
  * 请求来源校验（最小 CSRF 防护）。
  *
  * 带 Origin 的请求必须与 Host 同源；同源 fetch 与 Desktop IPC 桥
- * （后者会删除 origin 头）均放行。本路由数据不敏感且动作无害，
- * 该级别的防护足够。
+ * （后者会删除 origin 头）均放行。确认主人还必须匹配当前扫码请求。
  */
 function trusted(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
@@ -477,9 +483,12 @@ function handleState(
   const boundAppId = options.boundAppId?.() ?? null;
   if (boundAppId !== null) {
     const connection = options.connection?.();
+    const config = options.currentConfig?.();
+    const owner = config?.ownerOpenid;
     sendJson(res, 200, {
       phase: 'bound',
       appId: boundAppId,
+      ...(config && !(typeof owner === 'string' && owner.trim()) ? { ownerMissing: true } : {}),
       ...(connection === undefined ? {} : { connection }),
     });
     return;
@@ -487,7 +496,9 @@ function handleState(
   sendJson(res, 200, service === null ? { phase: 'starting' } : service.wireState());
 }
 
-function handleRefresh(req: IncomingMessage, res: ServerResponse, service: BindingService | null): void {
+async function handleScanAction(
+  req: IncomingMessage, res: ServerResponse, service: BindingService | null, action: 'refresh' | 'confirm',
+): Promise<void> {
   if (!trusted(req)) {
     sendJson(res, 403, { error: 'forbidden' });
     return;
@@ -496,15 +507,34 @@ function handleRefresh(req: IncomingMessage, res: ServerResponse, service: Bindi
     sendJson(res, 405, { error: 'method not allowed' });
     return;
   }
-  // 丢弃可能的请求体（refresh 无参数）
-  req.resume();
-  service?.refresh();
-  // 新二维码异步生成，统一由状态轮询收敛
-  sendJson(res, 200, { phase: 'starting' });
+  let body: unknown;
+  try {
+    body = await readJsonBody(req, action === 'refresh');
+  } catch {
+    return sendJson(res, 400, { ok: false, error: '无效的扫码请求' });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(res, 400, { ok: false, error: '无效的扫码请求' });
+  }
+  const { requestId, decision } = body as Record<string, unknown>;
+  // 只接受选择，不接收来自浏览器的 openid、凭据或权限列表。
+  if (Object.keys(body).some(k => k !== 'requestId' && !(action === 'confirm' && k === 'decision')) ||
+    (requestId !== undefined && typeof requestId !== 'string')) {
+    return sendJson(res, 400, { ok: false, error: '无效的扫码参数' });
+  }
+  if (action === 'refresh') {
+    if (service?.refresh(requestId)) return sendJson(res, 200, { phase: 'starting' });
+  } else {
+    if (!requestId || (decision !== 'confirm' && decision !== 'skip')) {
+      return sendJson(res, 400, { ok: false, error: '请确认本次扫码' });
+    }
+    if (service?.confirmOwner(requestId, decision)) return sendJson(res, 200, { ok: true });
+  }
+  sendJson(res, 409, { ok: false, error: '本次扫码已失效，请刷新绑定页' });
 }
 
 /** 读取并解析 JSON 请求体（带大小上限） */
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: IncomingMessage, allowEmpty = false): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -513,6 +543,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
     if (size > MAX_MANUAL_BODY_BYTES) throw new Error('request body too large');
     chunks.push(buffer);
   }
+  if (size === 0 && allowEmpty) return {};
   if (size === 0) throw new Error('empty request body');
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
@@ -544,8 +575,8 @@ async function handleManual(
   let body: unknown;
   try {
     body = await readJsonBody(req);
-  } catch (err) {
-    sendJson(res, 400, { ok: false, error: `invalid request body: ${err instanceof Error ? err.message : String(err)}` });
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'invalid request body' });
     return;
   }
   const credentials = parseCredentials(body);
