@@ -19,7 +19,7 @@ import type { Logger } from '../types.ts';
 import { configForPanel, removeLegacyReplyNames, restoreHiddenFields } from './config-projection.ts';
 import type { BindingService } from './binding-service.ts';
 import {
-  persistCredentialsToProfile,
+  saveCredentialsToProfile,
   removeCredentialsFromProfile,
   updateProfileConfig,
   type SetupCredentials,
@@ -62,6 +62,7 @@ import {
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
+  BIND_RETRY_PATH,
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
@@ -82,6 +83,7 @@ export {
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
+  BIND_RETRY_PATH,
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
@@ -376,10 +378,8 @@ export function registerBindRoutes(
   logger: Logger,
   options: BindRoutesOptions = {},
 ): () => void {
-  const defaultManual = (credentials: SetupCredentials): ManualSubmitResult => {
-    const persisted = persistCredentialsToProfile(credentials, options.profileDir ?? getProfileDir() ?? undefined, logger, options.currentConfig?.());
-    return persisted ? { persisted: true } : { persisted: false, error: '无法定位 profile 目录或写入失败，请改用环境变量配置' };
-  };
+  const defaultManual = (credentials: SetupCredentials): ManualSubmitResult =>
+    saveCredentialsToProfile(credentials, options.profileDir ?? getProfileDir() ?? undefined, logger, options.currentConfig?.());
   const handleManualSubmit = options.onManualCredentials ?? defaultManual;
 
   const updateCache: UpdateCheckCache = { entry: null };
@@ -399,6 +399,11 @@ export function registerBindRoutes(
       kind: 'exact',
       path: BIND_CONFIRM_PATH,
       handler: (req, res) => handleScanAction(req, res, service, 'confirm'),
+    }),
+    webServer.register({
+      kind: 'exact',
+      path: BIND_RETRY_PATH,
+      handler: (req, res) => handleScanAction(req, res, service, 'retry'),
     }),
     webServer.register({
       kind: 'exact',
@@ -497,7 +502,7 @@ function handleState(
 }
 
 async function handleScanAction(
-  req: IncomingMessage, res: ServerResponse, service: BindingService | null, action: 'refresh' | 'confirm',
+  req: IncomingMessage, res: ServerResponse, service: BindingService | null, action: 'refresh' | 'confirm' | 'retry',
 ): Promise<void> {
   if (!trusted(req)) {
     sendJson(res, 403, { error: 'forbidden' });
@@ -524,6 +529,9 @@ async function handleScanAction(
   }
   if (action === 'refresh') {
     if (service?.refresh(requestId)) return sendJson(res, 200, { phase: 'starting' });
+  } else if (action === 'retry') {
+    if (!requestId) return sendJson(res, 400, { ok: false, error: '缺少本次保存请求的编号' });
+    if (service?.retrySave(requestId)) return sendJson(res, 200, { ok: true });
   } else {
     if (!requestId || (decision !== 'confirm' && decision !== 'skip')) {
       return sendJson(res, 400, { ok: false, error: '请确认本次扫码' });

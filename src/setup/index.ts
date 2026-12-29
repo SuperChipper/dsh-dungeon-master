@@ -20,7 +20,7 @@ import { buildHostModelCatalog } from '../model/index.ts';
 import { BindingService } from './binding-service.ts';
 import { registerBindRoutes, type WebServerLike } from './bind-routes.ts';
 import { createBrowserPresenter, createTerminalPresenter, isDesktopHost } from './presenters.ts';
-import { persistCredentialsToProfile, type SetupCredentials } from './persist.ts';
+import { saveCredentialsToProfile, type SetupCredentials } from './persist.ts';
 
 export type { SetupCredentials } from './persist.ts';
 export { confirmedOwnerPatch, persistCredentialsToProfile } from './persist.ts';
@@ -41,7 +41,7 @@ export interface EnsureCredentialsOptions {
 }
 
 /**
- * 执行扫码绑定编排，返回凭据就绪的 Promise；失败/取消 resolve null。
+ * 仅在没有 profile 的开发环境返回临时凭据。持久化成功后由 HMR 启动网关。
  *
  * 【同步契约】函数体必须保持无 await——绑定编排（服务接管、路由注册、
  * 呈现策略、ctx 生命周期挂载）在调用后的同步阶段全部完成，随后返回
@@ -50,8 +50,7 @@ export interface EnsureCredentialsOptions {
  * settle，若 apply 无限期等待用户扫码，Host ready 会被阻塞
  * （Desktop 界面无法进入、Web URL 延迟输出）。
  *
- * 凭据持久化由调用方在 Promise 的 then 链中执行——成功写入
- * cordis.patch.yml 会触发 HMR 热重载，新 fiber 以凭据启动网关。
+ * 写入、失败提示和重试属于同一轮绑定，只有写入成功才能进入 saved。
  */
 export async function ensureCredentials(
   ctx: Context,
@@ -65,6 +64,10 @@ export async function ensureCredentials(
   let panels = 0;
   const service = new BindingService({
     source, logger,
+    hasPanel: () => panels > 0,
+    save: options.profileDir
+      ? credentials => saveCredentialsToProfile(credentials, options.profileDir ?? undefined, logger, options.config)
+      : undefined,
     hasOwner: typeof ownerOpenid === 'string' && !!ownerOpenid.trim(),
     privateDisabled: !!access && typeof access === 'object' && 'c2cMode' in access && access.c2cMode === 'disabled',
     terminalPrompt: (prompt, signal) => {
@@ -102,7 +105,7 @@ export async function ensureCredentials(
     const disposeRoutes = registerBindRoutes(webServer, service, logger, {
       // 未绑定流程中的手动提交：终止扫码轮询，走同一持久化路径
       onManualCredentials: (credentials) => {
-        const result = persistCredentials(credentials, logger, options.profileDir, options.config);
+        const result = saveCredentialsToProfile(credentials, options.profileDir ?? undefined, logger, options.config);
         if (result.persisted) service.dispose();
         return result;
       },
@@ -155,24 +158,11 @@ export function registerBoundCredentialRoutes(
     const disposeRoutes = registerBindRoutes(webServer, null, logger, {
       boundAppId: () => appId,
       ...(connection === undefined ? {} : { connection: () => connection.get() }),
-      onManualCredentials: (credentials) => persistCredentials(credentials, logger, profileDir, config),
+      onManualCredentials: (credentials) => saveCredentialsToProfile(credentials, profileDir ?? undefined, logger, config),
       currentConfig: () => config,
       profileDir,
       listModelCatalog: () => buildHostModelCatalog(ctx, { logger }),
     });
     registerHostEffect(scoped, () => disposeRoutes, 'im-qqbot.bind-routes');
   });
-}
-
-/** 手动凭据持久化（失败时返回可展示的错误） */
-function persistCredentials(
-  credentials: SetupCredentials,
-  logger: Logger,
-  profileDir?: string | null,
-  config?: Record<string, unknown>,
-): { persisted: boolean; error?: string } {
-  const persisted = persistCredentialsToProfile(credentials, profileDir ?? undefined, logger, config);
-  return persisted
-    ? { persisted: true }
-    : { persisted: false, error: '无法定位 profile 目录或写入失败，请改用环境变量配置' };
 }

@@ -153,7 +153,7 @@ describe('BindingService', () => {
     service.dispose();
   });
 
-  it('扫码成功：start() 解析凭据并进入 saving 相位', async () => {
+  it('无 profile 时仅使用临时凭据，不显示持久化成功', async () => {
     const fake = new FakeConnect();
     const { service } = createService(fake);
     const promise = service.start();
@@ -161,7 +161,78 @@ describe('BindingService', () => {
 
     fake.latest.callbacks.onSuccess([{ appId: 'app-1', appSecret: 'secret-1' }]);
     await expect(promise).resolves.toEqual({ appId: 'app-1', appSecret: 'secret-1' });
-    expect(service.wireState()).toEqual({ phase: 'saving' });
+    expect(service.wireState()).toEqual({ phase: 'temporary' });
+  });
+
+  it('多次保存失败仅允许当前请求继续，不延长凭据有效期，过期后重新扫码', async () => {
+    const fake = new FakeConnect();
+    const timeout = new AbortController();
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeout.signal);
+    const save = vi.fn(() => ({ persisted: false as const, error: '写入失败' }));
+    const { service } = createService(fake, { save });
+    try {
+      const result = service.start();
+      fake.latest.callbacks.onSuccess([sample]);
+      await flush();
+      const first = service.wireState();
+      if (first.phase !== 'save-failed') throw new Error('expected save failure');
+      expect(service.retrySave(first.requestId)).toBe(true);
+      expect(service.retrySave(first.requestId)).toBe(false);
+      await flush();
+      const second = service.wireState();
+      if (second.phase !== 'save-failed') throw new Error('expected another failure');
+      expect(second.requestId).not.toEqual(first.requestId);
+      expect(service.retrySave(first.requestId)).toBe(false);
+      expect(service.refresh(first.requestId)).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(spy).toHaveBeenCalledExactlyOnceWith(300_000);
+      timeout.abort();
+      await flush();
+      expect(service.retrySave(second.requestId)).toBe(false);
+      expect(fake.sessions).toHaveLength(2);
+      expect(service.wireState()).toEqual({ phase: 'starting' });
+      service.dispose();
+      await expect(result).resolves.toBeNull();
+    } finally { spy.mockRestore(); service.dispose(); }
+  });
+
+  it('写入失败后可以重新扫码，卸载清除旧授权且不再写入', async () => {
+    const fake = new FakeConnect();
+    const save = vi.fn(() => ({ persisted: false as const, error: '写入失败' }));
+    const { service } = createService(fake, { save });
+    const result = service.start();
+    fake.latest.callbacks.onSuccess([sample]);
+    await flush();
+    const state = service.wireState();
+    if (state.phase !== 'save-failed') throw new Error('expected save failure');
+    expect(service.refresh()).toBe(false);
+    expect(service.refresh(state.requestId)).toBe(true);
+    await flush();
+    expect(fake.sessions).toHaveLength(2);
+    fake.latest.callbacks.onSuccess([sample]);
+    await flush();
+    const latest = service.wireState();
+    if (latest.phase !== 'save-failed') throw new Error('expected new save failure');
+    service.dispose();
+    expect(service.retrySave(latest.requestId)).toBe(false);
+    await expect(result).resolves.toBeNull();
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it('普通扫码失败后通过绑定页重新取码，无需刷新浏览器或重载插件', async () => {
+    const fake = new FakeConnect();
+    const { service } = createService(fake, { hasPanel: () => true, save: () => ({ persisted: true }) });
+    const result = service.start();
+    fake.latest.callbacks.onFailure(new Error('扫码失败'));
+    await flush();
+    expect(service.wireState().phase).toBe('failed');
+    expect(service.refresh()).toBe(true);
+    await flush();
+    expect(fake.sessions).toHaveLength(2);
+    fake.latest.callbacks.onSuccess([sample]);
+    expect(await result).toBeNull();
+    expect(service.wireState()).toEqual({ phase: 'saved' });
+    expect(service.refresh()).toBe(false);
   });
 
   it('refresh：abort 当前任务并重建（新二维码 URL）', async () => {

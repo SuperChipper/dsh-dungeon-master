@@ -2,9 +2,9 @@
  * 端内绑定面板 — 扫码 / 手动填写 / 已绑定编辑
  *
  * 宿主插件注册 /qqbot/im-qqbot/bind 路由（待绑定与已绑定 fiber 均常驻）：
- * - 未绑定：waiting（二维码）/ confirm-owner（核对扫码人）/ starting / saving / failed + manual 提交
+ * - 未绑定：扫码、确认主人、保存配置或手动填写凭据
  * - 已绑定：bound 相位（回显脱敏 appId，secret 不回传）+ manual 更换 + 解绑
- * 扫码成功或手动保存均写入 profile patch 并经 HMR 重载生效。
+ * 保存成功后等待 HMR 重载。写入失败时可重试，无 profile 时只做临时绑定。
  *
  * 样式为注入式 CSS 类（imqb-* 命名空间，随面板挂载注入一次）：
  * hover/过渡/focus 样式无法用 inline style 表达，统一走类；
@@ -20,6 +20,7 @@ import {
   BIND_CONFIRM_PATH,
   BIND_MANUAL_PATH,
   BIND_REFRESH_PATH,
+  BIND_RETRY_PATH,
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
   type BindActionResponse,
@@ -185,9 +186,9 @@ export function readNavigatorOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
-/** 计算常规轮询间隔：saving 500ms；bound 未连接快轮询 2s、在线或旧协议 10s；其余 2s */
+/** 保存和重载期间每 500ms 查询一次。在线后降频到 10s。 */
 export function pollIntervalForState(body: BindStateWire): number {
-  if (body.phase === 'saving') return 500;
+  if (body.phase === 'saving' || body.phase === 'saved') return 500;
   if (body.phase === 'bound') {
     const connState = body.connection?.state;
     return connState === 'connecting' || connState === 'resuming' || connState === 'disconnected'
@@ -720,45 +721,79 @@ function UnboundView({ state }: { state: Extract<BindStateWire, { phase: 'waitin
   );
 }
 
-/** 扫码凭据和完整 OpenID 留在宿主。每次扫码用 requestId 挂载新的确认卡片。 */
-export function ConfirmOwnerView({ state, recheck }: {
-  state: Extract<BindStateWire, { phase: 'confirm-owner' }>;
-  recheck: () => void;
-}): ReactNode {
+/** 扫码凭据和完整 OpenID 留在宿主。每次操作只提交当前请求的 ID 和选择。 */
+function useScanAction(requestId: string | undefined, recheck: () => void) {
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  async function decide(decision: 'confirm' | 'skip' | 'refresh'): Promise<void> {
+  async function decide(decision: 'confirm' | 'skip' | 'refresh' | 'retry'): Promise<void> {
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
     setError('');
     const refresh = decision === 'refresh';
-    const requestId = state.requestId;
+    const path = refresh ? BIND_REFRESH_PATH : decision === 'retry' ? BIND_RETRY_PATH : BIND_CONFIRM_PATH;
     try {
-      const response = await fetch(refresh ? BIND_REFRESH_PATH : BIND_CONFIRM_PATH, {
+      const response = await fetch(path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(refresh ? { requestId } : { requestId, decision }),
+        body: requestId === undefined ? undefined : JSON.stringify(
+          path === BIND_CONFIRM_PATH ? { requestId, decision } : { requestId },
+        ),
       });
       const body = await response.json() as BindActionResponse | { phase: 'starting' };
       if (response.ok && ('ok' in body ? body.ok === true : refresh && body.phase === 'starting')) {
-        // 成功后保持锁定，直至轮询切换相位，避免 HMR 窗口内重复授权。
-        return;
+        // 有 ID 的请求等待轮询换卡。普通扫码失败后重试可能立即再次失败，需保留点击入口。
+        if (requestId !== undefined) return;
+      } else {
+        setError(response.status === 409 || response.status === 410
+          ? '本次扫码已失效，请核对最新的绑定状态。'
+          : '操作未完成，请核对绑定状态后重试。');
       }
-      setError(response.status === 409 || response.status === 410
-        ? '本次扫码已失效，请核对最新的绑定状态。'
-        : '操作未完成，请核对绑定状态后重试。');
     } catch {
-      setError('未收到确认结果，请检查连接并核对绑定状态后重试。');
+      setError(decision === 'retry'
+        ? '未收到保存结果，请检查连接并核对绑定状态后重试。'
+        : '未收到确认结果，请检查连接并核对绑定状态后重试。');
     } finally {
       recheck();
     }
     submitting.current = false;
     setBusy(false);
   }
+  return { busy, error, decide };
+}
 
+export function BindFailureView({ state, recheck }: {
+  state: Extract<BindStateWire, { phase: 'save-failed' | 'failed' }>;
+  recheck: () => void;
+}): ReactNode {
+  const canRetry = state.phase === 'save-failed';
+  const { busy, error, decide } = useScanAction(canRetry ? state.requestId : undefined, recheck);
+  return createElement('div', { className: 'imqb-panel', 'aria-busy': busy },
+    createElement('p', { className: 'imqb-title' }, canRetry ? '绑定配置保存失败' : '绑定失败'),
+    createElement('p', { className: 'imqb-error', role: 'alert' }, state.reason),
+    canRetry ? createElement('p', { className: 'imqb-hint' },
+      '修正问题后可直接重试保存。扫码结果最多保留 5 分钟，过期后请重新扫码。') : null,
+    createElement('div', { className: 'imqb-row' },
+      canRetry ? createElement('button', {
+        type: 'button', className: 'imqb-btn imqb-btn--primary', disabled: busy, onClick: () => { void decide('retry'); },
+      }, '重试保存') : null,
+      createElement('button', {
+        type: 'button', className: canRetry ? 'imqb-btn' : 'imqb-btn imqb-btn--primary',
+        disabled: busy, onClick: () => { void decide('refresh'); },
+      }, '重新扫码'),
+    ),
+    busy ? createElement('p', { className: 'imqb-hint', role: 'status' }, '正在更新绑定状态…') : null,
+    error ? createElement('p', { className: 'imqb-error', role: 'alert' }, error) : null,
+  );
+}
+
+export function ConfirmOwnerView({ state, recheck }: {
+  state: Extract<BindStateWire, { phase: 'confirm-owner' }>;
+  recheck: () => void;
+}): ReactNode {
+  const { busy, error, decide } = useScanAction(state.requestId, recheck);
   return createElement('div', { className: 'imqb-panel', 'aria-busy': busy },
     createElement('p', { className: 'imqb-title' }, '将扫码账号设为机器人主人？'),
     createElement('code', { className: 'imqb-mono' }, `OpenID ${state.scannerHint}`),
@@ -800,7 +835,7 @@ export function BindPanelBody({ onBound }: { onBound?: () => void }): ReactNode 
     pending.current = state.phase !== 'bound';
     if (state.phase === 'waiting') {
       if (state.qrSvg !== undefined) setLastQr(state.qrSvg);
-    } else if (state.phase !== 'saving') {
+    } else if (state.phase !== 'saving' && state.phase !== 'saved') {
       setLastQr(null);
     }
   }, [state, onBound]);
@@ -822,39 +857,42 @@ export function BindPanelBody({ onBound }: { onBound?: () => void }): ReactNode 
     return createElement(ConfirmOwnerView, { key: state.requestId, state, recheck });
   }
 
-  if (state.phase === 'saving') {
+  if (state.phase === 'saving' || state.phase === 'saved') {
+    const saved = state.phase === 'saved';
+    const title = saved ? '绑定配置已保存' : '正在保存绑定配置…';
+    const hint = saved ? '正在等待插件重载。' : '请稍候，写入完成后将重新加载插件。';
     // 扫码路径：保留二维码做模糊过渡（手动填写路径无二维码，用紧凑态）
     if (lastQr !== null) {
       return createElement('div', { className: 'imqb-panel' },
         createElement('div', { className: 'imqb-scanned' },
           createElement('img', { src: lastQr, alt: 'QQ 扫码二维码', width: 220, height: 220, className: 'imqb-scanned-qr' }),
           createElement('div', { className: 'imqb-scanned-veil' },
-            createElement('p', { className: 'imqb-scanned-title' }, '✅ 扫码成功'),
-            createElement('p', { className: 'imqb-scanned-sub' }, '正在连接机器人，稍候…'),
+            createElement('p', { className: 'imqb-scanned-title' }, title),
+            createElement('p', { className: 'imqb-scanned-sub' }, hint),
           ),
         ),
       );
     }
     return createElement('div', { className: 'imqb-status' },
       createElement('div', { className: 'imqb-status-row' },
-        createElement('div', { className: 'imqb-status-icon' }, '🎉'),
+        createElement('div', { className: 'imqb-status-icon' }, saved ? '✓' : '…'),
         createElement('div', { className: 'imqb-status-meta' },
-          createElement('p', { className: 'imqb-status-title' }, '扫码成功'),
-          createElement('p', { className: 'imqb-status-sub' }, '凭据已保存，插件正在重载，稍后即可开始对话'),
+          createElement('p', { className: 'imqb-status-title' }, title),
+          createElement('p', { className: 'imqb-status-sub' }, hint),
         ),
       ),
     );
   }
 
-  if (state.phase === 'failed') {
+  if (state.phase === 'temporary') {
     return createElement('div', { className: 'imqb-panel' },
-      createElement('div', { className: 'imqb-icon' }, '⚠️'),
-      createElement('p', { className: 'imqb-title' }, '绑定失败'),
-      createElement('p', { className: 'imqb-hint' }, state.reason),
-      createElement('div', { className: 'imqb-row' },
-        createElement('button', { className: 'imqb-btn imqb-btn--primary', onClick: () => { window.location.reload(); } }, '重试'),
-      ),
+      createElement('p', { className: 'imqb-title' }, '临时绑定'),
+      createElement('p', { className: 'imqb-hint' }, '未找到 profile 目录，绑定配置仅在本次进程中有效。重启后需要重新绑定。'),
     );
+  }
+
+  if (state.phase === 'failed' || state.phase === 'save-failed') {
+    return createElement(BindFailureView, { key: state.phase === 'failed' ? state.phase : state.requestId, state, recheck });
   }
 
   if (state.phase === 'bound') {

@@ -16,6 +16,9 @@ export const BIND_REFRESH_PATH = '/qqbot/im-qqbot/bind/refresh';
 /** 仅确认当前扫码请求，浏览器不能指定主人 ID。 */
 export const BIND_CONFIRM_PATH = '/qqbot/im-qqbot/bind/confirm';
 
+/** 重试本次扫码的配置写入，不再次提交身份或凭据。 */
+export const BIND_RETRY_PATH = '/qqbot/im-qqbot/bind/retry';
+
 /** 手动填写/编辑凭据（绑定页表单） */
 export const BIND_MANUAL_PATH = '/qqbot/im-qqbot/bind/manual';
 
@@ -70,6 +73,9 @@ export type BindStateWire =
   | { phase: 'waiting'; url: string; qrSvg?: string; issuedAt: number }
   | { phase: 'confirm-owner'; requestId: string; scannerHint: string; restricted: boolean }
   | { phase: 'saving' }
+  | { phase: 'save-failed'; reason: string; requestId: string }
+  | { phase: 'saved' }
+  | { phase: 'temporary' }
   | { phase: 'failed'; reason: string }
   | {
     phase: 'bound';

@@ -21,6 +21,7 @@ import {
   BIND_PERSONAS_OPEN_PATH,
   BIND_PERSONAS_PATH,
   BIND_REFRESH_PATH,
+  BIND_RETRY_PATH,
   BIND_STATE_PATH,
   BIND_UNBIND_PATH,
   BIND_UPDATE_CHECK_PATH,
@@ -128,6 +129,7 @@ describe('bind-routes', () => {
     expect(routes.has(BIND_STATE_PATH)).toBe(true);
     expect(routes.has(BIND_REFRESH_PATH)).toBe(true);
     expect(routes.has(BIND_CONFIRM_PATH)).toBe(true);
+    expect(routes.has(BIND_RETRY_PATH)).toBe(true);
     expect(routes.has(BIND_MANUAL_PATH)).toBe(true);
     expect(routes.get(BIND_STATE_PATH)?.kind).toBe('exact');
   });
@@ -232,6 +234,26 @@ describe('bind-routes', () => {
     const res = fakeRes();
     await invoke(routes.get(BIND_REFRESH_PATH), fakeReq('GET', { host: 'x' }), res);
     expect(res.statusCode).toBe(405);
+  });
+
+  it('重试保存拒绝跨站请求、失效编号和注入的凭据', async () => {
+    const retrySave = vi.fn(() => false);
+    const { routes } = createHarness({}, { retrySave } as unknown as BindingService);
+    const attempt = async (body: object, origin = 'http://localhost', method = 'POST') => {
+      const res = fakeRes();
+      await invoke(routes.get(BIND_RETRY_PATH), fakeReq(method, { origin, host: 'localhost' }, JSON.stringify(body)), res);
+      expect(res.body).not.toContain('private-fixture');
+      return res.statusCode;
+    };
+    const stale = { requestId: 'old' };
+    expect(await attempt(stale, 'http://other.test')).toBe(403);
+    expect(await attempt(stale, 'http://localhost', 'GET')).toBe(405);
+    expect(await attempt({})).toBe(400);
+    expect(await attempt({ ...stale, appSecret: 'private-fixture' })).toBe(400);
+    expect(await attempt({ ...stale, decision: 'confirm' })).toBe(400);
+    expect(retrySave).not.toHaveBeenCalled();
+    expect(await attempt(stale)).toBe(409);
+    expect(retrySave).toHaveBeenCalledExactlyOnceWith('old');
   });
 
   it('只接受当次扫码确认，拒绝跨站、过期、冒名与重放，回包不含凭据或完整扫码 ID', async () => {

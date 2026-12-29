@@ -2,7 +2,7 @@ import { isValidElement, type FormEvent, type ReactElement, type ReactNode } fro
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BIND_CONFIG_PATH, BIND_CONFIRM_PATH, BIND_MANUAL_PATH, BIND_MODELS_PATH,
-  BIND_REFRESH_PATH, BIND_STATE_PATH, BIND_UNBIND_PATH,
+  BIND_REFRESH_PATH, BIND_RETRY_PATH, BIND_STATE_PATH, BIND_UNBIND_PATH,
 } from '../shared/bind-protocol.ts';
 
 vi.mock('react-dom', () => ({ createPortal: vi.fn() }));
@@ -81,6 +81,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import {
+  BindFailureView,
   BindPanelBody,
   BoundView,
   ConfirmOwnerView,
@@ -170,6 +171,11 @@ function mountHookComponent<T>(render: () => T): {
 function hasClass(el: ReactElement, cls: string): boolean {
   const className = (el.props as { className?: string }).className ?? '';
   return className.split(/\s+/).includes(cls);
+}
+
+function button(node: ReactNode, label: string) {
+  const button = collectElements(node).find(el => el.type === 'button' && (el.props as { children?: string }).children === label);
+  return button!.props as { onClick: () => void; disabled: boolean };
 }
 
 describe('bind-page', () => {
@@ -409,10 +415,6 @@ describe('bind-page', () => {
 
   describe('首次扫码确认主人', () => {
     const state = { phase: 'confirm-owner', requestId: 'scan-1', scannerHint: 'A***9', restricted: false } as const;
-    function button(node: ReactNode, label: string) {
-      const button = collectElements(node).find(el => el.type === 'button' && (el.props as { children?: string }).children === label);
-      return button!.props as { onClick: () => void; disabled: boolean };
-    }
 
     it.each([
       ['确认设为主人', BIND_CONFIRM_PATH, { requestId: state.requestId, decision: 'confirm' }],
@@ -530,6 +532,107 @@ describe('bind-page', () => {
         const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
         (form.props as { onSubmit: (event: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
         expect(submitted).toEqual([{ access: expected, debug: true }]);
+      } finally {
+        mounted.unmount();
+      }
+    });
+  });
+
+  describe('扫码配置写入结果与重试', () => {
+    const state = { phase: 'save-failed', reason: '无法写入 cordis.patch.yml，请检查写入权限。', requestId: 'failure-1' } as const;
+
+    it.each([false, true])('仅写入成功后显示已保存，连续失败时更换重试卡片，临时绑定单独提示（扫码图片 %s）', async hasQr => {
+      vi.useFakeTimers();
+      const onBound = vi.fn();
+      const mock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ phase: 'waiting', url: '/qr', ...(hasQr ? { qrSvg: 'qr-data' } : {}) }))
+        .mockResolvedValueOnce(Response.json({ phase: 'saving' }))
+        .mockResolvedValueOnce(Response.json(state))
+        .mockResolvedValueOnce(Response.json({ ...state, requestId: 'failure-2' }))
+        .mockResolvedValueOnce(Response.json({ phase: 'saved' }))
+        .mockResolvedValueOnce(Response.json({ phase: 'temporary' }));
+      vi.stubGlobal('fetch', mock);
+      const mounted = mountHookComponent(() => BindPanelBody({ onBound }));
+      try {
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(JSON.stringify(mounted.current())).toContain('正在保存');
+        expect(JSON.stringify(mounted.current())).not.toMatch(/已保存|扫码成功|正在连接机器人/);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-1', props: { state } });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-2' });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(JSON.stringify(mounted.current())).toContain('已保存');
+        expect(JSON.stringify(mounted.current())).toContain('等待插件重载');
+        await vi.advanceTimersByTimeAsync(500);
+        expect(JSON.stringify(mounted.current())).toContain('临时绑定');
+        expect(JSON.stringify(mounted.current())).not.toContain('已保存');
+        expect(onBound).not.toHaveBeenCalled();
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it.each([['重试保存', BIND_RETRY_PATH], ['重新扫码', BIND_REFRESH_PATH]])('「%s」只提交当次请求 ID，等待宿主返回写入结果', async (label, path) => {
+      const recheck = vi.fn();
+      const post = vi.fn(async () => Response.json(path === BIND_REFRESH_PATH ? { phase: 'starting' } : { ok: true }));
+      vi.stubGlobal('fetch', post);
+      const mounted = mountHookComponent(() => BindFailureView({ state, recheck }));
+      try {
+        const text = JSON.stringify(mounted.current());
+        expect(text).toContain('绑定配置保存失败');
+        expect(text).toContain(state.reason);
+        expect(text).toContain('5 分钟');
+        expect(post).not.toHaveBeenCalled();
+        const click = button(mounted.current(), label).onClick;
+        click();
+        click();
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledWith(path, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId: state.requestId }),
+        });
+        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+        expect(button(mounted.current(), '重试保存').disabled).toBe(true);
+        expect(button(mounted.current(), '重新扫码').disabled).toBe(true);
+        expect(JSON.stringify(mounted.current())).not.toContain('已保存');
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('网络失败后可重试，过期请求刷新状态，不显示原始报错', async () => {
+      const recheck = vi.fn();
+      const post = vi.fn()
+        .mockRejectedValueOnce(new Error('PRIVATE_MARKER'))
+        .mockResolvedValueOnce(Response.json({ ok: false, error: 'PRIVATE_MARKER' }, { status: 409 }));
+      vi.stubGlobal('fetch', post);
+      const mounted = mountHookComponent(() => BindFailureView({ state, recheck }));
+      try {
+        button(mounted.current(), '重试保存').onClick();
+        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到保存结果'));
+        expect(button(mounted.current(), '重试保存').disabled).toBe(false);
+        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
+        button(mounted.current(), '重试保存').onClick();
+        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
+        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
+        expect(post).toHaveBeenCalledTimes(2);
+        expect(recheck).toHaveBeenCalledTimes(2);
+      } finally {
+        mounted.unmount();
+      }
+    });
+
+    it('普通扫码失败时只能重新获取二维码', async () => {
+      const recheck = vi.fn();
+      const post = vi.fn(async () => Response.json({ phase: 'starting' }));
+      vi.stubGlobal('fetch', post);
+      const mounted = mountHookComponent(() => BindFailureView({ state: { phase: 'failed', reason: '扫码失败' }, recheck }));
+      try {
+        expect(JSON.stringify(mounted.current())).not.toContain('重试保存');
+        button(mounted.current(), '重新扫码').onClick();
+        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+        expect(post).toHaveBeenCalledWith(BIND_REFRESH_PATH, expect.objectContaining({ method: 'POST', body: undefined }));
+        expect(button(mounted.current(), '重新扫码').disabled).toBe(false);
       } finally {
         mounted.unmount();
       }

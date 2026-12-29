@@ -11,7 +11,7 @@ import { bootstrapGateway, createConnectionStatus } from './gateway/index.ts';
 import type { DshAgentRegistry } from './session/index.ts';
 import { resolveProfileDir, resolveEnv } from './shared/index.ts';
 import { readHostContextProp } from './host-adapter/index.ts';
-import { confirmedOwnerPatch, ensureCredentials, persistCredentialsToProfile, registerBoundCredentialRoutes } from './setup/index.ts';
+import { confirmedOwnerPatch, ensureCredentials, registerBoundCredentialRoutes } from './setup/index.ts';
 import type { Logger } from './types.ts';
 import { installFileLog } from './shared/file-log.ts';
 
@@ -73,27 +73,9 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     // ensureCredentials 的同步阶段即完成，凭据就绪后由异步链接管。
     void ensureCredentials(ctx, { logger, config: { ...config }, profileDir })
       .then((credentials): void => {
-        if (!credentials) {
-          // null 包括：扫码取消、手动提交（已另行持久化）、流程失败
-          logger.info('扫码绑定流程结束（未获取凭据或已手动配置）');
-          return;
-        }
-
-        // 持久化到 profile：成功则等待热更新重载，失败则用凭据直接启动。
-        // 注意：不写入 process.env——resolveEnv 的 env 回退属于用户显式
-        // export 的配置语义，运行时写入会与解绑清理不对齐（解绑后 HMR
-        // 重载的新 fiber 仍从 env 读到旧凭据，状态停留 bound）
-        const persisted = persistCredentialsToProfile(credentials, profileDir ?? undefined, logger, { ...config });
-        if (persisted) {
-          // 写入 cordis.patch.yml 会触发 dsh 热更新，自动重新加载本插件。
-          logger.info('配置已保存，等待热更新重新加载...');
-          return;
-        }
-        if (profileDir && credentials.confirmedOwnerOpenid) {
-          logger.error('主人和私聊权限保存失败，未启动 QQ。请检查 profile 后重新绑定。');
-          return;
-        }
-        logger.warn('凭据未能持久化，本次进程将使用临时绑定（重启后需重新绑定）');
+        // 有 profile 时由绑定服务负责写入和重试。只有无 profile 的开发环境使用临时网关。
+        if (!credentials || profileDir) return;
+        logger.warn('未定位到 profile，本次进程将使用临时绑定（重启后需重新绑定）');
         // 本 fiber 已激活（ctx 有效），直接以凭据启动网关
         void bootstrapGateway(ctx, agents, {
           ...config,

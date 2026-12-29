@@ -12,7 +12,7 @@ import type { QrConnectCallbacks, QrConnectCredentials, QrConnectOptions } from 
 import type { Logger } from '../types.ts';
 import type { QrPresenter } from './presenters.ts';
 import { renderQrSvgDataUrl } from './qr-svg.ts';
-import { scannerOpenid, type SetupCredentials } from './persist.ts';
+import { scannerOpenid, type CredentialSaveResult, type SetupCredentials } from './persist.ts';
 import type { BindStateWire } from '../shared/bind-protocol.ts';
 
 export type { BindStateWire } from '../shared/bind-protocol.ts';
@@ -28,6 +28,9 @@ export type BindPhase =
   | { kind: 'waiting'; url: string; qrSvg?: string; issuedAt: number }
   | ({ kind: 'confirm-owner' } & OwnerPrompt)
   | { kind: 'saving' }
+  | { kind: 'save-failed'; reason: string; requestId: string }
+  | { kind: 'saved' }
+  | { kind: 'temporary' }
   | { kind: 'failed'; reason: string };
 
 /** 构造参数 */
@@ -41,6 +44,9 @@ export interface BindingServiceOptions {
   renderQr?: typeof renderQrSvgDataUrl;
   hasOwner?: boolean;
   privateDisabled?: boolean;
+  /** 只有找不到 profile 的开发环境才允许临时绑定。 */
+  save?: (credentials: SetupCredentials) => CredentialSaveResult;
+  hasPanel?: () => boolean;
   /** 仅纯终端宿主走终端确认，Web 通过绑定页确认。 */
   terminalPrompt?: (prompt: OwnerPrompt, signal: AbortSignal) => Promise<OwnerDecision> | undefined;
 }
@@ -66,6 +72,7 @@ export class BindingService {
   private startPromise: Promise<SetupCredentials | null> | null = null;
   private disposed = false;
   private answer?: (decision: OwnerDecision) => void;
+  private retry?: () => void;
 
   constructor(options: BindingServiceOptions) {
     this.options = options;
@@ -103,7 +110,11 @@ export class BindingService {
         return { phase: 'confirm-owner', requestId, scannerHint, restricted };
       }
       case 'saving':
-        return { phase: 'saving' };
+      case 'saved':
+      case 'temporary':
+        return { phase: this.phase.kind };
+      case 'save-failed':
+        return { phase: 'save-failed', requestId: this.phase.requestId, reason: this.phase.reason };
       case 'failed':
         return { phase: 'failed', reason: this.phase.reason };
     }
@@ -121,14 +132,49 @@ export class BindingService {
 
   /** 用户请求刷新：废弃当前二维码任务，run 循环会重建 */
   refresh(requestId?: string): boolean {
-    if (this.disposed || this.startPromise === null) return false;
+    if (this.disposed || !this.refreshCtl) return false;
     if (this.phase.kind === 'confirm-owner') {
       if (this.phase.requestId !== requestId || !this.answer) return false;
-    } else if (requestId !== undefined || this.phase.kind === 'saving') return false;
+    } else if (this.phase.kind === 'save-failed') {
+      if (this.phase.requestId !== requestId || !this.retry) return false;
+    } else if (requestId !== undefined || !['waiting', 'idle', 'failed'].includes(this.phase.kind)) return false;
     console.log('正在刷新二维码…\n');
     this.refreshCtl?.abort();
     this.setPhase({ kind: 'idle' });
     return true;
+  }
+
+  retrySave(requestId: string): boolean {
+    if (this.disposed || this.phase.kind !== 'save-failed' ||
+      this.phase.requestId !== requestId || !this.retry) return false;
+    this.retry();
+    return true;
+  }
+
+  /** 失败后仅挂起这次扫码，重试不延长有效期，也不从浏览器接收凭据。 */
+  private async saveScan(credentials: SetupCredentials, signal: AbortSignal): Promise<boolean> {
+    const save = this.options.save;
+    if (!save) return false;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+    while (!deadline.aborted) {
+      this.setPhase({ kind: 'saving' });
+      const result = save(credentials);
+      if (result.persisted) {
+        this.setPhase({ kind: 'saved' });
+        return true;
+      }
+      await new Promise<void>(resolve => {
+        const resume = () => {
+          deadline.removeEventListener('abort', resume);
+          this.retry = undefined;
+          resolve();
+        };
+        this.retry = resume;
+        deadline.addEventListener('abort', resume, { once: true });
+        this.setPhase({ kind: 'save-failed', requestId: randomUUID(), reason: result.error });
+      });
+    }
+    return false;
   }
 
   confirmOwner(requestId: string, decision: 'confirm' | 'skip'): boolean {
@@ -175,11 +221,10 @@ export class BindingService {
   private async run(): Promise<SetupCredentials | null> {
     while (!this.disposed) {
       const generation = ++this.runId;
-      let credentials: QrConnectCredentials | null;
+      const ctl = new AbortController();
+      this.refreshCtl = ctl;
       try {
-        const ctl = new AbortController();
-        this.refreshCtl = ctl;
-        credentials = await this.connectOnce(generation, ctl.signal);
+        const credentials = await this.connectOnce(generation, ctl.signal);
         if (!credentials || ctl.signal.aborted) continue;
         const { appId, appSecret } = credentials;
         const scanner = scannerOpenid(credentials.userOpenid);
@@ -195,14 +240,23 @@ export class BindingService {
           }
           if (!confirmedOwnerOpenid) this.logger.warn('尚未设置主人。请私聊机器人发送 /bot-me，在设置页填写个人 openid 并核对私聊权限。');
         }
-        this.setPhase({ kind: 'saving' });
-        return { appId, appSecret, ...(confirmedOwnerOpenid ? { confirmedOwnerOpenid } : {}) };
+        const scanned = { appId, appSecret, ...(confirmedOwnerOpenid ? { confirmedOwnerOpenid } : {}) };
+        if (!this.options.save) {
+          this.setPhase({ kind: 'temporary' });
+          return scanned;
+        }
+        if (await this.saveScan(scanned, ctl.signal)) return null;
+        if (!this.disposed) this.setPhase({ kind: 'idle' });
       } catch (err) {
         if (this.disposed) return null;
         const reason = err instanceof Error ? err.message : String(err);
         this.setPhase({ kind: 'failed', reason });
         console.error(`[im-qqbot] 扫码绑定失败: ${reason}`);
-        return null;
+        if (!this.options.hasPanel?.()) return null;
+        // 等待用户主动重试；连接器失败后不会自行重建二维码。
+        if (!ctl.signal.aborted) {
+          await new Promise<void>(resolve => ctl.signal.addEventListener('abort', () => resolve(), { once: true }));
+        }
       }
     }
     return null;

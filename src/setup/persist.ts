@@ -100,6 +100,31 @@ interface PatchEntry {
   [key: string]: unknown;
 }
 
+export type CredentialSaveResult = { persisted: true } | { persisted: false; error: string };
+
+// 只返回可公开的诊断。YAML 异常可能带凭据片段，系统异常可能包含用户目录。
+function credentialWriteError(err: unknown): string {
+  switch (isRecord(err) ? err.code : undefined) {
+    case 'EACCES': case 'EPERM': case 'EROFS':
+      return '无法保存 cordis.patch.yml。请检查文件和所在目录的读写权限。';
+    case 'EBUSY':
+      return 'cordis.patch.yml 正被占用。请关闭占用文件的程序后再试。';
+    case 'ENOSPC':
+      return '磁盘空间不足。请清理空间后再保存 cordis.patch.yml。';
+    case 'ENOTDIR': case 'ENOENT': case 'EISDIR': case 'EEXIST':
+      return '无法访问 cordis.patch.yml。请检查当前 profile 目录和配置文件路径。';
+    case undefined:
+      return '无法合并 cordis.patch.yml。请检查 YAML 格式和 im-qqbot 配置是否重复或无效。';
+    default:
+      return '无法写入 cordis.patch.yml。请检查当前 profile 目录是否可写。';
+  }
+}
+
+/** 保留原调用方使用的布尔返回值。 */
+export function persistCredentialsToProfile(...args: Parameters<typeof saveCredentialsToProfile>): boolean {
+  return saveCredentialsToProfile(...args).persisted;
+}
+
 /**
  * 将凭据写入 dsh profile 的 cordis.patch.yml
  *
@@ -107,18 +132,19 @@ interface PatchEntry {
  * 保证输出始终是合法 YAML。文件不存在或为空时安全重建；
  * 解析失败或结构异常时拒绝写入、保留原文件（避免覆盖用户其他配置）。
  */
-export function persistCredentialsToProfile(
+export function saveCredentialsToProfile(
   credentials: SetupCredentials,
   profileDir?: string,
   logger?: { info(msg: string, ...args: unknown[]): void; warn(msg: string, ...args: unknown[]): void },
   effectiveConfig: Record<string, unknown> = {},
-): boolean {
+): CredentialSaveResult {
   const log = logger ?? console;
   const dir = profileDir;
   if (!dir) {
     // 开发模式：插件从源码加载、不在 node_modules 下，无法定位 profile 目录
-    log.warn('未定位到 profile 目录。下次启动请配置 QQBOT_APPID 和 QQBOT_SECRET。');
-    return false;
+    const error = '未定位到 profile 目录。请检查启动方式，或配置 QQBOT_APPID 和 QQBOT_SECRET。';
+    log.warn(error);
+    return { persisted: false, error };
   }
 
   const patchPath = resolve(dir, 'cordis.patch.yml');
@@ -149,11 +175,11 @@ export function persistCredentialsToProfile(
     writeTextAtomic(patchPath, output, { mode: 0o600, exclusive: true });
     log.info(`✔ 凭据已写入: ${patchPath}`);
     log.info(`  下次启动将自动使用保存的凭据`);
-    return true;
-  } catch {
-    // YAML 的解析错误可能包含相邻凭据行，不能直接记录错误正文。
-    log.warn('写入凭据失败，原文件已保留。请检查 profile 的 cordis.patch.yml 格式和写入权限。');
-    return false;
+    return { persisted: true };
+  } catch (err) {
+    const error = credentialWriteError(err);
+    log.warn(error);
+    return { persisted: false, error };
   }
 }
 

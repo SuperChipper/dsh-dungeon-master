@@ -7,6 +7,7 @@ import {
   confirmedOwnerPatch,
   persistCredentialsToProfile,
   removeCredentialsFromProfile,
+  saveCredentialsToProfile,
   scannerOpenid,
 } from './persist.ts';
 
@@ -127,5 +128,14 @@ describe('绑定时的主人和私聊授权', () => {
     } finally {
       output.mockRestore();
     }
+  });
+
+  it('目录被文件占用时报告路径错误，不显示实际路径、文件内容或凭据', () => {
+    writeFileSync(path, 'private-fixture');
+    const result = saveCredentialsToProfile(confirmed, path, log);
+    expect(result).toEqual({ persisted: false, error: expect.stringMatching(/cordis\.patch\.yml.*路径/) });
+    expect(JSON.stringify(result)).not.toContain(dir);
+    expect(JSON.stringify(result)).not.toMatch(/private-fixture|fixture-only|SCANNER/);
+    expect(readFileSync(path, 'utf8')).toBe('private-fixture');
   });
 });
