@@ -12,8 +12,7 @@ import type { StickerStore } from '../media/sticker-store.ts';
 import { resolveStickerPrefix } from '../features/persona-store.ts';
 import { extractBracketToolCalls, extractPseudoStickerCalls, sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
 import { SEND_FILE_TOOL_NAME } from '../media/send-file-tool.ts';
-import { IMAGE_GEN_TOOL_NAME } from '../media/image-gen-tool.ts';
-import { captionFromArgs, stripCaptionEcho } from './caption-echo.ts';
+import { stripCaptionEcho } from './caption-echo.ts';
 import { dropTrailingPeriod, isBlankReply } from './text-guard.ts';
 import { deliverMarkdown } from './markdown-delivery.ts';
 import { OutboundBuffer, type QQBotSender } from './outbound-buffer.ts';
@@ -59,6 +58,8 @@ export interface SilentCaptureChannel {
 
 /** 出站事件入口集合：durable 事件 + 实时流式帧 */
 export interface OutboundHandlers extends SilentCaptureChannel {
+  /** 同一会话真正送达的配文，原生工具与 PTC 共用。 */
+  recordSentCaption(sessionId: string, caption: string): void;
   /** Arm before the turn's first stream frame; already published QQ output cannot be retracted. */
   armMediaReview(sessionId: string, options: ArmMediaReplyReview): void;
   updateMediaReviewEvidence(sessionId: string, evidence: unknown): void;
@@ -416,18 +417,24 @@ class OutboundRouter {
     return list;
   }
 
+  public recordSentCaption(sessionId: string, caption: string): void {
+    if (this.isSilentCapturing(sessionId)) return;
+    const captions = this.captionsOf(sessionId);
+    if (!captions.includes(caption)) captions.push(caption);
+    this.recordTool(sessionId, SEND_FILE_TOOL_NAME);
+  }
+
+  private recordTool(sessionId: string, name: string): void {
+    const tools = this.turnTools.get(sessionId) ?? [];
+    if (!tools.includes(name)) tools.push(name);
+    this.turnTools.set(sessionId, tools);
+  }
+
   /** 工具调用：仅记录，不发送（避免刷屏，等待结果） */
   private onToolCall(sessionId: string, event: ToolCallEvent): void {
     if (this.isSilentCapturing(sessionId)) return;
     this.toolCalls.set(event.callId, { name: event.name, args: event.arguments });
-    if (event.name) {
-      let tools = this.turnTools.get(sessionId);
-      if (tools === undefined) {
-        tools = [];
-        this.turnTools.set(sessionId, tools);
-      }
-      if (!tools.includes(event.name)) tools.push(event.name);
-    }
+    if (event.name) this.recordTool(sessionId, event.name);
   }
 
   /** 工具结果：错误始终发送，成功结果按开关 */
@@ -438,17 +445,6 @@ class OutboundRouter {
     if (call === undefined) return;
 
     const failed = event.error !== undefined || event.isError;
-
-    // caption 已随文件送达：记下来，过滤模型随后对它的复读
-    if (
-      !failed
-      && (call.name === SEND_FILE_TOOL_NAME || (call.name === IMAGE_GEN_TOOL_NAME && isTruthySendArg(call.args)))
-    ) {
-      const caption = captionFromArgs(call.args);
-      if (caption !== undefined) {
-        this.captionsOf(sessionId).push(caption);
-      }
-    }
 
     if (!failed && !this.config.showToolResults) return;
     // 跑团工具结果里有 DC、怪物数值和 DM 笔记：无论开关都不发到聊天里
@@ -693,15 +689,6 @@ function extractSilentCaptureError(reason: TurnEndReason): string | undefined {
   return undefined;
 }
 
-/** 判断 qqbot_image_gen 是否显式传了 send: true */
-function isTruthySendArg(args: string): boolean {
-  try {
-    return (JSON.parse(args) as { send?: unknown }).send === true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 创建出站事件处理器
  *
@@ -719,6 +706,7 @@ export function createOutboundHandler(
 ): OutboundHandlers {
   const router = new OutboundRouter(manager, bot, config, logger, toolsRegistry, stickerStore);
   return {
+    recordSentCaption: (sessionId, caption) => router.recordSentCaption(sessionId, caption),
     armSilentCapture: (sessionId) => router.armSilentCapture(sessionId),
     clearSilentCapture: (sessionId) => router.clearSilentCapture(sessionId),
     isSilentCapturing: (sessionId) => router.isSilentCapturing(sessionId),

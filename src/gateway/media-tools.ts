@@ -39,6 +39,7 @@ export interface RegisterGatewayToolsDeps {
   config: ImQQBotConfig;
   manager: SessionManager;
   senders: GatewaySenders;
+  recordSentCaption: (sessionId: string, caption: string) => void;
   qqbotService?: QQBotService;
   stickerStore?: StickerStore;
   notesStore?: NotesStore;
@@ -116,7 +117,8 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
       candidatesDir: fanartCandidatesDir,
     }, logger);
   }
-  registerSendFileTool(ctx, mediaSender, manager, config, logger, (absPath) => {
+  registerSendFileTool(ctx, mediaSender, manager, config, logger, (absPath, delivered) => {
+    if (delivered) deps.recordSentCaption(delivered.sessionId, delivered.caption);
     if (config.fanart.enabled && markSentCandidate(fanartSeen, fanartCandidatesDir, absPath)) {
       logger.info(`im-qqbot: 搜图候选已发，记为已发: ${absPath}`);
     }

@@ -32,7 +32,7 @@ function setup(options: { noSteer?: boolean; auditRoot?: string } = {}) {
     reviewMediaReply: (id: string, reviewer: MediaReplyReviewer, timeout?: number, signal?: AbortSignal) =>
       buffers.get(id)?.review(reviewer, timeout, signal) ?? Promise.resolve(undefined),
     clearMediaReview,
-    routeSessionEvent: vi.fn(), routeStreamFrame: vi.fn(),
+    recordSentCaption: vi.fn(), routeSessionEvent: vi.fn(), routeStreamFrame: vi.fn(),
   } satisfies OutboundHandlers;
   const steer = vi.fn();
   const agent = { id: 'different-agent-id', session: { id: sessionId }, ...(options.noSteer ? {} : { steer }) } as unknown as DshAgent;

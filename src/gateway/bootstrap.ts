@@ -326,7 +326,10 @@ export async function bootstrapGateway(
   });
   manager.qqbotService = qqbotService;
   logger.info('im-qqbot: 对外 Cordis 服务 ctx.qqbot 已就绪（支持外部 TTS Provider 与受控媒体投递）');
-  await registerGatewayTools({ ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger });
+  await registerGatewayTools({
+    ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger,
+    recordSentCaption: outbound.recordSentCaption,
+  });
   const modelWatch = startModelWatch({
     bot,
     config,

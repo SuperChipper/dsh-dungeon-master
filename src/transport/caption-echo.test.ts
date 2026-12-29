@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { captionFromArgs, stripCaptionEcho } from './caption-echo.ts';
+import { stripCaptionEcho } from './caption-echo.ts';
 
 describe('stripCaptionEcho', () => {
   const captions = ['才不是大肥鱼！这张给你 🐋'];
@@ -48,17 +48,5 @@ describe('stripCaptionEcho', () => {
 
   it('多条 caption 都会被过滤', () => {
     expect(stripCaptionEcho('第二张', ['第一张', '第二张'])).toBe('');
-  });
-});
-
-describe('captionFromArgs', () => {
-  it('取出 caption 并 trim', () => {
-    expect(captionFromArgs('{"file_path":"C:/a.png","caption":"  hi  "}')).toBe('hi');
-  });
-
-  it('无 caption / 空 caption / 非法 JSON → undefined', () => {
-    expect(captionFromArgs('{"file_path":"C:/a.png"}')).toBeUndefined();
-    expect(captionFromArgs('{"caption":"   "}')).toBeUndefined();
-    expect(captionFromArgs('not json')).toBeUndefined();
   });
 });

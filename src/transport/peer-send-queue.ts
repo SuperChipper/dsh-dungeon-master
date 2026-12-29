@@ -14,7 +14,7 @@ export class PeerSendQueue {
 
   public constructor(private readonly voiceGapMs = 1200) {}
 
-  public run<T>(target: ReplyTarget, send: () => Promise<T>, voice = false): Promise<T> {
+  public run<T>(target: ReplyTarget, send: () => Promise<T>, voice = false, signal?: AbortSignal): Promise<T> {
     if (this.lifetime.signal.aborted) return Promise.reject(new Error('send queue disposed'));
     const key = `${target.scope}:${target.targetId}`;
     let state = this.peers.get(key);
@@ -28,6 +28,7 @@ export class PeerSendQueue {
       this.lifetime.signal.throwIfAborted();
       await this.wait(peer.afterVoiceAt - Date.now());
       this.lifetime.signal.throwIfAborted();
+      signal?.throwIfAborted();
       const value = await send();
       if (voice) peer.afterVoiceAt = Date.now() + this.voiceGapMs;
       return value;

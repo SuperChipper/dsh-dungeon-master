@@ -55,6 +55,18 @@ describe('PeerSendQueue', () => {
     expect(text).toHaveBeenCalledTimes(1);
   });
 
+  it('排队时取消不执行该条发送，也不影响后面的消息', async () => {
+    const q = queue(), controller = new AbortController();
+    const send = vi.fn(async () => {});
+    const first = q.run(target, async () => { controller.abort(); });
+    const pending = q.run(target, send, false, controller.signal);
+    const third = q.run(target, async () => 'ok');
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await first;
+    await expect(third).resolves.toBe('ok');
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('普通文字、媒体的网络调用串行，保留调用顺序', async () => {
     const q = queue(), seen: string[] = [];
     let finish!: () => void;

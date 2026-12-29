@@ -73,6 +73,14 @@ describe('SessionManager voice reply delivery', () => {
     expect(record.voiceReplySentAt).toBeUndefined();
   });
 
+  it.each([{ status: 'duplicate' }, { status: 'unknown' }, { deduped: true }, { sentAsVoice: false }])(
+    '未实际送达的语音不改变后续文字投递方式：%j', async value => {
+      const { handler, exec, record } = setup();
+      await handler({ ...exec, name: 'qqbot_send_file', arguments: { file_path: 'x.mp3' } }, async () => ({ isError: false, value }));
+      expect(record.voiceReplySentAt).toBeUndefined();
+    },
+  );
+
   it('抛错、取消都不把回合误报成语音成功', async () => {
     const { handler, exec, record } = setup();
     await expect(handler(exec, async () => { throw Error('network'); })).rejects.toThrow('network');

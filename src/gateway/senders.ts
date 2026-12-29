@@ -103,17 +103,17 @@ export function createGatewaySenders(deps: GatewaySendersDeps): GatewaySenders {
     return result;
   };
 
-  const rawSendVoice = (target: ReplyTarget, source: { localPath?: string }) =>
-    sendQueue.run(target, () => bot.sendVoice(resolveReplyTarget(target, replyLimiter, false), source), true);
+  const rawSendVoice = (target: ReplyTarget, source: { localPath?: string }, signal?: AbortSignal) =>
+    sendQueue.run(target, () => bot.sendVoice(resolveReplyTarget(target, replyLimiter, false), source), true, signal);
 
   const mediaSender: MediaSenderLike = {
-    sendImage: (target, source, opts) => sendQueue.run(target, () => bot.sendImage(resolveReplyTarget(target, replyLimiter, false), source, opts))
+    sendImage: (target, source, opts, signal) => sendQueue.run(target, () => bot.sendImage(resolveReplyTarget(target, replyLimiter, false), source, opts), false, signal)
       .then(rememberMedia(target, '图片', opts?.content)),
-    sendVideo: (target, source, opts) => sendQueue.run(target, () => bot.sendVideo(resolveReplyTarget(target, replyLimiter, false), source, opts))
+    sendVideo: (target, source, opts, signal) => sendQueue.run(target, () => bot.sendVideo(resolveReplyTarget(target, replyLimiter, false), source, opts), false, signal)
       .then(rememberMedia(target, '视频', opts?.content)),
-    sendVoice: (target, source) => rawSendVoice(target, source)
+    sendVoice: (target, source, signal) => rawSendVoice(target, source, signal)
       .then(rememberMedia(target, '语音', undefined)),
-    sendFile: (target, source, opts) => sendQueue.run(target, () => bot.sendFile(resolveReplyTarget(target, replyLimiter, false), source, opts))
+    sendFile: (target, source, opts, signal) => sendQueue.run(target, () => bot.sendFile(resolveReplyTarget(target, replyLimiter, false), source, opts), false, signal)
       .then(rememberMedia(target, '文件', opts?.content?.trim() ? opts.content : opts?.fileName)),
   };
 

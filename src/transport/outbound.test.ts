@@ -381,8 +381,28 @@ describe('OutboundRouter.routeStreamFrame', () => {
         type: 'tool/call',
         data: { callId, name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/a.png', caption }) },
       });
+      outbound.recordSentCaption(sess.header.id, caption);
       outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId } } } });
     };
+
+    it('PTC 内嵌发送无需顶层工具事件即可过滤配文', async () => {
+      const { outbound, bot } = setup({ record: createRecord(groupTarget) });
+      outbound.recordSentCaption(sess.header.id, caption);
+      outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: caption }] } } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+    });
+
+    it('跳过重复文件的成功结果不能吞掉未送达的新配文', async () => {
+      const { outbound, bot } = setup({ record: createRecord(groupTarget) });
+      outbound.routeSessionEvent(sess, {
+        type: 'tool/call', data: { callId: 'dup', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'a.png', caption }) },
+      });
+      outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId: 'dup' } } } });
+      outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: caption }] } } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, caption);
+    });
 
     it('群聊：发图后复读 caption 的 assistant/message 不再发送', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
@@ -833,6 +853,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
 
       const pending = outbound.armSilentCapture('sess-qq');
       const leakedCaption = '这是咨询期间不该进 captions 的文本';
+      outbound.recordSentCaption(sess.header.id, leakedCaption);
       outbound.routeSessionEvent(sess, {
         type: 'tool/call',
         data: { callId: 'c-file', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/x.png', caption: leakedCaption }) },

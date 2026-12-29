@@ -827,6 +827,7 @@ export class SessionManager {
     interface Result {
       isError?: boolean;
       error?: unknown;
+      value?: { status?: string; sentAsVoice?: boolean; deduped?: boolean };
     }
     const handler = async (exec: Execution, next: () => Promise<Result>): Promise<Result> => {
       const record = exec.agent === undefined ? undefined : this.findByAgent(exec.agent as DshAgent);
@@ -839,6 +840,10 @@ export class SessionManager {
       const sameChat = args?.target === undefined || args.target === '' || args.target === currentTarget;
       const result = await next();
       if (record === undefined || !voice || !sameChat || exec.signal.aborted || result.isError || result.error !== undefined) return result;
+      if (exec.name === 'qqbot_send_file' && result.value) {
+        const { status, sentAsVoice, deduped } = result.value;
+        if ((status !== undefined && status !== 'sent') || deduped || sentAsVoice === false) return result;
+      }
       record.voiceReplySentAt = Date.now();
       this.logger.info(`im-qqbot: 语音已送达，后续文字单独投递 key=${record.sessionKey}`);
       return result;

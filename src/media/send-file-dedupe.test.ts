@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
 import type { SessionManager } from '../session/index.ts';
@@ -34,12 +34,13 @@ function setup() {
   } as unknown as MediaSenderLike;
 
   const manager = {
-    findByAgent: () => ({ replyTarget: { scope: 'group', targetId: 'g1' } }),
+    findByAgent: () => ({ sessionId: 's', replyTarget: { scope: 'group', targetId: 'g1' } }),
   } as unknown as SessionManager;
 
-  registerSendFileTool(ctx, bot, manager, config, logger);
+  const onSent = vi.fn();
+  registerSendFileTool(ctx, bot, manager, config, logger, onSent);
   const definition = definitions.find((d) => d.name === 'qqbot_send_file')!;
-  return { definition, sent };
+  return { definition, sent, onSent, bot };
 }
 
 const dir = mkdtempSync(join(tmpdir(), 'qqbot-sendfile-'));
@@ -63,18 +64,100 @@ describe('qqbot_send_file 重复发送', () => {
     expect(sent).toHaveLength(1);
     expect(first.deduped).toBeUndefined();
     expect(second.deduped).toBe(true);
+    expect(first).toMatchObject({ status: 'sent', captionSent: true, sentAsVoice: false, messageId: 'm1' });
+    expect(second).toMatchObject({ status: 'duplicate', captionSent: false, sentAsVoice: false });
+    expect(second).not.toHaveProperty('fileUuid');
+    expect(second).not.toHaveProperty('messageId');
 
     const text = definition.output.render({}, second)[0]!.text!;
     expect(text).toContain('没有重复发送');
     expect(text).toContain('发一条文字');
   });
 
+  it('两个代理同时提交同一张图时共享结果，省略 as_voice 与显式 false 等效', async () => {
+    const { definition, onSent, bot } = setup();
+    const send = vi.spyOn(bot, 'sendImage').mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { upload: { file_uuid: 'f' } };
+    });
+    const receipts = await Promise.all([
+      definition.execute({ file_path: imagePath, caption: '第一条' }, exec),
+      definition.execute({ file_path: imagePath, as_voice: false, caption: '第二条' }, { ...exec, agent: {} }),
+    ]);
+    expect(receipts.map(r => r.status).sort()).toEqual(['duplicate', 'sent']);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledWith(imagePath, { sessionId: 's', caption: receipts[0]!.status === 'sent' ? '第一条' : '第二条' });
+  });
+
+  it('取消等待者不会中断另一轮正在进行的投递', async () => {
+    const { definition, onSent, bot } = setup();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.spyOn(bot, 'sendImage').mockImplementation(async () => {
+      await gate;
+      return { upload: { file_uuid: 'f' } };
+    });
+    const args = { file_path: imagePath };
+    const original = definition.execute(args, exec);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const controller = new AbortController();
+    const pending = definition.execute(args, { ...exec, signal: controller.signal });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      controller.abort(new Error('stop waiting'));
+      await expect(pending).rejects.toThrow('stop waiting');
+    } finally {
+      release();
+    }
+    await expect(original).resolves.toMatchObject({ status: 'sent' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('不同目标及同路径新版本可分别发送，外发配文不登记到来源会话', async () => {
+    const { definition, onSent, sent } = setup();
+    const args = { file_path: join(dir, 'revision.png'), caption: '送达' };
+    writeFileSync(args.file_path, 'original');
+    await definition.execute({ ...args, target: 'group:g2' }, exec);
+    await definition.execute(args, exec);
+    writeFileSync(args.file_path, 'new version');
+    await definition.execute(args, exec);
+    expect(sent).toHaveLength(3);
+    expect(onSent.mock.calls[0]![1]).toBeUndefined();
+    expect(onSent.mock.calls[1]![1]).toMatchObject({ sessionId: 's', caption: args.caption });
+  });
+
+  it('超时后先核对送达，窗口内不会二次发送或登记配文', async () => {
+    const { definition, onSent, bot } = setup();
+    const send = vi.spyOn(bot, 'sendImage').mockRejectedValue(Error('transport timeout'));
+    const args = { file_path: imagePath, caption: '等确认' };
+    const result = await definition.execute(args, exec);
+    expect(result).toMatchObject({ status: 'unknown', nextAction: 'verify_delivery' });
+    expect(result).not.toHaveProperty('fileUuid');
+    expect(definition.output.render(args, result)[0]!.text).toContain('先核对');
+    await expect(definition.execute(args, exec)).resolves.toEqual(result);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onSent).not.toHaveBeenCalled();
+  });
+
+  it('明确失败时释放占位，取消时不进入发送器', async () => {
+    const { definition, bot } = setup();
+    const send = vi.spyOn(bot, 'sendImage').mockRejectedValueOnce(Error('rejected'));
+    const args = { file_path: imagePath };
+    await expect(definition.execute(args, { ...exec, signal: AbortSignal.abort() })).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    await expect(definition.execute(args, exec)).rejects.toThrow('rejected');
+    await expect(definition.execute(args, exec)).resolves.toMatchObject({ status: 'sent' });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it('窗口过期后可以再发（用户明确要求重发）', async () => {
     const { definition, sent } = setup();
 
     await definition.execute({ file_path: imagePath }, exec);
-    resetRecentSends();
-    const again = await definition.execute({ file_path: imagePath }, exec);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20_100);
+    const again = await definition.execute({ file_path: imagePath }, exec).finally(() => now.mockRestore());
 
     expect(sent).toHaveLength(2);
     expect(again.deduped).toBeUndefined();

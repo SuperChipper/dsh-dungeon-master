@@ -5,7 +5,6 @@ import type { SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
 import { registerSendFileTool, type MediaSenderLike } from './send-file-tool.ts';
 import { registerSpeakTool } from './speak-tool.ts';
-import { captionFromArgs } from '../transport/caption-echo.ts';
 
 interface Definition {
   name: string;
@@ -60,7 +59,6 @@ describe('voice reply delivery guidance', () => {
     expect(text).toContain('本次 caption 未发送');
     expect(text).toContain('需要补充说明时继续正常输出文字');
     expect(text).not.toContain('caption 已随文件发出');
-    expect(captionFromArgs(JSON.stringify(args))).toBeUndefined();
   });
 
   it('图片 caption 只报发送事实，不拖复读提醒的小尾巴', () => {
@@ -71,6 +69,5 @@ describe('voice reply delivery guidance', () => {
     expect(text).not.toContain('caption 已随文件发出');
     expect(text).not.toContain('不输出文字');
     expect(text).not.toContain('语音发送成功后');
-    expect(captionFromArgs(JSON.stringify(args))).toBe('这张给你');
   });
 });

@@ -19,7 +19,7 @@ import { execFileAsync } from '../shared/exec-file.ts';
 import { MEDIA_ROOT } from './media-cleaner.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { isSensitivePath } from '../shared/file-access.ts';
-import { canonical, sensitivePathsApply } from '../shared/tool-guard.ts';
+import { canonical, credentialFile, isOwnerChat, ownerPrivateFilesAllowed, sensitivePathsApply } from '../shared/tool-guard.ts';
 import { replyWindowMs } from '../transport/msgid-cache.ts';
 import { isVoiceFile, VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
 
@@ -42,6 +42,7 @@ const DESCRIPTION =
   'Send an existing local file (image/video/voice/file) to QQ. '
   + 'For image/video/file, put short companion text in `caption` (<=2 sentences, no line breaks/lists; do not repeat it). '
   + 'If nothing else to say after a captioned send, reply with a single `。` (dropped silently; never send an empty reply). '
+  + 'If status is unknown, verify delivery before retrying. A duplicate sends no new caption. '
   + 'Voice audio: ' + VOICE_REPLY_TOOL_HINT;
 
 /** 发送器最小接口（QQBot 实例满足） */
@@ -51,13 +52,14 @@ interface MediaSendResult {
 }
 
 export interface MediaSenderLike {
-  sendImage(target: ReplyTarget, source: { localPath?: string }, opts?: { content?: string }): Promise<MediaSendResult>;
-  sendVideo(target: ReplyTarget, source: { localPath?: string }, opts?: { content?: string }): Promise<MediaSendResult>;
-  sendVoice(target: ReplyTarget, source: { localPath?: string }): Promise<MediaSendResult>;
+  sendImage(target: ReplyTarget, source: { localPath?: string }, opts?: { content?: string }, signal?: AbortSignal): Promise<MediaSendResult>;
+  sendVideo(target: ReplyTarget, source: { localPath?: string }, opts?: { content?: string }, signal?: AbortSignal): Promise<MediaSendResult>;
+  sendVoice(target: ReplyTarget, source: { localPath?: string }, signal?: AbortSignal): Promise<MediaSendResult>;
   sendFile(
     target: ReplyTarget,
     source: { localPath?: string },
     opts?: { fileName?: string; content?: string },
+    signal?: AbortSignal,
   ): Promise<MediaSendResult>;
 }
 
@@ -88,15 +90,63 @@ const MAX_QQ_VOICE_BYTES = 20 * 1024 * 1024;
  * 等一会儿就正常了，不会被永久拦住。
  */
 const RECENT_SEND_TTL_MS = 20_000;
-const recentSends = new Map<string, number>();
+type Receipt =
+  | { status: 'sent'; fileUuid: string; messageId?: string }
+  | { status: 'duplicate'; deduped: true }
+  | { status: 'unknown'; nextAction: 'verify_delivery' };
 
-/** 清掉过期记录后判断这次是不是重复（顺带做一次懒惰清理） */
-function isRecentDuplicate(key: string, now: number): boolean {
-  for (const [k, at] of recentSends) {
-    if (now - at > RECENT_SEND_TTL_MS) recentSends.delete(k);
+const recentSends = new Map<string, { result: Promise<Receipt>; expires: number }>();
+
+/** 同一文件同时到达时共享发送结果。只在完成后开始计时，明确失败不占用去重窗口。 */
+async function deliverOnce(key: string, signal: AbortSignal, send: () => Promise<Receipt>): Promise<Receipt> {
+  signal.throwIfAborted();
+  const now = Date.now();
+  for (const [k, entry] of recentSends) if (now > entry.expires) recentSends.delete(k);
+  const previous = recentSends.get(key);
+  if (previous) {
+    // A second caller can stop waiting without cancelling the original delivery.
+    let cancel!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+    try {
+      const result = await Promise.race([previous.result, aborted]);
+      return result.status === 'sent' ? { status: 'duplicate', deduped: true } : result;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
   }
-  const at = recentSends.get(key);
-  return at !== undefined && now - at <= RECENT_SEND_TTL_MS;
+  const result = Promise.resolve().then(send);
+  const entry = { result, expires: Infinity };
+  recentSends.set(key, entry);
+  try {
+    const receipt = await result;
+    entry.expires = Date.now() + RECENT_SEND_TTL_MS;
+    return receipt;
+  } catch (err) {
+    if (recentSends.get(key) === entry) recentSends.delete(key);
+    throw err;
+  }
+}
+
+// 仅分类送达阶段的网络错误。转码或检查文件失败时还没开始投递。
+async function deliveryReceipt(request: Promise<MediaSendResult>, signal: AbortSignal): Promise<Receipt> {
+  try {
+    const result = await request;
+    return {
+      status: 'sent',
+      fileUuid: result.upload.file_uuid,
+      ...(result.message?.id !== undefined ? { messageId: result.message.id } : {}),
+    };
+  } catch (err) {
+    if (signal.aborted && err === signal.reason) throw err;
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (err instanceof Error && /timeout|timed out|超时|ECONNRESET|EPIPE|UND_ERR_SOCKET|fetch failed/i.test(
+      `${code ?? ''} ${err.name} ${err.message}`,
+    )) return { status: 'unknown', nextAction: 'verify_delivery' };
+    throw err;
+  }
 }
 
 /** 清空去重表（测试用） */
@@ -135,7 +185,7 @@ export function registerSendFileTool(
   config: ImQQBotConfig,
   logger: Logger,
   /** 发送成功后的回调（搜图工具用它把发出去的候选记为已发） */
-  onSent?: (absPath: string) => void,
+  onSent?: (absPath: string, delivered?: { sessionId: string; caption: string }) => void,
 ): void {
   const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
   if (!tools?.register) {
@@ -180,20 +230,26 @@ export function registerSendFileTool(
           target: { type: 'string' },
           fileUuid: { type: 'string' },
           messageId: { type: 'string' },
+          status: { type: 'string', enum: ['sent', 'duplicate', 'unknown'] },
+          nextAction: { type: 'string', enum: ['verify_delivery'] },
+          captionSent: { type: 'boolean' },
           deduped: { type: 'boolean' },
           sentAsVoice: { type: 'boolean' },
         },
-        required: ['fileName', 'fileSize', 'target', 'fileUuid'],
+        required: ['fileName', 'fileSize', 'target', 'status'],
         additionalProperties: false,
       },
       render: (args: unknown, value: unknown): ContentBlock[] => {
-        const v = value as { fileName: string; target: string; deduped?: boolean; sentAsVoice?: boolean };
+        const v = value as { status: Receipt['status']; fileName: string; target: string; deduped?: boolean; sentAsVoice?: boolean };
         const caption = (args as { caption?: unknown } | undefined)?.caption;
-        if (v.deduped === true) {
+        if (v.status === 'unknown') {
+          return [{ type: 'text', text: `${v.fileName} 送达状态未知，请先核对 QQ 记录，勿自动重发。确认未送达后仅补发此文件。` }];
+        }
+        if (v.status === 'duplicate' || v.deduped === true) {
           return [{
             type: 'text',
-            text: `没有重复发送 ${v.fileName} → ${v.target}：二十秒内已经发过同一张，`
-              + 'QQ 里的消息改不了。要补充说明就发一条文字，不要再发同一张图。',
+            text: `没有重复发送 ${v.fileName} → ${v.target}：二十秒内已经发过同一文件，`
+              + 'QQ 里的消息改不了。要补充说明就发一条文字，不要再发同一文件。',
           }];
         }
         const voiceDelivered = v.sentAsVoice === true || (v.sentAsVoice !== false && isVoiceFile(v.fileName));
@@ -215,36 +271,47 @@ export function registerSendFileTool(
       },
     },
     async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<Record<string, unknown>> {
-      const { file_path, target, caption, as_voice } = args as SendFileArgs;
+      exec.signal.throwIfAborted();
+      const { file_path, target, caption, as_voice } = (args ?? {}) as SendFileArgs;
+      if (target !== undefined && typeof target !== 'string') throw new Error('qqbot_send_file: 发送到当前会话请省略 target');
+      if (as_voice !== undefined && typeof as_voice !== 'boolean') throw new Error('qqbot_send_file: as_voice 必须是布尔值');
       if (typeof file_path !== 'string' || file_path.length === 0) {
         throw new Error('qqbot_send_file: `file_path` must be a non-empty string');
       }
-      const captionText = typeof caption === 'string' && caption.trim().length > 0 ? caption.trim() : undefined;
+      const captionText = typeof caption === 'string' ? caption.trim() || undefined : undefined;
 
       // 1. 解析发送目标：显式 target > 当前会话（exec.agent → SessionRecord）
+      const caller = exec.agent === undefined ? undefined : manager.findByAgent(exec.agent as DshAgent);
+      const trusted = caller !== undefined
+        && manager.toolAccess?.isFullAccess({ scope: caller.scope, peerId: caller.peerId }) === true;
       let replyTarget: ReplyTarget | undefined;
       if (target !== undefined && target !== '') {
         replyTarget = parseTarget(target);
         if (replyTarget === undefined) {
           throw new Error(`qqbot_send_file: target 格式错误，需要 c2c:openid 或 group:openid，收到: ${target}`);
         }
-      } else if (exec.agent !== undefined) {
-        replyTarget = manager.findByAgent(exec.agent as DshAgent)?.replyTarget;
+      } else {
+        replyTarget = caller?.replyTarget;
       }
       if (replyTarget === undefined) {
         throw new Error('qqbot_send_file: 无法确定发送目标，请显式传 target 参数');
       }
-      replyTarget = withFreshReplyTarget(replyTarget);
+      const sameChat = caller?.replyTarget.scope === replyTarget.scope && caller.replyTarget.targetId === replyTarget.targetId;
+      if (caller && config.toolAccess?.enabled && !trusted && !sameChat) {
+        throw new Error('qqbot_send_file: 受限会话仅可发回当前会话，请省略 target。');
+      }
+      replyTarget = withFreshReplyTarget(sameChat ? caller.replyTarget : replyTarget);
 
       // 2. 校验文件 + 路径白名单
-      const absPath = resolve(file_path);
-      if (!isPathAllowed(absPath, config.sendFile, cwd)) {
+      const absPath = resolve(cwd, file_path);
+      const privateReply = sameChat && ownerPrivateFilesAllowed(caller, config)
+        && replyTarget.scope === 'c2c' && replyTarget.targetId === caller?.peerId;
+      if (isOwnerChat(caller, config) && credentialFile(absPath, config)) {
+        throw new Error('qqbot_send_file: 不能发送凭据文件或敏感目录中的文件。');
+      }
+      if (!privateReply && !isPathAllowed(absPath, config.sendFile, cwd)) {
         throw new Error(`qqbot_send_file: file_path 不在允许的目录内: ${absPath}`);
       }
-      // 白名单会话不拦，和 tools.guard 一致；本机会话和显式 target 的调用查不到 QQ 会话，照拦
-      const caller = exec.agent === undefined ? undefined : manager.findByAgent(exec.agent as DshAgent);
-      const trusted = caller !== undefined
-        && manager.toolAccess?.isFullAccess({ scope: caller.scope, peerId: caller.peerId }) === true;
       if (sensitivePathsApply(config, trusted) && (isSensitivePath(absPath, config) || isSensitivePath(canonical(absPath), config))) {
         throw new Error(`qqbot_send_file: file_path 位于敏感目录，禁止访问: ${absPath}`);
       }
@@ -268,95 +335,81 @@ export function registerSendFileTool(
         throw new Error(`qqbot_send_file: as_voice=true 不适用于图片或视频文件: ${fileName}`);
       }
 
-      // 20 秒内已经发过同一文件（同发送模式）：不重复发，只回一条说明（QQ 不能撤回重发）
-      const dedupeKey = `${targetLabel}|${absPath}${as_voice === undefined ? '' : `|voice=${as_voice}`}`;
-      if (isRecentDuplicate(dedupeKey, Date.now())) {
-        logger.info(`im-qqbot: qqbot_send_file 跳过 20 秒内的重复发送 ${fileName}`);
-        return {
-          fileName,
-          fileSize: info.size,
-          target: targetLabel,
-          fileUuid: 'duplicate-skipped',
-          deduped: true,
-        };
-      }
-
-      let result: MediaSendResult;
-      if (sendAsVoice) {
-        if (captionText !== undefined) {
-          logger.warn('im-qqbot: qqbot_send_file 语音消息不支持 caption，已忽略');
-        }
-        let voicePath = absPath;
-        let tempVoicePath: string | undefined;
-        try {
-          if (as_voice === true && !DIRECT_VOICE_EXTS.has(ext)) {
-            const voiceTmpDir = join(resolveTmpDir(config), 'voice');
-            await mkdir(voiceTmpDir, { recursive: true });
-            const converted = join(voiceTmpDir, `send-${randomUUID()}.mp3`);
-            const ffmpegBin = manager.ffmpegPath || config.video?.ffmpegPath?.trim() || 'ffmpeg';
-            try {
-              await execFileAsync(
-                ffmpegBin,
-                ['-hide_banner', '-loglevel', 'error', '-y', '-i', absPath, '-vn', '-codec:a', 'libmp3lame', '-q:a', '4', converted],
-                { timeout: 120_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, signal: exec.signal },
-              );
-              if (existsSync(converted)) {
-                voicePath = converted;
-                tempVoicePath = converted;
-              }
-            } catch (err) {
-              if (exec.signal.aborted) throw err;
-              await rm(converted, { force: true }).catch(() => {});
-              if (!isVoiceFile(fileName)) {
-                throw new Error(
-                  `qqbot_send_file: 将 ${fileName} 转为语音 MP3 失败（需要 ffmpeg）: ${err instanceof Error ? err.message : String(err)}`,
+      const opts = captionText !== undefined ? { content: captionText } : undefined;
+      const identity = canonical(absPath);
+      const key = JSON.stringify([config.appId, targetLabel, identity, info.size, info.mtimeMs, sendAsVoice]);
+      const receipt = await deliverOnce(key, exec.signal, async () => {
+        exec.signal.throwIfAborted();
+        if (sendAsVoice) {
+          if (captionText !== undefined) {
+            logger.warn('im-qqbot: qqbot_send_file 语音消息不支持 caption，已忽略');
+          }
+          let voicePath = absPath;
+          let tempVoicePath: string | undefined;
+          try {
+            if (as_voice === true && !DIRECT_VOICE_EXTS.has(ext)) {
+              const voiceTmpDir = join(resolveTmpDir(config), 'voice');
+              await mkdir(voiceTmpDir, { recursive: true });
+              const converted = join(voiceTmpDir, `send-${randomUUID()}.mp3`);
+              const ffmpegBin = manager.ffmpegPath || config.video?.ffmpegPath?.trim() || 'ffmpeg';
+              try {
+                await execFileAsync(
+                  ffmpegBin,
+                  ['-hide_banner', '-loglevel', 'error', '-y', '-i', absPath, '-vn', '-codec:a', 'libmp3lame', '-q:a', '4', converted],
+                  { timeout: 120_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, signal: exec.signal },
                 );
+                if (existsSync(converted)) {
+                  voicePath = converted;
+                  tempVoicePath = converted;
+                }
+              } catch (err) {
+                await rm(converted, { force: true }).catch(() => {});
+                exec.signal.throwIfAborted();
+                if (!isVoiceFile(fileName)) {
+                  throw new Error(
+                    `qqbot_send_file: 将 ${fileName} 转为语音 MP3 失败（需要 ffmpeg）: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                }
+                logger.warn(`im-qqbot: qqbot_send_file 转码 MP3 失败，尝试直接发送原音频 (${fileName}): ${err instanceof Error ? err.message : String(err)}`);
               }
-              logger.warn(`im-qqbot: qqbot_send_file 转码 MP3 失败，尝试直接发送原音频 (${fileName}): ${err instanceof Error ? err.message : String(err)}`);
+            }
+            const voiceInfo = await stat(voicePath);
+            if (voiceInfo.size > MAX_QQ_VOICE_BYTES) {
+              throw new Error(
+                `qqbot_send_file: 语音文件体积 ${(voiceInfo.size / (1024 * 1024)).toFixed(1)}MB 超过 QQ 语音 20MB 上限，可改传 as_voice=false 按文件发送`,
+              );
+            }
+            exec.signal.throwIfAborted();
+            return await deliveryReceipt(bot.sendVoice(replyTarget, { localPath: voicePath }, exec.signal), exec.signal);
+          } finally {
+            if (tempVoicePath !== undefined) {
+              await rm(tempVoicePath, { force: true }).catch(() => {});
             }
           }
-          const voiceInfo = await stat(voicePath);
-          if (voiceInfo.size > MAX_QQ_VOICE_BYTES) {
-            throw new Error(
-              `qqbot_send_file: 语音文件体积 ${(voiceInfo.size / (1024 * 1024)).toFixed(1)}MB 超过 QQ 语音 20MB 上限，可改传 as_voice=false 按文件发送`,
-            );
-          }
-          result = await bot.sendVoice(replyTarget, { localPath: voicePath });
-        } finally {
-          if (tempVoicePath !== undefined) {
-            await rm(tempVoicePath, { force: true }).catch(() => {});
-          }
+        } else if (IMAGE_EXTS.has(ext)) {
+          return deliveryReceipt(bot.sendImage(replyTarget, source, opts, exec.signal), exec.signal);
+        } else if (VIDEO_EXTS.has(ext)) {
+          return deliveryReceipt(bot.sendVideo(replyTarget, source, opts, exec.signal), exec.signal);
+        } else {
+          return deliveryReceipt(bot.sendFile(replyTarget, source, { fileName, ...opts }, exec.signal), exec.signal);
         }
-      } else if (IMAGE_EXTS.has(ext)) {
-        result = await bot.sendImage(replyTarget, source, captionText !== undefined ? { content: captionText } : undefined);
-      } else if (VIDEO_EXTS.has(ext)) {
-        result = await bot.sendVideo(replyTarget, source, captionText !== undefined ? { content: captionText } : undefined);
-      } else {
-        result = await bot.sendFile(replyTarget, source, {
-          fileName,
-          ...(captionText !== undefined ? { content: captionText } : {}),
-        });
-      }
+      });
+      const file = { fileName, fileSize: info.size, target: targetLabel };
+      if (receipt.status === 'unknown') return { ...file, ...receipt };
+      if (receipt.status === 'duplicate') return { ...file, ...receipt, sentAsVoice: false, captionSent: false };
+      const captionSent = !sendAsVoice && captionText !== undefined;
 
       logger.info(
         `im-qqbot: qqbot_send_file 发送 ${fileName} (${info.size} bytes${sendAsVoice ? ', voice' : ''}) → ${replyTarget.scope}:${replyTarget.targetId}`
         + (captionText !== undefined && !sendAsVoice ? `，caption ${captionText.length} 字` : ''),
       );
-      recentSends.set(dedupeKey, Date.now());
       try {
-        onSent?.(absPath);
+        onSent?.(absPath, captionSent && sameChat ? { sessionId: caller.sessionId, caption: captionText } : undefined);
       } catch (err) {
         logger.warn(`im-qqbot: qqbot_send_file 发送后回调失败: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      return {
-        fileName,
-        fileSize: info.size,
-        target: `${replyTarget.scope}:${replyTarget.targetId}`,
-        fileUuid: result.upload.file_uuid,
-        ...(result.message?.id !== undefined ? { messageId: result.message.id } : {}),
-        sentAsVoice: sendAsVoice,
-      };
+      return { ...file, ...receipt, sentAsVoice: sendAsVoice, captionSent };
     },
   };
 
