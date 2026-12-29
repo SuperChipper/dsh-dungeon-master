@@ -109,26 +109,32 @@ describe('group memory history cursor', () => {
     expect(isBotMemoryEntry({ senderId: 'u1' })).toBe(false);
   });
 
-  it('resolveBotSenderName 按 非默认人设名 > 配置别名 > 默认人设别名 > bot 取值并忽略「默认」', () => {
-    expect(resolveBotSenderName('g1', ['大肥鱼；小肥鱼'], {
-      current: () => ({ name: '哈基米', names: ['猫猫'] }),
-      defaultPersona: () => ({ name: '默认', names: ['默认别名'] }),
+  it('归档署名只用当前人设的显示名、别名或 ID，不混入其他人设', () => {
+    expect(resolveBotSenderName('g1', {
+      current: () => ({ id: 'cat', name: '哈基米', names: ['猫猫'], prompt: 'p' }),
+      defaultPersona: () => ({ id: 'default', name: '默认', names: ['默认别名'], prompt: 'p' }),
     })).toBe('哈基米');
 
-    expect(resolveBotSenderName('g1', ['  ', '大肥鱼；小肥鱼'], {
-      current: () => ({ name: '默认', names: [] }),
-      defaultPersona: () => ({ name: '默认', names: ['默认别名'] }),
-    })).toBe('大肥鱼');
+    expect(resolveBotSenderName('g1', {
+      current: () => ({ id: 'cat', name: '默认', names: [], prompt: 'p' }),
+      defaultPersona: () => ({ id: 'default', name: '默认', names: ['默认别名'], prompt: 'p' }),
+    })).toBe('cat');
+  });
 
-    expect(resolveBotSenderName('g1', [], {
+  it('未选时读取对应场景默认人设，默认占位符不用于署名', () => {
+    expect(resolveBotSenderName('g1', {
       current: () => undefined,
-      defaultPersona: () => ({ name: '默认', names: ['  ', '肥鱼'] }),
+      defaultPersona: () => ({ id: 'default', name: '默认', names: ['  ', '肥鱼'], prompt: 'p' }),
     })).toBe('肥鱼');
 
-    expect(resolveBotSenderName('g1', [], {
-      current: () => undefined,
-      defaultPersona: () => ({ name: '默认', names: [] }),
-    })).toBe('bot');
+    const store = {
+      defaultPersona: (scope?: string) => ({
+        id: 'default', name: scope === 'c2c' ? '私聊署名' : '默认', names: [], prompt: 'p',
+      }),
+    };
+    expect(resolveBotSenderName('g1', store)).toBe('bot');
+    expect(resolveBotSenderName('u1', store, 'c2c')).toBe('私聊署名');
+    expect(resolveBotSenderName('u2')).toBe('bot');
   });
 
   it('readGroupMessagesAfter 支持 includeSelf=false 过滤 bot 消息且不挤占 limit 配额', () => {

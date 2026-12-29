@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 import yaml from 'js-yaml';
 import { writeTextAtomic } from '../shared/atomic-fs.ts';
+import { removeLegacyReplyNames } from './config-projection.ts';
 
 /** 凭据结果 */
 export interface SetupCredentials {
@@ -168,9 +169,11 @@ export function updateProfileConfig(
         if (key === 'appId' || key === 'appSecret') continue;
         next[key] = value;
       }
+      removeLegacyReplyNames(next);
       entry.config = next;
     } else {
       const { appId: _a, appSecret: _s, ...rest } = configPatch;
+      removeLegacyReplyNames(rest);
       entries.push({ id: 'im-qqbot', config: rest });
     }
 

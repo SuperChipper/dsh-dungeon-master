@@ -16,7 +16,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import type { Logger } from '../types.ts';
-import { configForPanel, restoreHiddenFields } from './config-projection.ts';
+import { configForPanel, removeLegacyReplyNames, restoreHiddenFields } from './config-projection.ts';
 import type { BindingService } from './binding-service.ts';
 import {
   persistCredentialsToProfile,
@@ -629,6 +629,7 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
     return;
   }
   const submitted = body as Record<string, unknown>;
+  removeLegacyReplyNames(submitted);
 
   // 白名单与凭据/只读字段拦截
   for (const key of Object.keys(submitted)) {

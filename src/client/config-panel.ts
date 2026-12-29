@@ -12,7 +12,7 @@
  * 宿主白名单 + Schema 校验 → 最小写入 profile patch → HMR 重载生效。
  *
  * 字段策略：只开放用户必要的配置；cwd 只读展示；超时与性能调优
- * 类字段走 profile patch / 环境变量。
+ * 类字段走 profile patch / 环境变量。回复欲望只提交现有打分与窗口设置，忽略旧面板的别名。
  */
 import { createElement, useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { BIND_CONFIG_PATH } from '../shared/bind-protocol.ts';

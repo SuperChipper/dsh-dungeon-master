@@ -1,5 +1,6 @@
 ---
 name: 哈基米
+stickerPrefix: cat
 names:
   - 哈基米
   - 吉米

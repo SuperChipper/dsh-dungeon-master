@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ConfigSchema } from '../config.ts';
 import {
   filterAndRankCatalogGroups,
   findCatalogModel,
@@ -31,6 +32,13 @@ import {
 } from '../client/config-panel/types.ts';
 
 describe('config-panel helpers', () => {
+  it('修改回复欲望阈值时不回写旧服务端返回的别名', () => {
+    const current = ConfigSchema({} as never).replyDesire;
+    const initial = { replyDesire: { ...current, names: ['legacy'] } };
+    const edited = { replyDesire: { ...initial.replyDesire, threshold: 0.73 } };
+    expect(normalizeChangedConfig(edited, initial)).toEqual({ replyDesire: { ...current, threshold: 0.73 } });
+  });
+
   it('轮中消息策略仅在短时插话模式下提交编辑的窗口，切换后沿用原值', () => {
     expect(TURN_MESSAGE_OPTIONS.map(o => o.value)).toEqual(['queue', 'steer', 'window']);
     expect(summarizeTurnMessages({})).toBe('短时插话');

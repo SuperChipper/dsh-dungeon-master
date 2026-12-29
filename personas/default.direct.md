@@ -1,5 +1,6 @@
 ---
-name: 默认
+name: 大肥鱼
+stickerPrefix: fish
 names:
   - 大肥鱼
   - 小肥鱼

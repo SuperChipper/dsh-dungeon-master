@@ -13,7 +13,7 @@ import {
   qqbotMemoryDir,
   sanitizeStorageKey,
 } from '../shared/paths.ts';
-import { DEFAULT_PERSONA_NAME } from './persona-store.ts';
+import { DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME, resolvePersonaNames, type PersonaIdentity } from './persona-store.ts';
 import type { ChatScope, RawAttachment } from '../types.ts';
 
 /** 群消息里的图片（只存 QQ 下发的 URL，真正用到时再下载） */
@@ -54,8 +54,8 @@ export interface BotGroupMessageInput {
 }
 
 export interface BotPersonaNameSource {
-  current?(peerId: string, scope?: 'c2c' | 'group'): { name: string; names: readonly string[] } | undefined;
-  defaultPersona?(scope?: 'c2c' | 'group'): { name: string; names: readonly string[] } | undefined;
+  current?(peerId: string, scope?: ChatScope): PersonaIdentity | undefined;
+  defaultPersona?(scope?: ChatScope): PersonaIdentity | undefined;
 }
 
 let botMessageSeq = 0;
@@ -86,39 +86,15 @@ export function extractSentMessageId(result: unknown, now: number = Date.now()):
   return `bot-${now}-${botMessageSeq}`;
 }
 
-/** 解析 bot 在某个群当前显示的称呼（非默认人设名 > 配置别名 > 默认人设别名 > 'bot'） */
+/** 群聊和私聊各取生效人设的第一个实际称呼，避免归档署名为默认占位符。 */
 export function resolveBotSenderName(
   peerId: string,
-  configuredNames: readonly string[] | undefined,
   personaStore?: BotPersonaNameSource,
   scope: ChatScope = 'group',
 ): string {
-  const firstTrimmed = (values: readonly string[] | undefined): string | undefined =>
-    values?.map((v) => v.trim()).find((v) => v !== '');
-
-  const current = personaStore?.current?.(peerId, scope);
-  if (current !== undefined) {
-    const display = current.name.trim();
-    if (display !== '' && display !== DEFAULT_PERSONA_NAME) return display;
-    const alias = firstTrimmed(current.names);
-    if (alias !== undefined) return alias;
-  }
-
-  const configured = (configuredNames ?? [])
-    .flatMap((name) => name.split(/[;；,，、\s]+/))
-    .map((name) => name.trim())
-    .find((name) => name !== '');
-  if (configured !== undefined) return configured;
-
-  const fallback = personaStore?.defaultPersona?.(scope);
-  if (fallback !== undefined) {
-    const alias = firstTrimmed(fallback.names);
-    if (alias !== undefined) return alias;
-    const display = fallback.name.trim();
-    if (display !== '' && display !== DEFAULT_PERSONA_NAME) return display;
-  }
-
-  return 'bot';
+  const persona = personaStore?.current?.(peerId, scope) ?? personaStore?.defaultPersona?.(scope);
+  return resolvePersonaNames(persona)
+    .find((name) => name !== DEFAULT_PERSONA_NAME && name.toLowerCase() !== DEFAULT_PERSONA_ID) ?? 'bot';
 }
 
 interface GroupMemoryCacheEntry {

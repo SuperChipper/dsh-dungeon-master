@@ -22,7 +22,7 @@ export type GatewayBotSendLike = Pick<
 
 export interface GatewaySendersDeps {
   bot: GatewayBotSendLike;
-  config: Pick<ImQQBotConfig, 'appId' | 'replyDesire'>;
+  config: Pick<ImQQBotConfig, 'appId'>;
   manager: { personaStore?: BotPersonaNameSource };
   selfSent: Pick<SelfSentIndex, 'record'>;
 }
@@ -57,7 +57,7 @@ export function createGatewaySenders(deps: GatewaySendersDeps): GatewaySenders {
     if (!target.targetId) return;
     appendBotMessage(config.appId, target.scope, target.targetId, {
       content,
-      senderName: resolveBotSenderName(target.targetId, config.replyDesire?.names, manager.personaStore, target.scope),
+      senderName: resolveBotSenderName(target.targetId, manager.personaStore, target.scope),
       result,
     });
   };

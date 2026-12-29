@@ -1,5 +1,6 @@
 ---
 name: 大肥龙
+stickerPrefix: dragon
 names:
   - 大肥龙
   - 肥龙

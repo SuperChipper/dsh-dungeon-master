@@ -9,7 +9,7 @@ import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Service, type Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
-import type { PersonaSwitchState } from '../features/persona-store.ts';
+import { resolvePersonaNames, type PersonaSwitchState } from '../features/persona-store.ts';
 import type { ScopedAgent, SessionToolScope } from '../features/session-tool-scope.ts';
 import type { ModelRoute } from '../model/types.ts';
 import type { PeerScheduleBinding } from '../session/schedule-migration.ts';
@@ -572,7 +572,7 @@ export class QQBotService extends Service {
     if (requestedPersona !== '') {
       const resolved = this.resolvePersona(requestedPersona, 'c2c');
       personas = resolved !== undefined
-        ? [...new Set([resolved.id, resolved.name, ...resolved.names].map((s) => s.trim()).filter(Boolean))]
+        ? resolvePersonaNames(resolved)
         : [requestedPersona];
     }
     const queryCtx: NoteQueryContext = {

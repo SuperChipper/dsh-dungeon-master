@@ -605,18 +605,55 @@ describe('bind-routes', () => {
     expect(updates).toHaveLength(0);
   });
 
-  it('POST config：replyDesire 通过校验并写入', async () => {
+  it('旧 replyDesire 可加载，GET 不回传别名，不修改当前配置', async () => {
+    const replyDesire = { enabled: true, names: ['legacy'], threshold: 0.72 };
+    expect(ConfigSchema({ replyDesire } as never).replyDesire).toMatchObject({ enabled: true, threshold: 0.72 });
+    expect(ConfigSchema({} as never).replyDesire).not.toHaveProperty('names');
+    const { routes } = createHarness({ currentConfig: () => ({ replyDesire }) });
+    const res = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('GET', { host: '127.0.0.1:3080' }), res);
+    expect(res.statusCode).toBe(200);
+    expect(json(res)).toEqual({ config: { replyDesire: { enabled: true, threshold: 0.72 } } });
+    expect(replyDesire.names).toEqual(['legacy']);
+  });
+
+  it('POST config：旧面板提交 replyDesire 时丢弃别名，保留其余字段', async () => {
     const updates: Array<Record<string, unknown>> = [];
     const { routes } = createHarness({ onUpdateConfig: (config) => { updates.push(config); return true; } });
     const res = fakeRes();
     await invoke(
       routes.get(BIND_CONFIG_PATH),
       fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
-        '{"replyDesire":{"enabled":true,"threshold":0.5,"names":["大肥鱼"],"engagedMs":90000,"engagedMaxTurns":8}}'),
+        '{"replyDesire":{"enabled":true,"threshold":0.5,"names":["legacy"],"engagedMs":90000,"engagedMaxTurns":8}}'),
       res,
     );
     expect(res.statusCode).toBe(200);
-    expect(updates[0]).toMatchObject({ replyDesire: { enabled: true, threshold: 0.5, names: ['大肥鱼'] } });
+    expect(updates[0]).toMatchObject({ replyDesire: { enabled: true, threshold: 0.5 } });
+    expect(updates[0]).not.toHaveProperty('replyDesire.names');
+  });
+
+  it('POST config：最小写入清理旧别名，仅提交别名不重置打分参数或固化默认值', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im-qqbot-reply-upgrade-'));
+    try {
+      const patchPath = join(dir, 'cordis.patch.yml');
+      const settings = { enabled: true, threshold: 0.74, judge: { timeoutMs: 9000 } };
+      const sibling = { id: 'other', config: { replyDesire: { names: ['unrelated'] } } };
+      const { routes } = createHarness({ profileDir: dir });
+      for (const prior of [settings, {}]) {
+        const config = { replyDesire: { ...prior, names: ['legacy'] }, historyLimit: 9 };
+        writeFileSync(patchPath, yaml.dump([{ id: 'im-qqbot', config }, sibling]), 'utf8');
+        const res = fakeRes();
+        await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' },
+          JSON.stringify({ requireMention: true, replyDesire: { names: ['ignored'] } })), res);
+        expect(res.statusCode).toBe(200);
+        expect(yaml.load(readFileSync(patchPath, 'utf8'))).toEqual([
+          { id: 'im-qqbot', config: { historyLimit: 9, requireMention: true, ...(prior === settings ? { replyDesire: settings } : {}) } },
+          sibling,
+        ]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('POST config：replyDesire.judge 通过校验，没传的字段补默认值', async () => {
@@ -626,7 +663,7 @@ describe('bind-routes', () => {
     await invoke(
       routes.get(BIND_CONFIG_PATH),
       fakeReq('POST', { host: '127.0.0.1:3080', 'content-type': 'application/json' },
-        '{"replyDesire":{"enabled":true,"threshold":0.6,"names":[],"engagedMs":90000,"engagedMaxTurns":8,'
+        '{"replyDesire":{"enabled":true,"threshold":0.6,"engagedMs":90000,"engagedMaxTurns":8,'
         + '"judge":{"enabled":true,"model":"deepseek-v4-flash","debounceMs":3000}}}'),
       res,
     );

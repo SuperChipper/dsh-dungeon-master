@@ -1,6 +1,15 @@
 /** 表单不会编辑的字段。读取时脱敏，写入时只对已提交的配置组回填。 */
 type Fields = Record<string, unknown>;
 
+/** 兼容旧面板和旧 patch。只删别名，避免空组经 Schema 补默认值覆盖已有设置。 */
+export function removeLegacyReplyNames(config: Fields): void {
+  const value = config.replyDesire;
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !('names' in value)) return;
+  const { names: _names, ...rest } = value;
+  if (Object.keys(rest).length) config.replyDesire = rest;
+  else delete config.replyDesire;
+}
+
 function withoutLegacySpeakFields(value: Fields): Fields {
   const { elevenlabs, deepseek, gsvUrl, gsvSpeed, ...speak } = value;
   return speak;
@@ -8,6 +17,7 @@ function withoutLegacySpeakFields(value: Fields): Fields {
 
 export function configForPanel(current: Fields): Fields {
   const { appSecret, sing, asr, notes, ...config } = current;
+  removeLegacyReplyNames(config);
   if (asr !== undefined) {
     const { fallback, ...rest } = asr as Fields;
     config.asr = {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Logger } from '../types.ts';
-import { DEFAULT_PERSONA_ID, parsePersona, PersonaStore, resolvePersonasDir } from './persona-store.ts';
+import { DEFAULT_PERSONA_ID, parsePersona, PersonaStore, resolvePersonaNames, resolvePersonasDir, resolveStickerPrefix } from './persona-store.ts';
 
 function setup() {
   const base = mkdtempSync(join(tmpdir(), 'qqbot-persona-'));
@@ -18,7 +18,7 @@ function setup() {
 describe('parsePersona', () => {
   it('读文件头的 name、names，正文作为 prompt；支持可选 voiceId 且空值不挂载属性', () => {
     const persona = parsePersona('maid', '---\nname: 冷面女仆\nnames: [女仆, 小女仆]\n---\n【身份】女仆\n');
-    expect(persona).toEqual({ id: 'maid', name: '冷面女仆', names: ['女仆', '小女仆'], prompt: '【身份】女仆' });
+    expect(persona).toEqual({ id: 'maid', name: '冷面女仆', names: ['女仆', '小女仆'], stickerPrefix: 'maid', prompt: '【身份】女仆' });
     expect('voiceId' in persona).toBe(false);
 
     const voiced = parsePersona('maid', '---\nname: 冷面女仆\nvoiceId: "  voice_abc123  "\n---\n【身份】女仆\n');
@@ -26,6 +26,37 @@ describe('parsePersona', () => {
 
     const emptyVoice = parsePersona('maid', '---\nname: 冷面女仆\nvoiceId: "   "\n---\n【身份】女仆\n');
     expect('voiceId' in emptyVoice).toBe(false);
+  });
+
+  it('人设显示名、别名、ID 去重，忽略空项与大小写差异并保留首次写法', () => {
+    const persona = parsePersona('Maid', '---\nname: 小白\nnames: [小白, " 白白 ", " ", MAID, maid]\n---\n正文');
+    expect(resolvePersonaNames(persona)).toEqual(['小白', '白白', 'MAID']);
+    expect(resolvePersonaNames(parsePersona('maid', '正文'))).toEqual(['maid']);
+    expect(resolvePersonaNames(undefined)).toEqual([]);
+  });
+
+  it('群聊唤醒只用文件头里声明的称呼，ID 可被显式列作别名', () => {
+    expect(resolvePersonaNames(parsePersona('default', '只有正文'), { includeId: false })).toEqual([]);
+    const sameName = parsePersona('white-dragon', '---\nname: white-dragon\n---\n正文');
+    expect(resolvePersonaNames(sameName, { includeId: false })).toEqual(['white-dragon']);
+    const aliasesOnly = parsePersona('soft-whale', '---\nnames: [小白, 白白]\n---\n正文');
+    expect(resolvePersonaNames(aliasesOnly, { includeId: false })).toEqual(['小白', '白白']);
+    expect(resolvePersonaNames(aliasesOnly)).toEqual(['小白', '白白', 'soft-whale']);
+    const explicit = parsePersona('white-dragon', '---\nname: 白龙\nnames: [白龙, white-dragon]\n---\n正文');
+    expect(resolvePersonaNames(explicit, { includeId: false })).toEqual(['白龙', 'white-dragon']);
+  });
+
+  it('表情前缀与语音同时生效；没有前缀取 id，路径与非法 id 不进入文件名', () => {
+    const persona = parsePersona('maid', '---\nstickerPrefix: "  Ｍ 小白___ "\nvoiceId: voice_test\n---\n正文');
+    expect(persona).toMatchObject({ stickerPrefix: 'M_小白', voiceId: 'voice_test' });
+    expect(resolveStickerPrefix(persona)).toBe('M_小白');
+    expect(parsePersona('maid', '---\nstickerPrefix: ../tmp\n---\n正文').stickerPrefix).toBe('maid');
+    for (const stickerPrefix of ['../dir', '..\\dir', 'C:drive', '／tmp', 'abc\u0000def', 'NUL', '___', '']) {
+      expect(resolveStickerPrefix({ id: 'cat-dm', stickerPrefix })).toBe('cat-dm');
+    }
+    expect(resolveStickerPrefix({ id: '../../x' })).toBe(DEFAULT_PERSONA_ID);
+    expect(resolveStickerPrefix(undefined)).toBe(DEFAULT_PERSONA_ID);
+    expect(resolveStickerPrefix({ id: '燕'.repeat(31) + '_a' })).toBe('燕'.repeat(31));
   });
 
   it('没有文件头时用文件名，CRLF 也能解析', () => {
@@ -164,12 +195,14 @@ describe('PersonaStore', () => {
     expect(store.current('g1', 'group')).toBeUndefined();
     expect(store.defaultPersona('group')).toEqual({
       id: DEFAULT_PERSONA_ID,
+      stickerPrefix: DEFAULT_PERSONA_ID,
       name: '默认',
       names: ['大肥鱼', '小肥鱼'],
       prompt: '默认群聊正文',
     });
     expect(store.defaultPersona('c2c')).toEqual({
       id: DEFAULT_PERSONA_ID,
+      stickerPrefix: DEFAULT_PERSONA_ID,
       name: '默认',
       names: ['大肥鱼'],
       prompt: '默认私聊正文',

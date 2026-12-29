@@ -218,10 +218,10 @@ function scoreSticker(input: DesireInput, stickerId: string): DesireResult {
   return { score: Math.min(1, score), reasons, mode: 'sticker', stickerId };
 }
 
-/** 昵称按子串匹配：设置页里顺手敲的「大肥鱼；」「a, b」会让整条永远匹配不上，先按分隔符拆开 */
+/** 兼容人设里以标点分隔的别名，带空格的显示名按完整短语匹配。 */
 export function splitNames(names: readonly string[]): string[] {
   return names
-    .flatMap((name) => name.split(/[;；,，、\s]+/))
+    .flatMap((name) => name.split(/[;；,，、\r\n]+/))
     .map((name) => name.trim().toLowerCase())
     .filter((name) => name !== '');
 }

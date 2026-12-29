@@ -3,7 +3,7 @@
  *
  * ~/.dsh-qqbot/personas/<id>.md，放进目录就能选，不用改配置也不用重载；每次都重新读目录，
  * 改文件下一轮就生效。文件头可写 name（显示名）和 names（群里叫 bot 的称呼），正文就是整段 system prompt。
- * 不选就用配置里的 groupPrompt / directPrompt，这个「默认」人设没有文件。
+ * 未选时优先读取对应场景的 default 人设；仅提示词可回退至 groupPrompt / directPrompt。
  *
  * 除了选中谁，还按「聊天 + 人设」记 sessionId：只换 prompt 没用，旧回复的语气会盖过新人设，
  * 所以每个人设有自己的会话，切回来接着聊。
@@ -37,11 +37,46 @@ export interface PersonaTransitionRecord {
 export interface Persona {
   id: string;
   name: string;
-  /** 群里叫 bot 的称呼；空 = 沿用 replyDesire.names */
+  /** 未声明 name 时界面用文件 ID 代显，该占位符不用于群聊点名。 */
+  nameFromId?: boolean;
+  /** 显示名和 ID 以外的称呼 */
   names: string[];
+  /** 自动收藏表情用的文件名前缀（不含结尾分隔符），默认取人设 ID。 */
+  stickerPrefix?: string;
   /** 可选 ElevenLabs voice_id 覆盖 */
   voiceId?: string;
   prompt: string;
+}
+
+export type PersonaIdentity = Pick<Persona, 'id' | 'name' | 'nameFromId'> & { names: readonly string[] };
+
+/** 唤醒只用显示名和别名，笔记还需兼容以 ID 绑定的历史标签。 */
+export function resolvePersonaNames(
+  persona: PersonaIdentity | undefined,
+  { includeId = true } = {},
+): string[] {
+  if (!persona) return [];
+  const names = new Map<string, string>();
+  const candidates = persona.nameFromId ? [...persona.names] : [persona.name, ...persona.names];
+  if (includeId) candidates.push(persona.id);
+  for (const raw of candidates) {
+    const name = raw.trim();
+    const key = name.toLowerCase();
+    if (name && !names.has(key)) names.set(key, name);
+  }
+  return [...names.values()];
+}
+
+/** 前缀只接受文件名片段。路径、设备名及无效覆盖按未配置处理，避免坏配置禁用整个人设。 */
+export function resolveStickerPrefix(persona: Pick<Persona, 'id' | 'stickerPrefix'> | undefined): string {
+  for (const value of [persona?.stickerPrefix, persona?.id]) {
+    if (typeof value !== 'string') continue;
+    const normalized = value.normalize('NFKC').trim().replace(/\s+/gu, '_');
+    if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*$/u.test(normalized)) continue;
+    const stem = Array.from(normalized).slice(0, 32).join('').replace(/_+$/, '');
+    if (!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) return stem;
+  }
+  return DEFAULT_PERSONA_ID;
 }
 
 /** 单个 QQ peer 在人设状态文件里的只读快照（供定时任务审计与唤醒反查） */
@@ -105,13 +140,16 @@ export function parsePersona(id: string, text: string): Persona {
   const body = (match === null ? text : match[2]!).trim();
   if (body === '') throw new Error('正文为空');
   if (head === null || typeof head !== 'object' || Array.isArray(head)) throw new Error('文件头不是键值对');
-  const { name, names, voiceId } = head as { name?: unknown; names?: unknown; voiceId?: unknown };
+  const { name, names, voiceId, stickerPrefix } = head as Record<string, unknown>;
   const list: unknown[] = Array.isArray(names) ? names : names === undefined || names === null ? [] : [names];
+  const declaredName = typeof name === 'string' ? name.trim() : '';
   const trimmedVoiceId = typeof voiceId === 'string' ? voiceId.trim() : '';
   return {
     id,
-    name: typeof name === 'string' && name.trim() !== '' ? name.trim() : id,
-    names: list.map((value) => String(value).trim()).filter((value) => value !== ''),
+    name: declaredName || id,
+    ...(declaredName ? {} : { nameFromId: true }),
+    names: list.map((value) => String(value).trim()).filter(Boolean),
+    stickerPrefix: resolveStickerPrefix({ id, stickerPrefix: typeof stickerPrefix === 'string' ? stickerPrefix : '' }),
     ...(trimmedVoiceId !== '' ? { voiceId: trimmedVoiceId } : {}),
     prompt: body,
   };

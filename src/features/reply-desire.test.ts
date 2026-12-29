@@ -56,6 +56,12 @@ describe('scoreReplyDesire 文字', () => {
     expect(scoreReplyDesire({ ...base, names: [' ; '], content: '随便说说' }).reasons).not.toContain('name');
   });
 
+  it('带空格的显示名不会让其中每个单词都能唤醒', () => {
+    const names = ['White Dragon'];
+    expect(scoreReplyDesire({ ...base, names, content: 'white 这个颜色' }).reasons).not.toContain('name');
+    expect(scoreReplyDesire({ ...base, names, content: 'white dragon 在吗' }).reasons).toContain('name');
+  });
+
   it('没开窗的普通提问不过阈值', () => {
     expect(scoreReplyDesire({ ...base, content: '今晚吃什么' }).score).toBeLessThan(0.6);
   });

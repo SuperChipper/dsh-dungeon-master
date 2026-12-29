@@ -27,6 +27,7 @@ import {
 } from '../features/reply-desire.ts';
 import type { JudgeHints, JudgeImage, JudgeLine, JudgeQueue, ReplyJudge } from '../features/reply-judge.ts';
 import { isBotMemoryEntry, readRecentGroupMessages } from '../features/group-memory.ts';
+import { resolvePersonaNames } from '../features/persona-store.ts';
 import { downloadRecentHistoryImages, type HistoryImage } from '../media/history-images.ts';
 import { isImageContentType } from '../transport/attachment.ts';
 import { attachableImageFor } from '../transport/inbound.ts';
@@ -274,12 +275,8 @@ export function replyDecider(
     const dnd = manager.dndService?.active(manager.sessionKey('group', groupId)) !== undefined;
     const mention = ctx.state.mention as MentionState | undefined;
     const queue = judgeDeps?.queue;
-    const persona = manager.personaStore?.current(groupId);
-    const defaultGroupPersona = persona === undefined ? manager.personaStore?.defaultPersona?.('group') : undefined;
-    // 换了人设，群里叫 bot 的称呼也跟着换；人设没写就沿用配置，再兜底外置默认人设 names
-    const names = persona !== undefined && persona.names.length > 0
-      ? persona.names
-      : (rd.names.length > 0 ? rd.names : (defaultGroupPersona?.names ?? []));
+    const persona = manager.personaStore?.current(groupId, 'group') ?? manager.personaStore?.defaultPersona?.('group');
+    const names = resolvePersonaNames(persona, { includeId: false });
     // 有模型裁判时统一走灰区打分（含跑团旁观模式）；仅 llm 不可用时降级为纯规则
     const judged = judgeDeps !== undefined;
 
@@ -433,7 +430,7 @@ export function replyDecider(
       provider,
       model,
       names,
-      persona: persona?.prompt ?? defaultGroupPersona?.prompt ?? config.groupPrompt,
+      persona: persona?.prompt ?? config.groupPrompt,
       lines: collectJudgeLines(config, groupId, msg.messageId),
       hints,
       ...(images.length > 0 ? { images } : {}),

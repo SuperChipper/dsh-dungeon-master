@@ -78,7 +78,7 @@ export type ReplyJudgeWire = Pick<Config.ReplyJudgeConfig,
   | 'contextMessages' | 'timeoutMs'
 >;
 export type ReplyDesireWire = Pick<Config.ReplyDesireConfig,
-  'enabled' | 'threshold' | 'names' | 'engagedMs' | 'engagedMaxTurns'
+  'enabled' | 'threshold' | 'engagedMs' | 'engagedMaxTurns'
 > & { judge: ReplyJudgeWire };
 
 /** 跑团（与 src/config.ts 的 DndConfig 对应） */
@@ -329,8 +329,8 @@ export function normalizeChangedConfig(form: ConfigWire, initial: ConfigWire): R
     changed.sendFile = { ...s, extraRoots: cleanLines(s.extraRoots) };
   }
   if (changed.replyDesire !== undefined) {
-    const r = changed.replyDesire as ReplyDesireWire;
-    changed.replyDesire = { ...r, names: cleanLines(r.names) };
+    const { enabled, threshold, engagedMs, engagedMaxTurns, judge } = changed.replyDesire as ReplyDesireWire;
+    changed.replyDesire = { enabled, threshold, engagedMs, engagedMaxTurns, judge } satisfies ReplyDesireWire;
   }
   if (changed.imageGen !== undefined) {
     const g = changed.imageGen as ImageGenWire;

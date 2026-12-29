@@ -28,10 +28,10 @@ describe('gateway/senders', () => {
     const recordSpy = vi.spyOn(selfSent, 'record');
     const senders = createGatewaySenders({
       bot: bot as never,
-      config: { appId: 'app-test', replyDesire: { names: ['小鱼'] } as never },
+      config: { appId: 'app-test' },
       manager: {
         personaStore: {
-          current: () => ({ name: '大肥鱼', names: ['肥鱼'] }),
+          current: () => ({ id: 'fish', name: '大肥鱼', names: ['肥鱼'], prompt: 'p' }),
         },
       },
       selfSent,

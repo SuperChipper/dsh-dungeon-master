@@ -163,6 +163,21 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
     }));
   });
 
+  it('笔记按当前场景的默认人设匹配，不从旧设置或正文猜测称呼', () => {
+    const { manager, stub } = makeManagerStub(vi.fn());
+    Object.assign(stub.config.replyDesire, { names: ['旧称呼'] });
+    Object.assign(stub.config, { groupPrompt: '你是「旧提示词」' });
+    expect(manager.buildNoteQueryContext('group', 'g').personas).toEqual(['default']);
+    Object.assign(manager, { personaStore: {
+      current: () => undefined,
+      defaultPersona: (scope: string) => ({
+        id: 'default', name: scope === 'group' ? '群聊名' : '私聊名', names: ['小白', '小白'], prompt: '你是「正文名」',
+      }),
+    } });
+    expect(manager.buildNoteQueryContext('group', 'g').personas).toEqual(['群聊名', '小白', 'default']);
+    expect(manager.buildNoteQueryContext('c2c', 'u').personas).toEqual(['私聊名', '小白', 'default']);
+  });
+
   it('notesHint 向 searchHybrid 传递人设与场景上下文，并在群聊使用 groupInjectMaxChars 预算', async () => {
     const enqueue = vi.fn(async () => [1]);
     const { manager, stub, recordInjection } = makeManagerStub(enqueue);
@@ -186,7 +201,7 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
       8,
       'group_g-rp',
       expect.objectContaining({
-        personas: ['hakimi', '哈基米', '猫猫'],
+        personas: ['哈基米', '猫猫', 'hakimi'],
         scenes: ['group'],
         sharedOnly: false,
       }),

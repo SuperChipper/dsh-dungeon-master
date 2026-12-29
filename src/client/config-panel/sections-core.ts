@@ -35,7 +35,7 @@ export function QuickStartCoreSection({
 }): ReactNode {
   const access: AccessControlWire = form.access ?? { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] };
   const replyDesire: ReplyDesireWire = {
-    enabled: false, threshold: 0.6, names: [], engagedMs: 90000, engagedMaxTurns: 8,
+    enabled: false, threshold: 0.6, engagedMs: 90000, engagedMaxTurns: 8,
     ...form.replyDesire,
     judge: { ...REPLY_JUDGE_DEFAULTS, ...form.replyDesire?.judge },
   };
@@ -106,11 +106,6 @@ export function QuickStartCoreSection({
         label: '放行阈值（0-1）', value: replyDesire.threshold, min: 0, max: 1, step: 0.05,
         help: '越高越安静：除 @ 别人 / 命令 / 纯语气词与表情包防复读冷却外，未 @ 消息统一交灰区模型综合打分；默认 0.6',
         onChange: (v) => { patchDesire({ threshold: v }); },
-      }),
-      createElement(ListRow, {
-        label: 'bot 的昵称/别名', help: '每行一个；命中时作为线索喂给打分模型，由模型结合语境区分叫 bot 还是第三人称提及',
-        value: replyDesire.names, rows: 2,
-        onChange: (v) => { patchDesire({ names: v }); },
       }),
       createElement(NumberRow, {
         label: '对话窗口时长（毫秒）', value: replyDesire.engagedMs, min: 5000, max: 600000, step: 5000,

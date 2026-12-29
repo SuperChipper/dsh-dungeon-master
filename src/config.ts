@@ -378,8 +378,6 @@ export interface ReplyDesireConfig {
   enabled: boolean;
   /** 放行阈值（0-1），越高越安静 */
   threshold: number;
-  /** bot 的昵称/别名：命中时作为线索喂给打分模型（纯规则降级时直接加分） */
-  names: string[];
   /** 对话窗口(ms)：bot 回复后这段时间内作为上下文线索喂给裁判，并尝试附带最新图片参与打分 */
   engagedMs: number;
   /** 对话窗口内最多靠打分连续接几轮（不含 @），到了就退出窗口，0 = 关闭对话窗口 */
@@ -753,7 +751,6 @@ export const ReplyJudgeSchema: Schema<ReplyJudgeConfig> = Schema.object({
 export const ReplyDesireSchema: Schema<ReplyDesireConfig> = Schema.object({
   enabled: Schema.boolean().default(false).description('群聊未@时按回复欲望打分决定是否接话'),
   threshold: Schema.number().default(0.6).description('放行阈值(0-1)，越高越安静'),
-  names: Schema.array(Schema.string()).default([]).description('bot 昵称/别名，群里提到即视为在叫 bot'),
   engagedMs: Schema.number().default(90000).description('对话窗口(ms)：bot 回复后刚聊过的人更容易被接话'),
   engagedMaxTurns: Schema.number().default(8).description('对话窗口内最多靠打分连续接几轮，0=不进入对话窗口'),
   judge: ReplyJudgeSchema.description('模型打分'),
@@ -978,7 +975,6 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   replyDesire: ReplyDesireSchema.default({
     enabled: false,
     threshold: 0.6,
-    names: [],
     engagedMs: 90000,
     engagedMaxTurns: 8,
     judge: REPLY_JUDGE_DEFAULTS,

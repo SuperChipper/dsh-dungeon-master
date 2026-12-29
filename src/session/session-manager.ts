@@ -101,7 +101,7 @@ export type { PeerScheduleBinding } from './schedule-migration.ts';
 import type { QuestionChannel } from '../features/question-channel.ts';
 import type { ApprovalChannel } from '../features/approval-channel.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
-import { DEFAULT_PERSONA_ID, type PersonaStore, type PersonaSwitchState } from '../features/persona-store.ts';
+import { DEFAULT_PERSONA_ID, resolvePersonaNames, type PersonaStore, type PersonaSwitchState } from '../features/persona-store.ts';
 import type { PersonaSwitch, SwitchPersonaOutcome } from '../features/persona-switch.ts';
 import type { EffortSwitch } from '../features/effort-switch.ts';
 import {
@@ -501,12 +501,6 @@ export function dndStateText(
     logger.warn(`im-qqbot: 注入团况失败: ${err instanceof Error ? err.message : String(err)}`);
     return '';
   }
-}
-
-function extractDefaultPersonaAliases(prompt: string | undefined): string[] {
-  if (!prompt) return [];
-  const match = /你是「([^」]{1,20})」/.exec(prompt);
-  return match?.[1] ? [match[1].trim()] : [];
 }
 
 const DND_NOTE_HINT_RE = /dnd|d&d|跑团|trpg|5e|地下城|团规|车卡|法术|模组/i;
@@ -1758,19 +1752,7 @@ export class SessionManager {
     const campaignRunning = options?.sharedOnly ?? (this.dndService?.active(key) !== undefined);
     const scenes: NoteQueryContext['scenes'] = campaignRunning ? [scope, 'dnd'] : [scope];
 
-    const activePersona = this.personaStore?.current(peerId, scope);
-    const fallbackDefault = this.personaStore?.defaultPersona?.(scope);
-    const defaultPrompt = fallbackDefault?.prompt
-      ?? (scope === 'group' ? this.config.groupPrompt : this.config.directPrompt);
-    const personas = activePersona !== undefined
-      ? [activePersona.id, activePersona.name, ...activePersona.names]
-      : [
-          'default',
-          '默认',
-          ...(fallbackDefault?.names ?? []),
-          ...(this.config.replyDesire?.names ?? []),
-          ...extractDefaultPersonaAliases(defaultPrompt),
-        ];
+    const persona = this.personaStore?.current(peerId, scope) ?? this.personaStore?.defaultPersona?.(scope);
 
     const sessionCwd = (options?.agent ?? record?.agent)?.session?.header?.cwd;
     const workspaceRoot = this.notesStore?.root ? dirname(this.notesStore.root) : (this.config.cwd || process.cwd());
@@ -1798,7 +1780,7 @@ export class SessionManager {
       ...(options?.sharedOnly === undefined ? {} : { sharedOnly: options.sharedOnly }),
       ...(projects.length === 0 ? {} : { projects }),
       allowQueryProjectMatch,
-      personas: [...new Set(personas.map((s) => s.trim()).filter(Boolean))],
+      personas: persona ? resolvePersonaNames(persona) : [DEFAULT_PERSONA_ID],
       scenes,
       ...(models.length === 0 ? {} : { models }),
     };

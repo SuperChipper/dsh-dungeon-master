@@ -11,11 +11,16 @@ import { collectJudgeLines, collectWindowImageCandidates, replyDecider, type Jud
 const config = {
   debug: false,
   dnd: { interjections: true },
-  replyDesire: { enabled: true, threshold: 0.6, names: ['小d'], engagedMs: 60_000, engagedMaxTurns: 8 },
+  replyDesire: { enabled: true, threshold: 0.6, names: ['旧称呼'], engagedMs: 60_000, engagedMaxTurns: 8 },
 } as unknown as ImQQBotConfig;
-const manager = {} as SessionManager;
+const personaStore = {
+  current: () => undefined,
+  defaultPersona: () => ({ id: 'default', name: '小白', names: ['小d', '小D', '小白'], prompt: '默认群聊' }),
+};
+const manager = { personaStore } as unknown as SessionManager;
 const dndGroups = new Set(['dnd1']);
 const dndManager = {
+  personaStore,
   sessionKey: (_scope: string, id: string) => id,
   dndService: { active: (key: string) => (dndGroups.has(key) ? {} : undefined) },
 } as unknown as SessionManager;
@@ -56,6 +61,22 @@ describe('replyDecider', () => {
     expect(named.ctx.state.mention).toMatchObject({ implicit: true, shouldAnswer: true, wasMentioned: false });
   });
 
+  it('未选人设用默认显示名，切换后不混入旧设置、默认别名或文件 ID', async () => {
+    expect(await run(makeCtx('alias-default', 'u1', '小白 在吗').ctx)).toBe(true);
+    expect(await run(makeCtx('alias-default-id', 'u1', 'default 在吗').ctx)).toBe(false);
+    expect(await run(makeCtx('alias-old', 'u1', '旧称呼 在吗').ctx)).toBe(false);
+    const active = {
+      personaStore: {
+        ...personaStore,
+        current: () => ({ id: 'white-dragon', name: '白龙', names: [], prompt: '当前人设' }),
+      },
+    } as unknown as SessionManager;
+    expect(await run(makeCtx('alias-current', 'u1', '白龙 在吗').ctx, active)).toBe(true);
+    for (const name of ['小d', '旧称呼', 'white-dragon']) {
+      expect(await run(makeCtx('alias-other', 'u1', name + ' 在吗').ctx, active)).toBe(false);
+    }
+  });
+
   it('被 @ 后开对话窗口，同一个人接着说不用再 @', async () => {
     expect(await run(makeCtx('g2', 'u1', '在吗', true).ctx)).toBe(true);
     expect(await run(makeCtx('g2', 'u1', '我觉得也是').ctx)).toBe(true);
@@ -77,7 +98,7 @@ describe('replyDecider', () => {
       provider: 'p',
       replyDesire: { ...config.replyDesire, judge: judgeConfig },
     } as unknown as ImQQBotConfig;
-    const judgeManager = { getEffectiveModel: () => undefined } as unknown as SessionManager;
+    const judgeManager = { personaStore, getEffectiveModel: () => undefined } as unknown as SessionManager;
 
     function deps(
       desire: number | undefined,
@@ -144,6 +165,7 @@ describe('replyDecider', () => {
       expect(await runJudge(makeCtx('j-name', 'u1', '刚才小d 那句话笑死我了').ctx, low.deps)).toBe(false);
       expect(low.score).toHaveBeenCalledTimes(1);
       expect(low.score.mock.calls[0]![0].hints).toMatchObject({ named: true });
+      expect(low.score.mock.calls[0]![0]).toMatchObject({ names: ['小白', '小d'], persona: '默认群聊' });
 
       const high = deps(0.9);
       const ask = makeCtx('j-name', 'u1', '小d 帮我算一下');
