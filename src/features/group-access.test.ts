@@ -14,7 +14,6 @@ import type { ReplyTarget } from '../types.ts';
 import { registerImageGenTool } from '../media/image-gen-tool.ts';
 import { dispatchInteraction } from '../gateway/bootstrap.ts';
 import type { ToolAccess } from './tool-access.ts';
-import type { MediaSenderLike } from '../media/send-file-tool.ts';
 
 interface Tool { execute(args: unknown, exec: { agent?: unknown }): Promise<{ message: string }> }
 const directories: string[] = [];
@@ -217,7 +216,7 @@ describe('生图专用授权', () => {
     const s = harness('imageGen');
     const register = vi.fn();
     const ctx = { get: () => ({ register }) } as unknown as Context;
-    registerImageGenTool(ctx, {} as MediaSenderLike, s.manager, s.config, s.logger);
+    registerImageGenTool(ctx, s.manager, s.config, s.logger);
     const [gen] = register.mock.calls[0]!;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected network request'));
     // 空提示词在通过授权后才执行校验，又一定早于凭证、网络与写文件。

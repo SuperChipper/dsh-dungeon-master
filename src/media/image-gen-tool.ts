@@ -4,7 +4,7 @@
  *   - 无参考图走 POST {baseUrl}/images/generations（JSON）；
  *   - 传 1~16 张本地参考图走 POST {baseUrl}/images/edits（multipart/form-data，支持可选 mask）；
  *   - 默认仅主人私聊、完全权限会话与允许生图群可调用；可在配置开启 allowAllGroups 放开全部群；
- *   - 默认存盘返回本地路径，方便模型检查、裁图做表情包或配合 qqbot_send_file；传 send=true 可直接发图。
+ *   - 仅存盘，检查或处理后由 qqbot_send_file 投递。
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -23,10 +23,9 @@ import type { DshAgent, SessionManager, SessionRecord } from '../session/index.t
 import { isSensitivePath } from '../shared/file-access.ts';
 import { canonical, sensitivePathsApply } from '../shared/tool-guard.ts';
 import { fetchSafe } from '../transport/attachment.ts';
-import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
+import type { ChatScope, Logger } from '../types.ts';
 import { resolveOptionalKey } from './chat-gateway.ts';
 import { countGifFrames } from './gif-sheet.ts';
-import { parseTarget, withFreshReplyTarget, type MediaSenderLike } from './send-file-tool.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { sniffImageMediaType } from './vision-tool.ts';
 
@@ -68,9 +67,6 @@ interface ImageGenArgs {
   complexity?: Exclude<ImageGenComplexity, ''>;
   n?: number;
   out_dir?: string;
-  send?: boolean;
-  caption?: string;
-  target?: string;
 }
 
 interface ImageGenOutput {
@@ -79,15 +75,16 @@ interface ImageGenOutput {
   size: string;
   quality: string;
   background: string;
-  sent: boolean;
-  target?: string;
+  partial?: boolean;
+  requested?: number;
+  errors?: string[];
   revisedPrompts?: string[];
 }
 
 const DESCRIPTION =
   'Generate or edit images via OpenAI GPT Image (default sunburst; variant="standard" faster). '
   + 'Pass 1-16 local paths in `images` to edit/remix (optional `mask` for 1 image); `background="transparent"` with png/webp for stickers. '
-  + 'Default `send=false` saves and returns paths; `send=true` delivers directly to QQ. To enable in a group, use `qqbot_access(capability="image_gen", action="grant")`.';
+  + 'Saves local files only. Use qqbot_send_file for delivery. To enable in a group, use `qqbot_access(capability="image_gen", action="grant")`.';
 
 const SIZE_RE = /^(\d+)x(\d+)$/;
 
@@ -132,16 +129,19 @@ async function resolveImageGenApiKey(
   throw new Error(`qqbot_image_gen: 缺少 API Key，请配置 imageGen.apiKey 或凭证/环境变量 ${keyRef}`);
 }
 
+// Only these local, sanitized messages may be shown in per-image errors.
+class ImageOutputError extends Error {}
+
 function extForGeneratedImage(bytes: Uint8Array, requestedFormat: OutputFormat): string {
   const sniffed = sniffImageMediaType(bytes);
   if (requestedFormat === 'gif' && (sniffed !== 'image/gif' || countGifFrames(bytes) < 2)) {
-    throw new Error('qqbot_image_gen: 上游未返回多帧 GIF，请确认模型和渠道支持动图输出');
+    throw new ImageOutputError('上游未返回多帧 GIF，请确认模型和渠道支持动图输出');
   }
   if (sniffed === 'image/png') return 'png';
   if (sniffed === 'image/jpeg') return 'jpg';
   if (sniffed === 'image/webp') return 'webp';
   if (sniffed === 'image/gif') return 'gif';
-  return requestedFormat === 'jpeg' ? 'jpg' : requestedFormat;
+  throw new ImageOutputError('无法识别图片格式，请核对渠道返回的数据');
 }
 
 async function readCheckedImage(absPath: string, requirePng = false): Promise<{ data: Uint8Array; mime: string }> {
@@ -173,24 +173,15 @@ async function fetchImageUrl(
   // 同一中转域名（含自建局域网网关）直接按配置超时拉取；外域链接强制走 fetchSafe 防 SSRF
   if (targetUrl.origin === gatewayUrl.origin) {
     const resp = await fetch(targetUrl.href, { signal });
-    if (!resp.ok) throw new Error(`下载生成图失败 (HTTP ${resp.status})`);
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length > MAX_DOWNLOAD_BYTES) {
-      throw new Error(`下载生成图超过 50MB 上限 (${buf.length} bytes)`);
-    }
-    return buf;
+    if (!resp.ok) throw new ImageOutputError(`下载生成图失败 (HTTP ${resp.status})`);
+    return Buffer.from(await resp.arrayBuffer());
   }
   return fetchSafe(url, MAX_DOWNLOAD_BYTES, { signal, timeoutMs });
-}
-
-function isApiErrorBody(value: unknown): value is { error?: { message?: unknown } } {
-  return typeof value === 'object' && value !== null;
 }
 
 /** 注册 qqbot_image_gen 生图工具 */
 export function registerImageGenTool(
   ctx: Context,
-  bot: MediaSenderLike,
   manager: SessionManager,
   config: ImQQBotConfig,
   logger: Logger,
@@ -272,18 +263,6 @@ export function registerImageGenTool(
           type: 'string',
           description: 'Save dir (default tmp/imagegen).',
         },
-        send: {
-          type: 'boolean',
-          description: 'true sends to QQ immediately; default false.',
-        },
-        caption: {
-          type: 'string',
-          description: 'Short caption when `send=true` (<=2 sentences).',
-        },
-        target: {
-          type: 'string',
-          description: '"c2c:openid" or "group:openid" when `send=true`.',
-        },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -297,34 +276,25 @@ export function registerImageGenTool(
           size: { type: 'string' },
           quality: { type: 'string' },
           background: { type: 'string' },
-          sent: { type: 'boolean' },
-          target: { type: 'string' },
+          partial: { type: 'boolean' },
+          requested: { type: 'integer' },
+          errors: { type: 'array', items: { type: 'string' } },
           revisedPrompts: { type: 'array', items: { type: 'string' } },
         },
-        required: ['files', 'model', 'size', 'quality', 'background', 'sent'],
+        required: ['files', 'model', 'size', 'quality', 'background'],
         additionalProperties: false,
       },
-      render: (args: unknown, value: unknown): ContentBlock[] => {
+      render: (_args: unknown, value: unknown): ContentBlock[] => {
         const v = value as ImageGenOutput;
-        const caption = (args as { caption?: unknown } | undefined)?.caption;
-        const lines = [
-          `已生成 ${v.files.length} 张图片（model=${v.model}, size=${v.size}, quality=${v.quality}, background=${v.background}）：`,
-          ...v.files.map((f) => `- ${f}`),
-        ];
-        if (v.sent && v.target) {
-          lines.push(`已直接发送至 ${v.target}。`);
-          if (typeof caption === 'string' && caption.trim() !== '') {
-            lines.push('caption 已随图片发出，不要在回复里重复 caption；没有别的新内容就直接回一个句号「。」');
-          }
-        } else {
-          lines.push('文件已存盘（send=false）；可先看图检查或裁切，如需发图再调用 qqbot_send_file。');
-        }
-        return [{ type: 'text', text: lines.join('\n') }];
+        const summary = v.partial
+          ? `已保存 ${v.files.length}/${v.requested} 张。${v.errors?.join('；')}。保留已有文件，不要整批重试。`
+          : `已保存 ${v.files.length} 张图片。`;
+        return [{ type: 'text', text: [summary, ...v.files, '如需发送，检查后用 qqbot_send_file。'].join('\n') }];
       },
     },
     async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<ImageGenOutput> {
       exec.signal?.throwIfAborted();
-      const input = (args ?? {}) as ImageGenArgs;
+      const input = (args && typeof args === 'object' ? args : {}) as ImageGenArgs;
       const caller: SessionRecord | undefined = exec.agent === undefined
         ? undefined
         : manager.findByAgent(exec.agent as DshAgent);
@@ -338,6 +308,10 @@ export function registerImageGenTool(
         throw new Error(`qqbot_image_gen: 当前会话未开通生图权限${hint}`);
       }
 
+      // 兼容省略或显式关闭旧发送开关的历史调用，避免先计费再报告未发送。
+      if (('send' in input && input.send !== false) || 'target' in input || 'caption' in input) {
+        throw new Error('qqbot_image_gen: 已取消直发。移除 send、target、caption 后生成，再用 qqbot_send_file 发送。本次未请求生图。');
+      }
       const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
       if (prompt === '') throw new Error('qqbot_image_gen: `prompt` 不能为空');
 
@@ -417,32 +391,6 @@ export function registerImageGenTool(
         }
       }
 
-      const sendNow = input.send === true;
-      const captionText = typeof input.caption === 'string' && input.caption.trim() !== ''
-        ? input.caption.trim()
-        : undefined;
-      let replyTarget: ReplyTarget | undefined;
-      if (sendNow) {
-        const explicitTarget = typeof input.target === 'string' && input.target.trim() !== ''
-          ? input.target.trim()
-          : undefined;
-        if (explicitTarget !== undefined) {
-          if (!fullAccess) {
-            throw new Error('qqbot_image_gen: 受限群会话不允许通过 target 向其他会话发送图片');
-          }
-          replyTarget = parseTarget(explicitTarget);
-          if (replyTarget === undefined) {
-            throw new Error(`qqbot_image_gen: target 格式错误，需要 c2c:openid 或 group:openid，收到: ${explicitTarget}`);
-          }
-        } else if (caller !== undefined) {
-          replyTarget = caller.replyTarget;
-        }
-        if (replyTarget === undefined) {
-          throw new Error('qqbot_image_gen: send=true 时无法确定发送目标，请显式传 target');
-        }
-        replyTarget = withFreshReplyTarget(replyTarget);
-      }
-
       exec.signal?.throwIfAborted();
       const apiKey = await resolveImageGenApiKey(ctx, config);
       exec.signal?.throwIfAborted();
@@ -466,17 +414,9 @@ export function registerImageGenTool(
       if (frame_count !== undefined) payload.frame_count = frame_count;
       if (frame_duration_ms !== undefined) payload.frame_duration_ms = frame_duration_ms;
 
-      let response: Response;
+      let body: FormData | string;
       if (absImages.length === 0) {
-        response = await fetch(`${baseUrl}/images/generations`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal: requestSignal,
-        });
+        body = JSON.stringify(payload);
       } else {
         const refs = await Promise.all(absImages.map((p) => readCheckedImage(p, false)));
         const maskFile = absMask === undefined ? undefined : await readCheckedImage(absMask, true);
@@ -497,73 +437,98 @@ export function registerImageGenTool(
         }
         for (const [key, value] of Object.entries(payload)) form.append(key, String(value));
 
-        response = await fetch(`${baseUrl}/images/edits`, {
+        body = form;
+      }
+
+      requestSignal.throwIfAborted();
+      mkdirSync(absOutDir, { recursive: true });
+      const generating = typeof body === 'string';
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}/images/${generating ? 'generations' : 'edits'}`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${apiKey}` },
-          body: form,
+          headers: {
+            authorization: `Bearer ${apiKey}`,
+            ...(generating ? { 'content-type': 'application/json' } : {}),
+          },
+          body,
           signal: requestSignal,
         });
+      } catch {
+        exec.signal?.throwIfAborted();
+        throw new Error('qqbot_image_gen: 生图请求超时或连接中断，请先核对请求状态，勿自动重新生成。');
       }
 
-      requestSignal.throwIfAborted();
+      exec.signal?.throwIfAborted();
       if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        requestSignal.throwIfAborted();
-        throw new Error(`GPT Image 请求失败 (${response.status}): ${detail.slice(0, 300)}`);
+        await response.body?.cancel().catch(() => {});
+        exec.signal?.throwIfAborted();
+        const hint = response.status === 429 ? '服务限流，请稍后再试'
+          : response.status === 401 || response.status === 403 ? '请检查生图凭证和访问权限'
+          : response.status >= 500 ? '请先核对请求是否已处理，勿自动重试'
+          : '请检查模型和输入参数';
+        throw new Error(`qqbot_image_gen: HTTP ${response.status}，${hint}`);
       }
 
-      const json = (await response.json()) as {
+      const json = (await response.json().catch(() => {
+        exec.signal?.throwIfAborted();
+        throw new Error('qqbot_image_gen: 上游响应不完整或格式错误，请先核对请求状态，勿自动重新生成。');
+      })) as {
         data?: Array<{ b64_json?: unknown; url?: unknown; revised_prompt?: unknown }>;
       };
-      requestSignal.throwIfAborted();
-
-      if (!Array.isArray(json.data) || json.data.length === 0) {
-        const msg = isApiErrorBody(json) && typeof json.error?.message === 'string' ? json.error.message : 'data 为空';
-        throw new Error(`GPT Image 返回异常: ${msg}`);
+      exec.signal?.throwIfAborted();
+      if (!Array.isArray(json?.data) || json.data.length === 0) {
+        throw new Error('qqbot_image_gen: 上游未返回图片，请核对请求状态，勿自动重试');
       }
 
-      mkdirSync(absOutDir, { recursive: true });
       const files: string[] = [];
       const revisedPrompts: string[] = [];
-      const stamp = Date.now();
+      const errors: string[] = [];
+      // 下载期间可能有其他请求更新 fileSeq，先固定本批次的文件名前缀。
       fileSeq = (fileSeq + 1) % 10_000;
+      const filePrefix = `gen-${Date.now()}-${fileSeq}`;
 
       for (let i = 0; i < json.data.length; i += 1) {
-        requestSignal.throwIfAborted();
-        const item = json.data[i]!;
-        let bytes: Buffer;
-        if (typeof item.b64_json === 'string' && item.b64_json.trim() !== '') {
-          bytes = Buffer.from(item.b64_json, 'base64');
-        } else if (typeof item.url === 'string' && item.url.trim() !== '') {
-          bytes = await fetchImageUrl(item.url.trim(), baseUrl, ig.timeoutMs || 180_000, requestSignal);
-        } else {
-          throw new Error(`GPT Image 第 ${i + 1} 项既无 b64_json 也无 url`);
-        }
-        if (bytes.length === 0) throw new Error(`GPT Image 第 ${i + 1} 项图片字节为空`);
+        exec.signal?.throwIfAborted();
+        try {
+          const item = json.data[i]!;
+          let bytes: Buffer;
+          if (typeof item.b64_json === 'string' && item.b64_json.trim() !== '') {
+            bytes = Buffer.from(item.b64_json, 'base64');
+          } else if (typeof item.url === 'string' && item.url.trim() !== '') {
+            requestSignal.throwIfAborted();
+            bytes = await fetchImageUrl(item.url.trim(), baseUrl, ig.timeoutMs || 180_000, requestSignal);
+          } else {
+            throw new ImageOutputError('未返回图片数据或链接');
+          }
+          if (bytes.length === 0) throw new ImageOutputError('图片数据为空');
+          if (bytes.length > MAX_DOWNLOAD_BYTES) {
+            throw new ImageOutputError(`生成图超过 50MB 上限 (${bytes.length} bytes)`);
+          }
 
-        const ext = extForGeneratedImage(bytes, chosenFormat);
-        const outPath = join(absOutDir, `gen-${stamp}-${fileSeq}-${i + 1}.${ext}`);
-        writeFileSync(outPath, bytes);
-        files.push(outPath);
+          const ext = extForGeneratedImage(bytes, chosenFormat);
+          const outPath = join(absOutDir, `${filePrefix}-${i + 1}.${ext}`);
+          writeFileSync(outPath, bytes, { flag: 'wx' });
+          files.push(outPath);
 
-        if (typeof item.revised_prompt === 'string' && item.revised_prompt.trim() !== '') {
-          revisedPrompts.push(item.revised_prompt.trim());
-        }
-      }
-
-      let targetLabel: string | undefined;
-      if (sendNow && replyTarget !== undefined) {
-        targetLabel = `${replyTarget.scope}:${replyTarget.targetId}`;
-        for (let i = 0; i < files.length; i += 1) {
+          if (typeof item.revised_prompt === 'string' && item.revised_prompt.trim() !== '') {
+            revisedPrompts.push(item.revised_prompt.trim());
+          }
+        } catch (err) {
           exec.signal?.throwIfAborted();
-          const opts = i === 0 && captionText !== undefined ? { content: captionText } : undefined;
-          await bot.sendImage(replyTarget, { localPath: files[i]! }, opts);
+          const reason = err instanceof ImageOutputError ? err.message
+            : requestSignal.aborted ? '下载超时' : '图片下载或保存失败';
+          errors.push(`第 ${i + 1} 张：${reason}`);
         }
       }
 
+      if (json.data.length < count) errors.push(`上游只返回 ${json.data.length} 张`);
+      if (files.length === 0) {
+        throw new Error(`qqbot_image_gen: ${errors.join('；')}。生图请求已提交，请先核对结果，勿自动重新生成。`);
+      }
       logger.info(
         `im-qqbot: qqbot_image_gen ${absImages.length > 0 ? 'edits' : 'generations'} model=${chosenModel} `
-        + `count=${files.length} sent=${sendNow}`,
+        + `saved=${files.length}/${count}`,
       );
 
       return {
@@ -572,8 +537,7 @@ export function registerImageGenTool(
         size: chosenSize,
         quality: chosenQuality,
         background: chosenBg,
-        sent: sendNow,
-        ...(targetLabel !== undefined ? { target: targetLabel } : {}),
+        ...(errors.length ? { partial: true, requested: count, errors } : {}),
         ...(revisedPrompts.length > 0 ? { revisedPrompts } : {}),
       };
     },

@@ -298,7 +298,7 @@ export function MediaConfigSections({
     createElement('div', { className: 'imqb2-group-title' }, '图片生成 (GPT Image)'),
     createElement(SwitchRow, {
       label: '启用 qqbot_image_gen 生图工具', ...imageGenFields.toggle('enabled'),
-      help: '对接 OpenAI Images API（支持文生图与 1~16 张参考图编辑），默认存盘返回路径并支持直接发图',
+      help: '对接 OpenAI Images API（支持文生图与 1~16 张参考图编辑），存盘后返回路径，发送使用 qqbot_send_file',
     }),
     ...(imageGen.enabled ? [
       createElement(FieldRow, {

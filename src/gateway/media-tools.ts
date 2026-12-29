@@ -135,7 +135,7 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
 
   // ── 生图与参考图编辑工具（qqbot_image_gen） ──
   if (config.imageGen?.enabled === true) {
-    registerImageGenTool(ctx, mediaSender, manager, config, logger);
+    registerImageGenTool(ctx, manager, config, logger);
   }
 
   // ── 表情收藏工具注册（qqbot_sticker：收藏/匹配） ──

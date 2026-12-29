@@ -11,14 +11,18 @@ import {
   registerImageGenTool,
   validateImageGenSize,
 } from './image-gen-tool.ts';
-import type { MediaSenderLike } from './send-file-tool.ts';
+import { registerSendFileTool } from './send-file-tool.ts';
+import { createToolGuard, hasFullToolAccess } from '../shared/tool-guard.ts';
+import { computeSessionDeniedTools } from '../features/session-tool-scope.ts';
+import { resolveTmpDir } from './tmp-dir.ts';
 
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
 const JPEG_BYTES = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16, 2)]);
 
 interface RegisteredTool {
   name: string;
-  output: { render(args: unknown, value: unknown): Array<{ type: string; text: string }> };
+  parameters: { properties: Record<string, unknown> };
+  output: { schema: { properties: Record<string, unknown> }; render(args: unknown, value: unknown): Array<{ type: string; text: string }> };
   execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<Record<string, unknown>>;
 }
 
@@ -49,6 +53,7 @@ function setup(options: {
   const config = {
     cwd: workDir,
     tmpDir: '',
+    sendFile: { restrictPaths: true, extraRoots: [] },
     ownerOpenid: 'OWNER',
     fileAccess: { sensitivePaths: [join(workDir, 'secrets')] },
     toolAccess: { enabled: true, fullAccessGroups: [], fullAccessUsers: [], readRoots: [] },
@@ -73,17 +78,6 @@ function setup(options: {
     },
   } as unknown as Context;
 
-  const sentCalls: Array<{ target: unknown; localPath: string; caption?: string }> = [];
-  const bot: MediaSenderLike = {
-    sendImage: vi.fn(async (target, source, opts) => {
-      sentCalls.push({ target, localPath: source.localPath!, caption: opts?.content });
-      return { upload: { file_uuid: 'u1' }, message: { id: 'm1' } };
-    }),
-    sendVideo: vi.fn(),
-    sendVoice: vi.fn(),
-    sendFile: vi.fn(),
-  };
-
   const agent = {} as DshAgent;
   const manager = {
     toolAccess: { isFullAccess: () => options.fullAccess ?? true },
@@ -91,8 +85,8 @@ function setup(options: {
   } as unknown as SessionManager;
 
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-  registerImageGenTool(ctx, bot, manager, config, logger);
-  return { workDir, config, tool: registered!, agent, sentCalls, bot };
+  registerImageGenTool(ctx, manager, config, logger);
+  return { workDir, config, tool: registered!, agent, manager, logger };
 }
 
 describe('validateImageGenSize', () => {
@@ -127,22 +121,21 @@ describe('canUseImageGen', () => {
 });
 
 describe('qqbot_image_gen', () => {
-  it('生成 GIF：不指定帧参数时交给上游决定，原样存盘并直发', async () => {
+  it('生成 GIF：不指定帧参数时交给上游决定，原样存盘', async () => {
     const gif = readFileSync(new URL('./fixtures/animated-two-frames.gif', import.meta.url));
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
     vi.stubGlobal('fetch', fetchMock);
-    const { tool, sentCalls } = setup();
+    const { tool } = setup();
     const out = await tool.execute({
-      prompt: 'loop', output_format: 'gif', send: true, target: 'c2c:OWNER',
+      prompt: 'loop', output_format: 'gif',
     }, { signal: new AbortController().signal });
     const body = JSON.parse(fetchMock.mock.calls[0]![1].body as string);
     expect(body).toMatchObject({ output_format: 'gif', size: 'auto' });
     expect(body).not.toHaveProperty('frame_count');
     expect(body).not.toHaveProperty('frame_duration_ms');
     expect(out.files).toEqual([expect.stringMatching(/.gif$/)]);
-    expect(sentCalls.map(c => c.localPath)).toEqual(out.files);
-    expect(readFileSync(sentCalls[0]!.localPath)).toEqual(gif);
+    expect(readFileSync((out.files as string[])[0]!)).toEqual(gif);
   });
 
   it.each([false, true])('GIF 帧数和时长透传（参考图=%s）', async (edit) => {
@@ -150,7 +143,7 @@ describe('qqbot_image_gen', () => {
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
     vi.stubGlobal('fetch', fetchMock);
-    const { tool, workDir, sentCalls } = setup();
+    const { tool, workDir } = setup();
     const ref = join(workDir, 'ref.png');
     writeFileSync(ref, PNG_BYTES);
     await tool.execute({
@@ -170,7 +163,6 @@ describe('qqbot_image_gen', () => {
         output_format: 'gif', frame_count: 2, frame_duration_ms: 80, size: '256x256',
       });
     }
-    expect(sentCalls).toHaveLength(0);
   });
 
   it.each([
@@ -188,13 +180,12 @@ describe('qqbot_image_gen', () => {
   it.each([
     ['PNG', PNG_BYTES.toString('base64')],
     ['单帧 GIF', 'R0lGODlhAQABAIAAAExpcf8AACH/C05FVFNDQVBFMi4wAwEAAAAh+QQFCgAAACwAAAAAAQABAAACAkwBADs='],
-  ])('请求动图却返回%s 时不直发', async (_kind, b64_json) => {
+  ])('请求动图却返回%s 时拒绝无效结果', async (_kind, b64_json) => {
     vi.stubGlobal('fetch', async () => Response.json({ data: [{ b64_json }] }));
-    const { tool, sentCalls } = setup();
+    const { tool } = setup();
     await expect(tool.execute({
-      prompt: 'loop', output_format: 'gif', send: true, target: 'c2c:OWNER',
+      prompt: 'loop', output_format: 'gif',
     }, { signal: new AbortController().signal })).rejects.toThrow(/多帧 GIF/);
-    expect(sentCalls).toHaveLength(0);
   });
 
   it('文生图默认用 gpt-image-2.6-sunburst，支持 variant=standard、complexity 和 transparent 纠偏', async () => {
@@ -234,7 +225,8 @@ describe('qqbot_image_gen', () => {
     expect(files1[0]).toContain(join(workDir, 'tmp', 'imagegen'));
     expect(existsSync(files1[0]!)).toBe(true);
     expect(readFileSync(files1[0]!)).toEqual(PNG_BYTES);
-    expect(out1.sent).toBe(false);
+    expect(out1).not.toHaveProperty('sent');
+    expect(out1).not.toHaveProperty('target');
 
     // variant=standard 不传空 complexity
     await tool.execute({
@@ -297,7 +289,7 @@ describe('qqbot_image_gen', () => {
     }, { signal: new AbortController().signal })).rejects.toThrow(/mask/);
   });
 
-  it('未授权群拒绝生图；允许群可生成并发送到本群，但禁传跨会话 target', async () => {
+  it('受限群不需要终端权限即可生成，独立发回当前群；拒绝未授权群、越界文件和跨群投递', async () => {
     const fetchMock = vi.fn(async () => new Response(
       JSON.stringify({ data: [{ b64_json: PNG_BYTES.toString('base64') }] }),
       { status: 200 },
@@ -313,25 +305,110 @@ describe('qqbot_image_gen', () => {
     const allowedRecord = { scope: 'group', peerId: 'G_ALLOW', replyTarget: { scope: 'group', targetId: 'G_ALLOW', msgId: '2', receivedAt: Date.now() } } as unknown as SessionRecord;
     const allowedSetup = setup({ fullAccess: false, caller: allowedRecord, imageGen: { allowedGroups: ['G_ALLOW'] } });
 
-    // 受限群不允许跨会话 target
-    await expect(allowedSetup.tool.execute({
-      prompt: 'hi',
-      send: true,
-      target: 'c2c:OTHER',
-    }, { signal: new AbortController().signal, agent: allowedSetup.agent })).rejects.toThrow(/target/);
+    const { tool, config, manager, logger, agent } = allowedSetup;
+    const exec = { agent, signal: new AbortController().signal };
+    const isFullAccess = (s: SessionRecord) => hasFullToolAccess(s, config);
+    const denied = computeSessionDeniedTools(allowedRecord, config, s => hasFullToolAccess(s, config));
+    expect(denied).toContain('pwsh');
+    expect(denied).not.toContain('qqbot_send_file');
+    expect(denied).not.toContain('qqbot_image_gen');
+    const guard = createToolGuard({ config, cwd: config.cwd, roots: [resolveTmpDir(config)],
+      findSession: () => allowedRecord, isFullAccess: s => hasFullToolAccess(s, config) });
+    expect(isFullAccess(allowedRecord)).toBe(false);
+    expect(guard({ agent, name: 'pwsh', arguments: {} })).toBeTruthy();
+    const generated = await tool.execute({ prompt: 'hi', send: false }, exec);
+    const args = { file_path: (generated.files as string[])[0] };
+    expect(guard({ agent, name: 'qqbot_send_file', arguments: args })).toBeUndefined();
+    expect(guard({ agent, name: 'qqbot_send_file', arguments: { file_path: join(config.cwd, 'other.png') } })).toBeTruthy();
+    let send!: RegisteredTool;
+    const ctx = { get: () => ({ register: (d: RegisteredTool) => { send = d; } }) } as unknown as Context;
+    const sendImage = vi.fn(async () => ({ upload: { file_uuid: 'u' }, message: { id: 'm' } }));
+    registerSendFileTool(ctx, { sendImage, sendFile: vi.fn(), sendVoice: vi.fn(), sendVideo: vi.fn() }, manager, config, logger);
+    await expect(send.execute({ ...args, target: 'group:other' }, exec)).rejects.toThrow(/当前会话/);
+    await expect(send.execute(args, exec)).resolves.toMatchObject({ status: 'sent', target: 'group:G_ALLOW' });
+    expect(sendImage).toHaveBeenCalledTimes(1);
+    expect(sendImage).toHaveBeenCalledWith(expect.objectContaining({ targetId: 'G_ALLOW' }),
+      { localPath: args.file_path }, undefined, exec.signal);
+  });
 
-    const sentOut = await allowedSetup.tool.execute({
-      prompt: 'hi',
-      send: true,
-      caption: '给你画好啦',
-    }, { signal: new AbortController().signal, agent: allowedSetup.agent });
-    expect(sentOut.sent).toBe(true);
-    expect(sentOut.target).toBe('group:G_ALLOW');
-    expect(allowedSetup.sentCalls).toHaveLength(1);
-    expect(allowedSetup.sentCalls[0]?.caption).toBe('给你画好啦');
+  it('不再声明发送参数，旧直发请求在计费前退出', async () => {
+    const { tool } = setup();
+    const request = vi.fn();
+    vi.stubGlobal('fetch', request);
+    for (const prop of ['send', 'target', 'caption']) expect(tool.parameters.properties).not.toHaveProperty(prop);
+    for (const prop of ['sent', 'target']) expect(tool.output.schema.properties).not.toHaveProperty(prop);
+    for (const legacy of [{ send: true }, { caption: '旧调用' }, { target: 'group:g' }]) {
+      await expect(tool.execute({ prompt: 'hi', ...legacy }, { signal: new AbortController().signal }))
+        .rejects.toThrow(/qqbot_send_file/);
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
 
-    const rendered = allowedSetup.tool.output.render({ caption: '给你画好啦' }, sentOut);
-    expect(rendered[0]!.text).toContain('不要在回复里重复 caption');
+  it('同一毫秒两个请求并发下载同格式图片时，各自保留文件和内容', async () => {
+    const { tool } = setup({ imageGen: { baseUrl: 'https://relay.example.com/v1' } });
+    const pending: Array<() => void> = [];
+    const images = [PNG_BYTES, Buffer.concat([PNG_BYTES, Buffer.from([2])])];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith('/images/generations')) {
+        const { prompt } = JSON.parse(String(init.body));
+        return Response.json({ data: [{ url: 'https://relay.example.com/' + prompt + '.png' }] });
+      }
+      // 确认两个请求均已分配文件序号，才让下载返回。
+      await new Promise<void>((resolve) => {
+        pending.push(resolve);
+        if (pending.length === 2) pending.forEach(done => done());
+      });
+      return new Response(images[url.endsWith('/0.png') ? 0 : 1]);
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      const results = await Promise.all(images.map((_, i) =>
+        tool.execute({ prompt: String(i) }, { signal: new AbortController().signal })));
+      const paths = results.map(r => (r.files as string[])[0]!);
+      expect(new Set(paths).size).toBe(2);
+      expect(paths.map(file => readFileSync(file))).toEqual(images);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('b64_json 按解码后的 50MB 上限检查，超限项不影响同批其他图片', async () => {
+    const { tool } = setup();
+    const oversized = 'AAAA'.repeat(Math.ceil((50 * 1024 * 1024 + 1) / 3));
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({ data: [{ b64_json: oversized }, { b64_json: PNG_BYTES.toString('base64') }] }),
+    }));
+    const result = await tool.execute({ prompt: 'batch', n: 2 }, { signal: new AbortController().signal });
+    expect(result).toMatchObject({ partial: true, errors: [expect.stringMatching(/第 1 张.*50MB/)] });
+    expect((result.files as string[]).map(file => readFileSync(file))).toEqual([PNG_BYTES]);
+  });
+
+  it('部分输出损坏时保留前后已保存的文件，明确未获取的项', async () => {
+    const good = { b64_json: PNG_BYTES.toString('base64') };
+    const invalid = { b64_json: Buffer.from('<html>service error</html>').toString('base64') };
+    const request = vi.fn(async () => Response.json({ data: [good, invalid, good] }));
+    vi.stubGlobal('fetch', request);
+    const { tool } = setup();
+    const result = await tool.execute({ prompt: 'hi', n: 4 }, { signal: new AbortController().signal });
+    expect(result).toMatchObject({ partial: true, requested: 4, errors: [expect.stringMatching(/第 2 张.*图片格式/), expect.stringContaining('只返回 3')] });
+    expect((result.files as string[]).map(file => readFileSync(file))).toEqual([PNG_BYTES, PNG_BYTES]);
+    expect(tool.output.render({}, result)[0]!.text).toContain('不要整批重试');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('网络中断、限流和异常响应给出下一步，不回显原始内容或自动重试', async () => {
+    const request = vi.fn().mockRejectedValueOnce(Error('private detail'))
+      .mockResolvedValueOnce(new Response('private detail', { status: 429 }))
+      .mockResolvedValueOnce(new Response('private detail'));
+    vi.stubGlobal('fetch', request);
+    const { tool } = setup();
+    for (const hint of [/连接中断.*勿自动重新生成/, /429.*稍后再试/, /格式错误.*勿自动重新生成/]) {
+      const result = tool.execute({ prompt: 'hi' }, { signal: new AbortController().signal });
+      await expect(result).rejects.toThrow(hint);
+      await expect(result).rejects.not.toThrow(/private detail/);
+    }
+    expect(request).toHaveBeenCalledTimes(3);
   });
 
   it('支持通过 credentials 服务解析 apiKeyEnv，且 pre-aborted 不解析凭证', async () => {
