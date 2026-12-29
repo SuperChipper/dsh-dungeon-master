@@ -8,6 +8,8 @@
 
 当前版本 `0.15.0`，需要 Node `>=20.3.0`、DSH `>=0.1.0-rc.6 <1.0.0`。跨版本升级或从上游 `@tencent-connect/dsh-qqbot` 迁移（含备份配置与保留凭据）见[迁移指南](./docs/AGENT_GUIDE.md)，版本改动见[更新日志](./CHANGELOG.md)。
 
+**从 0.15.0 升级到未发布源码版**　首次保存设置前，把仍需使用的 `replyDesire.names` 移入[默认群人设](./docs/AGENT_GUIDE.md#persona-migration)。生图和发送已拆开，旧脚本请按[媒体工具迁移表](./docs/AGENT_GUIDE.md#image-delivery)更新参数和返回值。
+
 **DSH 兼容性**　已验证 `0.1.0-rc.8`、`0.2.0-rc.2`、`0.2.1-rc.5`、`0.2.2-rc.5` 和 `0.4.0-rc.1`。0.4 验证覆盖 Web 插件加载、QQ 登录与心跳、会话恢复和模型目录。跨宿主版本使用独立的 `DSH_HOME`，保留原目录作为备份。
 
 **从 0.14.1 升级**　请核对[语音、归档与轮中消息设置](./docs/AGENT_GUIDE.md#voice-and-turns)。开启富媒体后，支持音频输入的当前模型默认会收到 QQ 语音原声。只关闭在线转写仍可发送原声，若要禁用直传，请设置 `asr.native: false`。日终提炼和周审默认关闭。可用 `/queue 内容` 或 `/steer 内容` 逐条指定轮中消息的处理方式。
@@ -128,11 +130,13 @@ dnd:
 | 会话与上下文 | 发 `/new` 重开会话以加载当前工具或预设（先承接近期原话和已有 DSH 摘要，较早要点后台补齐）；发 `/new blank` 从空白开始且跨人设不接回旧会话，两者都不删除聊天归档。私聊默认由 DSH 管理上下文压缩，群聊轮末压缩保留近期原文，手动 `/compact` 照常可用。对话中可用 `/steer <补充>` 追加指令、`/stop` 中止本轮回复，归档会话可用 `/unarchive` 恢复。 |
 | 群聊与人设 | 可按概率或消息内容决定是否接话。主人和管理员可用 `/persona` 切换本会话的人设，各人设保留自己的历史。 |
 | 笔记 | `qqbot_notes` 保存或检索笔记；`qqbot_history_search` 支持关键词和 `regex` 正则。主人和管理员可在私聊用 `/bot-notes` 查阅笔记使用记录。「私聊归档与周审」可分别选模型（默认关闭，开启后会发送筛选过的片段）。草稿审阅见 [/learn](./skills/learn/SKILL.md)。 |
-| 表情与图片 | `qqbot_sticker` 用 `save` 收藏，用 `match` 按哈希匹配；生图使用 `qqbot_image_gen`。见[表情制作](./skills/qqbot-sticker-maker/SKILL.md)和[生图指南](./skills/qqbot-image-studio/SKILL.md)。同人图搜索 `qqbot_fanart` 和以图搜图 `qqbot_reverse_image` 默认关闭。 |
+| 表情与图片 | `qqbot_sticker` 用 `save` 收藏，用 `match` 按哈希匹配。用 `qqbot_image_gen` 生成图片，再用 `qqbot_send_file` 发送选中的文件。见[表情制作](./skills/qqbot-sticker-maker/SKILL.md)和[生图指南](./skills/qqbot-image-studio/SKILL.md)。同人图搜索 `qqbot_fanart` 和以图搜图 `qqbot_reverse_image` 默认关闭。 |
 | 文件与音视频 | `qqbot_send_file` 发送附件；开启群历史和媒体下载后，未自动下载的群附件可用 `qqbot_fetch_file` 按群历史中的 `qqfile:` 引用按需取件。`qqbot_speak` 发语音，`qqbot_transcribe` 转写录音，`qqbot_describe_video` 可读本地视频和 B 站链接。 |
 | 运维 | `/bot-me` 查自己的 openid；主人和管理员可用 `/bot-doctor [fix-schedules [dry]]` 诊断配置和定时任务（`fix-schedules dry` 预览修复），用 `/bot-cleanup dry` 预览、`/bot-cleanup run` 清理临时文件。定时任务可随会话或人设迁移；可用 `modelFailover` 配置备用模型。源码构建用户更换宿主后，可运行 `node scripts/check-persona-handoff-host.mjs <宿主包目录>` 检查人设交接兼容性。 |
 
 ### 权限与隐私
+
+未发布源码版新增 [`toolAccess.ownerPrivateFiles`](./docs/AGENT_GUIDE.md#owner-private-files)，默认关闭。显式开启后，主人可在本人私聊中将额外路径的文件发回自己，或用图片匹配、收藏表情。**表情库由所有人设共享，其他聊天也可能使用收藏的图片。** 这项设置不改变终端权限。
 
 白名单模式下，空名单不放行。受限 QQ 会话不能调用终端或子代理；文件访问限于媒体、表情、临时目录和 `toolAccess.readRoots` 指定的位置，并排除敏感路径。`qqbot_access` 在群内发起的生图授权需主人在 10 分钟内确认，不授予终端权限。B 站扫码登录 `qqbot_bili_auth` 仅限主人或管理员私聊。
 

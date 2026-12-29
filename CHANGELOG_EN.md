@@ -6,6 +6,18 @@ This file records significant `dsh-dungeon-master` updates from a product perspe
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased] Based on 0.15.0
+
+Review the [persona and media migration checklist](./docs/AGENT_GUIDE.md#persona-migration) before upgrading.
+
+- Group name detection, archive attribution and note matching use the active persona or the default for that chat type. Saving settings removes `replyDesire.names`. Persona IDs still match notes. To use an ID as a wake word, list it explicitly in `name` or `names`.
+- Newly saved stickers use the persona's `stickerPrefix` or ID. Existing files and duplicate images keep their original names. For services that support persona voice mappings, selection checks an explicit voice first, then the persona's `voiceId`, `speak.roleVoices` and the default voice.
+- Added [`toolAccess.ownerPrivateFiles`](./docs/AGENT_GUIDE.md#owner-private-files), off by default. When enabled, owners can use their own DM to send files from additional paths back to themselves or match and save images in the shared sticker library. Terminal permissions are unchanged.
+- `qqbot_image_gen` only generates and saves files. Partial batches retain successful outputs and report missing items. Use `qqbot_send_file` for delivery.
+- `qqbot_send_file` coalesces concurrent and recent duplicate requests for the same destination, file revision and delivery mode. Cancelling a queued message prevents it from being sent. Check `sent`, `duplicate` or `unknown` before retrying. Native and PTC calls suppress echoes only for delivered captions.
+- `qqbot_transcribe` drops the duplicate `message` field. Read the transcript from `text`. Completed chunks survive a later failure. `qqbot_reverse_image` distinguishes no matches from partial and total failures and lists sources to retry.
+- Repeated terminal access requests no longer post duplicate approval buttons while a group request is pending. If the allowlist cannot be saved, permissions stay unchanged and the group can reapply after the issue is fixed.
+
 ## [0.15.0] - 2026-12-28
 
 - Added support for DSH `0.4.0-rc.1` model selection and question handling. Retained `0.2.2-rc.5` and legacy selector support. Reinstalling or unloading the question listener now releases its previous registration.

@@ -6,6 +6,18 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [未发布] 基于 0.15.0
+
+升级前请查看[人设与媒体工具迁移检查表](./docs/AGENT_GUIDE.md#persona-migration)。
+
+- 群聊点名、归档署名和笔记匹配改用当前人设或对应场景的默认人设。保存设置会清理 `replyDesire.names`。人设 ID 仍能匹配笔记，只有明确写入 `name` 或 `names` 才能用于点名。
+- 新收藏的表情使用人设的 `stickerPrefix` 或 ID 命名。已有文件和重复图片保留原名。支持人设音色映射的语音服务优先使用显式指定的音色，其次读取人设的 `voiceId`，再查 `speak.roleVoices` 和默认音色。
+- 新增 [`toolAccess.ownerPrivateFiles`](./docs/AGENT_GUIDE.md#owner-private-files)，默认关闭。开启后，主人可在本人私聊中从额外路径向自己发文件，或在共享表情库中匹配、收藏图片。终端权限不变。
+- `qqbot_image_gen` 只生成并保存文件，批量输出不完整时保留成功项并报告缺失项。旧直发调用请改用 `qqbot_send_file` 投递。
+- `qqbot_send_file` 合并同一目标、同一文件版本和发送模式的并发及近期重复请求。排队期间取消的消息不会发出。`sent`、`duplicate` 和 `unknown` 分别表示已发送、已跳过重复发送和送达待核实。原生与 PTC 调用只过滤实际送达的配文。
+- `qqbot_transcribe` 删除重复的 `message` 字段，逐字稿从 `text` 读取，后续分段失败时保留已转写内容。`qqbot_reverse_image` 区分无匹配、部分失败和全部失败，列出需要补查的来源。
+- 同一群的同类终端权限申请在待审期间不重复发按钮。白名单写入失败时权限保持不变，可修复后重新申请。
+
 ## [0.15.0] - 2026-12-28
 
 - 支持 DSH `0.4.0-rc.1` 的模型选择和问答监听，保留 `0.2.2-rc.5` 与旧版选择器的兼容路径。重复安装、卸载问答监听时正确注销旧监听。
