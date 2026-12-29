@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.ts';
 import { StickerStore } from './sticker-store.ts';
+import { stickerIdentity, type StickerIdentityFor } from './sticker-tool.ts';
 
 export const MATCH_STICKER_TOOL_NAME = 'qqbot_match_sticker';
 
@@ -40,6 +41,7 @@ export function registerMatchStickerTool(
   ctx: Context,
   store: StickerStore,
   logger: Logger,
+  identityFor?: StickerIdentityFor,
 ): void {
   const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
   if (!tools?.register) {
@@ -81,12 +83,13 @@ export function registerMatchStickerTool(
         return [{ type: 'text', text: result.message }];
       },
     },
-    async execute(args: unknown): Promise<MatchStickerOutput> {
+    async execute(args: unknown, exec?: { agent?: unknown }): Promise<MatchStickerOutput> {
       const { image } = args as MatchStickerArgs;
       if (typeof image !== 'string' || image.trim().length === 0) {
         throw new Error('qqbot_match_sticker: `image` 必须是图片绝对路径');
       }
-      const match = store.match(image.trim());
+      const { privateOwner } = stickerIdentity(exec?.agent, identityFor);
+      const match = store.match(image.trim(), privateOwner);
       if (match === undefined) {
         return {
           matched: false,

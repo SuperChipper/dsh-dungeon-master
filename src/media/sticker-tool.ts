@@ -11,6 +11,14 @@ import { StickerStore, type SaveStickerResult } from './sticker-store.ts';
 
 export const STICKER_TOOL_NAME = 'qqbot_sticker';
 
+export type StickerIdentityFor = (agent: unknown) => { privateOwner: boolean; stickerPrefix: string };
+
+/** 只认宿主传入的 agent。无绑定时按普通来源、默认人设处理。 */
+export function stickerIdentity(agent: unknown, identityFor?: StickerIdentityFor) {
+  const identity = agent == null ? undefined : identityFor?.(agent);
+  return { privateOwner: identity?.privateOwner === true, stickerPrefix: identity?.stickerPrefix };
+}
+
 const DESCRIPTION =
   'Sticker collection: "save" stores a reusable mood image (SHA-256 dedup; never output XML sticker tags in text; call with empty text first if also replying); "match" checks earlier/quoted images against the library.';
 
@@ -41,6 +49,7 @@ export function registerStickerTool(
   ctx: Context,
   store: StickerStore,
   logger: Logger,
+  identityFor?: StickerIdentityFor,
 ): void {
   const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
   if (!tools?.register) {
@@ -76,7 +85,7 @@ export function registerStickerTool(
         },
         file: {
           type: 'string',
-          description: 'save: optional filename.',
+          description: 'save: optional filename. The current persona prefix is applied automatically.',
         },
       },
       required: ['action', 'image'],
@@ -88,7 +97,7 @@ export function registerStickerTool(
         { type: 'text', text: (value as SaveStickerResult | MatchStickerOutput).message },
       ],
     },
-    async execute(args: unknown): Promise<SaveStickerResult | MatchStickerOutput> {
+    async execute(args: unknown, exec?: { agent?: unknown }): Promise<SaveStickerResult | MatchStickerOutput> {
       const { action, image, emotion, look, note, file } = (args ?? {}) as Partial<StickerArgs>;
       if (action !== 'save' && action !== 'match') {
         throw new Error('qqbot_sticker: `action` 必须是 "save" 或 "match"');
@@ -97,8 +106,9 @@ export function registerStickerTool(
         throw new Error('qqbot_sticker: `image` 必须是图片绝对路径');
       }
 
+      const { privateOwner, stickerPrefix } = stickerIdentity(exec?.agent, identityFor);
       if (action === 'match') {
-        const match = store.match(image.trim());
+        const match = store.match(image.trim(), privateOwner);
         if (match === undefined) {
           return {
             matched: false,
@@ -124,12 +134,13 @@ export function registerStickerTool(
         throw new Error('qqbot_sticker: action="save" 时 `look` 必须写清图里实际画的是什么');
       }
       return store.save({
-        source: image,
+        source: image.trim(),
         emotion,
         look,
+        stickerPrefix,
         ...(typeof note === 'string' ? { note } : {}),
         ...(typeof file === 'string' ? { file } : {}),
-      });
+      }, privateOwner);
     },
   });
 

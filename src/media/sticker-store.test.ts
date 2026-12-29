@@ -45,17 +45,17 @@ describe('StickerStore', () => {
 
     expect(result.saved).toBe(true);
     expect(result.duplicate).toBe(false);
-    expect(result.file).toBe('fish_被萌到.png');
-    expect(existsSync(join(root, 'fish_被萌到.png'))).toBe(true);
+    expect(result.file).toBe('default_被萌到.png');
+    expect(existsSync(join(root, 'default_被萌到.png'))).toBe(true);
 
     const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as Array<Record<string, unknown>>;
     expect(index).toHaveLength(1);
-    expect(index[0]).toMatchObject({ emotion: '被萌到', file: 'fish_被萌到.png', auto: true, note: '这张很适合撒娇' });
+    expect(index[0]).toMatchObject({ emotion: '被萌到', file: 'default_被萌到.png', auto: true, note: '这张很适合撒娇' });
     expect(String(index[0].sha256)).toHaveLength(64);
 
     const sections = store.promptSections();
     expect(sections.map((section) => section.name)).toEqual(['qqbot:sticker-capture', 'qqbot:sticker-catalog']);
-    expect(sections[1]?.text).toContain('被萌到=fish_被萌到.png');
+    expect(sections[1]?.text).toContain('被萌到=default_被萌到.png');
     expect(sections[1]?.text).toContain(root);
   });
 
@@ -68,7 +68,7 @@ describe('StickerStore', () => {
 
     store.save({ source: writeImage(media, 'b.png', 'bytes-b'), emotion: '无语', note: '' });
     const added = store.catalogAdditions(catalog);
-    expect(added).toContain('无语=fish_无语.png');
+    expect(added).toContain('无语=default_无语.png');
     expect(added).not.toContain('开心=');
   });
 
@@ -76,7 +76,7 @@ describe('StickerStore', () => {
     const { media, root, store } = setup();
     store.save({ source: writeImage(media, 'a.png', 'bytes-a'), emotion: '开心', look: '蓝鲸娘\n握拳笑', note: '收到好消息时用' });
     const text = store.promptSections()[1]!.text;
-    expect(text).toContain('开心=fish_开心.png（蓝鲸娘 握拳笑）');
+    expect(text).toContain('开心=default_开心.png（蓝鲸娘 握拳笑）');
     expect(text).not.toContain('收到好消息时用');
 
     store.save({ source: writeImage(media, 'b.png', 'bytes-b'), emotion: '无语', look: '长'.repeat(100) });
@@ -112,21 +112,38 @@ describe('StickerStore', () => {
 
     const result = store.save({ source, emotion: '杂鱼' });
 
-    expect(result.file).toBe('fish_杂鱼.gif');
-    expect(existsSync(join(root, 'fish_杂鱼.gif'))).toBe(true);
-    expect(readFileSync(join(root, 'fish_杂鱼.gif'))).toEqual(gifBytes);
+    expect(result.file).toBe('default_杂鱼.gif');
+    expect(existsSync(join(root, 'default_杂鱼.gif'))).toBe(true);
+    expect(readFileSync(join(root, 'default_杂鱼.gif'))).toEqual(gifBytes);
   });
 
-  it('相同内容按 SHA-256 去重，不重复写索引', () => {
+  it('显式文件名和情绪都加人设前缀，去掉重复前缀，按实际文件头决定后缀', () => {
+    const { media, store } = setup();
+    const input = { emotion: '蓝猫_发呆', stickerPrefix: '蓝猫_' };
+    const source = writeImage(media, 'source.png', 'GIF89a-meme');
+    expect(store.save({ ...input, source, file: '蓝猫_蓝猫_发呆.jpg' }).file).toBe('蓝猫_发呆.gif');
+    expect(store.save({ ...input, source: writeImage(media, 'other.gif') }).file).toBe('蓝猫_发呆_2.gif');
+    expect(store.save({ ...input, source: writeImage(media, 'new.png', 'new'), file: '惊喜.png' }).file)
+      .toBe('蓝猫_惊喜.png');
+  });
+
+  it('无效前缀回退到默认，清理文件主干中的控制符和不安全字符', () => {
+    const { media, store } = setup();
+    const source = writeImage(media, 'img.png');
+    const saved = store.save({ source, emotion: '测试', stickerPrefix: '../bad', file: '..开心\u0000💬!回家.png' });
+    expect(saved.file).toBe('default_开心_回家.png');
+  });
+
+  it('跨人设相同内容按 SHA-256 去重，不重复写索引', () => {
     const { media, root, store } = setup();
     const source = writeImage(media, 'cat.png', 'same-bytes');
 
     expect(store.save({ source, emotion: '开心' }).saved).toBe(true);
-    const second = store.save({ source, emotion: '另一个标签' });
+    const second = store.save({ source, emotion: '另一个标签', stickerPrefix: 'other' });
 
     expect(second.saved).toBe(false);
     expect(second.duplicate).toBe(true);
-    expect(second.file).toBe('fish_开心.png');
+    expect(second.file).toBe('default_开心.png');
     expect(second.total).toBe(1);
     const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as unknown[];
     expect(index).toHaveLength(1);
@@ -138,7 +155,7 @@ describe('StickerStore', () => {
     store.save({ source, emotion: '被压扁', note: '躺平专用' });
 
     const matched = store.match(source);
-    expect(matched).toMatchObject({ matched: true, emotion: '被压扁', file: 'fish_被压扁.png', note: '躺平专用', total: 1 });
+    expect(matched).toMatchObject({ matched: true, emotion: '被压扁', file: 'default_被压扁.png', note: '躺平专用', total: 1 });
 
     const other = writeImage(media, 'other.png', 'different-bytes');
     expect(store.match(other)).toBeUndefined();
@@ -151,13 +168,13 @@ describe('StickerStore', () => {
 
   it('同名文件不会被覆盖，自动追加序号', () => {
     const { media, root, store } = setup();
-    writeFileSync(join(root, 'fish_无语.png'), Buffer.from('existing'));
+    writeFileSync(join(root, 'default_无语.png'), Buffer.from('existing'));
     const source = writeImage(media, 'other.png', 'different-bytes');
 
     const result = store.save({ source, emotion: '无语' });
 
-    expect(result.file).toBe('fish_无语_2.png');
-    expect(readFileSync(join(root, 'fish_无语.png'), 'utf8')).toBe('existing');
+    expect(result.file).toBe('default_无语_2.png');
+    expect(readFileSync(join(root, 'default_无语.png'), 'utf8')).toBe('existing');
   });
 
   it('拒绝媒体目录之外的来源', () => {
@@ -166,6 +183,38 @@ describe('StickerStore', () => {
     writeImage(media, 'inside.png');
 
     expect(() => store.save({ source: outside, emotion: '测试' })).toThrow(/允许的目录/);
+  });
+
+  it('主人私聊可收藏和匹配目录外的图片，保存仍需图片头且受大小限制', () => {
+    const { base, store } = setup({ maxBytes: 12 });
+    const source = writeImage(base, 'outside.png', 'GIF89a-meme');
+    expect(() => store.match(source)).toThrow(/允许的目录/);
+    const saved = store.save({ source, emotion: '测试' }, true);
+    expect(saved.file).toBe('default_测试.gif');
+    expect(store.match(source, true)?.file).toBe(saved.file);
+    const fake = writeImage(base, 'fake.png', 'plain-text');
+    expect(() => store.save({ source: fake, emotion: '测试' }, true)).toThrow(/图片格式/);
+    const large = writeImage(base, 'large.gif', 'GIF89a-very-large');
+    expect(() => store.save({ source: large, emotion: '测试' }, true)).toThrow(/过大/);
+    expect(() => store.match(large, true)).toThrow(/过大/);
+  });
+
+  it('主人私聊不能通过收藏或匹配读取凭据文件', () => {
+    const { base, store } = setup();
+    const source = writeImage(base, '.env', 'GIF89a-meme');
+    expect(() => store.save({ source, emotion: '测试' }, true)).toThrow(/凭据/);
+    expect(() => store.match(source, true)).toThrow(/凭据/);
+  });
+
+  it('主人私聊也不能通过目录链接收藏或匹配凭据目录内的图片', () => {
+    const { base, media, store } = setup();
+    const hidden = join(base, '.ssh');
+    mkdirSync(hidden);
+    writeImage(hidden, 'picture.png', 'GIF89a-meme');
+    symlinkSync(hidden, join(media, 'alias'), 'junction');
+    const source = join(media, 'alias', 'picture.png');
+    expect(() => store.save({ source, emotion: '测试' }, true)).toThrow(/凭据/);
+    expect(() => store.match(source, true)).toThrow(/凭据/);
   });
 
   it('media 里指到外面的目录链接不算在允许目录内', () => {
@@ -202,6 +251,9 @@ describe('StickerStore', () => {
     const store = new StickerStore({ root, allowedRoots: [media], sensitivePaths: [hidden], maxBytes: 1024, maxAutoEntries: 10 });
 
     expect(() => store.save({ source: join(media, 'alias', 'secret.png'), emotion: '测试' })).toThrow(/敏感目录/);
+    const source = join(media, 'alias', 'secret.png');
+    expect(() => store.save({ source, emotion: '测试' }, true)).toThrow(/敏感目录/);
+    expect(() => store.match(source, true)).toThrow(/敏感目录/);
   });
 
   it('拒绝敏感路径', () => {
@@ -246,7 +298,7 @@ describe('StickerStore', () => {
     store.save({ source, emotion: '新图' });
 
     const sections = store.promptSections();
-    expect(sections[1]?.text).toContain('旧图=fish_旧图.png 新图=fish_新图.png');
+    expect(sections[1]?.text).toContain('旧图=fish_旧图.png 新图=default_新图.png');
 
     const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as Array<Record<string, unknown>>;
     expect(index).toHaveLength(2);

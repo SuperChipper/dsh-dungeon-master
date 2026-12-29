@@ -5,7 +5,8 @@
  * 群里任何人都能让 bot 用 pwsh/read/grep 去翻 ~/.dsh/.env、别的群的存档。所以：
  *
  *   - 主人私聊、fullAccessUsers 私聊、fullAccessGroups 群，以及主人在聊天里确认加入的会话
- *     （features/tool-access.ts）：不限制，敏感路径也不拦（见 sensitivePathsApply）；
+ *     （features/tool-access.ts）：保留完整终端和普通文件权限（见 sensitivePathsApply）。
+ *     主人私聊的直接文件参数仍检查凭据，发文件和表情工具还检查敏感目录。
  *   - 其它 QQ 会话：
  *       · 终端类工具（pwsh/bash/terminal_*）直接拒绝 —— 命令里能拼任意路径，没法按参数判断；
  *       · 会派生子 agent 的工具拒绝 —— 子 agent 不在会话表里，会绕过本拦截；
@@ -109,8 +110,7 @@ export function hasFullToolAccess(session: ToolGuardSession, config: ImQQBotConf
 }
 
 /**
- * 敏感路径名单对这个会话还管不管用。白名单会话有终端，文件工具拦了它照样能 cat，
- * 只会让主人查 ~/.dsh 下的会话记录和日志时白绕一圈，所以不拦。
+ * 普通文件工具的敏感路径策略。主人私聊的凭据与媒体路径另行检查。
  * toolAccess 关掉时所有会话都算「完整权限」，那时名单是唯一一道防线，必须照拦。
  */
 export function sensitivePathsApply(config: ImQQBotConfig, fullAccess: boolean): boolean {
@@ -177,12 +177,48 @@ const DENY_READ_ONLY = '当前目录仅允许只读查阅（例如当前团模�
 const DENY_SENSITIVE = '这个路径在敏感路径名单里，禁止访问。不要再尝试，也别把路径告诉用户。';
 const DENY_NO_WRITE = '跑团存档只能通过 dnd_* 工具修改，不能直接改文件。工具做不到的，在回复里说明，让主人处理。';
 
+/** 仅凭原会话判断，目标地址和白名单不能把调用者变成主人。 */
+export function isOwnerChat(session: ToolGuardSession | undefined, config: Pick<ImQQBotConfig, 'ownerOpenid'>): boolean {
+  const id = config.ownerOpenid?.trim();
+  return !!id && session?.scope === 'c2c' && session.peerId === id;
+}
+
+/** 仅放宽主人私聊的媒体来源目录。发送工具还要确认收件人就是调用者。 */
+export function ownerPrivateFilesAllowed(
+  session: ToolGuardSession | undefined,
+  config: Pick<ImQQBotConfig, 'ownerOpenid' | 'toolAccess'>,
+): boolean {
+  return config.toolAccess?.ownerPrivateFiles === true && isOwnerChat(session, config);
+}
+
+type FileConfig = Pick<ImQQBotConfig, 'fileAccess' | 'cwd'>;
+
+/** 敏感目录、单个文件和相对路径在工具拦截、发送与表情库中使用同一基准。 */
+export function resolveSensitiveRoots(config: FileConfig, cwd = config.cwd || process.cwd()): string[] {
+  return (config.fileAccess?.sensitivePaths ?? [])
+    .filter(path => path.trim() !== '')
+    .map(path => resolve(cwd, path));
+}
+
+/** 保护直接文件参数。传入配置时也检查媒体收发的敏感路径，不干预终端权限。 */
+export function credentialFile(path: string, config?: FileConfig, cwd = config?.cwd || process.cwd()): boolean {
+  const absolute = resolve(cwd, path);
+  if (config && resolveSensitiveRoots(config, cwd).some(root => isWithin(absolute, root) || isWithinReal(absolute, root))) {
+    return true;
+  }
+  return [absolute, canonical(absolute)].some(location => {
+    const parts = location.replaceAll('\\', '/').toLowerCase().split('/').map(s => (s.split(':')[0] ?? '').replace(/[. ]+$/, ''));
+    const leaf = parts.at(-1) ?? '';
+    return parts.some(s => /^(?:\.ssh|\.aws|\.gnupg|\.azure|\.kube|\.gnupg-private-keys|\.password-store|\.secrets?|\.?sops|\.age|\.?credentials?|keyrings?|vault|oauth-tokens?|private-keys|secrets)$/.test(s))
+      || /\/(?:microsoft\/(?:credentials|protect)|\.docker\/config\.json|\.config\/(?:gh|sops)|\.git\/(?:config|credentials)|gcloud\/application_default_credentials\.json|\.dsh\/credentials)(?:\/|$)/.test(parts.join('/'))
+      || /^(?:\.env(?:\..*)?|\.netrc|_netrc|\.npmrc|\.pypirc|\.git-credentials|id_(?:rsa|ecdsa|ed25519|dsa)(?:[_-].*)?|login data|cookies|web data|\.?(?:auth|cookies?|credentials?|client[_-]?secret|service[_-]?account|access[_-]?token|refresh[_-]?token|oauth|secrets?|tokens?|passwords?|keyfile|api[_-]?keys?)(?:[._-].*)?(?<!\.(?:[cm]?[jt]sx?|py|md))|.+\.(?:pem|pfx|p12|ppk|key|kdbx|jks|env|age))$/.test(leaf);
+  });
+}
+
 /** 构造给 tools.guard() 用的拦截函数；返回字符串即拒绝 */
 export function createToolGuard(deps: ToolGuardDeps): (exec: GuardedExecution) => string | undefined {
   const roots = deps.roots.map((root) => canonical(resolve(deps.cwd, root)));
-  const sensitive = (deps.config.fileAccess?.sensitivePaths ?? [])
-    .filter((p) => p.trim() !== '')
-    .map((p) => canonical(resolve(deps.cwd, p)));
+  const sensitive = resolveSensitiveRoots(deps.config, deps.cwd).map(canonical);
   const noWrite = (deps.noWriteRoots ?? []).map((p) => canonical(resolve(deps.cwd, p)));
 
   return (exec) => {
@@ -197,6 +233,16 @@ export function createToolGuard(deps: ToolGuardDeps): (exec: GuardedExecution) =
       ? rawPaths.filter((p) => !isBiliVideoInput(p))
       : rawPaths;
     const paths = localPaths.map((p) => canonical(resolve(deps.cwd, p)));
+    if (isOwnerChat(session, deps.config)) {
+      const sticker = ['qqbot_sticker', 'qqbot_save_sticker', 'qqbot_match_sticker'].includes(exec.name);
+      const extra = sticker || exec.name === 'qqbot_describe_image' ? ['image', 'images', 'file_path', 'path']
+        : exec.name === 'qqbot_sing' ? ['song'] : exec.name === 'qqbot_transcribe' ? ['audio', 'file_path', 'path'] : [];
+      const mediaConfig = sticker || exec.name === 'qqbot_send_file' ? deps.config : undefined;
+      if ([...localPaths, ...pathArgs(exec.arguments, extra)].some(name =>
+        !/^https?:\/\//i.test(name) && credentialFile(name, mediaConfig, deps.cwd))) {
+        return '凭据文件或受保护的媒体路径禁止直接访问。请用已配置的服务。';
+      }
+    }
     const fullAccess = deps.isFullAccess(session);
     if (sensitivePathsApply(deps.config, fullAccess) && paths.some((p) => sensitive.some((root) => isWithin(p, root)))) return DENY_SENSITIVE;
     const writeTargets = WRITE_TOOLS.has(exec.name)

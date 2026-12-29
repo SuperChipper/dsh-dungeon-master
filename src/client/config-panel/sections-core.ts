@@ -173,8 +173,9 @@ export function AdvancedSessionSection({
 }): ReactNode {
   const fileAccess = form.fileAccess ?? { sensitivePaths: [] };
   const turnMessageMode = form.turnMessageMode ?? DEFAULT_TURN_MESSAGE_MODE;
-  const toolAccess: ToolAccessWire = form.toolAccess ?? {
-    enabled: true, fullAccessGroups: [], fullAccessUsers: [], readRoots: [],
+  const toolAccess: ToolAccessWire = {
+    enabled: true, ownerPrivateFiles: false, fullAccessGroups: [], fullAccessUsers: [], readRoots: [],
+    ...form.toolAccess,
   };
   const stickers: StickersWire = form.stickers ?? {
     enabled: true, root: '', extraRoots: [], maxBytes: 8 * 1024 * 1024, maxAutoEntries: 200,
@@ -197,7 +198,7 @@ export function AdvancedSessionSection({
       onChange: (v) => { patch('adminOpenids', v.split('\n').map((s) => s.trim())); },
     }),
     createElement(AreaRow, {
-      label: '敏感路径（拦截）', help: '每行一个目录或文件前缀；受限会话命中后禁止访问/发送，主人私聊和白名单会话不拦', rows: 3,
+      label: '敏感路径（拦截）', help: '每行一个文件或目录，相对路径按工作目录解析。受限会话禁止访问，主人私聊的文件回传和表情工具也会拦截。', rows: 3,
       value: fileAccess.sensitivePaths.join('\n'),
       onChange: (v) => { patch('fileAccess', { sensitivePaths: v.split('\n').map((s) => s.trim()) }); },
     }),
@@ -206,6 +207,10 @@ export function AdvancedSessionSection({
     createElement(SwitchRow, {
       label: '按会话限制工具', ...toolAccessFields.toggle('enabled'),
       help: '关闭后所有 QQ 会话都能用终端、读写任意路径',
+    }),
+    createElement(SwitchRow, {
+      label: '主人私聊访问额外文件', ...toolAccessFields.toggle('ownerPrivateFiles'),
+      help: '默认关闭。开启后，主人私聊可将允许目录外的文件发回本人，也可收藏和匹配图片。收藏后所有聊天共享。敏感路径和凭据仍受限，群聊和终端权限不变。',
     }),
     createElement(ListRow, {
       label: '可完全访问的群 openid', help: '每行一个；这些群里能用终端、读写任意路径',

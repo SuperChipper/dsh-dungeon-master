@@ -61,7 +61,7 @@ export type NotesWire = Pick<Config.NotesConfig,
 };
 
 export type ToolAccessWire = Pick<Config.ToolAccessConfig,
-  'enabled' | 'fullAccessGroups' | 'fullAccessUsers' | 'readRoots'
+  'enabled' | 'ownerPrivateFiles' | 'fullAccessGroups' | 'fullAccessUsers' | 'readRoots'
 >;
 export type ModelFailoverWire = Pick<Config.ModelFailoverConfig,
   'enabled' | 'intervalMinutes' | 'failThreshold' | 'recoverThreshold' | 'primaryProvider'
@@ -306,11 +306,12 @@ export function normalizeChangedConfig(form: ConfigWire, initial: ConfigWire): R
   if (changed.toolAccess !== undefined) {
     const t = changed.toolAccess as ToolAccessWire;
     changed.toolAccess = {
-      ...t,
+      enabled: t.enabled,
+      ownerPrivateFiles: t.ownerPrivateFiles === true,
       fullAccessGroups: cleanLines(t.fullAccessGroups),
       fullAccessUsers: cleanLines(t.fullAccessUsers),
       readRoots: cleanLines(t.readRoots),
-    };
+    } satisfies ToolAccessWire;
   }
   if (changed.modelFailover !== undefined) {
     const f = changed.modelFailover as ModelFailoverWire;

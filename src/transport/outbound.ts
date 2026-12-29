@@ -9,6 +9,7 @@ import { resolveGroupTriggerPolicy, type ImQQBotConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
 import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
+import { resolveStickerPrefix } from '../features/persona-store.ts';
 import { extractBracketToolCalls, extractPseudoStickerCalls, sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
 import { SEND_FILE_TOOL_NAME } from '../media/send-file-tool.ts';
 import { IMAGE_GEN_TOOL_NAME } from '../media/image-gen-tool.ts';
@@ -290,7 +291,7 @@ class OutboundRouter {
         this.config.textChunkLimit,
         this.logger,
         !this.mediaReviews.has(sessionId) && this.shouldStream(record),
-        (raw) => this.casualTone(record, this.salvage(raw, captions)),
+        (raw) => this.casualTone(record, this.salvage(record, raw, captions)),
         (raw) => stripCaptionEcho(sanitizePseudoToolText(raw), captions),
         (unsent) => this.markUnsent(record, unsent),
       );
@@ -594,7 +595,7 @@ class OutboundRouter {
    * 兜底：剥离模型误写的 <qqbot_save_sticker> / <qqbot_send_file> 文本块，并补执行收藏；
    * 再去掉对本轮已发 caption 的复读。
    */
-  private salvage(text: string, captions: readonly string[] = []): string {
+  private salvage(record: SessionRecord, text: string, captions: readonly string[] = []): string {
     const { calls } = extractPseudoStickerCalls(text);
     const visible = stripCaptionEcho(sanitizePseudoToolText(text), captions);
     for (const call of calls) {
@@ -603,7 +604,10 @@ class OutboundRouter {
         continue;
       }
       try {
+        const personas = this.manager.personaStore;
+        const persona = personas?.current?.(record.peerId, record.scope) ?? personas?.defaultPersona?.(record.scope);
         const result = this.stickerStore.save({
+          stickerPrefix: resolveStickerPrefix(persona),
           source: call.image,
           emotion: call.emotion,
           ...(call.look !== undefined ? { look: call.look } : {}),
@@ -631,7 +635,7 @@ class OutboundRouter {
 
   /** 统一发送：切分 + 逐 chunk 发送 + 错误记录 */
   private async send(record: SessionRecord, text: string, tag: string, captions: readonly string[] = []): Promise<void> {
-    const salvaged = this.salvage(text, captions);
+    const salvaged = this.salvage(record, text, captions);
     // 工具结果、报错是系统文字，不改
     const visible = tag === 'sendMarkdown' ? this.casualTone(record, salvaged) : salvaged;
     if (!visible.trim() || isBlankReply(visible)) {

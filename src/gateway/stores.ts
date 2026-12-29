@@ -7,6 +7,7 @@ import type { ImQQBotConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
 import { PLUGIN_ROOT } from '../shared/index.ts';
 import { qqbotLegacyMediaDir } from '../shared/paths.ts';
+import { resolveSensitiveRoots } from '../shared/tool-guard.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { StickerStore } from '../media/sticker-store.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
@@ -44,7 +45,7 @@ export function createStickerStore(config: ImQQBotConfig, logger: Logger): Stick
   const store = new StickerStore({
     root,
     allowedRoots,
-    sensitivePaths: config.fileAccess?.sensitivePaths ?? [],
+    sensitivePaths: resolveSensitiveRoots(config),
     maxBytes: stickers.maxBytes,
     maxAutoEntries: stickers.maxAutoEntries,
     logger,

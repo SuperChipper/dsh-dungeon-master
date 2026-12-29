@@ -17,7 +17,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
-import { isWithin, isWithinReal } from '../shared/tool-guard.ts';
+import { DEFAULT_PERSONA_ID, resolveStickerPrefix } from '../features/persona-store.ts';
+import { credentialFile, isWithin, isWithinReal } from '../shared/tool-guard.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { sniffImageExt } from './image-sniff.ts';
 import type { Logger } from '../types.ts';
@@ -69,8 +70,10 @@ export interface SaveStickerInput {
   note?: string;
   /** 图里画的是什么（工具调用必填；模型把调用写成文本时补存的没有） */
   look?: string;
-  /** 首选文件名（可选，如 fish_破防.png） */
+  /** 首选文件名（仅提供主干，仍自动添加人设前缀） */
   file?: string;
+  /** 调用方从当前会话人设解析，工具参数不接受此字段 */
+  stickerPrefix?: string;
 }
 
 export interface SaveStickerResult {
@@ -90,13 +93,7 @@ const MAX_EMOTION_LENGTH = 32;
 const MAX_LOOK_LENGTH = 40;
 const MAX_FILENAME_STEM = 48;
 
-/**
- * 按文件头判断真实图片格式。
- *
- * QQ 下载的图片经常出现「.png 里装 GIF/JPG」的情况，扩展名不可信；
- * 存表情时以文件头为准，避免库里的文件名和内容对不上。
- */
-/** 规范化情绪标签：去掉换行/路径字符，限制长度 */
+/** 规范化情绪标签：去掉换行，限制长度 */
 function normalizeEmotion(input: string): string {
   const value = input.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (value.length === 0) throw new Error('emotion 不能为空');
@@ -109,13 +106,15 @@ function catalogItem(entry: StickerIndexEntry): string {
   return `${entry.emotion}=${entry.file}${look !== '' ? `（${look}）` : ''}`;
 }
 
-/** 文件名安全化：只保留中文、字母、数字、下划线、短横线 */
-function safeStem(input: string): string {
-  const value = input
-    .replace(/[\s\\/:*?"<>|]+/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, MAX_FILENAME_STEM);
-  return value.length > 0 ? value : 'sticker';
+/** 文件名只保留字母、数字、下划线和短横线。模型可能已在 file 或 emotion 里写了前缀。 */
+function safeStem(input: string, stickerPrefix?: string): string {
+  const prefix = resolveStickerPrefix({ id: DEFAULT_PERSONA_ID, stickerPrefix }) + '_';
+  let label = input.normalize('NFKC').replace(/[^\p{L}\p{M}\p{N}_-]+/gu, '_').replace(/^[_-]+/, '');
+  while (label.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()) {
+    label = label.slice(prefix.length).replace(/^[_-]+/, '');
+  }
+  const stem = Array.from(label).slice(0, MAX_FILENAME_STEM).join('').replace(/[_-]+$/, '');
+  return prefix + (stem || 'sticker');
 }
 
 /** 从内容计算 SHA-256（十六进制） */
@@ -161,24 +160,17 @@ export class StickerStore {
     this.logger = options.logger;
   }
 
-  /**
-   * 收藏一张图。
-   *
-   * 同步执行：整个校验、哈希、复制、索引写回都在一个事件循环片段内完成，
-   * 并发工具调用不会交错写 index.json。重复内容直接返回 duplicate，
-   * 不复制、不改索引。
-   */
-  save(input: SaveStickerInput): SaveStickerResult {
-    const emotion = normalizeEmotion(input.emotion);
-    const source = resolve(input.source);
-
+  /** 主人私聊只放宽来源根目录，敏感目录及凭据仍禁止读取。 */
+  private checkSource(path: string, privateOwner: boolean, action: '收藏' | '匹配'): string {
+    const source = resolve(path);
     if (!existsSync(source)) throw new Error(`图片不存在: ${source}`);
-    if (!this.allowedRoots.some((root) => isWithinReal(source, root))) {
+    if (!privateOwner && !this.allowedRoots.some((root) => isWithinReal(source, root))) {
       throw new Error(`图片不在允许的目录内: ${source}（允许: ${this.allowedRoots.join('、')}）`);
     }
     if (this.sensitivePaths.some((root) => isWithin(source, root) || isWithinReal(source, root))) {
-      throw new Error(`图片位于敏感目录，禁止收藏: ${source}`);
+      throw new Error(`图片位于敏感目录，禁止${action}: ${source}`);
     }
+    if (privateOwner && credentialFile(source)) throw new Error(`禁止${action}凭据文件`);
 
     const stat = statSync(source);
     if (!stat.isFile()) throw new Error(`不是普通文件: ${source}`);
@@ -187,11 +179,18 @@ export class StickerStore {
       throw new Error(`图片过大: ${stat.size} bytes（上限 ${this.maxBytes} bytes）`);
     }
 
+    return source;
+  }
+
+  /** 同步完成校验、哈希、复制和索引写回。重复内容沿用原文件名，跨人设也不另存。 */
+  save(input: SaveStickerInput, privateOwner = false): SaveStickerResult {
+    const emotion = normalizeEmotion(input.emotion);
+    const source = this.checkSource(input.source, privateOwner, '收藏');
     const sourceExt = extname(source).toLowerCase();
     const bytes = readFileSync(source);
     const sniffed = sniffImageExt(bytes);
     const sniffedExt = sniffed === undefined ? undefined : `.${sniffed}`;
-    if (!IMAGE_EXTS.has(sourceExt) && sniffedExt === undefined) {
+    if (sniffedExt === undefined && (privateOwner || !IMAGE_EXTS.has(sourceExt))) {
       throw new Error(`不支持的图片格式: ${sourceExt || '(无扩展名)'}`);
     }
     const saveExt = sniffedExt ?? sourceExt;
@@ -217,7 +216,7 @@ export class StickerStore {
       throw new Error(`自动收藏已达上限（${this.maxAutoEntries} 条），请清理 index.json 或调大 stickers.maxAutoEntries`);
     }
 
-    const file = this.pickFileName(input.file, emotion, saveExt);
+    const file = this.pickFileName(input.file, emotion, saveExt, input.stickerPrefix);
     mkdirSync(this.root, { recursive: true });
     writeFileSync(join(this.root, file), bytes);
 
@@ -252,19 +251,8 @@ export class StickerStore {
    * 按内容 SHA-256 在表情索引里查找完全相同的图片（只读，不上传、不复制）。
    * 命中时返回情绪/备注/文件；未命中返回 undefined。
    */
-  match(source: string): StickerMatchResult | undefined {
-    const resolved = resolve(source);
-    if (!existsSync(resolved)) throw new Error(`图片不存在: ${resolved}`);
-    if (!this.allowedRoots.some((root) => isWithinReal(resolved, root))) {
-      throw new Error(`图片不在允许的目录内: ${resolved}（允许: ${this.allowedRoots.join('、')}）`);
-    }
-    if (this.sensitivePaths.some((root) => isWithin(resolved, root) || isWithinReal(resolved, root))) {
-      throw new Error(`图片位于敏感目录，禁止匹配: ${resolved}`);
-    }
-    const stat = statSync(resolved);
-    if (!stat.isFile()) throw new Error(`不是普通文件: ${resolved}`);
-    if (stat.size <= 0) throw new Error(`图片为空: ${resolved}`);
-    if (stat.size > this.maxBytes) throw new Error(`图片过大: ${stat.size} bytes（上限 ${this.maxBytes} bytes）`);
+  match(source: string, privateOwner = false): StickerMatchResult | undefined {
+    const resolved = this.checkSource(source, privateOwner, '匹配');
     const ext = extname(resolved).toLowerCase();
     if (!IMAGE_EXTS.has(ext)) throw new Error(`不支持的图片格式: ${ext || '(无扩展名)'}`);
 
@@ -440,9 +428,8 @@ export class StickerStore {
   }
 
   /** 选择不覆盖已有文件的名字（扩展名以实际内容为准，preferred 只提供文件名主干） */
-  private pickFileName(preferred: string | undefined, emotion: string, contentExt: string): string {
-    let stem: string;
-    const ext = contentExt;
+  private pickFileName(preferred: string | undefined, emotion: string, ext: string, stickerPrefix?: string): string {
+    let label = emotion;
 
     if (preferred !== undefined && preferred.trim() !== '') {
       const requested = preferred.trim();
@@ -450,14 +437,13 @@ export class StickerStore {
       const requestedExt = extname(requested).toLowerCase();
       if (requestedExt !== '') {
         if (!IMAGE_EXTS.has(requestedExt)) throw new Error(`file 扩展名不支持: ${requestedExt}`);
-        stem = safeStem(requested.slice(0, -requestedExt.length));
+        label = requested.slice(0, -requestedExt.length);
       } else {
-        stem = safeStem(requested);
+        label = requested;
       }
-    } else {
-      stem = `fish_${safeStem(emotion)}`;
     }
 
+    const stem = safeStem(label, stickerPrefix);
     let candidate = `${stem}${ext}`;
     let index = 2;
     while (existsSync(join(this.root, candidate))) {

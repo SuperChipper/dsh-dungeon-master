@@ -249,7 +249,7 @@ export interface SpeakConfig {
 }
 
 export interface FileAccessConfig {
-  /** 敏感路径（拦截名单）：受限会话禁止访问/发送这些目录下的文件；白名单会话有终端，不拦 */
+  /** 受限会话禁止访问这些路径，主人私聊的文件回传和表情工具也会拦截。 */
   sensitivePaths: string[];
 }
 
@@ -284,6 +284,8 @@ export interface ModelFailoverConfig {
 export interface ToolAccessConfig {
   /** 是否按会话限制工具（关闭 = 所有 QQ 会话都能用终端、读任意路径） */
   enabled: boolean;
+  /** 主人私聊可将允许目录外的文件发回本人，也可收藏和匹配图片。收藏后所有聊天共享。 */
+  ownerPrivateFiles: boolean;
   /** 能用终端、读写任意路径的群 openid（主人私聊始终可以） */
   fullAccessGroups: string[];
   /** 除主人外，私聊里能用终端、读写任意路径的 openid */
@@ -591,6 +593,7 @@ export const AccessControlSchema: Schema<AccessControlConfig> = Schema.object({
 /** 工具权限子 Schema */
 export const ToolAccessSchema: Schema<ToolAccessConfig> = Schema.object({
   enabled: Schema.boolean().default(true).description('是否按会话限制工具'),
+  ownerPrivateFiles: Schema.boolean().default(false).description('主人私聊可从额外路径发文件给本人、收藏和匹配图片。收藏后所有聊天共享'),
   fullAccessGroups: Schema.array(Schema.string()).default([]).description('能用终端、读写任意路径的群 openid'),
   fullAccessUsers: Schema.array(Schema.string()).default([]).description('除主人外能用终端的私聊 openid'),
   readRoots: Schema.array(Schema.string()).default([]).description('受限会话额外允许访问的目录'),
@@ -1027,6 +1030,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   }).description('文件访问白名单'),
   toolAccess: ToolAccessSchema.default({
     enabled: true,
+    ownerPrivateFiles: false,
     fullAccessGroups: [],
     fullAccessUsers: [],
     readRoots: [],

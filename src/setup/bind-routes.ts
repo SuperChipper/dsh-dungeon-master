@@ -249,7 +249,11 @@ const EDITABLE_CONFIG_SCHEMAS = {
     }
     return notes;
   },
-  toolAccess: (v) => ToolAccessSchema(v as never),
+  toolAccess: (v) => {
+    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('toolAccess 必须是对象');
+    if ('ownerPrivateFiles' in v) booleanSchema(v.ownerPrivateFiles, 'toolAccess.ownerPrivateFiles');
+    return ToolAccessSchema(v as never);
+  },
   modelFailover: (v) => ModelFailoverSchema(v as never),
   media: (v) => MediaSchema(v as never),
   vision: (v) => VisionSchema(v as never),
@@ -640,6 +644,13 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
     }
   }
 
+  // 旧面板没有 ownerPrivateFiles，单独切换新开关时也要保留现有白名单。
+  const current = options.currentConfig?.() ?? {};
+  if (typeof submitted.toolAccess === 'object' && submitted.toolAccess !== null && !Array.isArray(submitted.toolAccess)
+    && typeof current.toolAccess === 'object' && current.toolAccess !== null) {
+    submitted.toolAccess = { ...current.toolAccess, ...submitted.toolAccess };
+  }
+
   // 逐键 Schema 校验（非法值拒绝，返回首个错误）
   let validated: Record<string, unknown>;
   try {
@@ -652,7 +663,7 @@ async function handleConfig(req: IncomingMessage, res: ServerResponse, options: 
     return;
   }
 
-  const patch = restoreHiddenFields(validated, options.currentConfig?.() ?? {});
+  const patch = restoreHiddenFields(validated, current);
   const persisted = options.onUpdateConfig === undefined
     ? updateProfileConfig(patch, options.profileDir ?? getProfileDir() ?? undefined, undefined)
     : options.onUpdateConfig(patch);

@@ -14,6 +14,8 @@ import { registerFanartTool } from '../fanart/fanart-tool.ts';
 import { createHttpGet } from '../fanart/http.ts';
 import { FanartSeenStore, markSentCandidate } from '../fanart/seen.ts';
 import { registerHistorySearchTool } from '../features/history-tool.ts';
+import { resolveStickerPrefix } from '../features/persona-store.ts';
+import { ownerPrivateFilesAllowed } from '../shared/tool-guard.ts';
 import { registerFetchFileTool } from '../media/history-files.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
@@ -136,7 +138,12 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
 
   // ── 表情收藏工具注册（qqbot_sticker：收藏/匹配） ──
   if (stickerStore !== undefined) {
-    registerStickerTool(ctx, stickerStore, logger);
+    registerStickerTool(ctx, stickerStore, logger, (agent) => {
+      const caller = manager.findByAgent(agent as never);
+      const store = manager.personaStore;
+      const persona = caller && (store?.current(caller.peerId, caller.scope) ?? store?.defaultPersona(caller.scope));
+      return { privateOwner: ownerPrivateFilesAllowed(caller, config), stickerPrefix: resolveStickerPrefix(persona) };
+    });
   }
 
   // ── 以图搜图（trace.moe + SauceNAO，按 config.reverseImage.enabled 显式开启） ──

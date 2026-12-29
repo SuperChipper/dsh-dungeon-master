@@ -32,6 +32,19 @@ import {
 } from '../client/config-panel/types.ts';
 
 describe('config-panel helpers', () => {
+  it('主人额外文件开关随工具权限提交，未修改时不写入', () => {
+    const toolAccess = ConfigSchema({} as never).toolAccess;
+    const initial = { toolAccess };
+    expect(normalizeChangedConfig(initial, initial)).toEqual({});
+    const save = vi.fn();
+    const toggle = bindFields(toolAccess, save).toggle('ownerPrivateFiles');
+    expect(toggle.checked).toBe(false);
+    toggle.onChange(true);
+    const edited = { toolAccess: save.mock.calls[0]![0] };
+    expect(normalizeChangedConfig(edited, initial)).toEqual({ toolAccess: { ...toolAccess, ownerPrivateFiles: true } });
+    expect(normalizeChangedConfig(initial, edited)).toEqual(initial);
+  });
+
   it('修改回复欲望阈值时不回写旧服务端返回的别名', () => {
     const current = ConfigSchema({} as never).replyDesire;
     const initial = { replyDesire: { ...current, names: ['legacy'] } };

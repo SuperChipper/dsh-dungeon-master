@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
-import { createToolGuard, hasFullToolAccess, type ToolGuardSession } from './tool-guard.ts';
+import {
+  createToolGuard, credentialFile, hasFullToolAccess, ownerPrivateFilesAllowed, resolveSensitiveRoots, type ToolGuardSession,
+} from './tool-guard.ts';
 
 const OWNER = 'OWNER';
 const GROUP = 'GROUP_A';
@@ -59,6 +61,28 @@ describe('hasFullToolAccess', () => {
   });
 });
 
+describe('ownerPrivateFilesAllowed', () => {
+  it('旧配置、关闭开关和非布尔值均不开放额外路径', () => {
+    const session = { scope: 'c2c', peerId: OWNER } as const;
+    expect(ownerPrivateFilesAllowed(session, makeConfig())).toBe(false);
+    expect(ownerPrivateFilesAllowed(session, makeConfig({ ownerPrivateFiles: false }))).toBe(false);
+    expect(ownerPrivateFilesAllowed(session, makeConfig({ ownerPrivateFiles: 'true' as never }))).toBe(false);
+  });
+
+  it.each([true, false])('按会话限制工具为 %s 时仍只认绑定的主人私聊', (enabled) => {
+    const config = makeConfig({ enabled, ownerPrivateFiles: true, fullAccessUsers: ['admin'] });
+    expect(ownerPrivateFilesAllowed({ scope: 'c2c', peerId: OWNER }, config)).toBe(true);
+    for (const scope of ['c2c', 'group'] as const) {
+      for (const peerId of [WHITE_GROUP, 'admin', 'ordinary']) {
+        expect(ownerPrivateFilesAllowed({ scope, peerId }, config)).toBe(false);
+      }
+    }
+    expect(ownerPrivateFilesAllowed({ scope: 'group', peerId: OWNER }, config)).toBe(false);
+    expect(ownerPrivateFilesAllowed(undefined, config)).toBe(false);
+    expect(ownerPrivateFilesAllowed({ scope: 'c2c', peerId: OWNER }, { ...config, ownerOpenid: ' ' })).toBe(false);
+  });
+});
+
 describe('createToolGuard', () => {
   it('本机会话（不在 QQ 会话表里）不受影响', () => {
     const { guard } = setup();
@@ -106,18 +130,59 @@ describe('createToolGuard', () => {
     expect(guard({ name: 'glob', arguments: { pattern: '**/*.png', path: media }, agent })).toBeUndefined();
   });
 
-  it('白名单群和主人私聊放行任意路径和终端，敏感路径也不拦', () => {
-    const base = setup();
-    const config = makeConfig({}, [join(base.cwd, '.env')]);
-    const { guard, agentFor, cwd } = setup(config);
+  it('主人私聊和白名单群保留终端与普通项目读写，普通群和普通私聊仍受限', () => {
+    const { guard, agentFor, cwd } = setup(makeConfig({}, ['project']));
     const owner = agentFor({ scope: 'c2c', peerId: OWNER });
     const white = agentFor({ scope: 'group', peerId: WHITE_GROUP });
-    expect(guard({ name: 'pwsh', arguments: { command: 'dir' }, agent: white })).toBeUndefined();
-    expect(guard({ name: 'read', arguments: { file_path: join(cwd, 'notes.md') }, agent: owner })).toBeUndefined();
+    const calls = [
+      { name: 'pwsh', arguments: { command: 'git status --short' } },
+      { name: 'read', arguments: { file_path: join(cwd, 'project', 'auth.ts') } },
+      { name: 'write', arguments: { file_path: 'project/notes.md', content: 'draft' } },
+    ];
+    for (const call of calls) {
+      for (const agent of [owner, white]) expect(guard({ ...call, agent })).toBeUndefined();
+      for (const scope of ['group', 'c2c'] as const) {
+        const agent = agentFor({ scope, peerId: 'ordinary' });
+        expect(guard({ ...call, agent })).toMatch(/终端权限|敏感路径/);
+      }
+    }
+  });
 
-    const sensitive = setup(makeConfig({}, ['.env']));
-    const ownerAgent = sensitive.agentFor({ scope: 'c2c', peerId: OWNER });
-    expect(sensitive.guard({ name: 'read', arguments: { file_path: join(sensitive.cwd, '.env') }, agent: ownerAgent })).toBeUndefined();
+  it.each([false, true])('主人额外文件开关为 %s 时禁止直接读取、改写或发送凭据', (ownerPrivateFiles) => {
+    const { guard, agentFor, cwd } = setup(makeConfig({ ownerPrivateFiles }));
+    const agent = agentFor({ scope: 'c2c', peerId: OWNER });
+    for (const file_path of ['.credentials.yaml', '.env', 'project/.ENV.local', '.ssh/config', join(cwd, 'sops', 'data.yaml')]) {
+      for (const name of ['read', 'write', 'edit', 'qqbot_send_file']) {
+        expect(guard({ name, arguments: { file_path }, agent }), name + ' ' + file_path).toMatch(/凭据/);
+      }
+    }
+    for (const call of [
+      { name: 'grep', arguments: { path: '.ssh' } },
+      { name: 'qqbot_sticker', arguments: { image: '.env' } },
+      { name: 'qqbot_save_sticker', arguments: { image: '.env' } },
+      { name: 'qqbot_match_sticker', arguments: { image: '.env' } },
+      { name: 'qqbot_describe_image', arguments: { images: ['project/ok.png', '.credentials.yaml'] } },
+      { name: 'qqbot_transcribe', arguments: { audio: 'sops/input.wav' } },
+      { name: 'qqbot_sing', arguments: { song: '.ssh/input.mp3' } },
+    ]) expect(guard({ ...call, agent }), call.name).toMatch(/凭据/);
+  });
+
+  it.each([false, true])('主人额外文件开关为 %s 时按工作目录拦截任意命名的敏感媒体路径', (ownerPrivateFiles) => {
+    const config = makeConfig({ ownerPrivateFiles }, ['reports', 'notes/one.md', ' ']);
+    const { guard, agentFor, cwd } = setup(config);
+    const agent = agentFor({ scope: 'c2c', peerId: OWNER });
+    const withCwd = { ...config, cwd };
+    expect(resolveSensitiveRoots(withCwd)).toEqual([join(cwd, 'reports'), join(cwd, 'notes', 'one.md')]);
+    expect(credentialFile('reports/image.png', withCwd)).toBe(true);
+    expect(credentialFile(join(cwd, 'notes', 'one.md'), withCwd)).toBe(true);
+    expect(credentialFile(join(cwd, 'reports-public', 'image.png'), withCwd)).toBe(false);
+    const image = join(cwd, 'reports', 'image.png');
+    for (const name of ['qqbot_sticker', 'qqbot_save_sticker', 'qqbot_match_sticker']) {
+      expect(guard({ name, arguments: { image }, agent })).toMatch(/受保护/);
+    }
+    expect(guard({ name: 'qqbot_send_file', arguments: { file_path: image }, agent })).toMatch(/受保护/);
+    expect(guard({ name: 'read', arguments: { file_path: image }, agent })).toBeUndefined();
+    expect(guard({ name: 'pwsh', arguments: { command: 'git status' }, agent })).toBeUndefined();
   });
 
   it('敏感路径：受限会话照拦（哪怕在 readRoots 里）；toolAccess 关掉时对所有会话都拦', () => {
@@ -125,11 +190,11 @@ describe('createToolGuard', () => {
     const restricted = inRoots.agentFor({ scope: 'group', peerId: GROUP });
     expect(inRoots.guard({ name: 'read', arguments: { file_path: join(inRoots.media, 'a.png') }, agent: restricted })).toMatch(/敏感路径/);
 
-    const off = setup(makeConfig({ enabled: false }, ['.env']));
+    const off = setup(makeConfig({ enabled: false }, ['private.txt']));
     const owner = off.agentFor({ scope: 'c2c', peerId: OWNER });
     const anyone = off.agentFor({ scope: 'group', peerId: GROUP });
-    expect(off.guard({ name: 'read', arguments: { file_path: join(off.cwd, '.env') }, agent: owner })).toMatch(/敏感路径/);
-    expect(off.guard({ name: 'read', arguments: { file_path: join(off.cwd, '.env') }, agent: anyone })).toMatch(/敏感路径/);
+    expect(off.guard({ name: 'read', arguments: { file_path: 'private.txt' }, agent: owner })).toMatch(/敏感路径/);
+    expect(off.guard({ name: 'read', arguments: { file_path: 'private.txt' }, agent: anyone })).toMatch(/敏感路径/);
     expect(off.guard({ name: 'pwsh', arguments: { command: 'dir' }, agent: anyone })).toBeUndefined();
   });
 

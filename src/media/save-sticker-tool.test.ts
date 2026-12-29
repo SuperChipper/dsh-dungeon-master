@@ -27,6 +27,6 @@ describe('qqbot_save_sticker', () => {
   it('look 传给存储', async () => {
     const { definition, save } = setup();
     await definition.execute({ image: 'a.png', emotion: '开心', look: '蓝鲸娘握拳笑' });
-    expect(save).toHaveBeenCalledWith({ source: 'a.png', emotion: '开心', look: '蓝鲸娘握拳笑' });
+    expect(save).toHaveBeenCalledWith({ source: 'a.png', emotion: '开心', look: '蓝鲸娘握拳笑' }, false);
   });
 });

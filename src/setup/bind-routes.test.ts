@@ -472,9 +472,62 @@ describe('bind-routes', () => {
     expect(updates[0]).toMatchObject({
       notes: { enabled: false, injectPerNoteChars: 180, groupInjectMaxChars: 300 },
       video: { maxFrames: 4 },
-      toolAccess: { fullAccessGroups: ['g1'] },
+      toolAccess: { ownerPrivateFiles: false, fullAccessGroups: ['g1'] },
       dnd: { turnButtons: false },
     });
+  });
+
+  it('主人额外文件默认关闭，旧配置缺少开关也不会自动开放', () => {
+    for (const data of [{}, { toolAccess: {} }, { toolAccess: { enabled: false } }]) {
+      expect(ConfigSchema(data as never).toolAccess.ownerPrivateFiles).toBe(false);
+    }
+  });
+
+  it.each([true, false])('GET 和 POST 主人额外文件设置 %s，保留未提交的权限与白名单', async (ownerPrivateFiles) => {
+    const before = {
+      enabled: true, ownerPrivateFiles: !ownerPrivateFiles,
+      fullAccessGroups: ['trusted'], fullAccessUsers: ['admin'], readRoots: ['reports'],
+    };
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({ toolAccess: before }),
+      onUpdateConfig: config => { updates.push(config); return true; },
+    });
+    const headers = { host: '127.0.0.1:3080' };
+    const current = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('GET', headers), current);
+    expect(json(current)).toEqual({ config: { toolAccess: before } });
+    const save = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', headers, JSON.stringify({
+      toolAccess: { ownerPrivateFiles },
+    })), save);
+    expect(save.statusCode).toBe(200);
+    expect(updates).toEqual([{ toolAccess: { ...before, ownerPrivateFiles } }]);
+    expect(before.ownerPrivateFiles).toBe(!ownerPrivateFiles);
+  });
+
+  it('旧面板更新工具权限时保留已明确开启的主人额外文件设置', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({
+      currentConfig: () => ({ toolAccess: { ownerPrivateFiles: true } }),
+      onUpdateConfig: config => { updates.push(config); return true; },
+    });
+    const res = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' },
+      JSON.stringify({ toolAccess: { enabled: true, fullAccessGroups: ['trusted'] } })), res);
+    expect(res.statusCode).toBe(200);
+    expect(updates[0]).toMatchObject({ toolAccess: { ownerPrivateFiles: true, fullAccessGroups: ['trusted'] } });
+  });
+
+  it.each(['true', 'false', 1, 0, null, {}])('拒绝非布尔值 toolAccess.ownerPrivateFiles=%j', async (bad) => {
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({ onUpdateConfig: config => { updates.push(config); return true; } });
+    const res = fakeRes();
+    await invoke(routes.get(BIND_CONFIG_PATH), fakeReq('POST', { host: '127.0.0.1:3080' },
+      JSON.stringify({ toolAccess: { ownerPrivateFiles: bad } })), res);
+    expect(res.statusCode).toBe(400);
+    expect(json(res)).toMatchObject({ error: expect.stringContaining('toolAccess.ownerPrivateFiles') });
+    expect(updates).toHaveLength(0);
   });
 
   it.each([

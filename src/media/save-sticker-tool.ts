@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.ts';
 import { StickerStore, type SaveStickerResult } from './sticker-store.ts';
+import { stickerIdentity, type StickerIdentityFor } from './sticker-tool.ts';
 
 /** 工具名 */
 export const SAVE_STICKER_TOOL_NAME = 'qqbot_save_sticker';
@@ -39,6 +40,7 @@ export function registerSaveStickerTool(
   ctx: Context,
   store: StickerStore,
   logger: Logger,
+  identityFor?: StickerIdentityFor,
 ): void {
   const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
   if (!tools?.register) {
@@ -70,7 +72,7 @@ export function registerSaveStickerTool(
         },
         file: {
           type: 'string',
-          description: 'Optional preferred file name (e.g. fish_破防.png). Omit to derive it from emotion.',
+          description: 'Optional filename, derived from emotion if omitted. The current persona prefix is applied automatically.',
         },
       },
       required: ['image', 'emotion', 'look'],
@@ -96,7 +98,7 @@ export function registerSaveStickerTool(
         return [{ type: 'text', text: result.message }];
       },
     },
-    async execute(args: unknown): Promise<SaveStickerResult> {
+    async execute(args: unknown, exec?: { agent?: unknown }): Promise<SaveStickerResult> {
       const { image, emotion, look, note, file } = args as SaveStickerArgs;
       if (typeof image !== 'string' || image.trim().length === 0) {
         throw new Error('qqbot_save_sticker: `image` 必须是图片绝对路径');
@@ -107,13 +109,15 @@ export function registerSaveStickerTool(
       if (typeof look !== 'string' || look.trim().length === 0) {
         throw new Error('qqbot_save_sticker: `look` 必须写清图里实际画的是什么');
       }
+      const { privateOwner, stickerPrefix } = stickerIdentity(exec?.agent, identityFor);
       return store.save({
-        source: image,
+        source: image.trim(),
         emotion,
         look,
+        stickerPrefix,
         ...(typeof note === 'string' ? { note } : {}),
         ...(typeof file === 'string' ? { file } : {}),
-      });
+      }, privateOwner);
     },
   };
 
