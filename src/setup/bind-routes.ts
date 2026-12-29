@@ -236,6 +236,7 @@ const EDITABLE_CONFIG_SCHEMAS = {
   access: (v) => AccessControlSchema(v as never),
   fileAccess: (v) => FileAccessSchema(v as never),
   stickers: (v) => StickersSchema(v as never),
+  personaConsult: (v) => booleanSchema(v, 'personaConsult'),
   personas: (v) => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('personas 必须是对象');
     const obj = v as Record<string, unknown>;

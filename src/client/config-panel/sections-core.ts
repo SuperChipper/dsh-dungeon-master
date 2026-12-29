@@ -383,6 +383,11 @@ export function AdvancedSessionSection({
       help: '存放 <id>.md / <id>.group.md / <id>.direct.md（相对路径按工作目录解析）；运行态会话绑定仍保存在 ~/.dsh-qqbot/persona-state.json',
       onChange: (v) => { patch('personas', { ...personas, root: v }); },
     }),
+    createElement(SwitchRow, {
+      label: '跨人格咨询（实验）', checked: form.personaConsult === true,
+      help: '默认关闭。仅主人私聊可询问本聊天已用过的另一人设，问题和回答会进入对方历史。限单轮文字，忙时请重试；需要宿主跨会话消息能力。',
+      onChange: (v) => { patch('personaConsult', v); },
+    }),
     createElement(PersonasManager, null),
     legacyPromptNames.length > 0
       ? createElement('div', { className: 'imqb2-subcard' },

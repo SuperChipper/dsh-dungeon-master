@@ -601,6 +601,31 @@ describe('OutboundRouter.routeStreamFrame', () => {
       });
     };
 
+    it('即使显示工具详情，也不把跨人格咨询的原始回信或错误直接贴到 QQ', async () => {
+      const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
+      for (const isError of [false, true]) {
+        const callId = `consult-${isError}`;
+        outbound.routeSessionEvent(sess, { type: 'tool/call', data: { name: 'qqbot_persona_ask', callId, arguments: '{}' } });
+        outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId }, isError,
+          content: [{ type: 'text', text: '仅发件人可见' }] } } });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bot.sendMarkdown).not.toHaveBeenCalled();
+    });
+
+    it('PTC 咨询原文不会随 run_code 回显，其他工具仍照常展示', async () => {
+      const { outbound, manager, bot } = setup({ config: createConfig({ showToolResults: true }) });
+      Object.assign(manager, { personaConsult: { consumePrivateResult: (_agent: unknown, id: string) => id === 'consult' } });
+      for (const callId of ['consult', 'regular']) {
+        outbound.routeSessionEvent(sess, { type: 'tool/call', data: { name: 'run_code', callId, arguments: '{}' } });
+        outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId },
+          content: [{ type: 'text', text: callId === 'consult' ? '仅发件人可见' : '普通结果' }] } } });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bot.sendMarkdown).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(vi.mocked(bot.sendMarkdown).mock.calls)).not.toContain('仅发件人可见');
+    });
+
     it('群聊默认不发工具报错', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
       failWebFetch(outbound);

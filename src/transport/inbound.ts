@@ -439,6 +439,7 @@ export async function handleInbound(
       ctx.signal,
       () => {
         submitted = true;
+        if (scope === 'c2c' && msg.senderId === peerId) manager.personaConsult?.noteInbound(record, message.id);
         logger.info(`→ ${steered ? 'steer' : 'followup'} sent: key=${scope}:${peerId}`);
         if (scope === 'group') {
           clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);

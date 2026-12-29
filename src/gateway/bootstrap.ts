@@ -59,6 +59,7 @@ import { registerGatewayTools } from './media-tools.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
+import { PERSONA_ASK, registerPersonaConsult } from '../session/persona-consult.ts';
 import type { ConnectionStatus } from './connection-status.ts';
 
 /**
@@ -69,7 +70,7 @@ import type { ConnectionStatus } from './connection-status.ts';
  */
 export function wireHostSessionEvents(
   ctx: Context,
-  manager: Pick<SessionManager, 'syncHostModelSelection'>,
+  manager: Pick<SessionManager, 'syncHostModelSelection' | 'personaConsult'>,
   outbound: Pick<ReturnType<typeof createOutboundHandler>, 'isSilentCapturing' | 'routeSessionEvent'>,
   mediaReview?: Pick<MediaReviewCoordinator, 'ended'>,
 ): void {
@@ -77,6 +78,8 @@ export function wireHostSessionEvents(
     Parameters<typeof outbound.routeSessionEvent>[0],
     Parameters<typeof outbound.routeSessionEvent>[1]
   >(ctx, (session, event) => {
+    // 旧人设 ID 也可能被旧会话路由表识别；内部回合不经过 QQ 出站。
+    if (manager.personaConsult?.receiving(session.header.id)) return;
     if (event.type === 'model/selection') {
       manager.syncHostModelSelection(session.header.id, event.data);
     }
@@ -196,7 +199,9 @@ export async function bootstrapGateway(
   // ── 出站流式：agent/assistant-stream → 流式帧路由 ──
   onHostAssistantStream(ctx, (payload: unknown) => {
     const parsed = parseStreamFrame(payload);
-    if (parsed !== undefined) outbound.routeStreamFrame(parsed.agentId, parsed.delta);
+    if (parsed !== undefined && !manager.personaConsult?.receiving(parsed.agentId)) {
+      outbound.routeStreamFrame(parsed.agentId, parsed.delta);
+    }
   });
 
   // ── 互动通道（问答 / 审批 / 跑团回合 / 人设 / 权限授权） ──
@@ -224,6 +229,11 @@ export async function bootstrapGateway(
   const personaSwitch = new PersonaSwitch(manager, personaStore, sender, config, logger);
   manager.personaStore = personaStore;
   manager.personaSwitch = personaSwitch;
+  const consult = registerPersonaConsult(ctx, manager, config, logger);
+  if (consult) {
+    manager.personaConsult = consult;
+    extensionBridge.registerToolGate(PERSONA_ASK, (agent) => consult.accepts(agent as DshAgent));
+  }
 
   const effortSwitch = new EffortSwitch(manager, sender, config, logger);
   manager.effortSwitch = effortSwitch;

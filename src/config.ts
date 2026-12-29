@@ -554,6 +554,8 @@ export interface ImQQBotConfig {
   stickers: StickersConfig;
   /** 外置聊天人设目录（personas/*.md） */
   personas?: PersonasConfig;
+  /** 允许主人私聊单轮咨询同一私聊的另一已用人设，默认关闭。 */
+  personaConsult?: boolean;
   /** 共享笔记库（qqbot_notes_search / qqbot_notes_save + 自动召回） */
   notes: NotesConfig;
   /** 以图搜图工具（qqbot_reverse_image，默认关闭） */
@@ -1057,6 +1059,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     maxAutoEntries: 200,
   }).description('表情自动收藏配置'),
   personas: PersonasSchema.description('外置聊天人设目录配置'),
+  personaConsult: Schema.boolean().default(false).description('允许主人私聊向已用人设发起单轮文字咨询'),
   notes: NotesSchema.default({
     dailySummary: false,
     enabled: true,

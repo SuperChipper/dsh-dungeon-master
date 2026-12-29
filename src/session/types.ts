@@ -32,6 +32,7 @@ export interface DshAgent {
   };
   /** 当前生命周期状态（用于判断是否正在生成） */
   readonly status: 'idle' | 'running';
+  readonly inbox?: { readonly hasPending: boolean };
   /** 底层 session（events / snapshotEvents 用于统计/导出） */
   readonly session: {
     readonly id: string;

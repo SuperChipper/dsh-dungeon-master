@@ -103,6 +103,7 @@ import type { ApprovalChannel } from '../features/approval-channel.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
 import { DEFAULT_PERSONA_ID, resolvePersonaNames, type PersonaStore, type PersonaSwitchState } from '../features/persona-store.ts';
 import type { PersonaSwitch, SwitchPersonaOutcome } from '../features/persona-switch.ts';
+import { personaSession, type PersonaConsult } from './persona-consult.ts';
 import type { EffortSwitch } from '../features/effort-switch.ts';
 import {
   ContextLockManager,
@@ -623,6 +624,7 @@ export class SessionManager {
   public dndButtons?: DndTurnButtons;
   public personaStore?: PersonaStore;
   public personaSwitch?: PersonaSwitch;
+  public personaConsult?: PersonaConsult;
   /** 由 bootstrap 注入的推理强度切换卡片（/effort 按钮与降级渲染） */
   public effortSwitch?: EffortSwitch;
   /** 由 bootstrap 注入的对外公开服务（ctx.qqbot），供 /bot-doctor 展示外部挂载的 TTS Provider */
@@ -868,6 +870,11 @@ export class SessionManager {
       const assembled = await next();
       if (!context.agent) return assembled;
 
+      const consult = this.personaConsult?.promptFor(context.agent);
+      if (consult !== undefined) return { ...assembled, sections: [
+        ...(assembled.sections ?? []), { name: 'qqbot:scope-prompt', order: 90, text: consult },
+        { name: 'qqbot:internal-consult', order: 91, text: '正在回复同一私聊的另一人设。仅回答问题，禁止调用工具。回信由插件送回发起方，不要主动对外发送。' },
+      ] };
       const record = this.findByAgent(context.agent);
       if (!record) return assembled;
       if (this.combatAgents?.isChild(context.agent)) return assembled;
@@ -3268,9 +3275,17 @@ export class SessionManager {
     return undefined;
   }
 
+  canStartPersonaConsult(record: SessionRecord): boolean {
+    const key = record.sessionKey;
+    return !this.disposing && this.sessions.get(key) === record && record.agent.status === 'running'
+      && this.getPersonaSwitchState(record.scope, record.peerId) === 'idle' && !this.dndTransitions.has(key)
+      && !this.dndEndPreparing.has(key) && !this.dndService?.active(key) && !record.compacting
+      && !this.activeCompactions.has(key) && !this.restarts.unfinished(key, record.sessionId);
+  }
+
   switchPersona(peerId: string, personaId: string, scope: ChatScope = 'group'): Promise<SwitchPersonaOutcome> {
     const key = this.sessionKey(scope, peerId);
-    if (this.personaTransitions.has(key) || this.activeCompactions.has(key)) return Promise.resolve('busy');
+    if (this.personaTransitions.has(key) || this.activeCompactions.has(key) || this.personaConsult?.busy(key)) return Promise.resolve('busy');
     if (this.restarts.unfinished(key, this.sessionIdFor(scope, peerId))) return Promise.resolve('restart-pending');
     // 下一微任务才开始，确保恢复旧会话之前，入站等待锁已经存在。
     const transition = Promise.resolve().then(() => this.performPersonaSwitch(peerId, personaId, scope));
@@ -3310,8 +3325,10 @@ export class SessionManager {
       let incomplete = false;
       let sourceRoute: ModelRoute | undefined;
       let sourceSessionId = record?.sessionId ?? this.currentSessionId(key);
-      const blank = store.handoffs?.read(key).blank;
-      const targetSessionId = (blank ? blank.sessions[personaId] : store.sessionFor(peerId, personaId, scope)) ?? randomUUID();
+      const targetSessionId = personaSession(store, key, peerId, personaId, scope) ?? randomUUID();
+      const targetBusy = () => this.personaConsult?.ownsChat(scope, peerId)
+        && this.agents.get(SessionId(targetSessionId))?.status === 'running';
+      if (targetBusy()) return 'busy';
 
       const ensureTransitionBegun = (): boolean => {
         if (transitionStarted) return true;
@@ -3398,7 +3415,7 @@ export class SessionManager {
         }
       }
       if (!ensureTransitionBegun()) return 'failed';
-      if (this.disposing || this.dndTransitions.has(key) || this.dndEndPreparing.has(key)) {
+      if (this.disposing || this.dndTransitions.has(key) || this.dndEndPreparing.has(key) || targetBusy()) {
         abortTransition();
         return 'busy';
       }
@@ -3625,7 +3642,8 @@ export class SessionManager {
   }
 
   private isTransitioning(key: string): boolean {
-    return this.personaTransitions.has(key) || this.dndTransitions.has(key) || this.dndEndPreparing.has(key);
+    return this.personaTransitions.has(key) || this.dndTransitions.has(key) || this.dndEndPreparing.has(key)
+      || this.personaConsult?.busy(key) === true;
   }
 
   /**
@@ -3821,6 +3839,7 @@ export class SessionManager {
 
   async disposeAll(): Promise<void> {
     this.disposing = true;
+    this.personaConsult?.dispose();
     this.restarts.dispose();
     this.evictor.dispose();
     clearInterval(this.idleCompactTimer);

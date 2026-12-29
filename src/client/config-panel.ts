@@ -145,7 +145,7 @@ export function ConfigPanel({ bindingRevision = 0 }: { bindingRevision?: number 
     }, createElement(DndAdvancedSection, { form, patch, modelCatalog })),
     createElement(CollapsibleSection, {
       title: '会话、权限与人设进阶',
-      summary: `轮中${summarizeTurnMessages(form)} · ${form.toolAccess?.ownerPrivateFiles ? '主人额外文件已开启' : '权限'} · 压缩 · 人设 · 清理`,
+      summary: `轮中${summarizeTurnMessages(form)} · ${form.toolAccess?.ownerPrivateFiles ? '主人额外文件已开启' : '权限'} · 压缩 · ${form.personaConsult ? '人设咨询已开启' : '人设'} · 清理`,
     }, createElement(AdvancedSessionSection, { form, patch, modelCatalog })),
     createElement(CollapsibleSection, {
       title: '富媒体、视觉、语音与生图',

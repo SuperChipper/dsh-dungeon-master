@@ -1286,6 +1286,25 @@ describe('bind-routes', () => {
     expect(updates).toHaveLength(1);
   });
 
+  it('跨人格咨询默认关，开关独立回显和写回，不重写人设目录', async () => {
+    const legacy = ConfigSchema({ personas: { root: 'custom' } } as never);
+    expect(legacy.personaConsult).toBe(false);
+    const updates: Array<Record<string, unknown>> = [];
+    const { routes } = createHarness({ currentConfig: () => ({ ...legacy, personaConsult: true }),
+      onUpdateConfig: (patch) => { updates.push(patch); return true; } });
+    const route = routes.get(BIND_CONFIG_PATH);
+    const headers = { host: '127.0.0.1:3080' };
+    const get = fakeRes();
+    await invoke(route, fakeReq('GET', headers), get);
+    expect(json(get)).toMatchObject({ config: { personaConsult: true, personas: { root: 'custom' } } });
+    for (const value of [false, true, 1, 'true', null, {}]) {
+      const res = fakeRes();
+      await invoke(route, fakeReq('POST', headers, JSON.stringify({ personaConsult: value })), res);
+      expect(res.statusCode).toBe(typeof value === 'boolean' ? 200 : 400);
+    }
+    expect(updates).toEqual([{ personaConsult: false }, { personaConsult: true }]);
+  });
+
   it('轮中消息策略默认兼容旧窗口，GET 回显且 POST 只写用户指定的键', async () => {
     const legacy = ConfigSchema({ steerWindowMs: 0 } as never);
     expect(legacy).toMatchObject({ turnMessageMode: 'window', steerWindowMs: 0 });

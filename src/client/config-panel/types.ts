@@ -116,6 +116,7 @@ export type DndWire = Pick<Config.DndConfig,
 export type ConfigWire = Partial<Pick<Config.ImQQBotConfig,
   'groupTriggerMode' | 'requireMention' | 'streaming' | 'showToolResults' | 'debug'
   | 'provider' | 'model' | 'preset' | 'groupPrompt' | 'directPrompt' | 'groupReplyProbability'
+  | 'personaConsult'
   | 'historyLimit' | 'sessionIdleTimeout' | 'textChunkLimit' | 'maxQueue' | 'turnMessageMode' | 'steerWindowMs'
   | 'processingTimeoutMs' | 'askTimeoutMs' | 'autoCompactTokens' | 'autoCompactPrivate' | 'autoCompactPrivateRatio'
   | 'autoCompactDeferOnTools' | 'idleCompactMinutes' | 'idleCompactTokens' | 'idleCompactProviders'
