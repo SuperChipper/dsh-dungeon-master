@@ -32,6 +32,8 @@ const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 type Kind = 'group' | 'user';
 type Op = 'grant' | 'revoke';
 
+class GrantWriteError extends Error {}
+
 interface GrantsFile {
   groups: string[];
   users: string[];
@@ -70,9 +72,14 @@ export class ToolAccessStore implements ToolAccessGrants {
     const list = kind === 'group' ? this.data.groups : this.data.users;
     const has = list.includes(id);
     if (op === 'grant' ? has : !has) return false;
-    if (op === 'grant') list.push(id);
-    else list.splice(list.indexOf(id), 1);
-    writeJsonAtomic(this.path, this.data, { indent: 2 });
+    const updated = op === 'grant' ? [...list, id] : list.filter(value => value !== id);
+    const next = { ...this.data, [kind === 'group' ? 'groups' : 'users']: updated };
+    try {
+      writeJsonAtomic(this.path, next, { indent: 2 });
+    } catch (cause) {
+      throw new GrantWriteError('终端白名单未保存，权限未变。请检查存储目录和写入权限后重试。', { cause });
+    }
+    this.data = next;
     return true;
   }
 }
@@ -211,6 +218,11 @@ export class ToolAccess {
     if (owner === undefined || owner === '') return '还没设置 bot 主人（ownerOpenid），没法确认，白名单不能在聊天里修改。';
 
     this.prune();
+    for (const request of this.pending.values()) {
+      if (request.id === session.peerId && request.op === op) {
+        return '本群已有相同申请，等主人确认即可，无需重复申请。';
+      }
+    }
     const pendingId = randomUUID().slice(0, 8);
     this.pending.set(pendingId, {
       op, kind: 'group', id: session.peerId, target: record.replyTarget, agent: record.agent, expiresAt: Date.now() + PENDING_TTL_MS,
@@ -218,9 +230,14 @@ export class ToolAccess {
     const what = op === 'grant'
       ? '把**本群**加入终端白名单（bot 可在本群使用命令行、读写本机任意文件）'
       : '把**本群**移出终端白名单';
-    await this.sender.sendMarkdown(record.replyTarget, `🔐 申请${what}。\n只有 bot 主人点「同意」才生效，10 分钟内有效。`, {
-      keyboard: accessKeyboard('access', pendingId),
-    });
+    try {
+      await this.sender.sendMarkdown(record.replyTarget, `🔐 申请${what}。\n只有 bot 主人点「同意」才生效，10 分钟内有效。`, {
+        keyboard: accessKeyboard('access', pendingId),
+      });
+    } catch {
+      this.pending.delete(pendingId);
+      throw new Error('未能确认审批按钮已发送，本次申请已失效。请稍后重新申请。');
+    }
     return '已发出确认按钮，等主人点「同意」才生效。告诉用户等主人确认，不要说已经开通。';
   }
 
@@ -242,9 +259,17 @@ export class ToolAccess {
     if (owner === undefined || owner === '' || clicker !== owner) return ACK.denied;
     this.pending.delete(button.p);
 
-    const text = button.d === 'allow'
-      ? `✅ 主人已同意：${this.change(pending.op, pending.kind, pending.id)}`
-      : '❌ 主人拒绝了这次终端白名单申请。';
+    let text: string;
+    let ack: number = ACK.ok;
+    try {
+      text = button.d === 'allow'
+        ? `✅ 主人已同意：${this.change(pending.op, pending.kind, pending.id)}`
+        : '❌ 主人拒绝了这次终端白名单申请。';
+    } catch (err) {
+      if (!(err instanceof GrantWriteError)) throw err;
+      text = err.message;
+      ack = ACK.failed;
+    }
     void this.sender.sendMarkdown(pending.target, text)
       .catch((err: unknown) => this.logger.warn(`im-qqbot: 白名单确认回执发送失败: ${err instanceof Error ? err.message : String(err)}`));
     try {
@@ -252,7 +277,7 @@ export class ToolAccess {
     } catch {
       // 会话已经换掉（/new 等）：回执已发到群里，不用再通知模型
     }
-    return ACK.ok;
+    return ack;
   }
 }
 

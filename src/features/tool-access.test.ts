@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
@@ -43,6 +43,29 @@ function click(data: string, clicker: string): InteractionEvent {
 }
 
 describe('qqbot_tool_access', () => {
+  it('持久化失败时不改变内存名单，重试仍需实际写入', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'access-')), 'not-a-directory');
+    writeFileSync(file, 'x');
+    const store = new ToolAccessStore(join(file, 'grants.json'));
+    for (let i = 0; i < 2; i++) {
+      expect(() => store.apply('grant', 'group', GROUP)).toThrow('权限未变');
+      expect(store.groups).toEqual([]);
+    }
+  });
+
+  it('按钮发送失败允许重新申请，相同待审批申请不重复发按钮', async () => {
+    const { access, tool, groupAgent, sender } = setup();
+    sender.sendMarkdown.mockRejectedValueOnce(Error('timeout'));
+    const request = () => tool.execute({ action: 'grant' }, { agent: groupAgent });
+    await expect(request()).rejects.toThrow('失效');
+    const first = sender.sendMarkdown.mock.calls[0]![2].keyboard.content.rows[0].buttons[0].action.data;
+    expect(access.handleInteraction(click(first, OWNER))).toBe(3);
+    await request();
+    expect((await request()).message).toContain('已有相同申请');
+    expect(sender.sendMarkdown).toHaveBeenCalledTimes(2);
+    expect(access.isFullAccess({ scope: 'group', peerId: GROUP })).toBe(false);
+  });
+
   it('群里只发确认按钮，主人点同意才生效并持久化', async () => {
     const { access, store, path, sender, tool, groupAgent } = setup();
     const result = await tool.execute({ action: 'grant' }, { agent: groupAgent });
