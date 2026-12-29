@@ -529,17 +529,24 @@ export function registerSpeakTool(
         ?? (caller === undefined ? undefined : manager.personaStore?.currentId(caller.peerId, caller.scope))
         ?? normalizedExplicitRole
         ?? 'default';
+      // Web callers can select a role without a live QQ session. Respect the destination's persona variant.
+      const roleKey = normalizedExplicitRole?.toLowerCase();
+      const selected = caller === undefined && roleKey
+        ? roleKey === 'default'
+          ? manager.personaStore?.defaultPersona(replyTarget.scope)
+          : manager.personaStore?.list(replyTarget.scope).find(p => p.id.toLowerCase() === roleKey)
+        : undefined;
       const personaVoiceId = sessionInfo?.personaVoiceId
         ?? (caller === undefined
-          ? undefined
+          ? selected?.voiceId
           : (!personaId || personaId === 'default'
             ? manager.personaStore?.defaultPersona?.(caller.scope)?.voiceId
             : manager.personaStore?.current?.(caller.peerId, caller.scope)?.voiceId));
 
       const lookupKey = caller !== undefined ? personaId : normalizedExplicitRole;
       const mappedVoice = explicitVoice
+        ?? (personaVoiceId?.trim() || undefined)
         ?? lookupRoleVoice(speak.roleVoices, lookupKey)
-        ?? personaVoiceId?.trim()
         ?? (speak.defaultVoice.trim() || undefined);
 
       const ttsReq: QQBotTtsRequest = {
@@ -576,7 +583,7 @@ export function registerSpeakTool(
           finalPath = materialized.path;
           ownedFinalPath = materialized.owned;
           backend = provider.id;
-          voiceLabel = produced.label?.trim() || mappedVoice || personaId;
+          voiceLabel = produced.label?.trim() || (personaVoiceId ? personaId : mappedVoice) || personaId;
           break;
         } catch (err) {
           if (exec.signal.aborted) throw err;

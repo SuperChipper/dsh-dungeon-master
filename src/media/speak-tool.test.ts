@@ -137,7 +137,7 @@ describe('registerSpeakTool', () => {
     registerSpeakTool(
       ctx as never,
       { sendVoice },
-      { findByAgent, personaStore: { currentId, current, defaultPersona }, ffmpegPath: 'ffmpeg' } as never,
+      { findByAgent, personaStore: { currentId, current, defaultPersona, list: () => [current()].filter(Boolean) }, ffmpegPath: 'ffmpeg' } as never,
       config as never,
       logger as never,
       {
@@ -240,6 +240,7 @@ describe('registerSpeakTool', () => {
       personaId: 'feiyu',
       personaVoiceId: 'v-feiyu-md',
       speak: {
+        roleVoices: { feiyu: 'old-role-mapping' },
         mode: 'webhook',
         endpoint: 'http://127.0.0.1:8765/tts',
         apiKey: 'wh-secret',
@@ -336,6 +337,14 @@ describe('registerSpeakTool', () => {
     expect(h.tool.output.render({}, res)[0]!.text).toContain('local-third（elevenlabs:feiyu）');
   });
 
+  it.each(['c2c','group'])('Web 指定人设时按 %s 目标解析文档音色，返回结果不回显音色值', async (scope) => {
+    const synth = vi.fn(async () => ({ audio: Buffer.alloc(1024), format: 'mp3' as const }));
+    const h = register({ bound: false, personaId: 'Demo', personaVoiceId: 'deepseek:synthetic',
+      externalProviders: [{ id: 'demo', synthesize: synth }] });
+    const res = await h.exec({ text: '合成回归', role: 'demo', target: scope + ':test' }, undefined);
+    expect(synth).toHaveBeenCalledWith(expect.objectContaining({ personaVoiceId: 'deepseek:synthetic' }));
+    expect(JSON.stringify(res)).not.toContain('synthetic');
+  });
   it('非 QQ 会话允许传 role + target 调用外部 Provider', async () => {
     const synth = vi.fn(async () => ({ audio: Buffer.alloc(1024), format: 'mp3' as const, label: 'role-ok' }));
     const h = register({
