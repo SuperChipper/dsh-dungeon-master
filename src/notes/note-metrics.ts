@@ -1,17 +1,7 @@
-/**
- * 笔记注入的账本：只记录，不改变检索行为。
- *
- * 为什么要它：检索用的 BM25 + 精确 + 语义三路融合只看"像不像"，不看"有没有用"。
- * 结果是某些词面泛化的笔记（比如满篇「预测 / 实际 / 回复」的观察日记）几乎每轮都被注入，
- * 却从来没被引用过——而系统对此一无所知，下一轮照样注入。
- *
- * 这一版只做第一步：把「哪一段、什么时候、以多少分、以多强的优势」记下来。
- * 判断「到底用没用」和据此调整权重是下一步，得先有一周的真实分布才谈得上调参。
- *
- * 落盘策略：内存聚合，定时（默认 60s）和进程退出时刷一次。一轮注入至多两段，
- * 每轮都写盘会让磁盘成为瓶颈，而账本丢最后一分钟不影响统计。
- */
-import { existsSync, readFileSync } from 'node:fs';
+/** 笔记注入、评分与静音账本。内存聚合，每分钟和插件卸载时写盘。 */
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import type { NoteJudgeConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { qqbotNotesMetricsPath } from '../shared/paths.ts';
@@ -37,6 +27,25 @@ interface EntryStats {
 }
 
 export type NoteStatRow = EntryStats & { avgStrength: number; avgRelevance?: number };
+
+/** 只读判断。手动静音只由主人解除，自动静音在文件修订后失效。 */
+export function noteMuteStatus(
+  metrics: Pick<NoteMetricsStore, 'mutedManually' | 'mutedAt'> | undefined,
+  judge: Pick<NoteJudgeConfig, 'enabled' | 'muteBelow'> | undefined,
+  root: string, file: string, heading: string,
+): 'active' | 'muted' | 'expired' {
+  if (!metrics) return 'active';
+  if (metrics.mutedManually(file, heading)) return 'muted';
+  if (judge?.enabled !== true || judge.muteBelow <= 0) return 'active';
+  const mutedAt = metrics.mutedAt(file, heading);
+  if (mutedAt === undefined) return 'active';
+  try {
+    if (statSync(join(root, file)).mtimeMs > mutedAt) return 'expired';
+  } catch {
+    // 索引可能滞后于文件删除。无法确认修订时继续静音。
+  }
+  return 'muted';
+}
 
 export interface MetricsFile {
   version: 1;

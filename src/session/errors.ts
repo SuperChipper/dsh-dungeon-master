@@ -56,3 +56,17 @@ export function isSessionOwnedError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err ?? '');
   return message.includes('is already owned by an active write handle');
 }
+
+export function isSessionNotFoundError(err: unknown): boolean {
+  if (err === null || err === undefined) return false;
+  if (typeof err === 'object') {
+    const e = err as { name?: unknown; code?: unknown; message?: unknown };
+    if (e.name === 'SessionPersistenceNotFoundError' || e.code === 'ENOENT' || e.code === 'session/not-found') {
+      return true;
+    }
+    if (typeof e.message === 'string' && /\bnot found\b|enoent/i.test(e.message)) {
+      return true;
+    }
+  }
+  return false;
+}

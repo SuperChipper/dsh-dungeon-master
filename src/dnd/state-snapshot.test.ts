@@ -135,6 +135,18 @@ describe('promptEpoch', () => {
     expect(promptEpoch(recordOf({ id: 's' }))).toBe('s:0');
   });
 
+  it('无轮次事件时按真实用户消息回退，区分未提供事件与空历史', () => {
+    expect(agentUserTurnTag(recordOf({ id: 's' }))).toBeUndefined();
+    expect(agentUserTurnTag(recordOf({ id: 's', events: [] }))).toBe('s:0#u0:0');
+    const events = [
+      { type: 'user/message', message: { source: { kind: 'user' } } },
+      { type: 'user/message', seq: 42 },
+      { type: 'user/message', data: { source: { kind: 'runtime-context' } } },
+      { type: 'user/message', data: { message: { source: { kind: 'notes-recall' } } } },
+    ];
+    expect(agentUserTurnTag(recordOf({ id: 's', events, surface: { contentGeneration: 7 } }))).toBe('s:7#u2:42');
+  });
+
   it('真实宿主事件流中 system/message replace 递增 contentGeneration 不改 epoch，仅 compaction 变更', () => {
     const events: Array<Record<string, unknown>> = [
       { seq: 1, type: 'turn/start', data: { turn: 1 } },
@@ -214,6 +226,23 @@ describe('dndStateText', () => {
     const dnd = { stateSnapshot: vi.fn(() => '团况') };
     expect(dndStateText(agent, () => record, dnd, logger as never)).toBe('团况');
     expect(dnd.stateSnapshot).toHaveBeenCalledWith('k');
+  });
+
+  it('一次团况判断只取一次事件快照，下一次判断可见新压缩与轮次', () => {
+    const snapshotEvents = vi.fn()
+      .mockReturnValueOnce([{ type: 'turn/start', seq: 4, data: { turn: 'first' } }])
+      .mockReturnValue([{ type: 'turn/start' }, { type: 'compaction/summary' }, { type: 'turn/start' }]);
+    const current = { sessionKey: 'k', agent: { session: { id: 's', snapshotEvents } } } as unknown as SessionRecord;
+    const gate = new DndSnapshotGate();
+    const resolve = vi.spyOn(gate, 'resolve');
+    const dnd = { stateSnapshot: () => '团况' };
+    const read = () => dndStateText(current.agent, () => current, dnd, logger, undefined, { gate });
+    read();
+    expect(snapshotEvents).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 's:c0', turnTag: 's:c0#t1:first@4' }));
+    read();
+    expect(snapshotEvents).toHaveBeenCalledTimes(2);
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 's:c1', turnTag: 's:c1#t2:2@2' }));
   });
 
   it('没有 agent、不是 QQ 会话（如子 agent）、没启用跑团都返回空串', () => {
@@ -484,7 +513,7 @@ describe('DndSnapshotGate：同轮锁死 + 跨轮首步穿透 + 压缩/撤销同
     const router = new DndCombatAgents(
       agents as never,
       service,
-      () => ({ enabled: true, provider: 'p', model: 'm', reasoningEffort: '', contextChars: 4000 }),
+      () => ({ enabled: true, provider: 'p', model: 'm', reasoningEffort: '', contextChars: 4000, persona: 'default' }),
       () => {},
       logger as never,
       undefined,

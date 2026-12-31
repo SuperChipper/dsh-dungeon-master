@@ -21,7 +21,7 @@ describe('人设提示词注入', () => {
       personaStore: { current },
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
     });
-    manager['registerScopePromptInjection']();
+    manager['services'].prompts.registerScopePromptInjection();
     const next = async (): Promise<Prompt> => ({ sections: [{ name: 'host', text: '宿主提示词' }] });
     const first = await assemble(undefined, { agent }, next);
     expect(current).toHaveBeenLastCalledWith('peer', scope);
@@ -48,7 +48,7 @@ describe('人设提示词注入', () => {
       getEffectiveModel: () => undefined,
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
     });
-    manager['registerScopePromptInjection']();
+    manager['services'].prompts.registerScopePromptInjection();
     const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
     const memory = sections.filter((s) => s.name === 'qqbot:shared-notes');
     expect(memory).toHaveLength(1);
@@ -76,7 +76,7 @@ describe('人设提示词注入', () => {
         findByAgent: () => ({ scope, peerId, agent }),
         learnInbox: { allows: (chat: { scope: string; peerId: string }) => chat.scope === 'c2c' && chat.peerId === 'owner' },
       });
-      manager['registerScopePromptInjection']();
+      manager['services'].prompts.registerScopePromptInjection();
       const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
       expect(sections.some(s => s.name === 'qqbot:learn-candidates' && s.text.includes('action="suggest"'))).toBe(allowed);
     });
@@ -90,7 +90,7 @@ describe('人设提示词注入', () => {
       findByAgent: () => ({ scope: 'c2c', peerId: 'owner', agent }),
       notesStore: { formatNotesIndex: () => '' }, learnInbox: { allows: () => true },
     });
-    manager['registerScopePromptInjection']();
+    manager['services'].prompts.registerScopePromptInjection();
     const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
     const entry = sections.find(s => s.name === 'qqbot:learn-candidates')!.text;
     expect(entry).toContain('action="experience"');
@@ -127,7 +127,7 @@ describe('人设提示词注入', () => {
         sessionKey: (scope: string, peer: string) => `${scope}:${peer}`,
         getEffectiveModel: () => undefined,
       });
-      manager['registerScopePromptInjection']();
+      manager['services'].prompts.registerScopePromptInjection();
       const next = async () => ({ sections: [] });
       const sections = (agent: unknown) => assemble(undefined, { agent }, next).then((p) => p.sections);
       const catalog = (items: Prompt['sections']) => items.find((s) => s.name === 'qqbot:notes-index');
@@ -167,7 +167,7 @@ describe('人设提示词注入', () => {
       config: {},
       findByAgent: (value: unknown) => value === agent ? { scope, peerId: 'peer', agent } : undefined,
     });
-    manager['registerScopePromptInjection']();
+    manager['services'].prompts.registerScopePromptInjection();
     const { sections } = await assemble(undefined, { agent }, async () => ({ sections: [] }));
     const imageRouting = sections.find((s) => s.name === 'qqbot:image-routing');
     expect(imageRouting).toBeDefined();

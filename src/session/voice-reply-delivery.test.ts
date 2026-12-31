@@ -22,7 +22,7 @@ function setup() {
     logger: { info: vi.fn(), warn: vi.fn() },
     findByAgent: (value: unknown) => value === agent ? record : undefined,
   });
-  manager['registerVoiceReplyDelivery']();
+  manager['services'].prompts.registerVoiceReplyDelivery();
   const exec: Execution = { name: 'qqbot_speak', arguments: { text: '你好' }, agent,
     signal: new AbortController().signal, concludeTurn: vi.fn() };
   return { handler, exec, manager, record };
@@ -131,7 +131,7 @@ describe('SessionManager voice reply delivery', () => {
         config: { cwd: '/tmp', speak: { enabled: speakEnabled } },
         findByAgent: (value: unknown) => (value === agent ? record : undefined),
       });
-      manager['registerScopePromptInjection']();
+      manager['services'].prompts.registerScopePromptInjection();
       return assemble({}, { agent }, async () => ({ sections: [] }));
     };
 

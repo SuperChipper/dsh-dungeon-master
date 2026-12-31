@@ -1,8 +1,8 @@
+import type { StagedNoteRecall } from './session-notes.ts';
 import { describe, expect, it, vi } from 'vitest';
 import { RecallTurnState } from '../notes/operation-recall.ts';
 import { createNotesRecallMessage, isNotesRecallSource, summarizeNotesHint } from '../shared/message-source.ts';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
-import type { StagedNoteRecall } from './session-manager.ts';
 
 interface Exec {
   name: string;
@@ -26,11 +26,11 @@ function setup() {
   const stub = createSessionManagerHarness({
     ctx: { on },
     findByAgent: vi.fn((candidate: unknown) => candidate === agent ? record : undefined),
-    operationRecalls: new Map([[record.sessionKey, state]]),
     mediaReview: { observe },
-    recallAtOperation,
   });
-  stub['registerOperationRecall']();
+  stub['services'].notes['operationRecalls'].set(record.sessionKey, state);
+  stub['services'].notes.recallAtOperation = recallAtOperation;
+  stub['services'].notes.registerOperationRecall();
   const controller = new AbortController();
   const exec: Exec = { name: 'qqbot_describe_video', callId: 'call-1', agent, signal: controller.signal };
   return { handler, on, stub, state, record, agent, exec, controller, recallAtOperation, observe };
@@ -176,9 +176,8 @@ describe('SessionManager pre-step notes recall hook', () => {
       ctx: { on },
       findByAgent: vi.fn((candidate: unknown) => candidate === agent ? record : undefined),
       notesHint,
-      stagedNoteRecalls: new Map<string, StagedNoteRecall & { stagedAt: number }>(),
     });
-    stub['registerPreStepNotesRecall']();
+    stub['services'].notes.registerPreStepNotesRecall();
     const stage = (id: string, spec: StagedNoteRecall) => stub.stageNoteRecall(id, spec);
     const unstage = (id: string) => stub.unstageNoteRecall(id);
     const controller = new AbortController();

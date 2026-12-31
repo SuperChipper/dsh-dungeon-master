@@ -18,14 +18,11 @@ function createHarness(overrides: Record<string, unknown> = {}) {
     agents: { get: vi.fn(), resume: vi.fn() },
     modelResolver: {
       getSessionId: vi.fn(),
+      getPreset: vi.fn(),
       getResumeRoute: vi.fn(),
       getEffectiveRoute: vi.fn(),
     },
-    getPresetsService: vi.fn(),
     getEffectiveModel: vi.fn(() => undefined),
-    resolvePersistedPreset: vi.fn(async () => undefined),
-    getEffectivePresetByKey: vi.fn(() => undefined),
-    composePreset: vi.fn(async () => ({})),
     contextWindowOf: vi.fn(async () => undefined),
     ...overrides,
   });

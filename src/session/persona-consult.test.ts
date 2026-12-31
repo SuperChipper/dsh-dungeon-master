@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
 import { wireHostSessionEvents } from '../gateway/bootstrap.ts';
 import { PersonaConsult, registerPersonaConsult } from './persona-consult.ts';
 import type { DshAgent, SessionEventLike, SessionRecord } from './types.ts';
@@ -14,7 +14,7 @@ afterEach(() => vi.useRealTimers());
 function harness() {
   const events: SessionEventLike[] = [{ type: 'turn/start', seq: 1 },
   { type: 'user/message', data: { id: 'input', source: { kind: 'user' } } }];
-  const from = { status: 'running', session: { id: 'source-session', events } } as DshAgent;
+  const from = { status: 'running', session: { id: 'source-session', events } } as unknown as DshAgent;
   const record = { scope: 'c2c', peerId: owner, sessionKey: key, sessionId: from.session.id, agent: from } as SessionRecord;
   const bound = new Map([['other', target]]);
   let current = 'first';
@@ -26,7 +26,7 @@ function harness() {
     select: vi.fn((_peer: string, name: string) => { current = name; }), rememberSession: vi.fn(),
   };
   const replies: SessionEventLike[] = [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '旧回答' }] } } }];
-  const done = Promise.withResolvers<void>();
+  const done = sessionSignal();
   const sent = vi.fn();
   const lift = vi.fn();
   const unguard = vi.fn();
@@ -117,7 +117,7 @@ describe('主人私聊跨人格咨询', () => {
   });
   it('恢复目标期间即占位，重复咨询、切换及 /new blank 均 busy；释放后能正常切换', async () => {
     const h = harness();
-    const gate = Promise.withResolvers<void>();
+    const gate = sessionSignal();
     h.controller.resolveAgent.mockImplementationOnce(async () => { await gate.promise; return { agent: h.to as unknown as DshAgent }; });
     const result = h.ask();
     expect(h.consult.busy(key)).toBe(true);
@@ -138,7 +138,7 @@ describe('主人私聊跨人格咨询', () => {
   });
   it('已启动交接时不恢复另一人设', async () => {
     const h = harness();
-    h.manager['personaTransitions'].set(key, Promise.resolve('ok'));
+    h.manager['transitions'].personas.set(key, Promise.resolve('ok'));
     await expect(h.ask()).rejects.toThrow('busy');
     expect(h.controller.resolveAgent).not.toHaveBeenCalled();
   });
@@ -186,7 +186,7 @@ describe('主人私聊跨人格咨询', () => {
   });
   it('冷恢复被取消，立即释放；晚到的 resolve 不能再投信', async () => {
     const h = harness();
-    const restored = Promise.withResolvers<void>();
+    const restored = sessionSignal();
     h.controller.resolveAgent.mockImplementationOnce(async () => {
       await restored.promise;
       return { agent: h.to as unknown as DshAgent };

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NoteMetricsStore } from './note-metrics.ts';
+import { NoteMetricsStore, noteMuteStatus } from './note-metrics.ts';
 
 function tempPath(): string {
   const dir = mkdtempSync(join(tmpdir(), 'note-metrics-'));
@@ -17,6 +17,27 @@ const hit = (file: string, heading: string, score: number, extra: Record<string,
 });
 
 describe('NoteMetricsStore', () => {
+  it('旧账本没有静音历史时允许召回，自动静音遵守评分开关，文件缺失不能解除静音', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'note-mute-'));
+    const store = new NoteMetricsStore(join(dir, 'metrics.json'));
+    const judge = { enabled: true, muteBelow: 1 };
+    const status = (policy?: typeof judge) => noteMuteStatus(store, policy, dir, 'a.md', 'H');
+    try {
+      store.recordInjection([hit('a.md', 'H', 1)]);
+      expect(status(judge)).toBe('active');
+      store.recordJudgement([hit('a.md', 'H', 1)], [0], { minSamples: 1, muteBelow: 1 }, 1);
+      expect(status()).toBe('active');
+      expect(status({ ...judge, enabled: false })).toBe('active');
+      expect(status({ ...judge, muteBelow: 0 })).toBe('active');
+      expect(status(judge)).toBe('muted');
+      store.mute('a.md', 'H');
+      expect(status()).toBe('muted');
+    } finally {
+      store.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('主人统计按自然日滚动、隔离身份和用途；一条笔记的多个块不重复计', () => {
     const path = tempPath();
     const store = new NoteMetricsStore(path);

@@ -1,16 +1,18 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
-import type { ImQQBotConfig } from '../config.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { ConfigSchema, type ImQQBotConfig } from '../config.ts';
+import type { ScopedAgent } from '../features/session-tool-scope.ts';
 import { NotesStore } from '../notes/notes-store.ts';
 import { NoteMetricsStore } from '../notes/note-metrics.ts';
 import type { ReplyTarget } from '../types.ts';
 import { createQQBotExtensionBridge, QQBotService, type QQBotSessionRuntime, type QQBotTtsProvider } from './public-service.ts';
 
 function createDeps() {
-  const agent = { id: 'agent-1' };
+  const agent = { id: 'agent-1', ctx: { get: () => undefined } };
   const record = {
     sessionKey: 'qqbot:app:c2c:owner-1',
     scope: 'c2c' as const,
@@ -203,6 +205,42 @@ describe('QQBotService (ctx.qqbot)', () => {
     await expect(service.sendText({ id: 'unknown-agent' }, 'hi')).rejects.toThrow('无法从该 agent 解析 QQ 会话');
   });
 
+  it('修订笔记后本机召回和榜单仅读取，QQ 注入才清除过期自动静音，保留手动静音', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-note-mute-'));
+    const ctx = new Context();
+    const deps = createDeps();
+    const config = ConfigSchema({ cwd: dir, notes: { judge: { enabled: true, muteBelow: 1 } } } as never);
+    const notesStore = new NotesStore(dir);
+    const noteMetrics = new NoteMetricsStore(join(dir, '.metrics.json'));
+    const manager = createSessionManagerHarness({
+      config, notesStore, noteMetrics, getEffectiveModel: () => undefined,
+      operationRecalls: new Map(), pendingNoteInjections: new Map(),
+    });
+    const service = new QQBotService(ctx, { manager, config, notesStore, noteMetrics, logger: deps.logger, senders: deps.senders as never });
+    const file = '构建.md';
+    const heading = '构建步骤';
+    try {
+      notesStore.save({ file, title: heading, content: '先编译再打包。', triggers: [heading] });
+      noteMetrics.recordInjection([{ file, heading, score: 1 }]);
+      noteMetrics.recordJudgement([{ file, heading }], [0], { minSamples: 1, muteBelow: 1 }, 1);
+      const history = noteMetrics.summary();
+      expect(noteMetrics.mutedAt(file, heading)).toBe(1);
+      expect((await service.recallLocalNotes(heading))?.text).toContain('先编译再打包');
+      expect(manager.noteStats('low', 10)).toContain(heading);
+      expect(noteMetrics.summary()).toEqual(history);
+      expect(await manager.notesHint(heading, 'c2c', 'peer')).toContain('先编译再打包');
+      expect(noteMetrics.mutedAt(file, heading)).toBeUndefined();
+      noteMetrics.mute(file, heading, 1);
+      expect(await service.recallLocalNotes(heading)).toBeUndefined();
+      expect(await manager.notesHint(heading, 'c2c', 'peer')).toBe('');
+      expect(noteMetrics.mutedManually(file, heading)).toBe(true);
+    } finally {
+      await ctx.fiber.dispose();
+      noteMetrics.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('formatLocalNotesIndex / recallLocalNotes / formatNotesRecallMessage 仅读共享区与主人私聊区并遵守静音与隔离', async () => {
     const root = new Context();
     const deps = createDeps();
@@ -338,7 +376,7 @@ describe('QQBotService (ctx.qqbot)', () => {
       onAgentDisposed: (listener: (agent: unknown) => void) => bridge.onAgentDisposed(listener),
     } as unknown as QQBotSessionRuntime;
 
-    const registeredGates = new Map<string, (agent: unknown) => boolean>();
+    const registeredGates = new Map<string, (agent: ScopedAgent) => boolean>();
     const syncSpy = vi.fn();
     const syncAgentSpy = vi.fn();
     bridge.attachToolScope({
@@ -370,7 +408,7 @@ describe('QQBotService (ctx.qqbot)', () => {
     const disposeOnDisposed = service.getSessionRuntime().onAgentDisposed(disposed);
 
     expect(registeredGates.get('ext_tool')?.(deps.agent)).toBe(true);
-    expect(registeredGates.get('ext_tool')?.({})).toBe(false);
+    expect(registeredGates.get('ext_tool')?.({ ctx: deps.agent.ctx })).toBe(false);
     expect(bridge.groupTurnHooks.isInterruptibleBusy('g-busy')).toBe(true);
     expect(bridge.groupTurnHooks.isInterruptibleBusy('g-other')).toBe(false);
     bridge.groupTurnHooks.onTurn('g-busy');

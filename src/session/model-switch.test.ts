@@ -56,6 +56,7 @@ function harness() {
     ensureDndDiskRecoveredOnce: vi.fn(),
     modelResolver: {
       getSessionId: vi.fn(),
+      getPreset: vi.fn(),
       setSessionId: vi.fn(),
       isFollowingHostDefault: () => false,
       setOverride: vi.fn(),
@@ -120,9 +121,6 @@ describe('SessionManager 换模型', () => {
     const created = { agent: fresh, dispose: vi.fn(async () => {}) };
     self.config = { cwd: 'C:/workspace' };
     self.currentSessionId = () => 'broken-session';
-    self.resolvePersistedPreset = async () => undefined;
-    self.getEffectivePresetByKey = () => undefined;
-    self.composePreset = async () => ({});
     self.syncExplicitRoute = vi.fn();
     let storedId = 'broken-session';
     const setSessionId = vi.fn((_key: string, id: string) => { storedId = id; });
@@ -561,7 +559,7 @@ describe('SessionManager 换模型', () => {
     self.agents = { get: vi.fn(() => liveAgent) };
     self.config = { appId: '1' };
     self.currentSessionId = () => 's';
-    self.personaRoutes = new Map([['qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' }]]);
+    (self.personaRoutes as Map<string, unknown>).set('qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' });
     (self.modelResolver as { findSessionKeyBySessionId: ReturnType<typeof vi.fn> }).findSessionKeyBySessionId.mockReturnValue('qqbot:1:c2c:p');
 
     expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
@@ -683,7 +681,6 @@ describe('SessionManager 换模型', () => {
       h.self.agents = { get: vi.fn((id: string) => (id === 's-reset' ? liveAgent : undefined)) };
       h.self.currentSessionId = () => 's-reset';
       h.self.evictor = { dispose: vi.fn() };
-      h.self.stagedNoteRecalls = new Map();
       (h.self.modelResolver as Record<string, unknown>).resolveDefault = vi.fn(() => defaultRoute);
       (h.self.modelResolver as Record<string, unknown>).getEffectiveRoute = vi.fn(() => defaultRoute);
       (h.self.modelResolver as Record<string, unknown>).hasOverride = vi.fn(() => false);
@@ -723,7 +720,7 @@ describe('SessionManager 换模型', () => {
     const h = harness();
     h.self.agents = { get: vi.fn((id: string) => (id === 's-handoff' ? targetLiveAgent : undefined)) };
     h.self.currentSessionId = () => 's-handoff';
-    h.self.personaRoutes = new Map([['qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' }]]);
+    (h.self.personaRoutes as Map<string, unknown>).set('qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' });
     const setOverrideHandoff = (h.self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
 
     await h.self.getOrCreate('c2c', 'p', 'p', h.record.replyTarget);
@@ -777,7 +774,6 @@ describe('SessionManager 换模型', () => {
       h.self.agents = { get: vi.fn((id: string) => (agentAlive && id === 's-01x-reload' ? sharedAgent : undefined)) };
       h.self.currentSessionId = () => 's-01x-reload';
       h.self.evictor = { dispose: vi.fn() };
-      h.self.stagedNoteRecalls = new Map();
       return h;
     };
 

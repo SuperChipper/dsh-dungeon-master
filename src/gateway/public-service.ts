@@ -5,8 +5,7 @@
  * 使 ElevenLabs / DeepSeek TTS / GPT-SoVITS / 点歌等私人化服务可作为独立插件挂载，
  * 无需修改 dsh-dungeon-master 源码。
  */
-import { statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { Service, type Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
 import { resolvePersonaNames, type PersonaSwitchState } from '../features/persona-store.ts';
@@ -21,7 +20,7 @@ import { parseTarget, withFreshReplyTarget } from '../media/send-file-tool.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { deriveProjectsFromCwd } from '../notes/note-metadata.ts';
 import { chatKeyOf, planNoteInjection, type NoteQueryContext, type NotesStore } from '../notes/notes-store.ts';
-import type { NoteMetricsStore } from '../notes/note-metrics.ts';
+import { noteMuteStatus, type NoteMetricsStore } from '../notes/note-metrics.ts';
 import { boundedRecall } from '../notes/operation-recall.ts';
 import { createNotesRecallMessage, summarizeNotesHint } from '../shared/message-source.ts';
 import { privilegedOpenids } from '../shared/permissions.ts';
@@ -585,23 +584,6 @@ export class QQBotService extends Service {
     return { chatKey, queryCtx };
   }
 
-  private isLocalNoteMuted(file: string, heading: string): boolean {
-    const metrics = this.deps.noteMetrics;
-    const store = this.deps.notesStore;
-    if (metrics === undefined || store === undefined) return false;
-    if (metrics.mutedManually(file, heading)) return true;
-    const judge = this.deps.config.notes?.judge;
-    if (judge?.enabled !== true || judge.muteBelow <= 0) return false;
-    const mutedAt = metrics.mutedAt(file, heading);
-    if (mutedAt === undefined) return false;
-    try {
-      if (statSync(join(store.root, file)).mtimeMs > mutedAt) return false;
-    } catch {
-      /* 文件异常时仍按静音处理 */
-    }
-    return true;
-  }
-
   /** 为本机会话（如自定义 Agent Preset）生成可读的方法论/索引笔记目录（共享区 + 可选主人私聊区） */
   public formatLocalNotesIndex(opts?: QQBotLocalNotesOptions): string {
     const store = this.deps.notesStore;
@@ -642,7 +624,8 @@ export class QQBotService extends Service {
     }
     if (!found || opts?.signal?.aborted) return undefined;
 
-    const hits = found.filter((hit) => !this.isLocalNoteMuted(hit.file, hit.heading));
+    const hits = found.filter(({ file, heading }) =>
+      noteMuteStatus(this.deps.noteMetrics, notesCfg?.judge, store.root, file, heading) !== 'muted');
     const plan = planNoteInjection(hits, {
       topK,
       maxChars,

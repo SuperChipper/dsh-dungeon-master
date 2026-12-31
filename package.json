@@ -26,6 +26,8 @@
     "cordis.patch.yml",
     "cordis.yml",
     "docs/battlemap-authoring.md",
+    "scripts/fanart-tags.json",
+    "scripts/pixiv-tags.json",
     "personas",
     "skills/dnd-module-authoring",
     "!skills/dnd-module-authoring/scripts/**",

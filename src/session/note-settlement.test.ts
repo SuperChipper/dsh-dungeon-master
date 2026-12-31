@@ -9,8 +9,6 @@ import { createSessionManagerHarness } from '../../tests/session-manager-harness
 import type { SessionRecord } from './types.ts';
 
 function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi.fn(() => [] as string[])) {
-  const pendingNoteInjections = new Map();
-  const operationRecalls = new Map();
   const recordInjection = vi.fn();
   const stub = {
     config: {
@@ -39,16 +37,16 @@ function makeManagerStub(enqueue: ReturnType<typeof vi.fn>, recordJudgement = vi
         matched: 3,
       }]),
     },
-    noteMuted: () => false,
-    pendingNoteInjections,
-    operationRecalls,
-    noteMetrics: { recordInjection, recordJudgement, recordOwnerUsage: vi.fn() },
+    noteMetrics: { mutedManually: () => false, mutedAt: () => undefined, recordInjection, recordJudgement, recordOwnerUsage: vi.fn() },
     noteJudge: { enqueue },
     sessionKey: (scope: string, peerId: string) => `qqbot:app-note-settle:${scope}:${peerId}`,
     getEffectiveModel: () => undefined,
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   };
-  return { manager: createSessionManagerHarness(stub), stub, recordInjection, recordJudgement };
+  const manager = createSessionManagerHarness(stub);
+  const pendingNoteInjections = manager['services'].notes['pendingNoteInjections'];
+  const operationRecalls = manager['services'].notes['operationRecalls'];
+  return { manager, stub: { ...stub, pendingNoteInjections, operationRecalls }, recordInjection, recordJudgement };
 }
 
 describe('SessionManager 笔记注入与完成回复后结算打分', () => {
@@ -58,9 +56,8 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
     const file = '人类观察日记.md';
     const title = '052 同名物品';
     store.save({ file, title, content: '预测：旧代号 Y100。\n实际：仓位 B402。\n差在哪：搬运之前核对标签和货架编号。', inject: 'search-only' });
-    const { noteMuted: _stub, ...rest } = stub;
     const mutedManually = vi.fn(() => true);
-    const manager = createSessionManagerHarness({ ...rest, notesStore: store, noteMetrics: { ...stub.noteMetrics, mutedManually } });
+    const manager = createSessionManagerHarness({ ...stub, notesStore: store, noteMetrics: { ...stub.noteMetrics, mutedManually } });
     expect(await manager.notesHint('核对货架编号', 'c2c', 'OWNER')).toBe('');
     expect(mutedManually).toHaveBeenCalledWith(file, title);
     mutedManually.mockReturnValue(false);
@@ -208,11 +205,11 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
     );
     expect(hint).toContain('哈基米炸毛');
     expect(hint.length).toBeLessThanOrEqual(300);
-    const pending = stub.pendingNoteInjections.get('qqbot:app-note-settle:group:g-rp');
+    const pending = stub.pendingNoteInjections.get('qqbot:app-note-settle:group:g-rp')!;
     expect(pending.hits).toHaveLength(1);
     expect(pending.snippets).toHaveLength(1);
     expect(hint).toContain(pending.snippets[0]);
-    expect(stub.operationRecalls.get('qqbot:app-note-settle:group:g-rp').usedChars).toBe(hint.length);
+    expect(stub.operationRecalls.get('qqbot:app-note-settle:group:g-rp')!.usedChars).toBe(hint.length);
     manager.settleNoteInjection({
       sessionKey: 'qqbot:app-note-settle:group:g-rp', scope: 'group', peerId: 'g-rp', agent: {},
     } as unknown as SessionRecord, true, { reply: '哈气' });
@@ -233,11 +230,11 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
     const corrected = await manager.notesHint('海报路径更新', 'c2c', 'u-dedup', undefined, true, ['media.image.inspect']);
     expect(corrected).toContain('abyss-v4.png');
     expect(first.length + corrected.length).toBeLessThanOrEqual(stub.config.notes.injectMaxChars);
-    const pending = stub.pendingNoteInjections.get(key);
+    const pending = stub.pendingNoteInjections.get(key)!;
     expect(pending.hits).toHaveLength(2);
     expect(pending.snippets).toHaveLength(2);
-    expect(stub.operationRecalls.get(key).seen.size).toBe(2);
-    expect(stub.operationRecalls.get(key).usedChars).toBe(first.length + corrected.length);
+    expect(stub.operationRecalls.get(key)!.seen.size).toBe(2);
+    expect(stub.operationRecalls.get(key)!.usedChars).toBe(first.length + corrected.length);
     manager.settleNoteInjection({
       sessionKey: key, scope: 'c2c', peerId: 'u-dedup', agent: {},
     } as unknown as SessionRecord, true, { reply: '已更新' });
@@ -260,8 +257,8 @@ describe('SessionManager 笔记注入与完成回复后结算打分', () => {
       finishSearch(originalHits);
       await Promise.resolve();
       await Promise.resolve();
-      expect(stub.operationRecalls.get(key).usedChars).toBe(0);
-      expect(stub.operationRecalls.get(key).seen.size).toBe(0);
+      expect(stub.operationRecalls.get(key)!.usedChars).toBe(0);
+      expect(stub.operationRecalls.get(key)!.seen.size).toBe(0);
       expect(stub.pendingNoteInjections.has(key)).toBe(false);
       manager.settleNoteInjection({
         sessionKey: key, scope: 'c2c', peerId: 'u-timeout', agent: {},

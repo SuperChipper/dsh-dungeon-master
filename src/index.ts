@@ -19,7 +19,7 @@ import { installFileLog } from './shared/file-log.ts';
 // ── Cordis 插件元数据 ──
 export const name = 'im-qqbot';
 export const inject = ['agents'];
-export const Config = ConfigSchema;
+export const Config: typeof ConfigSchema = ConfigSchema;
 
 export type { ImQQBotConfig } from './config.ts';
 export type { ChatScope } from './types.ts';
