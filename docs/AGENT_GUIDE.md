@@ -103,6 +103,16 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 
 以下变更只适用于从源码安装的开发版。升级前备份当前 profile 配置、实际生效的人设目录、表情目录与索引。保留旧版插件和配置副本，便于同时回退。
 
+<a id="dnd-plugin"></a>
+
+#### 随包跑团子插件
+
+1. 保留一个 `im-qqbot` 条目。主入口按原有的 `dnd.enabled` 自动挂载 `qqbot-dnd`。不要把子插件工厂再添加为独立 profile 条目。沿用 `dnd.root` 与原来的工作目录，升级前备份实际团档、归档和检查点。
+2. 从旧源码目录更新时，先确认位于插件仓库根目录，执行 `npm run clean` 和 `npm run build`，以免旧的工具实现留在编译目录。安装已构建的 npm 包无需此步骤。
+3. 在空闲时按下文步骤重载插件。可先用 `/dnd switch list` 只读核对团档。普通聊天应隐藏跑团工具，已开团的聊天应能继续使用。停团后核对原有归档和检查点。不要为了测试在日用群发 `/dnd new`。
+4. `fileAccess.sensitivePaths` 中的相对路径按配置的工作目录解析，空项忽略。检查本地转写和反搜使用的文件是否位于允许的目录。配置写回仍保留隐藏凭据字段。
+5. 笔记向量检索优先沿用现有密钥配置、环境变量，两者都为空时再查询宿主提供的同名凭据 QQBOT_EMBEDDING_API_KEY。仅使用无需鉴权的本地接口时可留空。
+
 <a id="image-plugin"></a>
 
 #### 随包图像子插件
@@ -165,7 +175,7 @@ dsh --version  # 需 >= 0.1.0-rc.6 且 < 1.0.0
 | --- | --- | --- |
 | `qqbot_image_gen` | 去掉 `send`、`target`、`caption`。只生成、编辑并保存图片，从 `files` 选择需要投递的文件。 | 要求直发的旧调用会在生图前被拒绝。批量结果标为 `partial` 时，按 `requested` 和 `errors` 核对缺项，保留已生成的文件。请求超时或响应中断时先核对上游是否已处理，避免重复计费。 |
 | `qqbot_send_file` | 将选中的路径传入 `file_path`，配文用 `caption`。受限群省略 `target` 即可发回本群，无需开通终端。 | 查看下方的 `status`。投递失败时只处理原文件，无需重新生图。 |
-| `qqbot_transcribe` | 从 `text` 读取逐字稿，移除对 `message` 的依赖。 | `partial` 为真时检查 `incompleteReason`。`duration_unknown` 表示只处理了开头最多 10 分钟，先核实总时长。`chunk_failed` 时从 `nextStartSeconds` 所示秒数截取余下音频再转写。 |
+| `qqbot_transcribe` | 用 `file` 指定原文件，从 `text` 读取逐字稿。可选 `start_seconds` 为相对原文件开头的非负整数秒数。 | `partial` 为真时检查 `incompleteReason`。`duration_unknown` 表示从指定位置最多处理了 10 分钟，先核实总时长。`chunk_failed` 时检查脱敏的 `chunkError`，修复后用同一文件和 `start_seconds=nextStartSeconds` 续转。 |
 | `qqbot_reverse_image` | `matched` 表示有匹配，`no_match` 表示查询成功但无匹配。 | `partial` 时先查看已有结果。`partial` 或 `failed` 时，检查服务、凭据和额度后，只补查 `failedSources` 中的来源。 |
 
 生图默认保存到工作目录下的 `tmp/imagegen`。配置了 `tmpDir` 时使用该目录下的 `imagegen`。如需从自定义输出目录发送，需同时满足会话路径权限与 `sendFile` 白名单。原生工具和 PTC 共用实际送达的配文记录。语音气泡不支持配文。

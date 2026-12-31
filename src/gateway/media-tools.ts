@@ -97,7 +97,7 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
   }
 
   // ── 听音频（qqbot_transcribe）：跟随 config.asr 协议/网关与 ffmpeg 路径 ──
-  registerTranscribeTool(ctx, logger, config.asr, ffmpegBins);
+  registerTranscribeTool(ctx, logger, config.asr, ffmpegBins, config.cwd);
 
   const { host, fileDelivered } = createToolHost(config, manager);
   await deps.mountTools?.(host);

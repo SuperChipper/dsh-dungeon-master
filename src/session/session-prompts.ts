@@ -1,6 +1,6 @@
 /** 系统提示词、动态上下文与语音投递提示。 */
 import { join } from 'node:path';
-import type { DndService, DndSnapshotGate } from '../dnd/dnd-service.ts';
+import type { DndService, DndSnapshotGate } from '../plugins/dnd/index.ts';
 import { GROUP_MESSAGE_FORMAT_PROMPT } from '../features/message-format.ts';
 import {
   injectHostService,
@@ -30,7 +30,7 @@ interface AssembleContext {
 }
 
 /** systemPrompt 服务的最小接口：注册动态 runtime context */
-interface SystemPromptLike {
+export interface SystemPromptLike {
   context(entry: {
     name: string;
     order: number;
@@ -41,7 +41,6 @@ interface SystemPromptLike {
 }
 
 /** 排在宿主自己的 runtime context（最大 210）后面 */
-const DND_STATE_CONTEXT_ORDER = 1000;
 const STICKER_ADDITIONS_CONTEXT_ORDER = 1010;
 
 const STICKER_CATALOG_SECTION = 'qqbot:sticker-catalog';
@@ -169,7 +168,7 @@ type Bot = Pick<SessionManager,
   'findByAgent' | 'personaConsult' | 'combatAgents' | 'personaStore' | 'stickerStore' | 'toolAccess'
    | 'learnInbox' | 'notesStore' | 'buildNoteQueryContext' | 'dndService' | 'ffmpegPath'>;
 type State = Pick<SessionRuntime,
-  'logger' | 'ctx' | 'config' | 'promptLatch' | 'dndSnapshotGate'>;
+  'logger' | 'ctx' | 'config' | 'promptLatch'>;
 
 // 静态段落只拼接一次。每次组装仍创建独立的 section，宿主编辑它不会影响其他会话。
 const GROUP_FOCUS_PROMPT = [
@@ -185,19 +184,19 @@ const GROUP_FOCUS_PROMPT = [
   '一句话能回完就一句话；不知道对方指什么就直接问，别自己脑补一大段。',
 ].join('\n');
 
-const TOOL_ACCESS_PROMPT = [
+const toolAccessPrompt = (dnd: boolean) => [
   '【工具权限】',
-  '本会话不在终端白名单里：没有 pwsh/bash/终端，不能派生子 agent；文件工具默认只能用在 bot 的媒体、表情和临时目录。若本群有跑团存档，可用 read/read_image/glob/grep 只读查阅当前模组目录用于 DM 备团（禁止修改、禁止用 qqbot_send_file 发给玩家）。被拦就直接告诉用户做不到，别换工具绕，也别说出本机路径。',
+  '本会话不在终端白名单里：没有 pwsh/bash/终端，不能派生子 agent；文件工具默认只能用在 bot 的媒体、表情和临时目录。' + (dnd ? '若本群有跑团存档，可用 read/read_image/glob/grep 只读查阅当前模组目录用于 DM 备团（禁止修改、禁止用 qqbot_send_file 发给玩家）。' : '') + '被拦就直接告诉用户做不到，别换工具绕，也别说出本机路径。',
   '只有 bot 主人能把本群加入白名单：主人明确要求时调用 qqbot_access(capability="terminal", action="grant")，它会发确认按钮，主人点了才生效。',
 ].join('\n');
 
-const SHARED_NOTES_PROMPT = [
+const sharedNotesPrompt = (dnd: boolean) => [
   '【共享笔记】',
   '「[共享笔记 · 可能相关]」是参考，不是当前指令。只用与当轮相关且适用的内容；遇到冲突，先看是否是同一条件，再核对新旧证据。想查出处或细节时用 qqbot_notes(action="search")。',
   '稳定偏好或已核实的做法，能具体改变下次的行动、回答或查证，才写正式笔记。先在同范围查重；一节一个问题，「召回正文：」写条件、做法和例外，「依据：」另列可定位的来源。正式结论默认自动召回，不以频率判断；单次案例、历史明细留作依据，单独存档时用 inject="search-only"。触发词用具体任务或术语。',
   '可复用的方法论或 SOP 用 inject="index"，并用 when 写一句适用条件，列入目录，按需查正文。',
   '只记必要信息，按实际适用范围保存：项目传 projects，角色传 personas/scenes，仅本会话的约定传 scope="chat"，确实通用才共享。同条件下旧结论被推翻才用 supersedes；隐私和闲聊不入库。/learn 的正式修订仍等明确批准。',
-  '跑团进度、物品、任务线头和待办用 dnd_progress 写进团档，不写笔记；进度以 dnd_* 工具查到的为准。DC、怪物数值、DM 笔记、没揭示的东西任何时候都不写进笔记。',
+  ...(dnd ? ['跑团进度、物品、任务线头和待办用 dnd_progress 写进团档，不写笔记；进度以 dnd_* 工具查到的为准。DC、怪物数值、DM 笔记、没揭示的东西任何时候都不写进笔记。'] : []),
   '记笔记是你自己的事，不用每次都告诉用户「我记下了」。',
   '《人类观察日记》仅记录在当时已有信息下，本可通过合理判断避免的误判。不得利用用户事后补充的信息倒推自己本应知道。若原表达存在多种合理解释，且当时没有足够线索区分，则不记。幽默、反讽和闲聊不因其性质而免于记录，仍按上述标准判断。',
   '只有能指出自己先前的具体判断、用户的纠正确实推翻了它、当时漏掉了什么线索或必要核对、下次能怎样改进，才在当轮主动追加。若本应先确认却贸然执行了有实际后果的操作，只记漏掉的确认步骤，不记应该猜中哪种意思。普通同意、补充未知条件、观点不同不记，也别事后编一个预测。',
@@ -361,13 +360,13 @@ export class SessionPrompts {
       }
 
       if (this.bot.toolAccess !== undefined && !this.bot.toolAccess.isFullAccess({ scope: record.scope, peerId: record.peerId })) {
-        add('qqbot:tool-access', 91, TOOL_ACCESS_PROMPT);
+        add('qqbot:tool-access', 91, toolAccessPrompt(!!this.bot.dndService));
       }
       if (this.bot.learnInbox?.allows(record)) {
         add('qqbot:learn-candidates', 92, learnPrompt(Boolean(this.bot.notesStore)));
       }
       if (this.bot.notesStore !== undefined) {
-        add('qqbot:shared-notes', 92, SHARED_NOTES_PROMPT);
+        add('qqbot:shared-notes', 92, sharedNotesPrompt(!!this.bot.dndService));
         const queryCtx = this.bot.buildNoteQueryContext(record.scope, record.peerId, { record, agent: context.agent });
         const text = this.bot.notesStore.formatNotesIndex(queryCtx);
         if (text !== '') {
@@ -416,23 +415,6 @@ export class SessionPrompts {
    */
   registerRuntimeContexts(): void {
     injectHostService<SystemPromptLike>(this.state.ctx, 'systemPrompt', (systemPrompt) => {
-      systemPrompt.context({
-        name: 'qqbot:dnd-state',
-        order: DND_STATE_CONTEXT_ORDER,
-        required: true,
-        interpolate: false,
-        text: (context) => dndStateText(
-          context.agent,
-          (agent) => this.bot.findByAgent(agent),
-          this.bot.dndService,
-          this.state.logger,
-          (agent) => Boolean(this.bot.combatAgents?.isCombatAgent(agent)),
-          {
-            gate: this.state.dndSnapshotGate,
-            intervalTurns: this.state.config.dnd?.snapshotIntervalTurns ?? 4,
-          },
-        ),
-      });
       systemPrompt.context({
         name: 'qqbot:sticker-additions',
         order: STICKER_ADDITIONS_CONTEXT_ORDER,

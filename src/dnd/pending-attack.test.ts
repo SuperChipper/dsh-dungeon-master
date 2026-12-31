@@ -5,12 +5,12 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import { AdventureLibrary } from './adventure.ts';
 import { type Campaign, CampaignStore, campaignState, findCharacter, playerStatus, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { chooseReaction, classifyReactionReply, eligibleReactors, eligibleSpellReactors, hostileSpellcasterHints, recordReactionReply, reactionReplyNote, reactionsOf } from './pending-attack.ts';
-import { ACK, DndTurnButtons, type TurnButtonSender, buildReactionKeyboard, reactionOptionKey } from './turn-buttons.ts';
+import { ACK, DndTurnButtons, type TurnButtonSender, buildReactionKeyboard, reactionOptionKey } from '../plugins/dnd/turn-buttons.ts';
 import { type DndButtonData, encodeButtonData } from '../features/button-utils.ts';
-import { pendingReactionReply } from '../gateway/middleware-setup.ts';
+import { pendingReactionReply } from '../plugins/dnd/index.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };

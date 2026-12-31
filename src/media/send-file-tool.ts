@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { ImQQBotConfig, SendFileConfig } from '../config.ts';
@@ -20,7 +20,7 @@ import { execFileAsync } from '../shared/exec-file.ts';
 import { MEDIA_ROOT } from './media-cleaner.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { isSensitivePath } from '../shared/file-access.ts';
-import { canonical, credentialFile, isOwnerChat, ownerPrivateFilesAllowed, sensitivePathsApply } from '../shared/tool-guard.ts';
+import { canonical, credentialFile, isOwnerChat, isWithinReal, ownerPrivateFilesAllowed, sensitivePathsApply } from '../shared/tool-guard.ts';
 import { replyWindowMs } from '../transport/msgid-cache.ts';
 import { isVoiceFile, VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
 
@@ -91,7 +91,8 @@ type Receipt =
   | { status: 'duplicate'; deduped: true }
   | { status: 'unknown'; nextAction: 'verify_delivery' };
 
-const recentSends = new Map<string, { result: Promise<Receipt>; expires: number }>();
+// undefined 仅表示原调用在进入 QQ 发送器前取消，其他等待者可以重新竞争。
+const recentSends = new Map<string, { result: Promise<Receipt | undefined>; expires: number }>();
 
 /** 同一文件同时到达时共享发送结果。只在完成后开始计时，明确失败不占用去重窗口。 */
 async function deliverOnce(key: string, signal: AbortSignal, send: () => Promise<Receipt>): Promise<Receipt> {
@@ -108,16 +109,21 @@ async function deliverOnce(key: string, signal: AbortSignal, send: () => Promise
     });
     try {
       const result = await Promise.race([previous.result, aborted]);
+      if (!result) return deliverOnce(key, signal, send);
       return result.status === 'sent' ? { status: 'duplicate', deduped: true } : result;
     } finally {
       signal.removeEventListener('abort', cancel);
     }
   }
-  const result = Promise.resolve().then(send);
+  const result = Promise.resolve().then(send).catch(err => {
+    if (signal.aborted && err === signal.reason) return undefined;
+    throw err;
+  });
   const entry = { result, expires: Infinity };
   recentSends.set(key, entry);
   try {
     const receipt = await result;
+    if (!receipt) throw signal.reason;
     entry.expires = Date.now() + RECENT_SEND_TTL_MS;
     return receipt;
   } catch (err) {
@@ -126,19 +132,18 @@ async function deliverOnce(key: string, signal: AbortSignal, send: () => Promise
   }
 }
 
-// 仅分类送达阶段的网络错误。转码或检查文件失败时还没开始投递。
-async function deliveryReceipt(request: Promise<MediaSendResult>, signal: AbortSignal): Promise<Receipt> {
+// 进入发送器后，取消和网络超时都不能证明未送达，等待者不得接手重发。
+async function deliveryReceipt(send: () => Promise<MediaSendResult>, signal: AbortSignal): Promise<Receipt> {
   try {
-    const result = await request;
+    const result = await send();
     return {
       status: 'sent',
       fileUuid: result.upload.file_uuid,
       ...(result.message?.id !== undefined ? { messageId: result.message.id } : {}),
     };
   } catch (err) {
-    if (signal.aborted && err === signal.reason) throw err;
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (err instanceof Error && /timeout|timed out|超时|ECONNRESET|EPIPE|UND_ERR_SOCKET|fetch failed/i.test(
+    if (signal.aborted || err instanceof Error && /timeout|timed out|超时|ECONNRESET|EPIPE|UND_ERR_SOCKET|fetch failed/i.test(
       `${code ?? ''} ${err.name} ${err.message}`,
     )) return { status: 'unknown', nextAction: 'verify_delivery' };
     throw err;
@@ -160,17 +165,11 @@ export function parseTarget(input: string): ReplyTarget | undefined {
   return { scope, targetId };
 }
 
-/** 判断 filePath 是否位于 root 目录内（含 root 本身）；两边都解析符号链接，否则目录里的链接能把外面的文件发出去 */
-function isWithinRoot(filePath: string, root: string): boolean {
-  const rel = relative(canonical(root), canonical(filePath));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-}
-
 /** 路径白名单校验：restrictPaths 关闭时放行任意路径，否则限定 media + cwd + extraRoots */
 function isPathAllowed(filePath: string, config: SendFileConfig, cwd: string): boolean {
   if (!config.restrictPaths) return true;
   const roots = [MEDIA_ROOT, cwd, ...config.extraRoots];
-  return roots.some((root) => isWithinRoot(filePath, root));
+  return roots.some((root) => isWithinReal(filePath, root));
 }
 
 /** 注册 qqbot_send_file 工具（tools 服务缺失时优雅降级，不阻断插件启动） */
@@ -305,7 +304,7 @@ export function registerSendFileTool(
       if (!privateReply && !isPathAllowed(absPath, config.sendFile, cwd)) {
         throw new Error(`qqbot_send_file: file_path 不在允许的目录内: ${absPath}`);
       }
-      if (sensitivePathsApply(config, trusted) && (isSensitivePath(absPath, config) || isSensitivePath(canonical(absPath), config))) {
+      if (sensitivePathsApply(config, trusted) && isSensitivePath(absPath, config)) {
         throw new Error(`qqbot_send_file: file_path 位于敏感目录，禁止访问: ${absPath}`);
       }
       if (!existsSync(absPath)) {
@@ -373,22 +372,25 @@ export function registerSendFileTool(
               );
             }
             exec.signal.throwIfAborted();
-            return await deliveryReceipt(bot.sendVoice(replyTarget, { localPath: voicePath }, exec.signal), exec.signal);
+            return await deliveryReceipt(() => bot.sendVoice(replyTarget, { localPath: voicePath }, exec.signal), exec.signal);
           } finally {
             if (tempVoicePath !== undefined) {
               await rm(tempVoicePath, { force: true }).catch(() => {});
             }
           }
         } else if (IMAGE_EXTS.has(ext)) {
-          return deliveryReceipt(bot.sendImage(replyTarget, source, opts, exec.signal), exec.signal);
+          return deliveryReceipt(() => bot.sendImage(replyTarget, source, opts, exec.signal), exec.signal);
         } else if (VIDEO_EXTS.has(ext)) {
-          return deliveryReceipt(bot.sendVideo(replyTarget, source, opts, exec.signal), exec.signal);
+          return deliveryReceipt(() => bot.sendVideo(replyTarget, source, opts, exec.signal), exec.signal);
         } else {
-          return deliveryReceipt(bot.sendFile(replyTarget, source, { fileName, ...opts }, exec.signal), exec.signal);
+          return deliveryReceipt(() => bot.sendFile(replyTarget, source, { fileName, ...opts }, exec.signal), exec.signal);
         }
       });
       const file = { fileName, fileSize: info.size, target: targetLabel };
-      if (receipt.status === 'unknown') return { ...file, ...receipt };
+      if (receipt.status === 'unknown') {
+        exec.signal.throwIfAborted();
+        return { ...file, ...receipt };
+      }
       if (receipt.status === 'duplicate') return { ...file, ...receipt, sentAsVoice: false, captionSent: false };
       const captionSent = !sendAsVoice && captionText !== undefined;
 

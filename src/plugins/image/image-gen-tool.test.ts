@@ -17,6 +17,7 @@ import { registerSendFileTool } from '../../media/send-file-tool.ts';
 import { createToolGuard, hasFullToolAccess } from '../../shared/tool-guard.ts';
 import { computeSessionDeniedTools } from '../../features/session-tool-scope.ts';
 import { resolveTmpDir } from '../../media/tmp-dir.ts';
+import { nodeHostResolver } from '../../transport/attachment.ts';
 
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
 const JPEG_BYTES = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16, 2)]);
@@ -40,6 +41,7 @@ afterAll(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
@@ -242,8 +244,8 @@ describe('qqbot_image_gen', () => {
   });
 
   it('参考图编辑：单图传 image + mask，多图传 image[]，兼容同源 url 回落下载', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
-      if (url.endsWith('/images/edits')) {
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith('/images/edits')) {
         return new Response(
           JSON.stringify({ data: [{ url: 'https://relay.example.com/files/result.png' }] }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -351,8 +353,8 @@ describe('qqbot_image_gen', () => {
     const { tool } = setup({ imageGen: { baseUrl: 'https://relay.example.com/v1' } });
     const pending: Array<() => void> = [];
     const images = [PNG_BYTES, Buffer.concat([PNG_BYTES, Buffer.from([2])])];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (url.endsWith('/images/generations')) {
+    vi.stubGlobal('fetch', async (url: string | URL, init: RequestInit) => {
+      if (String(url).endsWith('/images/generations')) {
         const { prompt } = JSON.parse(String(init.body));
         return Response.json({ data: [{ url: 'https://relay.example.com/' + prompt + '.png' }] });
       }
@@ -361,7 +363,7 @@ describe('qqbot_image_gen', () => {
         pending.push(resolve);
         if (pending.length === 2) pending.forEach(done => done());
       });
-      return new Response(images[url.endsWith('/0.png') ? 0 : 1]);
+      return new Response(images[String(url).endsWith('/0.png') ? 0 : 1]);
     });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     try {
@@ -385,6 +387,28 @@ describe('qqbot_image_gen', () => {
     const result = await tool.execute({ prompt: 'batch', n: 2 }, { signal: new AbortController().signal });
     expect(result).toMatchObject({ partial: true, errors: [expect.stringMatching(/第 1 张.*50MB/)] });
     expect((result.files as string[]).map(file => readFileSync(file))).toEqual([PNG_BYTES]);
+  });
+
+  it('同源与外域下载使用相同上限，下载不携带生图密钥，超限不影响其余文件', async () => {
+    const { tool } = setup({ imageGen: { baseUrl: 'https://relay.example.org/v1' } });
+    vi.spyOn(nodeHostResolver, 'lookup').mockResolvedValue(['8.8.8.8']);
+    const fetchMock = vi.fn(async (url: string | URL, init: RequestInit) => {
+      if (init.method === 'POST') return Response.json({ data: [
+        { url: 'https://relay.example.org/large' }, { url: 'https://cdn.example.org/large' },
+        { url: 'https://relay.example.org/good' },
+      ] });
+      return String(url).endsWith('good') ? new Response(PNG_BYTES)
+        : new Response('small', { headers: { 'content-length': '52428801' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await tool.execute({ prompt: 'test', n: 3 }, { signal: new AbortController().signal });
+    expect(result).toMatchObject({ partial: true, errors: [expect.stringMatching(/第 1 张.*50MB/), expect.stringMatching(/第 2 张.*50MB/)] });
+    expect(result.files).toHaveLength(1);
+    expect(fetchMock.mock.calls[0]![1].redirect).toBe('error');
+    for (const [, init] of fetchMock.mock.calls.slice(1)) {
+      expect(init.redirect).toBe('manual');
+      expect(new Headers(init.headers).has('authorization')).toBe(false);
+    }
   });
 
   it('部分输出损坏时保留前后已保存的文件，明确未获取的项', async () => {

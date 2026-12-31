@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AdventureLibrary, adventureWarnings, validateAdventure } from './adventure.ts';
 import { CampaignStore, findCharacter, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { pendingTriggers, roomCard } from './story.ts';
 import { isDndAutoRecallCandidate } from '../session/session-manager.ts';
 

@@ -13,8 +13,8 @@ import {
 } from './battlefield.ts';
 import { CampaignStore, requireCharacter, upsertCharacter } from './campaign.ts';
 import { computeAttackStateMods, computeSaveStateMods } from './conditions.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import {
   actorDistanceFeet,
   canGrappleTarget,
@@ -33,7 +33,7 @@ import {
 } from './size.ts';
 import type { BattleMap } from './terrain.ts';
 import { type DndToolDefinition } from './tool-views.ts';
-import { srdMonsterInput } from './tools/srd-data.ts';
+import { srdMonsterInput } from '../plugins/dnd/tools/srd-data.ts';
 
 const ARENA_MAP: BattleMap = {
   width: 14,

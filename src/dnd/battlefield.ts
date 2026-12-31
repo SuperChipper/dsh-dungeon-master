@@ -6,7 +6,7 @@
  * 一格 5 尺，x 向东、y 向南；斜走也算 5 尺（5e 默认规则；2026-11-07 本桌定了不改 DMG 的 5-10-5 变体）。
  * 只提醒不拦截的地方是故意的：冲刺、触及武器、特性都可能让「超速」「够不到」其实合法，那是 DM 的裁量。
  */
-import { FORMATION_EXPANSION_BUDGET, solveFormation, type FormationCandidate } from '../features/formation-solver.ts';
+import { FORMATION_EXPANSION_BUDGET, solveFormation, type FormationCandidate } from './formation-solver.ts';
 import type { BattleCell, Campaign, Character, InitiativeState, Weapon } from './campaign.ts';
 import { checkAirborneCrash, clearMountLinks } from './combat-effects.ts';
 import {

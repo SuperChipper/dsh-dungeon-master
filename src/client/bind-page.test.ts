@@ -507,6 +507,7 @@ describe('bind-page', () => {
       const access = { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] } as const;
       const bound = { ...access, c2cMode: 'allowlist', c2cAllow: ['scanner'] };
       let revision = 0;
+      let failOnce = true;
       const submitted: unknown[] = [];
       vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
         if (url === BIND_MODELS_PATH) return Response.json({ groups: [] });
@@ -514,6 +515,10 @@ describe('bind-page', () => {
         if (init?.method === 'POST') {
           submitted.push(JSON.parse(String(init.body)));
           return Response.json({ ok: true });
+        }
+        if (revision && failOnce) {
+          failOnce = false;
+          return new Response(null, { status: 503 });
         }
         return Response.json({ config: revision === 0 ? { access } : { ownerOpenid: 'scanner', access: bound } });
       }));
@@ -526,12 +531,24 @@ describe('bind-page', () => {
         section()!.patch('debug', true);
         revision += 1;
         mounted.rerender();
+        // 绑定更新尚未返回时，保持同一棵表单及折叠面板挂载，阻止保存旧身份。
+        const pending = collectElements(mounted.current());
+        expect(pending.find(el => el.type === 'form')).toBeDefined();
+        expect(pending.find(el => el.type === 'button' && (el.props as { type?: string }).type === 'submit')?.props)
+          .toMatchObject({ disabled: true });
+        expect(section()?.form.debug).toBe(true);
+        const retry = () => collectElements(mounted.current()).find(el =>
+          el.type === 'button' && (el.props as { children?: string }).children === '重新加载');
+        await vi.waitFor(() => expect(retry()).toBeDefined());
+        expect(section()?.form.debug).toBe(true);
+        section()!.patch('streaming', true);
+        (retry()!.props as { onClick: () => void }).onClick();
         await vi.waitFor(() => expect(section()?.form.ownerOpenid).toBe('scanner'));
         const expected = { ...bound, groupMode: 'allowlist', groupAllow: ['group'] };
         expect(section()?.form.access).toEqual(expected);
         const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
         (form.props as { onSubmit: (event: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
-        expect(submitted).toEqual([{ access: expected, debug: true }]);
+        expect(submitted).toEqual([{ access: expected, debug: true, streaming: true }]);
       } finally {
         mounted.unmount();
       }

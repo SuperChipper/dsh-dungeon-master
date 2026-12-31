@@ -42,6 +42,8 @@ const PATH_TOOLS: Record<string, readonly string[]> = {
   glob: ['path', 'root', 'paths'],
   grep: ['path', 'root', 'paths'],
   qqbot_send_file: ['file_path'],
+  qqbot_transcribe: ['file'],
+  qqbot_reverse_image: ['image'],
   qqbot_describe_video: ['video'],
   qqbot_image_gen: ['images', 'mask', 'out_dir'],
 };
@@ -200,12 +202,15 @@ export function resolveSensitiveRoots(config: FileConfig, cwd = config.cwd || pr
     .map(path => resolve(cwd, path));
 }
 
+/** 不论链接进敏感目录还是从该目录链接出去，只要字面或真实路径命中就拦截。 */
+export function inSensitiveRoots(path: string, roots: readonly string[]): boolean {
+  return roots.some(root => isWithin(path, root) || isWithinReal(path, root));
+}
+
 /** 保护直接文件参数。传入配置时也检查媒体收发的敏感路径，不干预终端权限。 */
 export function credentialFile(path: string, config?: FileConfig, cwd = config?.cwd || process.cwd()): boolean {
   const absolute = resolve(cwd, path);
-  if (config && resolveSensitiveRoots(config, cwd).some(root => isWithin(absolute, root) || isWithinReal(absolute, root))) {
-    return true;
-  }
+  if (config && inSensitiveRoots(absolute, resolveSensitiveRoots(config, cwd))) return true;
   return [absolute, canonical(absolute)].some(location => {
     const parts = location.replaceAll('\\', '/').toLowerCase().split('/').map(s => (s.split(':')[0] ?? '').replace(/[. ]+$/, ''));
     const leaf = parts.at(-1) ?? '';
@@ -218,7 +223,7 @@ export function credentialFile(path: string, config?: FileConfig, cwd = config?.
 /** 构造给 tools.guard() 用的拦截函数；返回字符串即拒绝 */
 export function createToolGuard(deps: ToolGuardDeps): (exec: GuardedExecution) => string | undefined {
   const roots = deps.roots.map((root) => canonical(resolve(deps.cwd, root)));
-  const sensitive = resolveSensitiveRoots(deps.config, deps.cwd).map(canonical);
+  const sensitive = resolveSensitiveRoots(deps.config, deps.cwd);
   const noWrite = (deps.noWriteRoots ?? []).map((p) => canonical(resolve(deps.cwd, p)));
 
   return (exec) => {
@@ -228,27 +233,31 @@ export function createToolGuard(deps: ToolGuardDeps): (exec: GuardedExecution) =
 
     const pathKeys = PATH_TOOLS[exec.name];
     const rawPaths = pathKeys === undefined ? [] : pathArgs(exec.arguments, pathKeys);
+    // 与实际读写入口保持一致。普通文件工具保留原文件名。
+    const trim = ['qqbot_reverse_image', 'qqbot_transcribe', 'qqbot_image_gen'].includes(exec.name);
     // qqbot_describe_video 允许直接传 B 站视频链接/BV号/b23短链（非本机路径）；其余本地路径照常受目录与敏感路径约束
     const localPaths = exec.name === 'qqbot_describe_video'
       ? rawPaths.filter((p) => !isBiliVideoInput(p))
-      : rawPaths;
-    const paths = localPaths.map((p) => canonical(resolve(deps.cwd, p)));
+      : trim ? rawPaths.map((p) => p.trim()) : rawPaths;
+    const absolute = localPaths.map((p) => resolve(deps.cwd, p));
+    const paths = absolute.map(canonical);
     if (isOwnerChat(session, deps.config)) {
       const sticker = ['qqbot_sticker', 'qqbot_save_sticker', 'qqbot_match_sticker'].includes(exec.name);
+      // qqbot_sing 仍由独立语音插件注册，song 可以是本地文件或 URL。
       const extra = sticker || exec.name === 'qqbot_describe_image' ? ['image', 'images', 'file_path', 'path']
-        : exec.name === 'qqbot_sing' ? ['song'] : exec.name === 'qqbot_transcribe' ? ['audio', 'file_path', 'path'] : [];
+        : exec.name === 'qqbot_sing' ? ['song'] : [];
       const mediaConfig = sticker || exec.name === 'qqbot_send_file' ? deps.config : undefined;
-      if ([...localPaths, ...pathArgs(exec.arguments, extra)].some(name =>
-        !/^https?:\/\//i.test(name) && credentialFile(name, mediaConfig, deps.cwd))) {
+      const extraFiles = pathArgs(exec.arguments, extra).map(p => p.trim()).filter(p => !/^https?:\/\//i.test(p));
+      if ([...localPaths, ...extraFiles].some(name => credentialFile(name, mediaConfig, deps.cwd))) {
         return '凭据文件或受保护的媒体路径禁止直接访问。请用已配置的服务。';
       }
     }
     const fullAccess = deps.isFullAccess(session);
-    if (sensitivePathsApply(deps.config, fullAccess) && paths.some((p) => sensitive.some((root) => isWithin(p, root)))) return DENY_SENSITIVE;
+    if (sensitivePathsApply(deps.config, fullAccess) && absolute.some((p) => inSensitiveRoots(p, sensitive))) return DENY_SENSITIVE;
     const writeTargets = WRITE_TOOLS.has(exec.name)
       ? paths
       : exec.name === 'qqbot_image_gen'
-        ? pathArgs(exec.arguments, ['out_dir']).map((p) => canonical(resolve(deps.cwd, p)))
+        ? pathArgs(exec.arguments, ['out_dir']).map((p) => canonical(resolve(deps.cwd, p.trim())))
         : [];
     if (writeTargets.some((p) => noWrite.some((root) => isWithin(p, root)))) return DENY_NO_WRITE;
 

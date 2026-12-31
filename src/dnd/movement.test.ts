@@ -6,10 +6,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, requireCharacter, summarize, upsertCharacter } from './campaign.ts';
 import { turnPositionNote } from './battlefield.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
-import { buildReactionKeyboard, DndTurnButtons, ACK, reactionOptionKey } from './turn-buttons.ts';
-import { pendingReactionReply } from '../gateway/middleware-setup.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
+import { buildReactionKeyboard, DndTurnButtons, ACK, reactionOptionKey } from '../plugins/dnd/turn-buttons.ts';
+import { pendingReactionReply } from '../plugins/dnd/index.ts';
 
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };
 

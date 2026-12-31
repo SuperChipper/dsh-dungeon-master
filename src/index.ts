@@ -62,12 +62,12 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   const profileDir = resolveProfileDir(ctx.baseUrl);
 
   // 保留原有安装入口与设置页。子插件各用自己的 Cordis 作用域，在会话可见性初始化前装完。
-  function startGateway(resolved: ImQQBotConfig, connection?: ConnectionStatus) {
+  async function startGateway(resolved: ImQQBotConfig, connection?: ConnectionStatus) {
     return bootstrapGateway(ctx, agents, resolved, logger, connection, async host => {
       const { fanart, imageGen, reverseImage, vision } = resolved;
       const image = createImagePlugin(host, { fanart, imageGen, reverseImage, vision: { native: vision.native } }, logger);
       if (image) await ctx.plugin(image).await();
-    });
+    }, resolved.dnd?.enabled ? await import('./plugins/dnd/index.ts') : undefined);
   }
 
   let appId = resolveEnv(config.appId, 'QQBOT_APPID');

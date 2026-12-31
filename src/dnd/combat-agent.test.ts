@@ -13,11 +13,11 @@ import { AUTO_STEER_CANCEL_REASON } from '../transport/turn-steer.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, addSummary, applyDamage, endInitiative, startInitiative, upsertCharacter } from './campaign.ts';
 import { addEntry } from './chronicle.ts';
-import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, resolveCombatPersonaPrompt, type CombatFallbackState } from './combat-agent.ts';
-import { createConsultToolGuard } from '../gateway/dnd-wiring.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
-import { DndToolScope } from './tool-scope.ts';
+import { COMBAT_TOOLS, DndCombatAgents, recentCombatDialogue, resolveCombatPersonaPrompt, type CombatFallbackState } from '../plugins/dnd/combat-agent.ts';
+import { createConsultToolGuard } from '../plugins/dnd/index.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
+import { DndToolScope } from '../plugins/dnd/tool-scope.ts';
 
 function harness() {
   const directory = mkdtempSync(join(tmpdir(), 'dnd-combat-agent-'));

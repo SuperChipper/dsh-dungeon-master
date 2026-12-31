@@ -124,14 +124,12 @@ export function ConfigPanel({ bindingRevision = 0 }: { bindingRevision?: number 
       .finally(() => { setBusy(false); });
   }, [busy, refreshing, form, initial]);
 
-  if (loadError !== null) {
-    return createElement('p', { className: 'imqb2-hint', style: { padding: '12px 0' } },
-      `配置加载失败：${loadError}`,
-      createElement('button', { type: 'button', onClick: () => setLoadError(null) }, '重新加载'));
-  }
-  if (initial === null || form === null || refreshing) {
-    return createElement('p', { className: 'imqb2-hint', style: { padding: '12px 0' } }, '正在加载配置…');
-  }
+  const loading = loadError !== null
+    ? createElement('p', { className: 'imqb2-note imqb2-note--error' },
+        `配置加载失败：${loadError}`,
+        createElement('button', { type: 'button', onClick: () => setLoadError(null) }, '重新加载'))
+    : createElement('p', { className: 'imqb2-hint' }, form ? '正在同步绑定信息…' : '正在加载配置…');
+  if (initial === null || form === null) return loading;
 
   const dirty = (Object.keys(form) as Array<keyof ConfigWire>).some((key) => !shallowEqual(form[key], initial[key]));
 
@@ -177,13 +175,13 @@ export function ConfigPanel({ bindingRevision = 0 }: { bindingRevision?: number 
       : null,
 
     createElement('div', { className: 'imqb2-footer' },
-      result !== null
+      refreshing ? loading : result !== null
         ? createElement('p', { className: `imqb2-note${result.ok ? ' imqb2-note--ok' : ' imqb2-note--error'}` },
             (result.ok ? '' : '⚠️ ') + result.message)
         : dirty
           ? createElement('p', { className: 'imqb2-note' }, '保存后插件将重载，进行中的机器人会话将重置')
           : createElement('p', { className: 'imqb2-note' }),
-      createElement('button', { className: 'imqb2-save', type: 'submit', disabled: busy || !dirty },
+      createElement('button', { className: 'imqb2-save', type: 'submit', disabled: busy || refreshing || !dirty },
         busy ? '正在保存…' : '保存'),
     ),
   );

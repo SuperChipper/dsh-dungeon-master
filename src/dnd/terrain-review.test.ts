@@ -6,9 +6,9 @@ import { findRoom } from './dungeon.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { mapCaption } from './map-view.ts';
 import { areaAt, blocksMove, parseBattleMap, terrainLine, wallBetweenFootprints } from './terrain.ts';
-import { runInitiative } from './tools/initiative.ts';
-import { runPosition } from './tools/position.ts';
-import type { ToolKit } from './tools/shared.ts';
+import { runInitiative } from '../plugins/dnd/tools/initiative.ts';
+import { runPosition } from '../plugins/dnd/tools/position.ts';
+import type { ToolKit } from '../plugins/dnd/tools/shared.ts';
 
 const art = { image: 'room.webp', left: 10, top: 20, cell: 40 };
 const base = { width: 6, height: 4, art, areas: [{ kind: 'door', name: '东门', x: 5, y: 1 }] };

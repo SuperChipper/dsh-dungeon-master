@@ -3,14 +3,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
+import { parseCustomEffectDef } from './custom-effects.ts';
 import { armorClass, CampaignStore, requireCharacter, rest, upsertCharacter } from './campaign.ts';
 import { collectHitRiders, computeAttackStateMods, computeSaveStateMods, effectiveMaxHp, movementSpeedInfo, normalizeCondition, unhandledCombatPassives, upsertActiveState } from './conditions.ts';
-import { srdMonsterInput } from './dnd-tools.ts';
-import { computeExpected5eSlots } from './tools/character.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { srdMonsterInput } from '../plugins/dnd/dnd-tools.ts';
+import { computeExpected5eSlots } from '../plugins/dnd/tools/character.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };
+
+it('自定义效果只读取已声明条件，兼容两种拼法且保留显式 false 和 0', () => {
+  const input = {
+    name: '测试', passive: false, attack_mod: { target_half_hp: true, crit_only: true },
+    hit_rider: { weapon_die: true, damage_type: '火焰', crit_only: true, melee_only: true, meleeOnly: false },
+    defenseMod: { ac_bonus: 0 }, ongoing: { zero_speed: false },
+  };
+  expect(parseCustomEffectDef(input)).toStrictEqual({
+    name: '测试', passive: false, attackMod: { targetHalfHp: true },
+    hitRider: { weaponDie: true, damageType: '火焰', critOnly: true },
+    defenseMod: { acBonus: 0 }, ongoing: { zeroSpeed: false },
+  });
+  expect(() => parseCustomEffectDef({ ...input, attack_mod: { bonus_dice: ' ' } })).toThrow('bonus_dice');
+});
 
 function createArena() {
   const root = mkdtempSync(join(tmpdir(), 'dnd-conds-'));

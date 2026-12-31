@@ -5,9 +5,9 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, requireCharacter, upsertCharacter } from './campaign.ts';
 import { upsertActiveState } from './conditions.ts';
-import { DndService } from './dnd-service.ts';
-import { runCheck } from './tools/check.ts';
-import { createToolKit } from './tools/shared.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { runCheck } from '../plugins/dnd/tools/check.ts';
+import { createToolKit } from '../plugins/dnd/tools/shared.ts';
 
 function table(...rolls: number[]) {
   const root = mkdtempSync(join(tmpdir(), 'dnd-check-'));

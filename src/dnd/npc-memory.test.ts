@@ -9,8 +9,8 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, applyDamage, endInitiative, removeCharacter, startInitiative, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { npcAlive, npcCard } from './story.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };

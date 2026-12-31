@@ -6,8 +6,8 @@ import { type Adventure, AdventureLibrary } from './adventure.ts';
 import { buildBattleSvg, renderBattleImage, roomTokens } from './battle-image.ts';
 import { battleGridLines } from './battlefield.ts';
 import { CampaignStore, requireCharacter, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import {
   cellDistanceFeet,
   cubeToOddr,

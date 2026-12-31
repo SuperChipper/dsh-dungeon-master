@@ -117,7 +117,7 @@ export async function ensureCredentials(
     registerHostEffect(scoped, () => () => { panels--; disposeRoutes(); }, 'im-qqbot.bind-routes');
   });
 
-  return service.start();
+  return service.start(!options.profileDir);
 }
 
 async function confirmInTerminal(hint: string, restricted: boolean, signal: AbortSignal): Promise<'confirm' | 'skip' | 'cancel'> {

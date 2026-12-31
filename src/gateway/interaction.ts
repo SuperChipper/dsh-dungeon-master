@@ -13,7 +13,8 @@ import type { GroupAccess, GroupAccessFeature } from '../features/group-access.t
 import type { PersonaSwitch } from '../features/persona-switch.ts';
 import type { EffortSwitch } from '../features/effort-switch.ts';
 import type { ToolAccess } from '../features/tool-access.ts';
-import { ACK, type DndTurnButtons } from '../dnd/turn-buttons.ts';
+import { ACK } from '../shared/interaction.ts';
+import type { DndTurnButtons } from '../plugins/dnd/index.ts';
 
 /**
  * interaction 统一分发器：按 button_data 的顶层 `t` 判别字段，路由到对应
@@ -49,7 +50,6 @@ export function dispatchInteraction(
 export function bindInteractionHandler(
   bot: QQBot,
   manager: SessionManager,
-  dndButtons?: DndTurnButtons,
   toolAccess?: ToolAccess,
   groupAccess?: Partial<Record<GroupAccessFeature, GroupAccess>>,
   personaSwitch?: PersonaSwitch,
@@ -62,7 +62,7 @@ export function bindInteractionHandler(
     // 记录互动事件 id，作为后续被动回复候选（event_id）
     cacheEventId(scope, targetId, event.id);
 
-    const code = dispatchInteraction(event, manager, dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
+    const code = dispatchInteraction(event, manager, manager.dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
     await bot.acknowledgeInteraction(event.id, code).catch(() => {});
   });
 }

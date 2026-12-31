@@ -13,7 +13,7 @@
  * 不要对每张收到的图自动发起。
  */
 import { readFileSync, statSync } from 'node:fs';
-import { extname, basename } from 'node:path';
+import { extname, basename, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../../types.ts';
@@ -121,6 +121,7 @@ async function postImage(url: string, body: Buffer, name: string, type: string, 
   form.append('file', new Blob([new Uint8Array(body)], { type }), name);
   return fetch(url, {
     method: 'POST',
+    redirect: 'error',
     // SauceNAO 会 403 掉没有 User-Agent 的请求（node fetch 默认不带）
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; dsh-qqbot reverse-image)' },
     body: form,
@@ -199,7 +200,7 @@ function formatHits(hits: Hit[]): string {
   return lines.join('\n');
 }
 
-export function registerReverseImageTool(ctx: Context, logger: Logger): void {
+export function registerReverseImageTool(ctx: Context, logger: Logger, cwd = process.cwd()): void {
   const tools = getToolRegistrar(ctx, logger, REVERSE_IMAGE_TOOL_NAME);
   if (!tools) return;
 
@@ -244,7 +245,7 @@ export function registerReverseImageTool(ctx: Context, logger: Logger): void {
       if (source !== undefined && source !== 'auto' && source !== 'anime' && source !== 'art') {
         throw new Error('qqbot_reverse_image: source 请使用 auto、anime 或 art');
       }
-      const path = image.trim();
+      const path = resolve(cwd, image.trim());
       const info = statSync(path, { throwIfNoEntry: false });
       if (info === undefined || !info.isFile()) throw new Error(`qqbot_reverse_image: 文件不存在 ${path}`);
       if (info.size > MAX_UPLOAD_BYTES) {

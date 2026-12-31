@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, requireCharacter, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
-import { DndToolScope, PAUSED_DND_TOOLS } from './tool-scope.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
+import { DndToolScope, PAUSED_DND_TOOLS } from '../plugins/dnd/tool-scope.ts';
 import { type DndToolDefinition, type DndToolView } from './tool-views.ts';
-import { pendingReactionReply } from '../gateway/middleware-setup.ts';
+import { pendingReactionReply } from '../plugins/dnd/index.ts';
 
 function table() {
   const root = mkdtempSync(join(tmpdir(), 'dnd-tool-views-'));

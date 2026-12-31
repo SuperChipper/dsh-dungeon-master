@@ -33,11 +33,11 @@ import {
   turnLedgerLine,
   upsertActiveState,
 } from './conditions.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { chooseReaction } from './pending-attack.ts';
-import { greatWeaponFloorRoller, rollAttackDamage } from './tools/shared.ts';
-import { requireSrdMonsterInput } from './tools/srd-data.ts';
+import { greatWeaponRoller, rollAttackDamage } from '../plugins/dnd/tools/shared.ts';
+import { requireSrdMonsterInput } from '../plugins/dnd/tools/srd-data.ts';
 import type { SrdFetcher } from './srd-lookup.ts';
 import { armorClass, reactionBlocked } from './campaign.ts';
 import { canReact } from './battlefield.ts';
@@ -405,11 +405,11 @@ describe('D&D 5R core mechanics (Surprised, Invisible, Exhaustion, Long Rest, Gr
     const arthur = arena.ch('亚瑟');
     const gs = arthur.weapons!.find((w) => w.name === '巨剑')!;
     const seq5r = [1, 2, 1]; // 2d6 weapon dice (1->3, 2->3) + extra 1d6 (stays 1, NOT floored)
-    const floor = greatWeaponFloorRoller(() => seq5r.shift()!, 2);
+    const floor = greatWeaponRoller(() => seq5r.shift()!, 2, '5r');
     expect(floor.roller(6)).toBe(3);
     expect(floor.roller(6)).toBe(3);
     expect(floor.roller(6)).toBe(1);
-    expect(floor.replaced).toEqual(['1→3', '2→3']);
+    expect(floor.changes).toEqual(['1→3', '2→3']);
 
     const dmgSeq = [1, 2, 1];
     const res5r = rollAttackDamage(arthur, gs, '2d6+4+1d6', false, () => dmgSeq.shift()!, '5r');

@@ -8,10 +8,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { type Campaign, CampaignStore, findCharacter, parseCampaign, playerStatus, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { chooseReaction, classifyReactionReply } from './pending-attack.ts';
-import { DndTurnButtons } from './turn-buttons.ts';
+import { DndTurnButtons } from '../plugins/dnd/turn-buttons.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };

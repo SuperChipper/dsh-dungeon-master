@@ -6,7 +6,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.ts';
 import type { SessionManager } from '../session/index.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
+import { execFileAsync } from '../shared/exec-file.ts';
 import { registerSendFileTool, resetRecentSends, type MediaSenderLike } from './send-file-tool.ts';
+
+vi.mock('../shared/exec-file.ts', () => ({ execFileAsync: vi.fn() }));
 
 interface Definition {
   name: string;
@@ -20,7 +23,7 @@ function setup() {
     get: () => ({ register: (definition: Definition) => definitions.push(definition) }),
   } as unknown as Context;
   const config = {
-    cwd: '',
+    cwd: dir,
     sendFile: { restrictPaths: false, extraRoots: [] },
   } as unknown as ImQQBotConfig;
   const logger = { info: () => {}, warn: () => {} } as unknown as Logger;
@@ -113,6 +116,56 @@ describe('qqbot_send_file 重复发送', () => {
     await expect(original).resolves.toMatchObject({ status: 'sent' });
     expect(send).toHaveBeenCalledTimes(1);
     expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('首个发送者转码时取消，两个活跃等待者中仅一个接手发送', async () => {
+    const { definition, bot, onSent } = setup();
+    const args = { file_path: join(dir, 'test.wav'), as_voice: true };
+    writeFileSync(args.file_path, 'wav');
+    const ffmpeg = vi.mocked(execFileAsync)
+      .mockImplementationOnce((_, __, opts) => new Promise((_, reject) => {
+        opts!.signal!.addEventListener('abort', () => reject(new Error('killed')), { once: true });
+      }))
+      .mockImplementationOnce(async (_, args) => {
+        writeFileSync(args!.at(-1)!, 'mp3');
+        return { stdout: '', stderr: '' };
+      });
+    bot.sendVoice = vi.fn(async () => ({ upload: { file_uuid: 'voice' } }));
+    const owner = new AbortController();
+    const first = definition.execute(args, { ...exec, signal: owner.signal });
+    await vi.waitFor(() => expect(ffmpeg).toHaveBeenCalledTimes(1));
+    const signal = new AbortController().signal;
+    const listen = vi.spyOn(signal, 'addEventListener');
+    const waiting = [1, 2].map(() => definition.execute(args, { ...exec, signal }));
+    await vi.waitFor(() => expect(listen).toHaveBeenCalledTimes(2));
+    owner.abort(new Error('cancel owner'));
+    await expect(first).rejects.toThrow('cancel owner');
+    expect((await Promise.all(waiting)).map(r => r.status).sort()).toEqual(['duplicate', 'sent']);
+    expect(ffmpeg).toHaveBeenCalledTimes(2);
+    expect(bot.sendVoice).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('已经提交 QQ 后原调用取消，等待者和后续调用只收到待核对状态', async () => {
+    const { definition, bot, onSent } = setup();
+    const owner = new AbortController();
+    const send = vi.spyOn(bot, 'sendImage').mockImplementation(() => new Promise((_, reject) => {
+      owner.signal.addEventListener('abort', () => reject(owner.signal.reason), { once: true });
+    }));
+    const args = { file_path: imagePath };
+    const first = definition.execute(args, { ...exec, signal: owner.signal });
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const signal = new AbortController().signal;
+    const listen = vi.spyOn(signal, 'addEventListener');
+    const waiting = definition.execute(args, { ...exec, signal });
+    await vi.waitFor(() => expect(listen).toHaveBeenCalled());
+    owner.abort(new Error('stop sending'));
+    await expect(first).rejects.toThrow('stop sending');
+    for (const result of [await waiting, await definition.execute(args, exec)]) {
+      expect(result).toMatchObject({ status: 'unknown', nextAction: 'verify_delivery' });
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onSent).not.toHaveBeenCalled();
   });
 
   it('不同目标及同路径新版本可分别发送，外发配文不登记到来源会话', async () => {

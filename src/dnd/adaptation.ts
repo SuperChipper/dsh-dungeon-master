@@ -26,7 +26,6 @@ import type {
   Quest,
   Route,
   Site,
-  SiteMap,
   SourceDirEntry,
 } from './adventure.ts';
 import type { DungeonRoom } from './dungeon.ts';
@@ -90,15 +89,7 @@ export interface AdaptationFilter {
   clocks?: string[];
 }
 
-export interface AdaptationExcludeFilter {
-  chapters?: ExcludeFilterItem[];
-  sites?: ExcludeFilterItem[];
-  npcs?: ExcludeFilterItem[];
-  quests?: ExcludeFilterItem[];
-  leads?: ExcludeFilterItem[];
-  factions?: ExcludeFilterItem[];
-  clocks?: ExcludeFilterItem[];
-}
+export type AdaptationExcludeFilter = Partial<Record<keyof AdaptationFilter, ExcludeFilterItem[]>>;
 
 export interface AdaptationOverrides {
   name?: string;
@@ -664,12 +655,6 @@ interface NormalizedExcludeSpec {
   reason?: string;
 }
 
-interface RawDirAdventure {
-  data: Partial<Adventure>;
-  sites: Site[];
-  hasAdventureJson: boolean;
-}
-
 function readSiteFiles(dir: string): Site[] {
   const siteDir = join(dir, 'sites');
   if (!existsSync(siteDir)) return [];
@@ -679,16 +664,9 @@ function readSiteFiles(dir: string): Site[] {
     .map((f) => JSON.parse(readFileSync(join(siteDir, f), 'utf8')) as Site);
 }
 
-function readRawDirAdventure(dir: string): RawDirAdventure {
+function readAdventureData(dir: string): Partial<Adventure> {
   const mainFile = join(dir, 'adventure.json');
-  const hasAdventureJson = existsSync(mainFile);
-  const data: Partial<Adventure> = hasAdventureJson
-    ? (JSON.parse(readFileSync(mainFile, 'utf8')) as Partial<Adventure>)
-    : {};
-  const inlineSites = Array.isArray(data.sites) ? structuredClone(data.sites) : [];
-  const fileSites = readSiteFiles(dir);
-  const sites = mergeLocalSites(inlineSites, fileSites, false);
-  return { data, sites, hasAdventureJson };
+  return existsSync(mainFile) ? JSON.parse(readFileSync(mainFile, 'utf8')) : {};
 }
 
 /**
@@ -717,28 +695,20 @@ function parseExcludeItems(
   if (!Array.isArray(items)) return [];
   const out: NormalizedExcludeSpec[] = [];
   for (const item of items) {
-    if (typeof item === 'string') {
-      const trimmed = item.trim();
-      if (!trimmed) continue;
-      const colon = trimmed.indexOf(':');
-      const book = colon > 0 ? trimmed.slice(0, colon) : undefined;
-      const id = colon > 0 ? trimmed.slice(colon + 1) : trimmed;
-      const reason = reasons?.[trimmed] ?? reasons?.[id];
-      out.push({ id, ...(book !== undefined ? { book } : {}), ...(reason !== undefined ? { reason } : {}) });
-    } else if (item !== null && typeof item === 'object' && isNonEmptyString(item.id)) {
-      const trimmed = item.id.trim();
-      const colon = trimmed.indexOf(':');
-      const book = colon > 0 ? trimmed.slice(0, colon) : undefined;
-      const id = colon > 0 ? trimmed.slice(colon + 1) : trimmed;
-      const reason = item.reason ?? reasons?.[trimmed] ?? reasons?.[id];
-      out.push({
-        id,
-        ...(book !== undefined ? { book } : {}),
-        ...(isNonEmptyString(item.name) ? { name: item.name.trim() } : {}),
-        ...(Array.isArray(item.aliases) ? { aliases: dedupeStrings(item.aliases) } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-      });
-    }
+    const spec = typeof item === 'string' ? { id: item } : item;
+    if (!spec || !isNonEmptyString(spec.id)) continue;
+    const trimmed = spec.id.trim();
+    const colon = trimmed.indexOf(':');
+    const book = colon > 0 ? trimmed.slice(0, colon) : undefined;
+    const id = colon > 0 ? trimmed.slice(colon + 1) : trimmed;
+    const reason = spec.reason ?? reasons?.[trimmed] ?? reasons?.[id];
+    out.push({
+      id,
+      ...(book !== undefined ? { book } : {}),
+      ...(isNonEmptyString(spec.name) ? { name: spec.name.trim() } : {}),
+      ...(Array.isArray(spec.aliases) ? { aliases: dedupeStrings(spec.aliases) } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
   }
   return out;
 }
@@ -789,13 +759,51 @@ function remapCondition(
   return cond;
 }
 
-function fillMissingScalar<T extends object, K extends keyof T>(target: T, source: T, key: K): void {
-  const cur = target[key];
-  const incoming = source[key];
-  if (incoming === undefined) return;
-  if (cur === undefined || (typeof cur === 'string' && cur.trim().length === 0)) {
-    target[key] = structuredClone(incoming);
+// 主底座非空字段始终优先。仅补充显式列出的字段，不能沿用次要底座的其他规则。
+function fillMissing<T extends object>(target: T, source: T, keys: (keyof T)[]): void {
+  for (const key of keys) {
+    const cur = target[key];
+    if (source[key] !== undefined && (cur === undefined || (typeof cur === 'string' && !cur.trim()))) {
+      target[key] = structuredClone(source[key]);
+    }
   }
+}
+
+function appendUnique<T>(target: T[], source: readonly T[], key: (value: T) => string): void {
+  const seen = new Set(target.map(key));
+  for (const item of source) {
+    const id = key(item);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    target.push(item);
+  }
+}
+
+type BaseEntry<T> = { book: string; item: T };
+
+function primaryAndOthers<T extends { id: string; name: string }>(
+  entity: AdaptationEntity,
+  entries: BaseEntry<T>[],
+) {
+  const primaryBook = entity.primaryBook ?? entity.sources[0]?.book;
+  const primary = entries.find((e) => e.book === primaryBook) ?? entries[0]!;
+  const merged = structuredClone(primary.item);
+  merged.id = entity.canonicalId;
+  if (isNonEmptyString(entity.name)) merged.name = entity.name.trim();
+  return { merged, originalName: primary.item.name, others: entries.filter((e) => e !== primary).map((e) => e.item) };
+}
+
+function mergeAliases(
+  entity: AdaptationEntity,
+  merged: Npc | AdventureFactionDef,
+  originalName: string,
+  others: (Npc | AdventureFactionDef)[],
+) {
+  const aliases = dedupeStrings([
+    ...(merged.aliases ?? []), originalName, ...(entity.aliases ?? []),
+    ...others.flatMap((item) => [item.name, ...(item.aliases ?? [])]),
+  ]).filter((name) => normalizeKey(name) !== normalizeKey(merged.name));
+  if (aliases.length) merged.aliases = aliases;
 }
 
 function mergeKnowledgeBlocks(primary: KnowledgeBlock[] | undefined, secondary: KnowledgeBlock[] | undefined): KnowledgeBlock[] | undefined {
@@ -816,54 +824,21 @@ function mergeKnowledgeBlocks(primary: KnowledgeBlock[] | undefined, secondary: 
   return out.length > 0 ? out : undefined;
 }
 
-function mergeNpcEntries(
-  entity: AdaptationEntity,
-  entries: Array<{ book: string; item: Npc }>,
-): Npc {
-  const primaryBook = entity.primaryBook ?? entity.sources[0]?.book;
-  const primaryEntry = entries.find((e) => e.book === primaryBook) ?? entries[0]!;
-  const others = entries.filter((e) => e !== primaryEntry);
-
-  const merged: Npc = structuredClone(primaryEntry.item);
-  merged.id = entity.canonicalId;
+function mergeNpcEntries(entity: AdaptationEntity, entries: BaseEntry<Npc>[]): Npc {
+  const { merged, originalName, others } = primaryAndOthers(entity, entries);
   merged.knows ??= [];
-  if (isNonEmptyString(entity.name)) merged.name = entity.name.trim();
-
-  const aliasPool: string[] = [
-    ...(merged.aliases ?? []),
-    primaryEntry.item.name,
-    ...(entity.aliases ?? []),
-  ];
-  const factIds = new Set<string>((merged.knows ?? []).map((f) => f.id));
-  const offers = new Set<string>(merged.offers ?? []);
-
-  for (const { item: sec } of others) {
-    aliasPool.push(sec.name, ...(sec.aliases ?? []));
-    // 绝不覆盖主底座已有非空字段，仅补充缺失可选字段、aliases、knows（按 fact.id 去重）与 offers
-    fillMissingScalar(merged, sec, 'role');
-    fillMissingScalar(merged, sec, 'look');
-    fillMissingScalar(merged, sec, 'voice');
-    fillMissingScalar(merged, sec, 'motive');
-    fillMissingScalar(merged, sec, 'faction');
-    fillMissingScalar(merged, sec, 'attitude');
-    fillMissingScalar(merged, sec, 'stat');
-    fillMissingScalar(merged, sec, 'spellbook');
-    fillMissingScalar(merged, sec, 'escort');
-    fillMissingScalar(merged, sec, 'canJoin');
+  const offers = new Set(merged.offers ?? []);
+  for (const sec of others) {
+    fillMissing(merged, sec, [
+      'role', 'look', 'voice', 'motive', 'faction', 'attitude', 'stat', 'spellbook', 'escort', 'canJoin',
+    ]);
     if (!isNonEmptyString(merged.home?.room) && isNonEmptyString(sec.home?.room)) {
       merged.home = structuredClone(sec.home);
     }
-    for (const fact of sec.knows ?? []) {
-      if (!factIds.has(fact.id)) {
-        factIds.add(fact.id);
-        merged.knows.push(structuredClone(fact));
-      }
-    }
+    appendUnique(merged.knows, sec.knows ?? [], (fact) => fact.id);
     for (const qId of sec.offers ?? []) offers.add(qId);
   }
-
-  const finalAliases = dedupeStrings(aliasPool).filter((a) => normalizeKey(a) !== normalizeKey(merged.name));
-  if (finalAliases.length > 0) merged.aliases = finalAliases;
+  mergeAliases(entity, merged, originalName, others);
   if (offers.size > 0) merged.offers = [...offers];
 
   // entity.override 最高优先级覆写
@@ -881,54 +856,21 @@ function mergeNpcEntries(
 
 function mergeRoomPreservingPrimary(primary: DungeonRoom, secondary: DungeonRoom): DungeonRoom {
   const out = structuredClone(primary);
-  fillMissingScalar(out, secondary, 'playerView');
-  fillMissingScalar(out, secondary, 'dmNotes');
-  fillMissingScalar(out, secondary, 'battlemap');
-  fillMissingScalar(out, secondary, 'encounter');
-  fillMissingScalar(out, secondary, 'knownWhen');
-  fillMissingScalar(out, secondary, 'shop');
-  if (secondary.npcs !== undefined && secondary.npcs.length > 0) {
-    out.npcs = dedupeStrings([...(out.npcs ?? []), ...secondary.npcs]);
-  }
-  if (secondary.triggers !== undefined && secondary.triggers.length > 0) {
-    const seen = new Set((out.triggers ?? []).map((t) => t.id));
-    out.triggers = [...(out.triggers ?? [])];
-    for (const t of secondary.triggers) {
-      if (!seen.has(t.id)) {
-        seen.add(t.id);
-        out.triggers.push(structuredClone(t));
-      }
-    }
-  }
+  fillMissing(out, secondary, ['playerView', 'dmNotes', 'battlemap', 'encounter', 'knownWhen', 'shop']);
+  if (secondary.npcs?.length) out.npcs = dedupeStrings([...(out.npcs ?? []), ...secondary.npcs]);
+  if (secondary.triggers?.length) appendUnique(out.triggers ??= [], secondary.triggers, (t) => t.id);
   const mergedKnowledge = mergeKnowledgeBlocks(out.knowledge, secondary.knowledge);
   if (mergedKnowledge !== undefined) out.knowledge = mergedKnowledge;
   return out;
 }
 
-function mergeSiteEntries(
-  entity: AdaptationEntity,
-  entries: Array<{ book: string; item: Site }>,
-): Site {
-  const primaryBook = entity.primaryBook ?? entity.sources[0]?.book;
-  const primaryEntry = entries.find((e) => e.book === primaryBook) ?? entries[0]!;
-  const others = entries.filter((e) => e !== primaryEntry);
-
-  const merged: Site = structuredClone(primaryEntry.item);
-  merged.id = entity.canonicalId;
-  if (isNonEmptyString(entity.name)) merged.name = entity.name.trim();
-
-  for (const { item: sec } of others) {
-    fillMissingScalar(merged, sec, 'kind');
-    fillMissingScalar(merged, sec, 'chapter');
-    fillMissingScalar(merged, sec, 'summary');
-    fillMissingScalar(merged, sec, 'arrival');
-    fillMissingScalar(merged, sec, 'features');
-    fillMissingScalar(merged, sec, 'knownWhen');
-    fillMissingScalar(merged, sec, 'status');
-    fillMissingScalar(merged, sec, 'recommendedLevels');
-    fillMissingScalar(merged, sec, 'sourceRef');
-    fillMissingScalar(merged, sec, 'entry');
-
+function mergeSiteEntries(entity: AdaptationEntity, entries: BaseEntry<Site>[]): Site {
+  const { merged, others } = primaryAndOthers(entity, entries);
+  for (const sec of others) {
+    fillMissing(merged, sec, [
+      'kind', 'chapter', 'summary', 'arrival', 'features', 'knownWhen', 'status',
+      'recommendedLevels', 'sourceRef', 'entry',
+    ]);
     const mergedKnowledge = mergeKnowledgeBlocks(merged.knowledge, sec.knowledge);
     if (mergedKnowledge !== undefined) merged.knowledge = mergedKnowledge;
 
@@ -943,64 +885,18 @@ function mergeSiteEntries(
       }
     }
 
-    if (sec.maps !== undefined && sec.maps.length > 0) {
-      const seenImages = new Set((merged.maps ?? []).map((m) => m.image));
-      const maps: SiteMap[] = [...(merged.maps ?? [])];
-      for (const m of sec.maps) {
-        if (!seenImages.has(m.image)) {
-          seenImages.add(m.image);
-          maps.push(structuredClone(m));
-        }
-      }
-      merged.maps = maps;
-    }
+    if (sec.maps?.length) appendUnique(merged.maps ??= [], sec.maps, (m) => m.image);
   }
-
-  if (entity.override !== undefined) {
-    Object.assign(merged, structuredClone(entity.override));
-    merged.id = entity.canonicalId;
-  }
-  return merged;
+  return Object.assign(merged, structuredClone(entity.override), { id: entity.canonicalId });
 }
 
-function mergeFactionEntries(
-  entity: AdaptationEntity,
-  entries: Array<{ book: string; item: AdventureFactionDef }>,
-): AdventureFactionDef {
-  const primaryBook = entity.primaryBook ?? entity.sources[0]?.book;
-  const primaryEntry = entries.find((e) => e.book === primaryBook) ?? entries[0]!;
-  const others = entries.filter((e) => e !== primaryEntry);
-
-  const merged: AdventureFactionDef = structuredClone(primaryEntry.item);
-  merged.id = entity.canonicalId;
-  if (isNonEmptyString(entity.name)) merged.name = entity.name.trim();
-
-  const aliasPool: string[] = [
-    ...(merged.aliases ?? []),
-    primaryEntry.item.name,
-    ...(entity.aliases ?? []),
-  ];
-
-  for (const { item: sec } of others) {
-    aliasPool.push(sec.name, ...(sec.aliases ?? []));
-    fillMissingScalar(merged, sec, 'summary');
-    fillMissingScalar(merged, sec, 'goal');
-    fillMissingScalar(merged, sec, 'standing');
-    fillMissingScalar(merged, sec, 'minStanding');
-    fillMissingScalar(merged, sec, 'maxStanding');
-    fillMissingScalar(merged, sec, 'tiers');
-    fillMissingScalar(merged, sec, 'status');
-    fillMissingScalar(merged, sec, 'notes');
+function mergeFactionEntries(entity: AdaptationEntity, entries: BaseEntry<AdventureFactionDef>[]): AdventureFactionDef {
+  const { merged, originalName, others } = primaryAndOthers(entity, entries);
+  for (const sec of others) {
+    fillMissing(merged, sec, ['summary', 'goal', 'standing', 'minStanding', 'maxStanding', 'tiers', 'status', 'notes']);
   }
-
-  const finalAliases = dedupeStrings(aliasPool).filter((a) => normalizeKey(a) !== normalizeKey(merged.name));
-  if (finalAliases.length > 0) merged.aliases = finalAliases;
-
-  if (entity.override !== undefined) {
-    Object.assign(merged, structuredClone(entity.override));
-    merged.id = entity.canonicalId;
-  }
-  return merged;
+  mergeAliases(entity, merged, originalName, others);
+  return Object.assign(merged, structuredClone(entity.override), { id: entity.canonicalId });
 }
 
 function matchEntityForItem(
@@ -1027,14 +923,29 @@ function matchEntityForItem(
   return undefined;
 }
 
-function upsertById<T extends { id: string }>(target: T[], incoming: readonly T[]): T[] {
-  const out = [...target];
-  for (const item of incoming) {
-    const idx = out.findIndex((x) => x.id === item.id);
-    if (idx >= 0) out[idx] = structuredClone(item);
-    else out.push(structuredClone(item));
+function upsertById<T extends { id: string }>(
+  target: T[], incoming?: T[], prepare?: (item: T) => void,
+): void {
+  for (const item of incoming ?? []) {
+    // manifest 会随结果发布，不能把场景补全或 overrides 的修改写回清单。
+    const copy = structuredClone(item);
+    prepare?.(copy);
+    const index = target.findIndex((x) => x.id === copy.id);
+    if (index < 0) target.push(copy);
+    else target[index] = copy;
   }
-  return out;
+}
+
+function applyOverrides<T extends { id: string }>(
+  items: T[], overrides?: Record<string, Partial<T>>, prepare?: (item: T) => void,
+): void {
+  if (overrides === undefined) return;
+  for (const [id, patch] of Object.entries(overrides)) {
+    const item = items.find((x) => x.id === id);
+    if (!item) continue;
+    Object.assign(item, structuredClone(patch), { id });
+    prepare?.(item);
+  }
 }
 
 /**
@@ -1155,6 +1066,241 @@ export function collectAdaptationWatchedFiles(campaignDir: string, adventuresRoo
   return files;
 }
 
+interface LoadedBase {
+  info: ResolvedBaseInfo;
+  data: Partial<Adventure>;
+  chapters: Chapter[];
+  sites: Site[];
+  npcs: Npc[];
+  factions: AdventureFactionDef[];
+  clocks: AdventureClockDef[];
+  quests: Quest[];
+  leads: Lead[];
+  flags: FlagDef[];
+  routes: Route[];
+  milestones: Milestone[];
+  truth: string[];
+}
+
+// readAdventureData 每次从 JSON 读出全新对象，可以直接裁剪、改写外键，
+// 不修改磁盘或外部传入的 manifest。排除顺序决定后续关联项是否仍然有效。
+function filterBase(
+  info: ResolvedBaseInfo,
+  manifest: AdaptationManifest,
+  entities: AdaptationEntity[],
+  excludes: Record<keyof AdaptationFilter, NormalizedExcludeSpec[]>,
+  recordExcluded: (meta: ExcludedEntityMeta) => void,
+): LoadedBase {
+  const data = readAdventureData(info.dir);
+  const sites = mergeLocalSites(Array.isArray(data.sites) ? data.sites : [], readSiteFiles(info.dir), false);
+  const book = info.id;
+  function select<T extends { id: string; name: string; aliases?: string[] }>(
+    kind: ExcludedEntityKind,
+    items: T[],
+    orphaned?: (item: T) => boolean,
+    onDrop?: (item: T) => void,
+  ) {
+    const key = `${kind}s` as const;
+    const dropped = new Set<string>();
+    const kept = items.filter((item) => {
+      const { id } = item;
+      const ex = findMatchingExclude(excludes[key], book, id);
+      if (!ex && matchesInclude(manifest.include?.[key], book, id) && !orphaned?.(item)) return true;
+      dropped.add(id);
+      onDrop?.(item);
+      // 仅显式排除生成防串味提示。未列入白名单或因关联断裂而舍弃的条目不生成提示。
+      if (ex) {
+        const aliases = kind === 'npc' || kind === 'faction'
+          ? dedupeStrings([...(item.aliases ?? []), ...(ex.aliases ?? [])])
+          : ex.aliases;
+        recordExcluded({
+          id, kind, name: ex.name ?? item.name, ...(aliases ? { aliases } : {}), book,
+          ...(ex.reason ? { reason: ex.reason } : {}),
+        });
+      }
+      return false;
+    });
+    return { kept, dropped };
+  }
+
+  const chapters = select('chapter', data.chapters ?? []);
+  const droppedRooms = new Set<string>();
+  for (const site of sites) {
+    ensureOutlineSite(site);
+    qualifySiteImages(book, site);
+  }
+  // 白名单命中或显式覆写所属章节时，可保留原章节已被裁剪的场景。
+  const selectedSites = select('site', sites,
+    (site) => site.chapter !== undefined && chapters.dropped.has(site.chapter)
+      && manifest.overrides?.sites?.[site.id]?.chapter === undefined
+      && !manifest.include?.sites?.length,
+    (site) => {
+      for (const room of site.rooms ?? []) droppedRooms.add(room.id);
+    },
+  );
+  const npcs = select('npc', data.npcs ?? [], (npc) =>
+    droppedRooms.has(npc.home?.room)
+    && matchEntityForItem(entities, 'npc', book, npc)?.override?.home === undefined
+    && manifest.overrides?.npcs?.[npc.id]?.home === undefined,
+  );
+  if (npcs.dropped.size) {
+    for (const site of selectedSites.kept) {
+      for (const room of site.rooms ?? []) {
+        if (room.npcs !== undefined) room.npcs = room.npcs.filter((id) => !npcs.dropped.has(id));
+      }
+    }
+  }
+
+  const factions = select('faction', data.factions ?? []);
+  const missingTarget = (target?: { site?: string; room?: string }) =>
+    (target?.site !== undefined && selectedSites.dropped.has(target.site))
+    || (target?.room !== undefined && droppedRooms.has(target.room));
+  const quests = select('quest', data.quests ?? [], (q) =>
+    missingTarget(q.target) || (q.giver !== undefined && npcs.dropped.has(q.giver)),
+  );
+  if (quests.dropped.size) {
+    for (const npc of npcs.kept) {
+      if (npc.offers !== undefined) npc.offers = npc.offers.filter((id) => !quests.dropped.has(id));
+    }
+  }
+
+  const allowed = (key: 'clocks' | 'leads', id: string) =>
+    !findMatchingExclude(excludes[key], book, id) && matchesInclude(manifest.include?.[key], book, id);
+  const leads = (data.leads ?? []).filter(({ id, points }) =>
+    allowed('leads', id) && !missingTarget(points)
+    && (points?.npc === undefined || !npcs.dropped.has(points.npc))
+    && (points?.quest === undefined || !quests.dropped.has(points.quest)),
+  );
+  return {
+    info, data, chapters: chapters.kept, sites: selectedSites.kept, npcs: npcs.kept,
+    factions: factions.kept, quests: quests.kept, leads,
+    clocks: (data.clocks ?? []).filter(({ id }) => allowed('clocks', id)),
+    routes: (data.routes ?? []).filter((r) => !selectedSites.dropped.has(r.from) && !selectedSites.dropped.has(r.to)),
+    flags: data.flags ?? [], milestones: data.milestones ?? [], truth: data.truth ?? [],
+  };
+}
+
+function remapBase(lb: LoadedBase, entities: AdaptationEntity[]): void {
+  const aliases = (kind: 'npc' | 'site' | 'faction', items: { id: string; name: string }[]) => {
+    const map = new Map<string, string>();
+    for (const item of items) {
+      const entity = matchEntityForItem(entities, kind, lb.info.id, item);
+      if (entity && entity.canonicalId !== item.id) map.set(item.id, entity.canonicalId);
+    }
+    return map;
+  };
+  const remap = {
+    npc: aliases('npc', lb.npcs), site: aliases('site', lb.sites), faction: aliases('faction', lb.factions),
+  };
+  if (!remap.npc.size && !remap.site.size && !remap.faction.size) return;
+
+  for (const ch of lb.chapters) ch.exitWhen = remapCondition(ch.exitWhen, remap);
+  for (const site of lb.sites) {
+    site.knownWhen = remapCondition(site.knownWhen, remap);
+    for (const room of site.rooms ?? []) {
+      room.knownWhen = remapCondition(room.knownWhen, remap);
+      if (room.npcs !== undefined) room.npcs = dedupeStrings(room.npcs.map((id) => remap.npc.get(id) ?? id));
+      for (const ex of room.exits ?? []) ex.requires = remapCondition(ex.requires, remap);
+      for (const v of room.variants ?? []) v.when = remapCondition(v.when, remap)!;
+      for (const t of room.triggers ?? []) t.requires = remapCondition(t.requires, remap);
+      for (const kb of room.knowledge ?? []) for (const f of kb.facts) f.requires = remapCondition(f.requires, remap);
+    }
+    for (const kb of site.knowledge ?? []) for (const f of kb.facts) f.requires = remapCondition(f.requires, remap);
+  }
+  for (const npc of lb.npcs) {
+    if (npc.faction !== undefined) npc.faction = remap.faction.get(npc.faction) ?? npc.faction;
+    for (const f of npc.knows ?? []) f.requires = remapCondition(f.requires, remap);
+  }
+  for (const lead of lb.leads) {
+    if (lead.points?.site !== undefined) lead.points.site = remap.site.get(lead.points.site) ?? lead.points.site;
+    if (lead.points?.npc !== undefined) lead.points.npc = remap.npc.get(lead.points.npc) ?? lead.points.npc;
+    lead.resolvedWhen = remapCondition(lead.resolvedWhen, remap);
+  }
+  for (const q of lb.quests) {
+    if (q.giver !== undefined) q.giver = remap.npc.get(q.giver) ?? q.giver;
+    if (q.target?.site !== undefined) q.target.site = remap.site.get(q.target.site) ?? q.target.site;
+    q.completeWhen = remapCondition(q.completeWhen, remap)!;
+    q.failWhen = remapCondition(q.failWhen, remap);
+  }
+  for (const r of lb.routes) {
+    r.from = remap.site.get(r.from) ?? r.from;
+    r.to = remap.site.get(r.to) ?? r.to;
+  }
+  for (const m of lb.milestones) m.when = remapCondition(m.when, remap)!;
+}
+
+function resolveKindAcrossBases<T extends { id: string; name: string }>(
+  loadedBases: LoadedBase[],
+  entities: AdaptationEntity[],
+  kind: 'npc' | 'site' | 'faction',
+  kindLabel: string,
+  getItems: (lb: LoadedBase) => T[],
+  mergeFn: (entity: AdaptationEntity, entries: Array<{ book: string; item: T }>) => T,
+): T[] {
+  interface Tagged {
+    book: string;
+    item: T;
+    entity: AdaptationEntity | undefined;
+    effectiveId: string;
+    effectiveName: string;
+  }
+
+  const tagged: Tagged[] = [];
+  for (const lb of loadedBases) {
+    for (const item of getItems(lb)) {
+      const entity = matchEntityForItem(entities, kind, lb.info.id, item);
+      const effectiveId = entity?.canonicalId ?? item.id;
+      const effectiveName = entity?.name ?? item.name;
+      tagged.push({ book: lb.info.id, item, entity, effectiveId, effectiveName });
+    }
+  }
+
+  // 检测跨底座未声明归并的同 ID 或同名冲突
+  const seenById = new Map<string, Tagged>();
+  const seenByName = new Map<string, Tagged>();
+  for (const cur of tagged) {
+    const idKey = normalizeKey(cur.effectiveId);
+    const nameKey = normalizeKey(cur.effectiveName);
+
+    const prevId = seenById.get(idKey);
+    if (prevId !== undefined && prevId.book !== cur.book) {
+      const sameDeclaredEntity = prevId.entity !== undefined && cur.entity !== undefined && prevId.entity === cur.entity;
+      if (!sameDeclaredEntity) {
+        throw new Error(
+          `改编冲突：底座「${prevId.book}」与「${cur.book}」存在未声明归并的同 ID ${kindLabel}「${cur.effectiveId}」（${prevId.book}:${prevId.item.id}「${prevId.item.name}」 vs ${cur.book}:${cur.item.id}「${cur.item.name}」），请在 adaptation.json 的 entities 中显式声明去重映射或在 exclude 中排除其一`,
+        );
+      }
+    } else if (prevId === undefined) {
+      seenById.set(idKey, cur);
+    }
+
+    const prevName = seenByName.get(nameKey);
+    if (prevName !== undefined && prevName.book !== cur.book) {
+      const sameDeclaredEntity = prevName.entity !== undefined && cur.entity !== undefined && prevName.entity === cur.entity;
+      if (!sameDeclaredEntity) {
+        throw new Error(
+          `改编冲突：底座「${prevName.book}」与「${cur.book}」存在未声明归并的同名 ${kindLabel}「${cur.item.name}」（${prevName.book}:${prevName.item.id} vs ${cur.book}:${cur.item.id}），请在 adaptation.json 的 entities 中显式声明去重映射或在 exclude 中排除其一`,
+        );
+      }
+    } else if (prevName === undefined) {
+      seenByName.set(nameKey, cur);
+    }
+  }
+
+  // Map 的插入顺序保留首次出现位置，未指定归并的各条目各自独立。
+  const groups = new Map<AdaptationEntity | Tagged, Tagged[]>();
+  for (const t of tagged) {
+    const key = t.entity ?? t;
+    const group = groups.get(key);
+    if (group) group.push(t);
+    else groups.set(key, [t]);
+  }
+  return Array.from(groups.values(), (group) => {
+    const { entity, item } = group[0]!;
+    return entity ? mergeFn(entity, group) : item;
+  });
+}
+
 export interface MergedAdaptationBundle {
   rawAdventure: Partial<Adventure>;
   adaptation: ResolvedAdaptation;
@@ -1176,14 +1322,11 @@ export function buildAdaptationAdventure(
   const baseIds = new Set(bases.map((b) => b.id));
   const entities = validateEntitiesList(manifest.entities, baseIds);
 
-  const exChapters = parseExcludeItems(manifest.exclude?.chapters, manifest.excludeReasons);
-  const exSites = parseExcludeItems(manifest.exclude?.sites, manifest.excludeReasons);
-  const exNpcs = parseExcludeItems(manifest.exclude?.npcs, manifest.excludeReasons);
-  const exFactions = parseExcludeItems(manifest.exclude?.factions, manifest.excludeReasons);
-  const exQuests = parseExcludeItems(manifest.exclude?.quests, manifest.excludeReasons);
-  const exLeads = parseExcludeItems(manifest.exclude?.leads, manifest.excludeReasons);
-  const exClocks = parseExcludeItems(manifest.exclude?.clocks, manifest.excludeReasons);
-
+  const excluded = (key: keyof AdaptationFilter) => parseExcludeItems(manifest.exclude?.[key], manifest.excludeReasons);
+  const excludes = {
+    chapters: excluded('chapters'), sites: excluded('sites'), npcs: excluded('npcs'),
+    factions: excluded('factions'), quests: excluded('quests'), leads: excluded('leads'), clocks: excluded('clocks'),
+  };
   const excludedMeta: ExcludedEntityMeta[] = [];
   const excludedKeys = new Set<string>();
   const recordExcluded = (meta: ExcludedEntityMeta): void => {
@@ -1193,409 +1336,46 @@ export function buildAdaptationAdventure(
     excludedMeta.push(meta);
   };
 
-  interface LoadedBase {
-    info: ResolvedBaseInfo;
-    data: Partial<Adventure>;
-    chapters: Chapter[];
-    sites: Site[];
-    npcs: Npc[];
-    factions: AdventureFactionDef[];
-    clocks: AdventureClockDef[];
-    quests: Quest[];
-    leads: Lead[];
-    flags: FlagDef[];
-    routes: Route[];
-    milestones: Milestone[];
-    truth: string[];
-  }
-
-  const loadedBases: LoadedBase[] = [];
-
-  for (const info of bases) {
-    if (!info.hasAdventureJson) continue;
-    const raw = readRawDirAdventure(info.dir);
-    const data = raw.data;
-
-    // 1. 章节过滤
-    const keptChapters: Chapter[] = [];
-    const droppedChapterIds = new Set<string>();
-    for (const ch of structuredClone(data.chapters ?? [])) {
-      const ex = findMatchingExclude(exChapters, info.id, ch.id);
-      const inc = matchesInclude(manifest.include?.chapters, info.id, ch.id);
-      if (ex !== undefined || !inc) {
-        droppedChapterIds.add(ch.id);
-        if (ex !== undefined) {
-          recordExcluded({
-            id: ch.id,
-            kind: 'chapter',
-            name: ex.name ?? ch.name,
-            ...(ex.aliases ? { aliases: ex.aliases } : {}),
-            book: info.id,
-            ...(ex.reason ? { reason: ex.reason } : {}),
-          });
-        }
-        continue;
-      }
-      keptChapters.push(ch);
-    }
-
-    // 2. 场景过滤（顺带清理属于已排除章节且未被显式覆写 chapter 的场景）
-    const keptSites: Site[] = [];
-    const droppedSiteIds = new Set<string>();
-    const droppedRoomIds = new Set<string>();
-    for (const site of raw.sites) {
-      ensureOutlineSite(site);
-      qualifySiteImages(info.id, site);
-      const ex = findMatchingExclude(exSites, info.id, site.id);
-      const inc = matchesInclude(manifest.include?.sites, info.id, site.id);
-      const overriddenChapter = manifest.overrides?.sites?.[site.id]?.chapter;
-      const chapterDropped = site.chapter !== undefined
-        && droppedChapterIds.has(site.chapter)
-        && overriddenChapter === undefined
-        && !(manifest.include?.sites?.includes(site.id) || manifest.include?.sites?.includes(`${info.id}:${site.id}`));
-
-      if (ex !== undefined || !inc || chapterDropped) {
-        droppedSiteIds.add(site.id);
-        for (const r of site.rooms ?? []) droppedRoomIds.add(r.id);
-        if (ex !== undefined) {
-          recordExcluded({
-            id: site.id,
-            kind: 'site',
-            name: ex.name ?? site.name,
-            ...(ex.aliases ? { aliases: ex.aliases } : {}),
-            book: info.id,
-            ...(ex.reason ? { reason: ex.reason } : {}),
-          });
-        }
-        continue;
-      }
-      keptSites.push(site);
-    }
-
-    // 3. NPC 过滤
-    const keptNpcs: Npc[] = [];
-    const droppedNpcIds = new Set<string>();
-    for (const npc of structuredClone(data.npcs ?? [])) {
-      const ex = findMatchingExclude(exNpcs, info.id, npc.id);
-      const inc = matchesInclude(manifest.include?.npcs, info.id, npc.id);
-      const entityOverrideHome = matchEntityForItem(entities, 'npc', info.id, npc)?.override?.home;
-      const overrideHome = manifest.overrides?.npcs?.[npc.id]?.home;
-      const homeDropped = droppedRoomIds.has(npc.home?.room) && entityOverrideHome === undefined && overrideHome === undefined;
-      if (ex !== undefined || !inc || homeDropped) {
-        droppedNpcIds.add(npc.id);
-        if (ex !== undefined) {
-          recordExcluded({
-            id: npc.id,
-            kind: 'npc',
-            name: ex.name ?? npc.name,
-            aliases: dedupeStrings([...(npc.aliases ?? []), ...(ex.aliases ?? [])]),
-            book: info.id,
-            ...(ex.reason ? { reason: ex.reason } : {}),
-          });
-        }
-        continue;
-      }
-      keptNpcs.push(npc);
-    }
-
-    // 从保留房间的 room.npcs 中剔除被排除的 NPC
-    if (droppedNpcIds.size > 0) {
-      for (const site of keptSites) {
-        for (const room of site.rooms ?? []) {
-          if (room.npcs !== undefined) {
-            room.npcs = room.npcs.filter((id) => !droppedNpcIds.has(id));
-          }
-        }
-      }
-    }
-
-    // 4. 势力过滤
-    const keptFactions: AdventureFactionDef[] = [];
-    for (const fac of structuredClone(data.factions ?? [])) {
-      const ex = findMatchingExclude(exFactions, info.id, fac.id);
-      const inc = matchesInclude(manifest.include?.factions, info.id, fac.id);
-      if (ex !== undefined || !inc) {
-        if (ex !== undefined) {
-          recordExcluded({
-            id: fac.id,
-            kind: 'faction',
-            name: ex.name ?? fac.name,
-            aliases: dedupeStrings([...(fac.aliases ?? []), ...(ex.aliases ?? [])]),
-            book: info.id,
-            ...(ex.reason ? { reason: ex.reason } : {}),
-          });
-        }
-        continue;
-      }
-      keptFactions.push(fac);
-    }
-
-    // 5. 任务、线索、时钟、路线过滤
-    const keptQuests: Quest[] = [];
-    const droppedQuestIds = new Set<string>();
-    for (const q of structuredClone(data.quests ?? [])) {
-      const ex = findMatchingExclude(exQuests, info.id, q.id);
-      const inc = matchesInclude(manifest.include?.quests, info.id, q.id);
-      const targetDropped = (q.target?.site !== undefined && droppedSiteIds.has(q.target.site))
-        || (q.target?.room !== undefined && droppedRoomIds.has(q.target.room))
-        || (q.giver !== undefined && droppedNpcIds.has(q.giver));
-      if (ex !== undefined || !inc || targetDropped) {
-        droppedQuestIds.add(q.id);
-        if (ex !== undefined) {
-          recordExcluded({
-            id: q.id,
-            kind: 'quest',
-            name: ex.name ?? q.name,
-            ...(ex.aliases ? { aliases: ex.aliases } : {}),
-            book: info.id,
-            ...(ex.reason ? { reason: ex.reason } : {}),
-          });
-        }
-        continue;
-      }
-      keptQuests.push(q);
-    }
-    if (droppedQuestIds.size > 0) {
-      for (const npc of keptNpcs) {
-        if (npc.offers !== undefined) npc.offers = npc.offers.filter((qId) => !droppedQuestIds.has(qId));
-      }
-    }
-
-    const keptLeads = structuredClone(data.leads ?? []).filter((l) => {
-      if (findMatchingExclude(exLeads, info.id, l.id) !== undefined) return false;
-      if (!matchesInclude(manifest.include?.leads, info.id, l.id)) return false;
-      if (l.points?.site !== undefined && droppedSiteIds.has(l.points.site)) return false;
-      if (l.points?.room !== undefined && droppedRoomIds.has(l.points.room)) return false;
-      if (l.points?.npc !== undefined && droppedNpcIds.has(l.points.npc)) return false;
-      if (l.points?.quest !== undefined && droppedQuestIds.has(l.points.quest)) return false;
-      return true;
-    });
-
-    const keptClocks = structuredClone(data.clocks ?? []).filter((ck) =>
-      findMatchingExclude(exClocks, info.id, ck.id) === undefined
-      && matchesInclude(manifest.include?.clocks, info.id, ck.id),
-    );
-
-    const keptRoutes = structuredClone(data.routes ?? []).filter(
-      (r) => !droppedSiteIds.has(r.from) && !droppedSiteIds.has(r.to),
-    );
-
-    loadedBases.push({
-      info,
-      data,
-      chapters: keptChapters,
-      sites: keptSites,
-      npcs: keptNpcs,
-      factions: keptFactions,
-      clocks: keptClocks,
-      quests: keptQuests,
-      leads: keptLeads,
-      flags: structuredClone(data.flags ?? []),
-      routes: keptRoutes,
-      milestones: structuredClone(data.milestones ?? []),
-      truth: structuredClone(data.truth ?? []),
-    });
-  }
+  const loadedBases = bases
+    .filter((info) => info.hasAdventureJson)
+    .map((info) => filterBase(info, manifest, entities, excludes, recordExcluded));
 
   // 记录纯原书资料底座（无 adventure.json）或在 exclude 里显式带 name/aliases 的裁剪项
-  const addManualExcluded = (kind: ExcludedEntityKind, specs: readonly NormalizedExcludeSpec[]): void => {
-    for (const s of specs) {
-      const already = excludedMeta.some((m) => m.kind === kind && m.id === s.id && (s.book === undefined || m.book === s.book));
-      if (!already) {
-        recordExcluded({
-          id: s.id,
-          kind,
-          name: s.name ?? s.id,
-          ...(s.aliases ? { aliases: s.aliases } : {}),
-          ...(s.book ? { book: s.book } : {}),
-          ...(s.reason ? { reason: s.reason } : {}),
-        });
-      }
-    }
-  };
-  addManualExcluded('npc', exNpcs);
-  addManualExcluded('site', exSites);
-  addManualExcluded('chapter', exChapters);
-  addManualExcluded('faction', exFactions);
-  addManualExcluded('quest', exQuests);
-
-  // ── 跨本实体冲突硬拦截 + 去重归并（NPC / Site / Faction） ──
-
-  const perBaseRemap = new Map<string, { npc: Map<string, string>; site: Map<string, string>; faction: Map<string, string> }>();
-  for (const lb of loadedBases) {
-    perBaseRemap.set(lb.info.id, { npc: new Map(), site: new Map(), faction: new Map() });
-  }
-
-  function resolveKindAcrossBases<T extends { id: string; name: string }>(
-    kind: 'npc' | 'site' | 'faction',
-    kindLabel: string,
-    getItems: (lb: LoadedBase) => T[],
-    mergeFn: (entity: AdaptationEntity, entries: Array<{ book: string; item: T }>) => T,
-  ): T[] {
-    interface Tagged {
-      book: string;
-      item: T;
-      entity: AdaptationEntity | undefined;
-      effectiveId: string;
-      effectiveName: string;
-    }
-
-    const tagged: Tagged[] = [];
-    for (const lb of loadedBases) {
-      for (const item of getItems(lb)) {
-        const entity = matchEntityForItem(entities, kind, lb.info.id, item);
-        const effectiveId = entity?.canonicalId ?? item.id;
-        const effectiveName = entity?.name ?? item.name;
-        if (entity !== undefined && entity.canonicalId !== item.id) {
-          perBaseRemap.get(lb.info.id)![kind].set(item.id, entity.canonicalId);
-        }
-        tagged.push({ book: lb.info.id, item, entity, effectiveId, effectiveName });
-      }
-    }
-
-    // 检测跨底座未声明归并的同 ID 或同名冲突
-    const seenById = new Map<string, Tagged>();
-    const seenByName = new Map<string, Tagged>();
-    for (const cur of tagged) {
-      const idKey = normalizeKey(cur.effectiveId);
-      const nameKey = normalizeKey(cur.effectiveName);
-
-      const prevId = seenById.get(idKey);
-      if (prevId !== undefined && prevId.book !== cur.book) {
-        const sameDeclaredEntity = prevId.entity !== undefined && cur.entity !== undefined && prevId.entity === cur.entity;
-        if (!sameDeclaredEntity) {
-          throw new Error(
-            `改编冲突：底座「${prevId.book}」与「${cur.book}」存在未声明归并的同 ID ${kindLabel}「${cur.effectiveId}」（${prevId.book}:${prevId.item.id}「${prevId.item.name}」 vs ${cur.book}:${cur.item.id}「${cur.item.name}」），请在 adaptation.json 的 entities 中显式声明去重映射或在 exclude 中排除其一`,
-          );
-        }
-      } else if (prevId === undefined) {
-        seenById.set(idKey, cur);
-      }
-
-      const prevName = seenByName.get(nameKey);
-      if (prevName !== undefined && prevName.book !== cur.book) {
-        const sameDeclaredEntity = prevName.entity !== undefined && cur.entity !== undefined && prevName.entity === cur.entity;
-        if (!sameDeclaredEntity) {
-          throw new Error(
-            `改编冲突：底座「${prevName.book}」与「${cur.book}」存在未声明归并的同名 ${kindLabel}「${cur.item.name}」（${prevName.book}:${prevName.item.id} vs ${cur.book}:${cur.item.id}），请在 adaptation.json 的 entities 中显式声明去重映射或在 exclude 中排除其一`,
-          );
-        }
-      } else if (prevName === undefined) {
-        seenByName.set(nameKey, cur);
-      }
-    }
-
-    // 按实体分组归并（保留首次出现顺序）
-    const out: T[] = [];
-    const entityGroups = new Map<AdaptationEntity, Array<{ book: string; item: T }>>();
-    const emittedEntities = new Set<AdaptationEntity>();
-
-    for (const t of tagged) {
-      if (t.entity !== undefined) {
-        const list = entityGroups.get(t.entity) ?? [];
-        list.push({ book: t.book, item: t.item });
-        entityGroups.set(t.entity, list);
-      }
-    }
-
-    for (const t of tagged) {
-      if (t.entity !== undefined) {
-        if (emittedEntities.has(t.entity)) continue;
-        emittedEntities.add(t.entity);
-        out.push(mergeFn(t.entity, entityGroups.get(t.entity)!));
-      } else {
-        out.push(structuredClone(t.item));
-      }
-    }
-    return out;
-  }
-
-  // 先建立三类实体的映射并执行冲突硬拦截 + 归并
-  // 注意：为确保归并后的 site/npc/faction 内部引用都已完成旧 ID -> canonicalId 改写，先跑一遍 remap 收集，再回写底座内部引用
-  for (const lb of loadedBases) {
-    const remap = perBaseRemap.get(lb.info.id)!;
-    for (const npc of lb.npcs) {
-      const e = matchEntityForItem(entities, 'npc', lb.info.id, npc);
-      if (e !== undefined && e.canonicalId !== npc.id) remap.npc.set(npc.id, e.canonicalId);
-    }
-    for (const site of lb.sites) {
-      const e = matchEntityForItem(entities, 'site', lb.info.id, site);
-      if (e !== undefined && e.canonicalId !== site.id) remap.site.set(site.id, e.canonicalId);
-    }
-    for (const fac of lb.factions) {
-      const e = matchEntityForItem(entities, 'faction', lb.info.id, fac);
-      if (e !== undefined && e.canonicalId !== fac.id) remap.faction.set(fac.id, e.canonicalId);
+  for (const kind of ['npc', 'site', 'chapter', 'faction', 'quest'] as const) {
+    for (const s of excludes[`${kind}s`]) {
+      if (excludedMeta.some((m) => m.kind === kind && m.id === s.id && (!s.book || m.book === s.book))) continue;
+      recordExcluded({
+        id: s.id, kind, name: s.name ?? s.id,
+        ...(s.aliases ? { aliases: s.aliases } : {}),
+        ...(s.book ? { book: s.book } : {}),
+        ...(s.reason ? { reason: s.reason } : {}),
+      });
     }
   }
 
-  // 对每本底座内部的条件与外键引用做旧 ID → canonicalId 改写
-  for (const lb of loadedBases) {
-    const remap = perBaseRemap.get(lb.info.id)!;
-    const hasRemap = remap.npc.size > 0 || remap.site.size > 0 || remap.faction.size > 0;
-    if (!hasRemap) continue;
-
-    for (const ch of lb.chapters) ch.exitWhen = remapCondition(ch.exitWhen, remap);
-    for (const site of lb.sites) {
-      site.knownWhen = remapCondition(site.knownWhen, remap);
-      for (const room of site.rooms ?? []) {
-        room.knownWhen = remapCondition(room.knownWhen, remap);
-        if (room.npcs !== undefined) room.npcs = dedupeStrings(room.npcs.map((id) => remap.npc.get(id) ?? id));
-        for (const ex of room.exits ?? []) ex.requires = remapCondition(ex.requires, remap);
-        for (const v of room.variants ?? []) v.when = remapCondition(v.when, remap)!;
-        for (const t of room.triggers ?? []) t.requires = remapCondition(t.requires, remap);
-        for (const kb of room.knowledge ?? []) for (const f of kb.facts) f.requires = remapCondition(f.requires, remap);
-      }
-      for (const kb of site.knowledge ?? []) for (const f of kb.facts) f.requires = remapCondition(f.requires, remap);
-    }
-    for (const npc of lb.npcs) {
-      if (npc.faction !== undefined) npc.faction = remap.faction.get(npc.faction) ?? npc.faction;
-      for (const f of npc.knows ?? []) f.requires = remapCondition(f.requires, remap);
-    }
-    for (const lead of lb.leads) {
-      if (lead.points?.site !== undefined) lead.points.site = remap.site.get(lead.points.site) ?? lead.points.site;
-      if (lead.points?.npc !== undefined) lead.points.npc = remap.npc.get(lead.points.npc) ?? lead.points.npc;
-      lead.resolvedWhen = remapCondition(lead.resolvedWhen, remap);
-    }
-    for (const q of lb.quests) {
-      if (q.giver !== undefined) q.giver = remap.npc.get(q.giver) ?? q.giver;
-      if (q.target?.site !== undefined) q.target.site = remap.site.get(q.target.site) ?? q.target.site;
-      q.completeWhen = remapCondition(q.completeWhen, remap)!;
-      q.failWhen = remapCondition(q.failWhen, remap);
-    }
-    for (const r of lb.routes) {
-      r.from = remap.site.get(r.from) ?? r.from;
-      r.to = remap.site.get(r.to) ?? r.to;
-    }
-    for (const m of lb.milestones) m.when = remapCondition(m.when, remap)!;
-  }
-
-  let mergedSites = resolveKindAcrossBases('site', '场景', (lb) => lb.sites, mergeSiteEntries);
-  let mergedNpcs = resolveKindAcrossBases('npc', 'NPC', (lb) => lb.npcs, mergeNpcEntries);
-  let mergedFactions = resolveKindAcrossBases('faction', '势力', (lb) => lb.factions, mergeFactionEntries);
+  // 跨底座归并前先改写各书内部的条件与外键引用。
+  for (const base of loadedBases) remapBase(base, entities);
+  let mergedSites = resolveKindAcrossBases(loadedBases, entities, 'site', '场景', (lb) => lb.sites, mergeSiteEntries);
+  const mergedNpcs = resolveKindAcrossBases(loadedBases, entities, 'npc', 'NPC', (lb) => lb.npcs, mergeNpcEntries);
+  const mergedFactions = resolveKindAcrossBases(loadedBases, entities, 'faction', '势力', (lb) => lb.factions, mergeFactionEntries);
 
   // 合并其余集合（按底座顺序，先声明底座优先）
-  let mergedChapters: Chapter[] = [];
-  let mergedFlags: FlagDef[] = [];
-  let mergedQuests: Quest[] = [];
-  let mergedLeads: Lead[] = [];
-  let mergedClocks: AdventureClockDef[] = [];
-  let mergedRoutes: Route[] = [];
-  let mergedMilestones: Milestone[] = [];
-  let mergedTruth: string[] = [];
-
-  const addIfMissing = <T extends { id: string }>(arr: T[], incoming: readonly T[]): void => {
-    const seen = new Set(arr.map((x) => x.id));
-    for (const item of incoming) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        arr.push(structuredClone(item));
-      }
-    }
-  };
-
-  const seenRoutes = new Set<string>();
+  const mergedChapters: Chapter[] = [];
+  const mergedFlags: FlagDef[] = [];
+  const mergedQuests: Quest[] = [];
+  const mergedLeads: Lead[] = [];
+  const mergedClocks: AdventureClockDef[] = [];
+  const mergedRoutes: Route[] = [];
+  const mergedMilestones: Milestone[] = [];
+  const byId = (item: { id: string }) => item.id;
+  const byRoute = (r: Route) => `${r.from}->${r.to}`;
   for (const lb of loadedBases) {
-    addIfMissing(mergedChapters, lb.chapters);
+    appendUnique(mergedChapters, lb.chapters, byId);
+    appendUnique(mergedQuests, lb.quests, byId);
+    appendUnique(mergedLeads, lb.leads, byId);
+    appendUnique(mergedClocks, lb.clocks, byId);
+    appendUnique(mergedRoutes, lb.routes, byRoute);
+    mergedMilestones.push(...lb.milestones);
     for (const fl of lb.flags) {
       const existing = mergedFlags.find((x) => x.id === fl.id);
       if (existing === undefined) {
@@ -1605,56 +1385,37 @@ export function buildAdaptationAdventure(
         if (existing.chapter === undefined && fl.chapter !== undefined) existing.chapter = fl.chapter;
       }
     }
-    addIfMissing(mergedQuests, lb.quests);
-    addIfMissing(mergedLeads, lb.leads);
-    addIfMissing(mergedClocks, lb.clocks);
-    for (const r of lb.routes) {
-      const rk = `${r.from}->${r.to}`;
-      if (!seenRoutes.has(rk)) {
-        seenRoutes.add(rk);
-        mergedRoutes.push(structuredClone(r));
-      }
-    }
-    mergedMilestones.push(...structuredClone(lb.milestones));
-    mergedTruth.push(...lb.truth);
   }
-  mergedTruth = dedupeStrings(mergedTruth);
 
   // 基础标量字段（id 绝不继承底座 id，缺省取战役目录名；其余标量取第一个有值的底座）
   const firstBase = loadedBases[0]?.data;
+  const opening = loadedBases.map((lb) => lb.data.opening).find((lines) => Array.isArray(lines) && lines.length > 0);
   const merged: Partial<Adventure> = {
     id: isNonEmptyString(manifest.id) ? manifest.id.trim() : basename(campaignDir),
     name: isNonEmptyString(manifest.name) ? manifest.name.trim() : (firstBase?.name ?? basename(campaignDir)),
     ...(firstBase?.credits !== undefined ? { credits: firstBase.credits } : {}),
     ...(firstBase?.levels !== undefined ? { levels: structuredClone(firstBase.levels) } : {}),
     ...(firstBase?.partySize !== undefined ? { partySize: firstBase.partySize } : {}),
-    truth: mergedTruth,
+    truth: dedupeStrings(loadedBases.flatMap((lb) => lb.truth)),
     hook: loadedBases.map((lb) => lb.data.hook).find(isNonEmptyString) ?? '',
-    ...(loadedBases.map((lb) => lb.data.opening).find((o) => Array.isArray(o) && o.length > 0) !== undefined
-      ? { opening: structuredClone(loadedBases.map((lb) => lb.data.opening).find((o) => Array.isArray(o) && o.length > 0)!) }
-      : {}),
+    ...(opening !== undefined ? { opening } : {}),
     start: loadedBases.map((lb) => lb.data.start).find(isNonEmptyString) ?? '',
   };
 
-  // ── 合并 adaptation.json 直接声明的集合 ──
-  if (manifest.chapters?.length) mergedChapters = upsertById(mergedChapters, manifest.chapters);
-  if (manifest.sites?.length) mergedSites = upsertById(mergedSites, manifest.sites.map((s) => ensureOutlineSite(structuredClone(s))));
-  if (manifest.npcs?.length) mergedNpcs = upsertById(mergedNpcs, manifest.npcs);
-  if (manifest.leads?.length) mergedLeads = upsertById(mergedLeads, manifest.leads);
-  if (manifest.quests?.length) mergedQuests = upsertById(mergedQuests, manifest.quests);
-  if (manifest.flags?.length) mergedFlags = upsertById(mergedFlags, manifest.flags);
-  if (manifest.clocks?.length) mergedClocks = upsertById(mergedClocks, manifest.clocks);
-  if (manifest.factions?.length) mergedFactions = upsertById(mergedFactions, manifest.factions);
-  if (manifest.routes?.length) {
-    for (const r of manifest.routes) {
-      const rk = `${r.from}->${r.to}`;
-      if (!seenRoutes.has(rk)) {
-        seenRoutes.add(rk);
-        mergedRoutes.push(structuredClone(r));
-      }
-    }
+  // 两个覆盖层共用集合合并规则。路线按有向端点去重，里程碑只追加。
+  function applyLayer(layer: Partial<Adventure>) {
+    upsertById(mergedChapters, layer.chapters);
+    upsertById(mergedSites, layer.sites, ensureOutlineSite);
+    upsertById(mergedNpcs, layer.npcs);
+    upsertById(mergedLeads, layer.leads);
+    upsertById(mergedQuests, layer.quests);
+    upsertById(mergedFlags, layer.flags);
+    upsertById(mergedClocks, layer.clocks);
+    upsertById(mergedFactions, layer.factions);
+    if (layer.routes?.length) appendUnique(mergedRoutes, structuredClone(layer.routes), byRoute);
+    if (layer.milestones?.length) mergedMilestones.push(...structuredClone(layer.milestones));
   }
-  if (manifest.milestones?.length) mergedMilestones.push(...structuredClone(manifest.milestones));
+  applyLayer(manifest);
 
   // ── 应用 manifest.overrides ──
   const ov = manifest.overrides;
@@ -1670,63 +1431,17 @@ export function buildAdaptationAdventure(
     if (ov.appendTruth !== undefined && ov.appendTruth.length > 0) {
       merged.truth = dedupeStrings([...(merged.truth ?? []), ...ov.appendTruth]);
     }
-    if (ov.chapters !== undefined) {
-      for (const [id, patch] of Object.entries(ov.chapters)) {
-        const target = mergedChapters.find((c) => c.id === id);
-        if (target !== undefined) Object.assign(target, structuredClone(patch), { id });
-      }
-    }
-    if (ov.sites !== undefined) {
-      for (const [id, patch] of Object.entries(ov.sites)) {
-        const target = mergedSites.find((s) => s.id === id);
-        if (target !== undefined) {
-          Object.assign(target, structuredClone(patch), { id });
-          ensureOutlineSite(target);
-        }
-      }
-    }
-    if (ov.rooms !== undefined) {
-      for (const [roomId, patch] of Object.entries(ov.rooms)) {
-        for (const site of mergedSites) {
-          const target = site.rooms.find((r) => r.id === roomId);
-          if (target !== undefined) {
-            Object.assign(target, structuredClone(patch), { id: roomId });
-            break;
-          }
-        }
-      }
-    }
-    if (ov.npcs !== undefined) {
-      for (const [id, patch] of Object.entries(ov.npcs)) {
-        const target = mergedNpcs.find((n) => n.id === id);
-        if (target !== undefined) Object.assign(target, structuredClone(patch), { id });
-      }
-    }
-    if (ov.quests !== undefined) {
-      for (const [id, patch] of Object.entries(ov.quests)) {
-        const target = mergedQuests.find((q) => q.id === id);
-        if (target !== undefined) Object.assign(target, structuredClone(patch), { id });
-      }
-    }
-    if (ov.factions !== undefined) {
-      for (const [id, patch] of Object.entries(ov.factions)) {
-        const target = mergedFactions.find((f) => f.id === id);
-        if (target !== undefined) Object.assign(target, structuredClone(patch), { id });
-      }
-    }
-    if (ov.clocks !== undefined) {
-      for (const [id, patch] of Object.entries(ov.clocks)) {
-        const target = mergedClocks.find((ck) => ck.id === id);
-        if (target !== undefined) Object.assign(target, structuredClone(patch), { id });
-      }
-    }
+    applyOverrides(mergedChapters, ov.chapters);
+    applyOverrides(mergedSites, ov.sites, ensureOutlineSite);
+    if (ov.rooms !== undefined) applyOverrides(mergedSites.flatMap((s) => s.rooms), ov.rooms);
+    applyOverrides(mergedNpcs, ov.npcs);
+    applyOverrides(mergedQuests, ov.quests);
+    applyOverrides(mergedFactions, ov.factions);
+    applyOverrides(mergedClocks, ov.clocks);
   }
 
   // ── 合并本地 adventure.json + sites/*.json（最高优先级） ──
-  const localMain = join(campaignDir, 'adventure.json');
-  const localData: Partial<Adventure> = existsSync(localMain)
-    ? (JSON.parse(readFileSync(localMain, 'utf8')) as Partial<Adventure>)
-    : {};
+  const localData = readAdventureData(campaignDir);
   const localSiteFiles = readSiteFiles(campaignDir);
 
   if (isNonEmptyString(localData.id)) merged.id = localData.id.trim();
@@ -1753,29 +1468,8 @@ export function buildAdaptationAdventure(
     merged.truth = dedupeStrings([...(merged.truth ?? []), ...localData.truth]);
   }
 
-  if (localData.chapters?.length) mergedChapters = upsertById(mergedChapters, localData.chapters);
-  if (localData.sites?.length) {
-    mergedSites = upsertById(mergedSites, localData.sites.map((s) => ensureOutlineSite(structuredClone(s))));
-  }
-  if (localSiteFiles.length > 0) {
-    mergedSites = mergeLocalSites(mergedSites, localSiteFiles.map((s) => ensureOutlineSite(s)), true);
-  }
-  if (localData.npcs?.length) mergedNpcs = upsertById(mergedNpcs, localData.npcs);
-  if (localData.leads?.length) mergedLeads = upsertById(mergedLeads, localData.leads);
-  if (localData.quests?.length) mergedQuests = upsertById(mergedQuests, localData.quests);
-  if (localData.flags?.length) mergedFlags = upsertById(mergedFlags, localData.flags);
-  if (localData.clocks?.length) mergedClocks = upsertById(mergedClocks, localData.clocks);
-  if (localData.factions?.length) mergedFactions = upsertById(mergedFactions, localData.factions);
-  if (localData.routes?.length) {
-    for (const r of localData.routes) {
-      const rk = `${r.from}->${r.to}`;
-      if (!seenRoutes.has(rk)) {
-        seenRoutes.add(rk);
-        mergedRoutes.push(structuredClone(r));
-      }
-    }
-  }
-  if (localData.milestones?.length) mergedMilestones.push(...structuredClone(localData.milestones));
+  applyLayer(localData);
+  if (localSiteFiles.length > 0) mergedSites = mergeLocalSites(mergedSites, localSiteFiles.map(ensureOutlineSite), true);
 
   // 如果仍无 start，自动兜底到第一个场景的 entry
   if (!isNonEmptyString(merged.start) && mergedSites.length > 0) {

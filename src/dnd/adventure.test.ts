@@ -23,8 +23,8 @@ import {
   upsertCharacter,
   visibleExits,
 } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { lookup, storyAction } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { lookup, storyAction } from '../plugins/dnd/dnd-tools.ts';
 import { buildMapSvg } from './map-render.ts';
 import { parseSkill } from './rules.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';

@@ -15,8 +15,8 @@ import {
   searchEntries,
   seedChronicle,
 } from './chronicle.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 
 const BELL = adventureFromDungeon(SUNKEN_BELL);

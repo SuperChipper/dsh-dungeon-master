@@ -1,14 +1,12 @@
 /** 跑团切换、战斗子代理交接与收尾。 */
 import { randomUUID } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import type { Adventure } from '../dnd/adventure.ts';
-import type { Campaign } from '../dnd/campaign.ts';
-import type { DndService } from '../dnd/dnd-service.ts';
-import type { DndRuleset } from '../dnd/rules.ts';
+import type { Adventure, Campaign, DndRuleset } from '../dnd/engine.ts';
+import type { DndService } from '../plugins/dnd/index.ts';
 import type { ChatScope, ReplyTarget } from '../types.ts';
 import { noteSender } from './recent-senders.ts';
 import type { SessionManager, SessionRuntime } from './session-manager.ts';
-import { timedOut as waitTimedOut } from './session-transitions.ts';
+import { timedOut as waitTimedOut, track } from './session-transitions.ts';
 import type { SessionRecord } from './types.ts';
 
 export type EndDndSessionOutcome =
@@ -57,6 +55,7 @@ type DndWaitBlockerReason = 'disposing' | 'persona' | 'transition' | 'end_prep' 
 
 export interface DndEndPreparingEntry {
   id: string;
+  service?: DndService;
   releaseLock: () => void;
   done: Promise<void>;
   resolveDone: () => void;
@@ -67,6 +66,7 @@ export interface DndEndPreparingEntry {
 const DEFAULT_DND_TRANSITION_WAIT_MS = 8_000;
 /** `/dnd end` 或换团中止运行中代理后的默认 idle 收敛等待时长 */
 const DEFAULT_DND_CANCEL_WAIT_MS = 3_000;
+const DND_CHANGED = { status: 'error', message: '跑团插件已重新加载或关闭，请稍后重试。' } as const;
 
 function formatDndBusyMessage(reason: DndWaitBlockerReason, actionLabel: string): string {
   switch (reason) {
@@ -92,26 +92,36 @@ type State = Pick<SessionRuntime,
   | 'openSession'>;
 
 export class SessionDnd {
-  private readonly recoveredDndKeys = new Set<string>();
+  private readonly recovered = new WeakMap<DndService, Set<string>>();
 
   constructor(private readonly bot: Bot, private readonly state: State) {}
+
+  /** 子插件可单独重载，父网关未关闭也可能已经换了团档目录。 */
+  private current(service: DndService | undefined): boolean {
+    return !this.state.disposing && this.bot.dndService === service;
+  }
 
   /** 仅 QQ 入站和跑团按钮走战斗路由，普通 /model 等设置仍作用于主会话。 */
   async routeDndRecord(record: SessionRecord): Promise<SessionRecord> {
     const main = this.state.sessions.get(record.sessionKey) ?? record;
-    return this.bot.combatAgents?.select(main) ?? main;
+    const combat = this.bot.combatAgents;
+    if (!combat) return main;
+    const selected = await combat.select(main);
+    return this.bot.combatAgents === combat ? selected : main;
   }
 
   async sendDndFollowup(record: SessionRecord, message: unknown, isStillValid?: () => boolean): Promise<void> {
+    const service = this.bot.dndService;
     const main = this.state.sessions.get(record.sessionKey);
     if (main !== undefined) main.lastActivity = Date.now();
     let target = await this.routeDndRecord(record);
     // 目标代理正忙时，等当前轮次落账后再校验按钮事件是否仍有效并拼最新团况快照，避免入队瞬间冻结旧快照或唤醒已过期的反应按钮。
     for (let guard = 0; guard < 4 && target.agent.status !== 'idle'; guard++) {
       await target.agent.whenIdle();
+      if (!this.current(service)) return;
       target = await this.routeDndRecord(record);
     }
-    if (isStillValid !== undefined && !isStillValid()) {
+    if (!this.current(service) || (isStillValid !== undefined && !isStillValid())) {
       this.state.logger.info(`im-qqbot: 跳过已过期的跑团按钮通知 key=${record.sessionKey}`);
       return;
     }
@@ -130,9 +140,12 @@ export class SessionDnd {
   }
 
   ensureDndDiskRecoveredOnce(key: string): void {
-    const seen = this.recoveredDndKeys;
+    const service = this.bot.dndService;
+    if (!service) return;
+    const seen = this.recovered.get(service) ?? new Set<string>();
     if (seen.has(key)) return;
     seen.add(key);
+    this.recovered.set(service, seen);
     this.recoverDndDiskState(key);
   }
 
@@ -159,6 +172,7 @@ export class SessionDnd {
 
   private registerDndEndPreparing(
     sessionKey: string,
+    service: DndService,
     id: string,
     releaseLock: () => void,
     stage: 'preparing' | 'awaiting_handoff',
@@ -166,17 +180,25 @@ export class SessionDnd {
     this.clearDndEndPreparing(sessionKey);
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
-    const entry: DndEndPreparingEntry = { id, releaseLock, done, resolveDone, stage };
+    const entry: DndEndPreparingEntry = { id, service, releaseLock, done, resolveDone, stage };
     this.state.transitions.preparing.set(sessionKey, entry);
     return entry;
   }
 
-  private finishDndEndPreparing(sessionKey: string, id?: string): void {
-    const cur = this.state.transitions.preparing.get(sessionKey);
-    if (cur !== undefined && (id === undefined || cur.id === id)) {
-      this.clearDndEndPreparing(sessionKey);
+  private finishDndEndPreparing(sessionKey: string, entry: DndEndPreparingEntry): void {
+    if (this.state.transitions.preparing.get(sessionKey) !== entry) return;
+    this.clearDndEndPreparing(sessionKey);
+    entry.service?.completeEndPreparation(sessionKey, entry.id);
+  }
+
+  private finishWhenIdle(key: string, entry: DndEndPreparingEntry, record: SessionRecord): void {
+    const finish = () => this.finishDndEndPreparing(key, entry);
+    if (typeof record.agent?.whenIdle === 'function') {
+      void record.agent.whenIdle().then(finish, finish).catch(err => {
+        this.state.logger.warn(`im-qqbot: 清理备团记录失败 key=${key}: ${String(err)}`);
+      });
     }
-    this.bot.dndService?.completeEndPreparation(sessionKey, id);
+    else finish();
   }
 
   clearDndEndPreparing(sessionKey: string): void {
@@ -191,17 +213,11 @@ export class SessionDnd {
     const cur = this.state.transitions.preparing.get(sessionKey);
     if (cur === undefined || cur.stage !== 'awaiting_handoff') return;
     if (!handedOff) {
-      this.finishDndEndPreparing(sessionKey, cur.id);
+      this.finishDndEndPreparing(sessionKey, cur);
       return;
     }
     cur.stage = 'preparing';
-    if (typeof main.agent?.whenIdle === 'function') {
-      void main.agent.whenIdle()
-        .catch(() => {})
-        .finally(() => this.finishDndEndPreparing(sessionKey, cur.id));
-    } else {
-      this.finishDndEndPreparing(sessionKey, cur.id);
-    }
+    this.finishWhenIdle(sessionKey, cur, main);
   }
 
   private currentDndBlocker(
@@ -233,23 +249,20 @@ export class SessionDnd {
     const cancelWaitMs = Math.max(0, params.cancelWaitMs ?? DEFAULT_DND_CANCEL_WAIT_MS);
     const busy = (reason: DndWaitBlockerReason) => ({ status: 'busy' as const, message: formatDndBusyMessage(reason, action) });
     while (true) {
-      if (this.state.disposing) return busy('disposing');
+      if (!this.current(service)) return this.state.disposing ? busy('disposing') : DND_CHANGED;
       const blocker = this.currentDndBlocker(key);
       if (blocker === undefined) {
         const releaseLock = this.bot.contextLocks.acquire(key, 'dnd-transition', 60_000);
         const transition = Promise.resolve().then(async () => {
           try {
-            if (this.state.disposing) return busy('disposing');
+            if (!this.current(service)) return this.state.disposing ? busy('disposing') : DND_CHANGED;
             this.recoverDndDiskState(key, { allowDuringTransition: true });
             return await work(service, key, cancelWaitMs);
           } finally {
             releaseLock();
-            if (this.state.transitions.dnd.get(key) === transition) {
-              this.state.transitions.dnd.delete(key);
-            }
           }
         });
-        this.state.transitions.dnd.set(key, transition);
+        track(this.state.transitions.dnd, key, transition);
         return transition;
       }
       const remaining = deadline - Date.now();
@@ -318,24 +331,15 @@ export class SessionDnd {
             reason: fresh ? 'dnd_new' : 'dnd_switch_module',
             childIdleWaitMs: cancelWaitMs,
           });
+          if (!this.current(service)) return DND_CHANGED;
         }
-        const started = service.start(key, targetAdventure.id, fresh, {
-          ...(params.keepParty !== undefined ? { keepParty: params.keepParty } : {}),
-          ...(params.ruleset !== undefined ? { ruleset: params.ruleset } : {}),
-        });
+        const started = service.start(key, targetAdventure.id, fresh, { keepParty: params.keepParty, ruleset: params.ruleset });
         const alreadyActive = started.alreadyActive === true;
         if (!alreadyActive) {
           this.state.retireChatRestart(scope, peerId);
           this.bot.dndButtons?.resetSession(key);
         }
-        return {
-          status: 'started',
-          campaign: started.campaign,
-          adventure: started.adventure,
-          resumed: started.resumed,
-          alreadyActive,
-          carried: started.carried,
-        };
+        return { status: 'started', ...started, alreadyActive };
       } catch (err) {
         return { status: 'error', message: err instanceof Error ? err.message : String(err) };
       }
@@ -357,7 +361,7 @@ export class SessionDnd {
           reason: 'dnd_switch',
           childIdleWaitMs: cancelWaitMs,
         });
-        this.bot.dndButtons?.resetSession(key);
+        if (this.current(service)) this.bot.dndButtons?.resetSession(key);
         return {
           status: 'switched',
           switchedTo: result.switchedTo,
@@ -396,18 +400,9 @@ export class SessionDnd {
     }
     this.bot.dndButtons?.resetSession(key);
     const releaseLock = this.bot.contextLocks.acquire(key, 'dnd-end-prep', 3 * 60_000);
-    const entry = this.registerDndEndPreparing(key, endPrepId, releaseLock, isChild ? 'awaiting_handoff' : 'preparing');
-    if (isChild && this.bot.combatAgents !== undefined) {
-      if (this.bot.combatAgents.onPausedHandoff === undefined) {
-        this.bot.combatAgents.onPausedHandoff = (k, main, handedOff) => this.handleCombatPausedHandoff(k, main, handedOff);
-      }
-    } else if (typeof record.agent?.whenIdle === 'function') {
-      void record.agent.whenIdle()
-        .catch(() => {})
-        .finally(() => this.finishDndEndPreparing(key, entry.id));
-    } else {
-      this.finishDndEndPreparing(key, entry.id);
-    }
+    const waitForChild = isChild && this.bot.combatAgents !== undefined;
+    const entry = this.registerDndEndPreparing(key, service, endPrepId, releaseLock, waitForChild ? 'awaiting_handoff' : 'preparing');
+    if (!waitForChild) this.finishWhenIdle(key, entry, record);
     return { stopped, wasActive: true, isChild };
   }
 
@@ -421,27 +416,27 @@ export class SessionDnd {
   }): Promise<EndDndSessionOutcome> {
     const { scope, peerId } = params;
     const key = this.bot.sessionKey(scope, peerId);
-    if (this.state.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
-    if (this.state.transitions.dnd.has(key)) {
-      return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
-    }
-    if (this.state.transitions.preparing.has(key)) {
-      return { status: 'busy', message: '⏳ 当前已在停团备团收尾中，请等待 DM 完成停团确认。' };
-    }
-    // 严格遵守锁序（先在 dndTransitions 外等待 personaTransitions），彻底消除双向互等死锁
-    if (this.state.transitions.personas.has(key)) {
-      await this.bot.waitForPersonaSwitch(scope, peerId);
+    const service = this.bot.dndService;
+    const { transitions } = this.state;
+    const blocked = (): EndDndSessionOutcome | undefined => {
       if (this.state.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
-      if (this.state.transitions.dnd.has(key) || this.state.transitions.personas.has(key)) {
-        return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
-      }
-      if (this.state.transitions.preparing.has(key)) {
-        return { status: 'busy', message: '⏳ 当前已在停团备团收尾中，请等待 DM 完成停团确认。' };
-      }
+      if (transitions.dnd.has(key)) return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
+      if (transitions.preparing.has(key)) return { status: 'busy', message: '⏳ 当前已在停团备团收尾中，请等待 DM 完成停团确认。' };
+      if (!this.current(service)) return DND_CHANGED;
+    };
+    const busy = blocked();
+    if (busy) return busy;
+    if (!service) return { status: 'error', message: '跑团功能未启用（配置 dnd.enabled）' };
+    // 等待人设切换时不持有跑团锁，取得跑团锁之前复查，避免双向互等。
+    if (transitions.personas.has(key)) {
+      await this.bot.waitForPersonaSwitch(scope, peerId);
+      const retry = blocked();
+      if (retry) return retry;
+      if (transitions.personas.has(key)) return { status: 'busy', message: formatDndBusyMessage('transition', '停团') };
     }
-    if (this.bot.dndService === undefined) return { status: 'error', message: '跑团功能未启用（配置 dnd.enabled）' };
+
     this.recoverDndDiskState(key);
-    const precheck = this.bot.dndService.validateStop(key, params.summary);
+    const precheck = service.validateStop(key, params.summary);
     if (!precheck.ok) {
       return precheck.reason === 'inactive'
         ? { status: 'inactive' }
@@ -450,62 +445,54 @@ export class SessionDnd {
 
     const cancelWaitMs = Math.max(0, params.cancelWaitMs ?? DEFAULT_DND_CANCEL_WAIT_MS);
     const transition = Promise.resolve().then(async (): Promise<EndDndSessionOutcome> => {
-      if (this.state.disposing) return { status: 'busy', message: formatDndBusyMessage('disposing', '停团') };
+      if (!this.current(service)) return DND_CHANGED;
       const releaseLock = this.bot.contextLocks.acquire(key, 'dnd-end-prep', 3 * 60_000);
-      let handedOff = false;
       const endPrepId = randomUUID();
+      let entry: DndEndPreparingEntry | undefined;
+      let stopped = false;
       try {
-        let stopped = false;
         const stopNow = async (): Promise<void> => {
+          if (!this.current(service)) return;
           await this.cancelMainAgentIfRunning(key, cancelWaitMs, 'dnd_end');
-          stopped = this.bot.dndService!.stop(key, params.summary, { endPrepId, skipStateChange: true }) !== undefined;
+          if (!this.current(service)) return;
+          stopped = service.stop(key, params.summary, { endPrepId, skipStateChange: true }) !== undefined;
         };
-        const combatPaused = this.bot.combatAgents !== undefined
+        const combatPaused = this.bot.combatAgents
           ? await this.bot.combatAgents.pauseForSessionEnd(key, stopNow, { childIdleWaitMs: cancelWaitMs })
           : (await stopNow(), undefined);
-        if (!stopped) return { status: 'inactive' };
+        if (!stopped) return this.current(service) ? { status: 'inactive' } : DND_CHANGED;
+
+        // 已停团后若换代，只清掉原团档的同一条备团记录，不能在新实例唤醒 DM。
+        if (!this.current(service)) throw new Error(DND_CHANGED.message);
         this.bot.dndButtons?.resetSession(key);
-        if (this.bot.dndService!.onStateChange !== undefined) {
-          this.bot.dndService!.onStateChange(key);
-        } else {
-          this.syncDndTools(key);
-        }
-        try {
-          const main = combatPaused?.main ?? this.state.sessions.get(key) ?? await this.state.openSession(scope, peerId, params.senderId, params.target);
-          main.replyTarget = params.target;
-          main.lastActivity = Date.now();
-          if (params.senderId) noteSender(main, params.senderId);
-          this.bot.dndToolScope?.sync(main);
-          const prompt = this.bot.dndService!.buildEndPreparationPrompt(key, {
-            ...(params.summary !== undefined ? { userSummary: params.summary } : {}),
-            ...(combatPaused?.handoff !== undefined ? { combatHandoff: combatPaused.handoff } : {}),
-          });
-          const entry = this.registerDndEndPreparing(key, endPrepId, releaseLock, 'preparing');
-          main.agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }));
-          handedOff = true;
-          void main.agent.whenIdle()
-            .catch(() => {})
-            .finally(() => this.finishDndEndPreparing(key, entry.id));
-          return { status: 'handed_off' };
-        } catch (err) {
-          const cur = this.state.transitions.preparing.get(key);
-          if (cur?.id === endPrepId) {
-            this.state.transitions.preparing.delete(key);
-            cur.resolveDone();
-          }
-          this.bot.dndService?.completeEndPreparation(key, endPrepId);
-          this.state.logger.warn(`im-qqbot: 停团自动唤醒 DM 备团失败 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
-          return { status: 'paused_fallback', message: '⏸ 进度、角色卡与停团交接已保存（自动唤醒 DM 备团失败，可稍后 @ 我备团）。' };
-        }
+        if (service.onStateChange) service.onStateChange(key);
+        else this.syncDndTools(key);
+        const main = combatPaused?.main ?? this.state.sessions.get(key)
+          ?? await this.state.openSession(scope, peerId, params.senderId, params.target);
+        if (!this.current(service)) throw new Error(DND_CHANGED.message);
+        main.replyTarget = params.target;
+        main.lastActivity = Date.now();
+        if (params.senderId) noteSender(main, params.senderId);
+        this.bot.dndToolScope?.sync(main);
+        const prompt = service.buildEndPreparationPrompt(key, {
+          userSummary: params.summary, combatHandoff: combatPaused?.handoff,
+        });
+        entry = this.registerDndEndPreparing(key, service, endPrepId, releaseLock, 'preparing');
+        main.agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }));
+        this.finishWhenIdle(key, entry, main);
+        return { status: 'handed_off' };
+      } catch (err) {
+        if (!stopped) throw err;
+        if (entry) this.finishDndEndPreparing(key, entry);
+        else service.completeEndPreparation(key, endPrepId);
+        this.state.logger.warn(`im-qqbot: 停团自动唤醒 DM 备团失败 key=${key}: ${err instanceof Error ? err.message : String(err)}`);
+        return { status: 'paused_fallback', message: '⏸ 进度、角色卡与停团交接已保存（自动唤醒 DM 备团失败，可稍后 @ 我备团）。' };
       } finally {
-        if (!handedOff) releaseLock();
-        if (this.state.transitions.dnd.get(key) === transition) {
-          this.state.transitions.dnd.delete(key);
-        }
+        if (!entry) releaseLock();
       }
     });
-    this.state.transitions.dnd.set(key, transition);
-    return await transition;
+    track(transitions.dnd, key, transition);
+    return transition;
   }
 
   /** 团开始或暂停后，让这个会话看得到的跑团工具跟上；会话不在内存里时等它下次创建再定 */

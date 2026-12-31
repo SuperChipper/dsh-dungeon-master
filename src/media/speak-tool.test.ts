@@ -345,6 +345,19 @@ describe('registerSpeakTool', () => {
     expect(synth).toHaveBeenCalledWith(expect.objectContaining({ personaVoiceId: 'deepseek:synthetic' }));
     expect(JSON.stringify(res)).not.toContain('synthetic');
   });
+  it.each([
+    ['persona-demo', 'manual', 'manual'],
+    ['  ', undefined, 'role-mapping'],
+    ['persona-demo', undefined, 'demo'],
+  ])('外部 TTS 无标签，按实际选用的音色回显（人设 %s，指定 %s）', async (personaVoiceId, voice, expected) => {
+    const synthesize = vi.fn(async () => ({ audio: Buffer.alloc(1024), format: 'mp3' as const }));
+    const h = register({ bound: true, personaId: 'demo', personaVoiceId,
+      speak: { roleVoices: { demo: 'role-mapping' } }, externalProviders: [{ id: 'ext', synthesize }] });
+    const result = await h.exec({ text: '音色检查', voice });
+    expect(synthesize).toHaveBeenCalledWith(expect.objectContaining({ voice: voice || personaVoiceId?.trim() || 'role-mapping' }));
+    expect(result.voice).toBe(expected);
+  });
+
   it('非 QQ 会话允许传 role + target 调用外部 Provider', async () => {
     const synth = vi.fn(async () => ({ audio: Buffer.alloc(1024), format: 'mp3' as const, label: 'role-ok' }));
     const h = register({

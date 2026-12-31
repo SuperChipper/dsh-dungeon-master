@@ -8,10 +8,10 @@ import { createSessionManagerHarness } from '../../tests/session-manager-harness
 import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, startInitiative, upsertCharacter } from './campaign.ts';
-import { DndCombatAgents } from './combat-agent.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
-import { DndTurnButtons } from './turn-buttons.ts';
+import { DndCombatAgents } from '../plugins/dnd/combat-agent.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
+import { DndTurnButtons } from '../plugins/dnd/turn-buttons.ts';
 
 interface ControllableAgent {
   agent: DshAgent;
@@ -482,6 +482,39 @@ describe('D&D 生命周期统一编排与并发互斥', () => {
     h.dndButtons.schedule(h.main);
     await vi.advanceTimersByTimeAsync(1_600);
     expect(h.sender.sendMarkdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('卸载取消签到攒批、回合及反应计时，旧 agent 稍后空闲也不会再次排队', async () => {
+    vi.useFakeTimers();
+    const { service, key, dndButtons, main, mainCtrl, sender } = createHarness();
+    service.start(key, 'sunken-bell', false);
+    service.store.update(key, (c) => {
+      upsertCharacter(c, { name: '甲', kind: 'pc', player: '小甲', playerId: 'U1', maxHp: 20 });
+      upsertCharacter(c, { name: '乙', kind: 'pc', player: '小乙', playerId: 'U2', maxHp: 20 });
+      startInitiative(c, () => 10);
+    });
+    const click = {
+      id: 'evt-close', group_openid: 'G1', group_member_openid: 'U1',
+      data: { resolved: { button_data: JSON.stringify({ t: 'dnd', a: 'in' }) } },
+    } as never;
+    const before = vi.getTimerCount();
+    dndButtons.handleInteraction(click);
+    dndButtons.schedule(main);
+    dndButtons.scheduleReaction(main);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(vi.getTimerCount()).toBe(before + 3);
+    const finish = mainCtrl.setRunning();
+    dndButtons.scheduleReaction(main);
+    dndButtons.dispose();
+    dndButtons.dispose();
+    expect(vi.getTimerCount()).toBe(before);
+    finish();
+    dndButtons.schedule(main);
+    expect(dndButtons.handleInteraction(click)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(vi.getTimerCount()).toBe(before);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sender.sendMarkdown).not.toHaveBeenCalled();
   });
 
   it('重启孤儿恢复：磁盘残留 endPrep 且无进程内 dndEndPreparing 时，openSession 与生命周期入口自动清理', async () => {

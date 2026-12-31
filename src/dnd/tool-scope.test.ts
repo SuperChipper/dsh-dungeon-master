@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DndToolScope, hiddenDndTools, PAUSED_DND_TOOLS, type DndToolLevel } from './tool-scope.ts';
+import { DndToolScope, hiddenDndTools, PAUSED_DND_TOOLS, type DndToolLevel } from '../plugins/dnd/tool-scope.ts';
 import { CONSULT_FALLBACK_READONLY_TOOLS, CONSULT_READONLY_TOOLS, type DndToolDefinition, type DndToolView } from './tool-views.ts';
 
 const ALL = ['dnd_roll', 'dnd_check', 'dnd_chronicle', 'dnd_prepare', 'dnd_end', 'dnd_lookup', 'dnd_character', 'dnd_resource', 'dnd_move'];
@@ -187,7 +187,7 @@ describe('DndToolScope', () => {
     expect(live).toEqual([]);
   });
 
-  it('consult 视图只放行只读工具并覆写 dnd_chronicle（仅允许 search/list，拒绝 add/close），且不清理残留限制', async () => {
+  it('咨询期间只放行只读工具，切回主 DM 和卸载时均不触碰其他插件限制', async () => {
     const toolsList = [...ALL, 'dnd_srd', 'dnd_apply', 'dnd_position', 'dnd_consult_dm'];
     const service = { active: () => ({}), saved: () => undefined };
     const live: string[][] = [];
@@ -215,7 +215,7 @@ describe('DndToolScope', () => {
 
     const scopeSym = Symbol('dsh.scope');
     const scopeKey = {};
-    const residualData = new Map<symbol, { deny?: Set<string> }>([[Symbol('old'), { deny: new Set(toolsList) }]]);
+    const residualData = new Map<symbol, { deny?: Set<string> }>([[Symbol('other-plugin'), { deny: new Set([...toolsList, 'write']) }]]);
     const onChange = vi.fn();
     const toolsSvc = {
       get: (name: string) => (name === 'dnd_chronicle' ? fullChronicle : undefined),
@@ -269,6 +269,13 @@ describe('DndToolScope', () => {
     scope.sync(record);
     expect(overlays.has('dnd_chronicle')).toBe(false);
     expect(live).toEqual([toolsList]);
+
+    view = 'full';
+    scope.sync(record);
+    scope.disposeAll();
+    expect(live).toHaveLength(0);
+    expect(residualData.size).toBe(1);
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('旧宿主不支持 register 覆盖或覆写抛错时，consult 绝不回退 full，而是降级隐藏 dnd_chronicle', () => {

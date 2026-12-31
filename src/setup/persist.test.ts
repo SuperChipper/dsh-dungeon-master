@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
+import * as atomic from '../shared/atomic-fs.ts';
 import {
   confirmedOwnerPatch,
   persistCredentialsToProfile,
   removeCredentialsFromProfile,
   saveCredentialsToProfile,
   scannerOpenid,
+  updateProfileConfig,
 } from './persist.ts';
 
 const credentials = { appId: 'example-app', appSecret: 'fixture-only' };
@@ -25,6 +27,17 @@ describe('绑定时的主人和私聊授权', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
   const contents = () => yaml.load(readFileSync(path, 'utf8'));
+
+  it('设置页重写含凭据的 patch 时保留密钥，临时文件仅所有者可读写并禁止非原子降级', () => {
+    writeFileSync(path, yaml.dump([bot(credentials)]), { mode: 0o600 });
+    const writer = vi.spyOn(atomic, 'writeTextAtomic');
+    try {
+      expect(updateProfileConfig({ debug: true, appId: 'ignored', appSecret: 'ignored' }, dir, log)).toBe(true);
+      expect(writer).toHaveBeenCalledExactlyOnceWith(path, expect.any(String), { mode: 0o600, exclusive: true });
+      if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(contents()).toEqual([bot({ ...credentials, debug: true })]);
+    } finally { writer.mockRestore(); }
+  });
 
   it('首次确认后将凭据、主人和私聊白名单一起写入，不固化宿主的默认值', () => {
     const effective = { access: { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] }, historyLimit: 10 };

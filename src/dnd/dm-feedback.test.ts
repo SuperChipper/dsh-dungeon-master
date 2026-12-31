@@ -8,9 +8,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary, validateAdventure } from './adventure.ts';
 import { CampaignStore, createCampaign, findCharacter, moveParty, nextRollId, upsertCharacter } from './campaign.ts';
 import type { Roller } from './dice.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
-import { rollIds } from './tools/shared.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
+import { rollIds } from '../plugins/dnd/tools/shared.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 const fixed = (value: number): Roller => () => value;

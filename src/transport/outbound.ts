@@ -18,7 +18,6 @@ import { dropTrailingPeriod, isBlankReply } from './text-guard.ts';
 import { deliverMarkdown } from './markdown-delivery.ts';
 import { OutboundBuffer, type QQBotSender } from './outbound-buffer.ts';
 import { formatToolResult, type ToolsRegistryLike, type ToolResultData } from './tool-presenter.ts';
-import { DND_TOOL_PREFIX } from '../dnd/dnd-tools.ts';
 import { getEngagementTracker } from '../features/reply-desire.ts';
 import { MediaReplyReviewBuffer, type ArmMediaReplyReview, type MediaReplyReviewState, type MediaReplyReviewer, type MediaReviewDecision } from '../features/media-reply-review.ts';
 export type { ArmMediaReplyReview, MediaReplyReviewState, MediaReplyReviewer, MediaReviewDecision } from '../features/media-reply-review.ts';
@@ -451,7 +450,7 @@ class OutboundRouter {
 
     if (!failed && !this.config.showToolResults) return;
     // 跑团工具结果里有 DC、怪物数值和 DM 笔记：无论开关都不发到聊天里
-    if (call.name.startsWith(DND_TOOL_PREFIX)) return;
+    if (call.name.startsWith('dnd_')) return;
     // 群聊不刷工具报错：模型通常会自己换路子（如 web_fetch 被拦后改用 web_search），
     // 报错原文对群友只是噪音；私聊照常展示便于主人排查，开了 showToolResults 时群聊也展示。
     if (failed && record.replyTarget.scope === 'group' && !this.config.showToolResults) {

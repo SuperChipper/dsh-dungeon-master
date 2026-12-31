@@ -10,6 +10,8 @@ Current version `0.15.0` (requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`
 
 **Upgrading from 0.15.0 to the unreleased source build**　Before saving settings, move the aliases you still use from `replyDesire.names` to the [default group persona](./docs/AGENT_GUIDE.md#persona-migration). Image generation and delivery now use separate tools. Update existing scripts using the [media migration checklist](./docs/AGENT_GUIDE.md#image-delivery).
 
+**Bundled D&D plugin (unreleased source build)**　Keep your existing `dnd.enabled`, adventures and saves. Install the main package once and keep a single profile entry. Clean old build outputs before rebuilding from source. See the [upgrade checks](./docs/AGENT_GUIDE.md#dnd-plugin).
+
 **Bundled image plugin (unreleased source build)**　Image search, reverse search and generation keep their existing switches. No extra installation or profile changes are needed. See the [upgrade checks](./docs/AGENT_GUIDE.md#image-plugin).
 
 **Persona consultation (unreleased source build)**　`personaConsult` is off by default. In an owner DM, ask a previously used persona one question without switching sessions. The recipient retains the question and answer in its history. Only the initiating persona replies to QQ. See [requirements and checks](./docs/AGENT_GUIDE.md#persona-consult).

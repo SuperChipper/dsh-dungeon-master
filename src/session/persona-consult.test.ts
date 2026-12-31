@@ -57,6 +57,22 @@ function harness() {
 }
 
 describe('主人私聊跨人格咨询', () => {
+  it('插话已入队尚未写入本轮时，仍认可本步骤的主人入站', async () => {
+    const h = harness();
+    h.consult.noteInbound(h.record, 'steer');
+    const result = h.ask();
+    await vi.waitFor(() => expect(h.sent).toHaveBeenCalledOnce());
+    h.reply();
+    await expect(result).resolves.toContain('一封回信');
+  });
+
+  it('过旧的入站 ID 不再提供咨询权限', async () => {
+    const h = harness();
+    for (let i = 0; i < 16; i++) h.consult.noteInbound(h.record, String(i));
+    await expect(h.ask()).rejects.toThrow('主人');
+    expect(h.sent).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, false])('缺省或关闭 (%s) 时不探测宿主、不注册工具', enabled => {
     const ctx = { get: vi.fn() };
     const { manager } = harness();

@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { AdventureLibrary, validateAdventure } from './adventure.ts';
 import { CampaignStore, addSummary, applyDamage, createCampaign, playerStatus, resourceTag, startInitiative, summarize, summarizeCombat, upsertCharacter } from './campaign.ts';
-import { DndService, DndSnapshotGate } from './dnd-service.ts';
-import { DndCombatAgents } from './combat-agent.ts';
+import { DndService, DndSnapshotGate } from '../plugins/dnd/dnd-service.ts';
+import { DndCombatAgents } from '../plugins/dnd/combat-agent.ts';
 import { agentUserTurnTag, dndStateText, isRuntimeContextEvent, promptEpoch } from '../session/session-manager.ts';
 import type { DshAgent, SessionRecord } from '../session/index.ts';
 

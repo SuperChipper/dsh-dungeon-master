@@ -8,6 +8,7 @@
  *   - 群里：模型只能「申请」把本群加入/移出，bot 发一条带按钮的确认，
  *     只有主人本人点「同意」才生效。点击者 openid 由 QQ 回调给出，模型和群友都伪造不了。
  */
+import { ACK } from '../shared/interaction.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
@@ -27,8 +28,6 @@ export const TOOL_ACCESS_TOOL_NAME = 'qqbot_tool_access';
 /** 确认按钮有效期 */
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
-/** acknowledgeInteraction 返回码（与 dnd/turn-buttons 的 ACK 一致） */
-const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 
 type Kind = 'group' | 'user';
 type Op = 'grant' | 'revoke';
@@ -78,7 +77,7 @@ export class ToolAccessStore implements ToolAccessGrants {
     try {
       writeJsonAtomic(this.path, next, { indent: 2 });
     } catch (cause) {
-      throw new GrantWriteError('终端白名单未保存，权限未变。请检查存储目录和写入权限后重试。', { cause });
+      throw new GrantWriteError('终端白名单未保存，权限未变。请检查存储目录和写入权限，修复后重新申请。', { cause });
     }
     this.data = next;
     return true;

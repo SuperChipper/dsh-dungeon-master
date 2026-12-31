@@ -265,33 +265,60 @@ export async function assertSafeHostname(
   }
 }
 
-/** 安全拉取：仅 HTTPS + SSRF 防护 + 大小上限 + 超时（支持外部 AbortSignal 联动取消），返回字节 */
+export class DownloadLimitError extends Error {}
+
+/** 只允许配置的网关同源访问本地服务。离开该源后每次跳转都重新校验公网 HTTPS。 */
 export async function fetchSafe(
   url: string,
   maxBytes: number,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  options?: { signal?: AbortSignal; timeoutMs?: number; gatewayOrigin?: string },
 ): Promise<Buffer> {
   options?.signal?.throwIfAborted();
-  const parsed = new URL(normalizeUrl(url));
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Only HTTPS allowed: ${parsed.protocol}`);
-  }
-  await assertSafeHostname(parsed.hostname);
-  options?.signal?.throwIfAborted();
-
   const timeoutSignal = AbortSignal.timeout(options?.timeoutMs ?? DOWNLOAD_TIMEOUT_MS);
-  const requestSignal = options?.signal === undefined
+  const signal = options?.signal === undefined
     ? timeoutSignal
     : AbortSignal.any([timeoutSignal, options.signal]);
-  const resp = await fetch(parsed, { signal: requestSignal });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  let target = new URL(normalizeUrl(url));
+  let gateway = options?.gatewayOrigin;
+  for (let redirects = 0; ; redirects++) {
+    if (target.username || target.password) throw new Error('Credentials in download URL');
+    if (target.origin !== gateway) {
+      gateway = undefined;
+      if (target.protocol !== 'https:') throw new Error(`Only HTTPS allowed: ${target.protocol}`);
+      await assertSafeHostname(target.hostname);
+    } else if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+      throw new Error('Invalid gateway protocol');
+    }
+    signal.throwIfAborted();
+    const resp = await fetch(target, { signal, redirect: 'manual' });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      const next = resp.headers.get('location');
+      if (!next || ![301, 302, 303, 307, 308].includes(resp.status) || redirects >= 5) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      target = new URL(next, target);
+      continue;
+    }
 
-  const buf = Buffer.from(await resp.arrayBuffer());
-  options?.signal?.throwIfAborted();
-  if (buf.length > maxBytes) {
-    throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
+    const limit = () => new DownloadLimitError(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
+    if (Number(resp.headers.get('content-length')) > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw limit();
+    }
+    // 不信任 Content-Length。按解压后的实际字节计数，超限退出迭代会取消响应流。
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (resp.body) {
+      for await (const chunk of resp.body) {
+        size += chunk.byteLength;
+        if (size > maxBytes) throw limit();
+        chunks.push(chunk);
+      }
+    }
+    signal.throwIfAborted();
+    return Buffer.concat(chunks, size);
   }
-  return buf;
 }
 
 /**

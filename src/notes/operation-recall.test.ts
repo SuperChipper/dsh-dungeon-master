@@ -49,6 +49,14 @@ describe('operation recall', () => {
     expect(evidence?.operations).toContain('credentials.resolve.missing');
     expect(JSON.stringify(evidence)).not.toContain('fake-secret');
   });
+  it('转写续转只按明确缺少凭证的诊断召回，不把转写内容和 HTTP 状态误认成缺密钥', () => {
+    const value = { partial: true, incompleteReason: 'chunk_failed', text: '本段讨论了凭证与 API key' };
+    for (const chunkError of ['HTTP 401', 'HTTP 403', 'HTTP 429', '转写超时', '未配置转写凭证']) {
+      const evidence = toolOperationEvidence('qqbot_transcribe', { value: { ...value, chunkError } })!;
+      expect(evidence.operations.includes('credentials.resolve.missing')).toBe(chunkError === '未配置转写凭证');
+      expect(evidence.query).toBe(value.text);
+    }
+  });
   it('partial, truncated and missing speech retain coverage facts, while extract frame mode is not flagged incomplete', () => {
     const evidence = toolOperationEvidence('qqbot_describe_video', { value: { partial: true, analyzedStart: 0, analyzedEnd: 30, transcribed: false } });
     expect(evidence?.incomplete).toBe(true);

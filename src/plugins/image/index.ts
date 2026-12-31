@@ -38,7 +38,7 @@ export function createImagePlugin(host: ToolHost, config: ImageToolsConfig, logg
         }));
       }
       if (imageGen.enabled) registerImageGenTool(ctx, host, config, logger);
-      if (reverseImage?.enabled) registerReverseImageTool(ctx, logger);
+      if (reverseImage?.enabled) registerReverseImageTool(ctx, logger, host.cwd);
       host.syncTools();
     },
   };

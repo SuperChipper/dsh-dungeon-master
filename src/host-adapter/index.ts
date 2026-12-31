@@ -222,6 +222,14 @@ export function getHostService<T = unknown>(ctx: Context, name: string): T | und
   }
 }
 
+/** 只捕获上下文。凭据服务可能晚到或被重载，始终按当前插件作用域解析。 */
+export function hostKeyResolver(ctx: Context) {
+  return async (ref: string): Promise<string | undefined> => {
+    const credentials = getHostService<{ resolve?(name: string): Promise<{ value?: string } | undefined> }>(ctx, 'credentials');
+    return (await credentials?.resolve?.(ref))?.value;
+  };
+}
+
 /** 安全获取宿主原生斜杠命令服务 `ctx.commands`（需同时提供 `list` 与 `execute`）。 */
 export function getHostCommandsService(ctx: Context | undefined): HostCommandsServiceLike | undefined {
   if (ctx === undefined) return undefined;
@@ -588,4 +596,14 @@ export function installHostCompactionGuard<TAgent = unknown>(
     forkDispose?.();
     forkDispose = undefined;
   };
+}
+
+/** 找出 agent.ctx 上的 dsh.scope key，确保 tools.view(scope) 与 tools.restrict() 使用完全一致的作用域键 */
+export function getHostScopeKey(ctx: object): unknown {
+  for (let cur: object | null = ctx; cur !== null; cur = Object.getPrototypeOf(cur)) {
+    for (const sym of Object.getOwnPropertySymbols(cur)) {
+      if (sym.description === 'dsh.scope') return (ctx as Record<symbol, unknown>)[sym];
+    }
+  }
+  return undefined;
 }

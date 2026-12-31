@@ -4,6 +4,7 @@
  * 按钮对所有人可点（QQ 按钮权限不区分 openid 名单），真正校验在回调里用 `isPrivilegedSender` 判定；
  * 若当前机器人的 QQ 按钮权限受限导致带 keyboard 发送失败，自动降级为纯 Markdown `<qqbot-cmd-input>` 卡片。
  */
+import { ACK } from '../shared/interaction.ts';
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.ts';
 import type { ReasoningEffortChangeOutcome, ReasoningEffortSnapshot } from '../session/types.ts';
@@ -11,8 +12,6 @@ import { isPrivilegedSender } from '../shared/permissions.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { BUTTONS_PER_ROW, buttonLabel, decodeButtonData, encodeButtonData } from './button-utils.ts';
 
-/** acknowledgeInteraction 返回码（与 persona-switch / dnd-turn-buttons 保持一致） */
-const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 
 export interface EffortSwitchManager {
   inspectReasoningEffort(scope: ChatScope, peerId: string): Promise<ReasoningEffortSnapshot>;

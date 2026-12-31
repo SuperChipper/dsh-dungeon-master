@@ -13,12 +13,12 @@ import {
   summarizeCombat,
   upsertCharacter,
 } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { type DndToolDefinition } from './tool-views.ts';
-import { PAUSED_DND_TOOLS } from './tool-scope.ts';
-import { COMBAT_TOOLS } from './combat-agent.ts';
-import { ACK, DndTurnButtons } from './turn-buttons.ts';
+import { PAUSED_DND_TOOLS } from '../plugins/dnd/tool-scope.ts';
+import { COMBAT_TOOLS } from '../plugins/dnd/combat-agent.ts';
+import { ACK, DndTurnButtons } from '../plugins/dnd/turn-buttons.ts';
 import { encodeButtonData } from '../features/button-utils.ts';
 
 function buildTestAdventure(): Adventure {

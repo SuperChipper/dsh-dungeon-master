@@ -27,9 +27,9 @@ import {
   useResource,
   woundLabel,
 } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { partySizeHint, registerDndTools, srdMonsterInput } from './dnd-tools.ts';
-import { ACK, DndTurnButtons, buildTurnKeyboard } from './turn-buttons.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { partySizeHint, registerDndTools, srdMonsterInput } from '../plugins/dnd/dnd-tools.ts';
+import { ACK, DndTurnButtons, buildTurnKeyboard } from '../plugins/dnd/turn-buttons.ts';
 import { combatPartyContext } from './combat-context.ts';
 import { addHook, hookPromptLines, matchHooks } from './hooks.ts';
 import { eligibleReactors } from './pending-attack.ts';

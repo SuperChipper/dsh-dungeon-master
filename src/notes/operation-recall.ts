@@ -72,7 +72,9 @@ export function toolOperationEvidence(name: string, result: { isError?: boolean;
   // Error text is classified, never copied into the note query (could include URLs or credentials).
   const errorMessage = typeof error.message === 'string' ? error.message : '';
   const operations = [effectiveOperation];
-  if (failed && /凭证|credential|api.?key|unauthorized/i.test(errorMessage)) operations.push('credentials.resolve.missing');
+  const missingKey = name === 'qqbot_transcribe' && value.incompleteReason === 'chunk_failed'
+    && value.chunkError === '未配置转写凭证';
+  if (missingKey || (failed && /凭证|credential|api.?key|unauthorized/i.test(errorMessage))) operations.push('credentials.resolve.missing');
   const allowed = failed || (reverse && partial) ? '' : [value.text, value.title].filter((x): x is string => typeof x === 'string').join('\n');
   const query = allowed.replace(/(?:https?:\/\/|[A-Za-z]:[\\/])\S+/g, ' ').slice(0, 4000);
   return { operations, query, media: true, incomplete: failed || partial || missingSpeech || !!(video && firstGap(video, video.usable)), facts,

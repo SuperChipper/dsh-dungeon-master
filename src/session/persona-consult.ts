@@ -59,8 +59,8 @@ function lookup(store: PersonaStore, name: string): Persona | undefined {
 }
 
 // QQ 入站时记下的是宿主生成的消息 ID，不从正文或 relay 的自称推断主人身份。
-function directTurn(agent: DshAgent, inboundId: string | undefined): number | undefined {
-  if (!inboundId) return;
+function directTurn(agent: DshAgent, inboundIds: readonly string[] | undefined): number | undefined {
+  if (!inboundIds) return;
   const events = tryReadSessionEvents<SessionEventLike>(agent.session) ?? [];
   let received = false;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -72,7 +72,7 @@ function directTurn(agent: DshAgent, inboundId: string | undefined): number | un
     if (source?.kind === 'agent-message' || source?.kind === 'schedule') return;
     if (source?.kind !== 'user') continue;
     if (!isOwnerUserSource(source)) return;
-    if (!received && ev.data?.id !== inboundId) return;
+    if (!received && (typeof ev.data?.id !== 'string' || !inboundIds.includes(ev.data.id))) return;
     received = true;
   }
 }
@@ -105,7 +105,7 @@ function answer(events: readonly SessionEventLike[], requestId: string): string 
 export class PersonaConsult {
   // 每个机器人只有一个主人私聊。先同步占位，再恢复目标；不持有发起人的回合锁等自己。
   private active?: Consult;
-  private readonly inbound = new WeakMap<DshAgent, string>();
+  private readonly inbound = new WeakMap<DshAgent, string[]>();
   private readonly used = new WeakMap<DshAgent, number>();
   private readonly privateResults = new WeakMap<DshAgent, string>();
 
@@ -121,7 +121,10 @@ export class PersonaConsult {
 
   accepts(agent?: DshAgent): boolean { return this.source(agent) !== undefined; }
   noteInbound(record: SessionRecord, id: string): void {
-    if (this.source(record.agent) === record) this.inbound.set(record.agent, id);
+    if (!id || this.source(record.agent) !== record) return;
+    // steer 入队时上一条 QQ 消息可能仍是当前步骤的最后一条输入。
+    const recent = this.inbound.get(record.agent) ?? [];
+    this.inbound.set(record.agent, [...recent.slice(-15), id]);
   }
   ownsChat(scope: string, peer: string): boolean { return scope === 'c2c' && peer === this.owner; }
   busy(key: string): boolean { return this.active?.key === key; }

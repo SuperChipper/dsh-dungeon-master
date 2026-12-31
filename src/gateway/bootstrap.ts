@@ -29,7 +29,6 @@ import type { JudgeLlm } from '../features/reply-judge.ts';
 import { NoteJudge } from '../features/note-judge.ts';
 import { collectLegacyConfigWarnings } from '../features/bot-doctor.ts';
 import { NoteMetricsStore } from '../notes/note-metrics.ts';
-import { DndTurnButtons } from '../dnd/turn-buttons.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { startCleanup } from '../media/cleanup.ts';
 import { ensureTmpDir, resolveTmpDir } from '../media/tmp-dir.ts';
@@ -39,7 +38,7 @@ import { updateProfileAllowedGroups } from '../setup/persist.ts';
 import { NOTE_JUDGE_DEFAULTS, type ImQQBotConfig } from '../config.ts';
 import {
   getHostLlmStream,
-  getHostService,
+  hostKeyResolver,
   onHostAgentLifecycle,
   onHostAgentTurnStopping,
   onHostAssistantStream,
@@ -52,13 +51,12 @@ import type { ProbeLlmStreamLike } from '../model/status-watch.ts';
 import type { Logger } from '../types.ts';
 import { setupMiddlewares } from './middleware-setup.ts';
 import { bindInteractionHandler, dispatchInteraction } from './interaction.ts';
-import { createDndService, createNotesStore, createStickerStore } from './stores.ts';
+import { createNotesStore, createStickerStore } from './stores.ts';
 import { createGatewaySenders } from './senders.ts';
 import { createQQBotExtensionBridge, QQBotService } from './public-service.ts';
 import { registerGatewayTools } from './media-tools.ts';
 import type { MountTools } from './tool-host.ts';
 import { startModelWatch } from './model-watch.ts';
-import { wireDndTools } from './dnd-wiring.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
 import { PERSONA_ASK, registerPersonaConsult } from '../session/persona-consult.ts';
 import type { ConnectionStatus } from './connection-status.ts';
@@ -100,6 +98,7 @@ export async function bootstrapGateway(
   logger: Logger,
   connection?: ConnectionStatus,
   mountTools?: MountTools,
+  dnd?: typeof import('../plugins/dnd/index.ts'),
 ): Promise<void> {
   const manager = new SessionManager(ctx, agents, config, logger, {
     promptLatchFile: qqbotPromptLatchPath(),
@@ -115,19 +114,17 @@ export async function bootstrapGateway(
     logger.warn(`im-qqbot: [配置迁移提醒] ${warning}`);
   }
 
-  // ── 核心存储（表情收藏 / 共享笔记 / 跑团） ──
+  // ── 核心存储（表情收藏 / 共享笔记） ──
   const stickerStore = createStickerStore(config, logger);
   manager.stickerStore = stickerStore;
 
-  const notesStore = createNotesStore(config, logger);
+  const resolveKey = hostKeyResolver(ctx);
+  const notesStore = createNotesStore(config, logger, resolveKey);
   manager.notesStore = notesStore;
   // 注入账本：只观察「哪几段真的进了提示词」，先跑一周看分布再谈调权
   if (notesStore !== undefined) manager.noteMetrics = new NoteMetricsStore(undefined, logger);
 
   const profileDir = resolveProfileDir(ctx.baseUrl);
-
-  const dndService = createDndService(config, logger);
-  manager.dndService = dndService;
 
   // ── 初始化 QQ Bot SDK ──
   const userAgent = buildUserAgent();
@@ -161,7 +158,7 @@ export async function bootstrapGateway(
     selfSent.record(refIdx, meta.text ?? meta.ttsText ?? '');
   });
   const extensionBridge = createQQBotExtensionBridge();
-  const peerQueued = setupMiddlewares(bot, config, manager, logger, llm, selfSent, extensionBridge.groupTurnHooks);
+  const peerQueued = setupMiddlewares(bot, config, manager, logger, llm, selfSent, extensionBridge.groupTurnHooks, dnd?.pendingReactionReply);
 
   // ── 入站：经过中间件链后的消息交给 dsh agent ──
   bot.on('message', async (mCtx: MiddlewareContext) => {
@@ -220,11 +217,6 @@ export async function bootstrapGateway(
   manager.approvalChannel = approvalChannel;
   approvalChannel.install(ctx);
 
-  const dndButtons = dndService !== undefined && config.dnd?.turnButtons !== false
-    ? new DndTurnButtons(dndService, manager, sender, logger)
-    : undefined;
-  manager.dndButtons = dndButtons;
-
   const personasDir = resolvePersonasDir({ root: config.personas?.root, cwd: config.cwd, pluginRoot: PLUGIN_ROOT });
   const personaStore = new PersonaStore({ dir: personasDir, logger });
   logger.info(`im-qqbot: 聊天人设已就绪 dir=${personaStore.dir}`);
@@ -240,6 +232,27 @@ export async function bootstrapGateway(
   const effortSwitch = new EffortSwitch(manager, sender, config, logger);
   manager.effortSwitch = effortSwitch;
 
+  // 子插件初始化失败时，父作用域同样会回收已经创建的资源。
+  let modelWatch: ReturnType<typeof startModelWatch>;
+  registerHostEffect(ctx, () => async () => {
+    logger.info('Shutting down');
+    senders.dispose();
+    modelWatch?.stop();
+    // 待答问题挂在旧实例上，重载后没人能答：先让它们以 ASK_ABORTED 结束
+    questionChannel.uninstall();
+    manager.sessionToolScope?.disposeAll();
+    await manager.disposeAll();
+    // 停掉账本的定时器并把最后一分钟刷盘，否则每次重组都留下一个还在写同一个文件的旧实例
+    manager.noteMetrics?.dispose();
+    bot.stop();
+  }, 'im-qqbot.dispose');
+
+  const game = dnd?.createDndPlugin({
+    agents, manager, config, logger, sender, mediaSender, silentCapture: outbound,
+    isSilentToolAllowed: extensionBridge.isSilentToolAllowed,
+  });
+  if (game) await ctx.plugin(game).await();
+
   const toolAccess = new ToolAccess(config, new ToolAccessStore(), manager, sender, logger);
   manager.toolAccess = toolAccess;
   toolAccess.onChange = (kind, id) => manager.syncSessionTools(kind === 'group' ? 'group' : 'c2c', id);
@@ -254,11 +267,10 @@ export async function bootstrapGateway(
         findSession: (agent) => manager.findByAgent(agent as never),
         roots: [MEDIA_ROOT, resolveTmpDir(config), ...(stickerStore !== undefined ? [stickerStore.root] : []), ...(config.toolAccess?.readRoots ?? [])],
         readOnlyRootsFor: (session) => {
-          if (dndService === undefined) return [];
-          const dir = dndService.adventureDir(manager.sessionKey(session.scope, session.peerId));
+          const dir = manager.dndService?.adventureDir(manager.sessionKey(session.scope, session.peerId));
           return dir !== undefined ? [dir] : [];
         },
-        noWriteRoots: dndService !== undefined ? [dndService.store.root] : [],
+        noWriteRoots: manager.dndService ? [manager.dndService.store.root] : [],
         cwd: config.cwd || process.cwd(),
       }));
       logger.info(`im-qqbot: 工具权限拦截已启用 白名单群=${config.toolAccess?.fullAccessGroups.length ?? 0}+${toolAccess.store.groups.length}`);
@@ -277,7 +289,7 @@ export async function bootstrapGateway(
   const groupAccess = { imageGen: registerGroupAccess('imageGen') };
   registerAccessTool(ctx, { terminal: toolAccess, imageGen: groupAccess.imageGen }, logger);
 
-  bindInteractionHandler(bot, manager, dndButtons, toolAccess, groupAccess, personaSwitch, effortSwitch);
+  bindInteractionHandler(bot, manager, toolAccess, groupAccess, personaSwitch, effortSwitch);
 
   bot.on('connection', (state, previous) => {
     logger.info(`Gateway connection: ${previous} → ${state}`);
@@ -342,33 +354,15 @@ export async function bootstrapGateway(
     ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger, mountTools,
     recordSentCaption: outbound.recordSentCaption,
   });
-  const modelWatch = startModelWatch({
+  modelWatch = startModelWatch({
     bot,
     config,
     manager,
     logger,
     llm: getHostLlmStream<ProbeLlmStreamLike>(ctx),
     defaultPrimary: readHostDefaultModelSelection(ctx),
-    resolveKey: async (ref) => {
-      const credentials = getHostService<{ resolve?(name: string): Promise<{ value?: string } | undefined> }>(ctx, 'credentials');
-      return (await credentials?.resolve?.(ref))?.value;
-    },
+    resolveKey,
   });
-  if (dndService !== undefined) {
-    wireDndTools({
-      ctx,
-      agents,
-      config,
-      manager,
-      dndService,
-      dndButtons,
-      mediaSender,
-      silentCapture: outbound,
-      isSilentToolAllowed: extensionBridge.isSilentToolAllowed,
-      logger,
-    });
-  }
-
   // L0 按会话/宿主作用域隐藏确定不可用的非跑团工具（须在全部工具与 combatAgents 就绪后挂接）
   const sessionToolScope = new SessionToolScope({
     config,
@@ -405,19 +399,5 @@ export async function bootstrapGateway(
       connection?.recordStartFailure(err);
       logger.error(`Bot start failed: ${err instanceof Error ? err.message : String(err)}`);
     });
-
-    return async () => {
-      logger.info('Shutting down');
-      senders.dispose();
-      modelWatch?.stop();
-      // 待答问题挂在旧实例上，重载后没人能答：先让它们以 ASK_ABORTED 结束
-      questionChannel.uninstall();
-      manager.sessionToolScope?.disposeAll();
-      manager.dndToolScope?.disposeAll();
-      await manager.disposeAll();
-      // 停掉账本的定时器并把最后一分钟刷盘，否则每次重组都留下一个还在写同一个文件的旧实例
-      manager.noteMetrics?.dispose();
-      bot.stop();
-    };
   }, 'im-qqbot.lifecycle');
 }

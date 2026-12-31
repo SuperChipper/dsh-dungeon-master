@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { CampaignStore, findCharacter, upsertCharacter } from './campaign.ts';
 import { AdventureLibrary } from './adventure.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { memberIdsFor, SenderAliasStore } from '../features/sender-alias.ts';
 
 const A = 'E4F4AEA33253A2797FB897C50B81D7ED';

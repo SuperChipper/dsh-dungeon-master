@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { CampaignStore, addSummary, ensureSessionSummary, pushLog, upsertCharacter, type Campaign } from './campaign.ts';
 import { AdventureLibrary } from './adventure.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { NotesStore } from '../notes/notes-store.ts';
 import { registerNotesTools } from '../notes/notes-tools.ts';
 

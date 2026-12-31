@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
-import { ACK } from '../dnd/turn-buttons.ts';
+import { ACK } from '../plugins/dnd/turn-buttons.ts';
 import { dispatchInteraction } from './interaction.ts';
 
 function eventWithData(buttonData: unknown): InteractionEvent {

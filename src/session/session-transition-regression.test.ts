@@ -92,3 +92,105 @@ describe('同一聊天的并发命令', () => {
     expect(manager.getPersonaSwitchState('group', 'peer')).toBe('idle');
   });
 });
+
+describe('跑团子插件单独重载', () => {
+  const peer = { scope: 'group', peerId: 'peer' } as const;
+  const end = { ...peer, senderId: 'player', target: { scope: 'group', targetId: 'peer' } } as const;
+  const key = 'qqbot:test:group:peer';
+  const service = () => ({
+    store: { load: () => undefined },
+    library: { get: () => ({ id: 'adventure' }) },
+    validateStop: () => ({ ok: true, active: true }),
+    start: vi.fn(), stop: vi.fn(() => ({})), switchArchive: vi.fn(),
+    onStateChange: vi.fn(), completeEndPreparation: vi.fn(), buildEndPreparationPrompt: vi.fn(() => 'prepare'),
+  });
+
+  it('选择战斗子代理返回前卸载，普通入站回到主会话，过期按钮不投递', async () => {
+    const choosing = gate();
+    const main = { sessionKey: key, agent: { status: 'idle', followup: vi.fn() } };
+    const child = { sessionKey: key, agent: { status: 'idle', followup: vi.fn() } };
+    const { manager } = setup({
+      dndService: service(), sessions: new Map([[key, main]]),
+      combatAgents: { select: async () => { await choosing.wait(); return child; } },
+    });
+    const incoming = manager.routeDndRecord(main as never);
+    const button = manager.sendDndFollowup(main as never, '过期按钮');
+    await choosing.entered;
+    manager.combatAgents = undefined;
+    manager.dndService = undefined;
+    choosing.release();
+    await expect(incoming).resolves.toBe(main);
+    await button;
+    expect(child.agent.followup).not.toHaveBeenCalled();
+    expect(main.agent.followup).not.toHaveBeenCalled();
+  });
+
+  it('DM 已收到备团请求后插件换代，旧回调只清理原团档并释放锁', async () => {
+    const idle = gate(), old = service(), next = service();
+    const agent = { status: 'idle', followup: vi.fn(), whenIdle: idle.wait };
+    const { manager } = setup({ dndService: old, sessions: new Map([[key, { agent, sessionKey: key }]]) });
+    await expect(manager.endDndSession({ ...end, senderId: '' })).resolves.toMatchObject({ status: 'handed_off' });
+    manager.dndService = next as never;
+    idle.release();
+    await vi.waitFor(() => expect(old.completeEndPreparation).toHaveBeenCalledOnce());
+    expect(next.completeEndPreparation).not.toHaveBeenCalled();
+    expect(manager.contextLocks.status(key).locked).toBe(false);
+  });
+
+  it('重开团等待子代理收尾期间卸载，不向旧团档落盘且释放锁', async () => {
+    const combat = gate(), old = service();
+    const { manager } = setup({ dndService: old, combatAgents: { clearSessionState: combat.wait } });
+    const starting = manager.startDndSession({ ...peer, fresh: true, adventureId: 'adventure' });
+    await combat.entered;
+    manager.dndService = undefined;
+    combat.release();
+    await expect(starting).resolves.toMatchObject({ status: 'error' });
+    expect(old.start).not.toHaveBeenCalled();
+    expect(manager.contextLocks.status(key).locked).toBe(false);
+    await manager.waitForDndTransition('group', 'peer');
+  });
+
+  it('切档已登记、尚未执行时换代，不写入任何实例', async () => {
+    const old = service(), next = service();
+    const { manager } = setup({ dndService: old });
+    const switching = manager.switchDndSession({ ...peer, target: '1' });
+    manager.dndService = next as never;
+    await expect(switching).resolves.toMatchObject({ status: 'error' });
+    expect(old.switchArchive).not.toHaveBeenCalled();
+    expect(next.switchArchive).not.toHaveBeenCalled();
+    expect(manager.contextLocks.status(key).locked).toBe(false);
+  });
+
+  it('停团等待主 DM 取消时换代，不把旧请求转交给新团档', async () => {
+    const idle = gate(), old = service(), next = service();
+    const agent = { status: 'running', cancel: vi.fn(), whenIdle: idle.wait };
+    const { manager } = setup({ dndService: old, sessions: new Map([[key, { agent }]]) });
+    const stopping = manager.endDndSession(end);
+    await idle.entered;
+    manager.dndService = next as never;
+    idle.release();
+    await expect(stopping).resolves.toMatchObject({ status: 'error' });
+    expect(old.stop).not.toHaveBeenCalled();
+    expect(next.stop).not.toHaveBeenCalled();
+    expect(manager.contextLocks.status(key).locked).toBe(false);
+  });
+
+  it('已停团但唤醒备团 DM 时换代，只结清旧实例的备团记录', async () => {
+    const opening = gate(), old = service(), next = service();
+    const followup = vi.fn();
+    const { manager } = setup({
+      dndService: old,
+      openSession: async () => { await opening.wait(); return { agent: { followup } }; },
+    });
+    const stopping = manager.endDndSession(end);
+    await opening.entered;
+    expect(old.stop).toHaveBeenCalledOnce();
+    manager.dndService = next as never;
+    opening.release();
+    await expect(stopping).resolves.toMatchObject({ status: 'paused_fallback' });
+    expect(old.completeEndPreparation).toHaveBeenCalledWith(key, expect.any(String));
+    expect(next.completeEndPreparation).not.toHaveBeenCalled();
+    expect(followup).not.toHaveBeenCalled();
+    expect(manager.contextLocks.status(key).locked).toBe(false);
+  });
+});

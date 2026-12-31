@@ -7,6 +7,7 @@ import {
   DEFAULT_CANON_CARD_CHARS,
   type AdaptationManifest,
   adaptationSummaryLines,
+  buildAdaptationAdventure,
   entityCanonNotesForText,
   findExcludedEntity,
   readPrepQueueFile,
@@ -243,6 +244,31 @@ function buildTempMultiBaseFixture() {
 }
 
 describe('模组改编层（多只读底座、跨本去重、冲突拦截与热加载）', () => {
+  it('显式保留已裁章节下的场景，清理失效关联，并保持底座、清单、覆写、本地文件的优先顺序', () => {
+    const { campaignDir, advRoot, baseA } = buildTempMultiBaseFixture();
+    const base = JSON.parse(readFileSync(join(baseA, 'adventure.json'), 'utf8'));
+    base.quests = [{ id: 'q', name: '委托', giver: 'mayor-a' }];
+    base.leads = [{ id: 'l', points: { quest: 'q' } }];
+    writeJson(join(baseA, 'adventure.json'), base);
+    const manifest = {
+      bases: [{ id: 'base-a' }], include: { sites: ['base-a:greystone'] },
+      exclude: { chapters: ['ch-town'], npcs: ['mayor-a'] },
+      clocks: [{ id: 'c', name: '清单时钟' }],
+      overrides: { clocks: { c: { id: '替换无效', name: '覆写时钟' } } },
+    };
+    writeJson(join(campaignDir, 'adaptation.json'), manifest);
+    const read = () => buildAdaptationAdventure(campaignDir, { adventuresRoot: advRoot });
+    const { rawAdventure: adv, adaptation } = read();
+    expect(adv.sites?.[0]?.rooms.find(r => r.id === 'stone-inn')?.npcs).toEqual([]);
+    expect(adv.quests).toEqual([]);
+    expect(adv.leads).toEqual([]);
+    expect(adv.clocks).toEqual([{ id: 'c', name: '覆写时钟' }]);
+    expect(adaptation.manifest).toEqual(manifest);
+    expect(adaptation.excluded.map(x => x.id)).toEqual(['ch-town', 'mayor-a']);
+    writeJson(join(campaignDir, 'adventure.json'), { clocks: [{ id: 'c', name: '本地时钟' }] });
+    expect(read().rawAdventure.clocks).toEqual([{ id: 'c', name: '本地时钟' }]);
+  });
+
   it('未声明跨本同 ID 或同名 NPC/场景/势力时，加载直接硬报错拦截', () => {
     const { advRoot, campaignDir } = buildTempMultiBaseFixture();
     const conflictManifest: AdaptationManifest = {

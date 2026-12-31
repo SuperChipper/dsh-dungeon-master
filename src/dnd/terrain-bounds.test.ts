@@ -7,8 +7,8 @@ import { findRoom } from './dungeon.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { blocksMove, parseBattleMap } from './terrain.ts';
 import { exitsLine } from './text-map.ts';
-import { runPosition } from './tools/position.ts';
-import type { ToolKit } from './tools/shared.ts';
+import { runPosition } from '../plugins/dnd/tools/position.ts';
+import type { ToolKit } from '../plugins/dnd/tools/shared.ts';
 
 const art = { image: 'room.webp', left: 10, top: 20, cell: 40 };
 const strict = {

@@ -1,15 +1,8 @@
-/**
- * qqbot_transcribe — 把音频/视频里的人声转成带时间轴的文字。
- *
- * 为什么不用本机 whisper：那套服务在 Windows 上常挂（2026-11-05 实测 127.0.0.1:8080 拒连），
- * 而 OpenCode 订阅里的 mimo-v2.6-flash 直接吃音频、自带说话人分离和时间轴。
- *
- * 端点 / 模型 / 凭证解析都在 `chat-gateway.ts`（asr 和视频理解共用同一套），
- * 这里只管「本地切片 + 拼时间轴」：长音频按 10 分钟切，转完再合并。
- */
+/** 按 10 分钟转写音视频，保留源文件时间轴和后续失败的续转位置。 */
+import { hostKeyResolver } from '../host-adapter/index.ts';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { AsrConfig } from '../config.ts';
@@ -41,12 +34,9 @@ const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const CHUNK_SECONDS = 600;
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
 
-interface CredentialsLike {
-  resolve(ref: string): Promise<{ value: string } | undefined>;
-}
-
 interface TranscribeArgs {
   file: string;
+  start_seconds?: number;
   prompt?: string;
   language?: string;
 }
@@ -59,10 +49,19 @@ interface TranscribeOutput {
   partial?: true;
   incompleteReason?: 'duration_unknown' | 'chunk_failed';
   nextStartSeconds?: number;
+  chunkError?: string;
 }
 
-async function ffmpeg(args: string[], ffmpegPath: string, signal?: AbortSignal): Promise<void> {
-  await execFileAsync(ffmpegPath, args, { maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal });
+/** 仅返回已知类别或状态码，不把服务端正文、路径、凭证或 URL 拼进结果。 */
+function chunkFailure(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const status = /^(?:chat 网关 )?HTTP ([45]\d\d)\b/.exec(message)?.[1];
+  if (status) return status === '429' ? 'HTTP 429 限流' : `HTTP ${status}`;
+  if (/^未配置多模态(?:网关)?凭证/.test(message)) return '未配置转写凭证';
+  if (/timeout|timed out|超时/i.test(message) || (err instanceof Error && err.name === 'TimeoutError')) return '转写超时';
+  if (/空正文|空文本/.test(message)) return '模型返回空文本';
+  if (/ffmpeg|音频块|音轨/.test(message)) return '音频切片失败';
+  return '转写请求失败';
 }
 
 async function probeDuration(file: string, ffprobePath: string, signal?: AbortSignal): Promise<number> {
@@ -72,7 +71,7 @@ async function probeDuration(file: string, ffprobePath: string, signal?: AbortSi
     ], { windowsHide: true, signal });
     const n = Number.parseFloat(stdout.trim());
     return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch (err) {
+  } catch {
     signal?.throwIfAborted();
     return 0;
   }
@@ -83,6 +82,7 @@ export function registerTranscribeTool(
   logger: Logger,
   asr?: AsrConfig,
   ffmpegBins?: { ffmpeg: string; ffprobe: string },
+  cwd?: string,
 ): void {
   const tools = getToolRegistrar(ctx, logger, TRANSCRIBE_TOOL_NAME);
   if (!tools) return;
@@ -95,10 +95,7 @@ export function registerTranscribeTool(
   const ffprobePath = ffmpegBins?.ffprobe || process.env.QQBOT_FFPROBE || 'ffprobe';
 
   // 共用的 resolver 只捕获 ctx：credentials 可能在工具注册之后才就绪，也可能重载。
-  setChatKeyResolver(async (ref) => {
-    const credentials = ctx.get('credentials') as CredentialsLike | undefined;
-    return (await credentials?.resolve(ref))?.value;
-  });
+  setChatKeyResolver(hostKeyResolver(ctx));
 
   tools.register({
     name: TRANSCRIBE_TOOL_NAME,
@@ -106,7 +103,8 @@ export function registerTranscribeTool(
     parameters: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: 'Absolute path to a local audio or video file.' },
+        file: { type: 'string', description: 'Local audio/video path, absolute or relative to the working directory.' },
+        start_seconds: { type: 'integer', minimum: 0, description: 'Resume at this offset in the original file (default 0).' },
         prompt: { type: 'string', description: 'Optional instruction, e.g. "只转写中文，不要翻译".' },
         language: { type: 'string', description: 'Optional language hint, e.g. "ja" or "中文".' },
       },
@@ -124,6 +122,7 @@ export function registerTranscribeTool(
           partial: { type: 'boolean' },
           incompleteReason: { type: 'string', enum: ['duration_unknown', 'chunk_failed'] },
           nextStartSeconds: { type: 'integer' },
+          chunkError: { type: 'string' },
         },
         required: ['text', 'segments', 'chunks', 'model'],
         additionalProperties: false,
@@ -131,78 +130,68 @@ export function registerTranscribeTool(
       render: (_args: unknown, value: unknown): ContentBlock[] => {
         const v = value as TranscribeOutput;
         const warning = v.incompleteReason === 'duration_unknown'
-          ? '总时长未知，仅处理了开头最多 10 分钟，请先检查音频时长。'
-          : v.partial ? `从第 ${v.nextStartSeconds} 秒起未完成，请检查音轨后只补转剩余部分。` : '';
+          ? '总时长未知，本次最多处理了 10 分钟，请先检查音频时长。'
+          : v.partial ? `${v.chunkError ?? '转写中断'}，从第 ${v.nextStartSeconds} 秒起未完成。请检查后用 start_seconds=${v.nextStartSeconds} 续转。` : '';
         return [{ type: 'text', text: [v.text, warning, MATERIAL_NOTE].filter(Boolean).join('\n\n') }];
       },
     },
     async execute(args: unknown, exec?: { signal?: AbortSignal }): Promise<TranscribeOutput> {
       const signal = exec?.signal;
       signal?.throwIfAborted();
-      const { file, prompt, language } = (args ?? {}) as TranscribeArgs;
+      const { file, prompt, language, start_seconds: offset = 0 } = (args ?? {}) as TranscribeArgs;
       if (typeof file !== 'string' || file.trim() === '') throw new Error('qqbot_transcribe: `file` 不能为空');
-      const path = file.trim();
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('qqbot_transcribe: start_seconds 要是非负整数');
+      const path = resolve(cwd || process.cwd(), file.trim());
       if (!existsSync(path)) throw new Error(`qqbot_transcribe: 文件不存在 ${path}`);
       const size = statSync(path).size;
       if (size > MAX_FILE_BYTES) throw new Error(`qqbot_transcribe: 文件过大 ${(size / 1e6).toFixed(0)}MB`);
 
       const work = mkdtempSync(join(tmpdir(), 'transcribe-'));
-      const instruction = prompt?.trim();
+      const options = { prompt: prompt?.trim(), language };
       try {
         const duration = await probeDuration(path, ffprobePath, signal);
+        if (duration && offset >= duration) throw new Error('qqbot_transcribe: start_seconds 已超出音视频时长');
         const parts: string[] = [];
-        let chunks = 0;
-        let usedModel = configuredModel;
+        let model = configuredModel;
+        let chunkError: string | undefined;
         try {
-          for (let start = 0; ; start += CHUNK_SECONDS) {
+          for (let start = offset; ; start += CHUNK_SECONDS) {
             signal?.throwIfAborted();
-            const out = join(work, `chunk${chunks}.mp3`);
+            const out = join(work, `chunk${parts.length}.mp3`);
             // 48kbps 单声道：10 分钟约 3.6MB，稳在 8MB 上限内
-            await ffmpeg([
+            await execFileAsync(ffmpegPath, [
               '-y', '-loglevel', 'error', '-ss', String(start), '-t', String(CHUNK_SECONDS),
               '-i', path, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', out,
-            ], ffmpegPath, signal);
+            ], { maxBuffer: MAX_CHUNK_BYTES, windowsHide: true, signal });
             signal?.throwIfAborted();
-            if (!existsSync(out) || statSync(out).size < 1024) break;
-            if (statSync(out).size > MAX_CHUNK_BYTES) throw new Error('qqbot_transcribe: 音频块超过上限');
-            let text: string;
-            if (asr !== undefined) {
-              const res = await transcribeAudioBuffer(
-                { data: readFileSync(out), name: 'chunk.mp3' },
-                asr,
-                logger,
-                signal,
-                { prompt: instruction, language },
-              );
-              text = res.text;
-              usedModel = res.model;
-              if (text.trim() === '') throw new Error('qqbot_transcribe: 模型返回空文本');
-            } else {
-              text = await transcribeViaChat(readFileSync(out), 'mp3', {
-                prompt: instruction,
-                language,
-                endpoint: legacyEndpoint,
-                logger,
-                signal,
-              });
-            }
-            parts.push(duration > CHUNK_SECONDS ? `【${Math.floor(start / 60)}分${start % 60}秒起】\n${text}` : text);
-            chunks += 1;
-            if (duration <= (start + CHUNK_SECONDS) || duration === 0) break;
+            if (!existsSync(out)) throw new Error('qqbot_transcribe: 没抽出音轨（可能是无声视频）');
+            const bytes = statSync(out).size;
+            if (bytes < 1024) break; // 容器时长可能长于音轨，只有空帧头时自然结束。
+            if (bytes > MAX_CHUNK_BYTES) throw new Error('qqbot_transcribe: 音频块超过上限');
+            const data = readFileSync(out);
+            const result = asr
+              ? await transcribeAudioBuffer({ data, name: 'chunk.mp3' }, asr, logger, signal, options)
+              : { text: await transcribeViaChat(data, 'mp3', { ...options, endpoint: legacyEndpoint, logger, signal }), model };
+            if (!result.text.trim()) throw new Error('qqbot_transcribe: 模型返回空文本');
+            model = result.model;
+            const prefix = offset > 0 || duration > CHUNK_SECONDS ? `【${Math.floor(start / 60)}分${start % 60}秒起】\n` : '';
+            parts.push(prefix + result.text);
+            if (duration <= start + CHUNK_SECONDS) break;
           }
         } catch (err) {
           signal?.throwIfAborted();
-          if (chunks === 0) throw err;
-          logger.warn(`im-qqbot: 转写中断，保留前 ${chunks} 个音频块`);
+          chunkError = chunkFailure(err);
+          if (!parts.length) throw chunkError.startsWith('HTTP ') ? new Error(chunkError) : err;
+          logger.warn(`im-qqbot: 转写中断（${chunkError}），保留前 ${parts.length} 个音频块`);
         }
         if (parts.length === 0) throw new Error('qqbot_transcribe: 没抽出音轨（可能是无声视频）');
         const text = parts.join('\n\n');
         const segments = text.split('\n').filter((line) => /\d+\.\d+\s*-\s*\d+\.\d+/.test(line)).length;
-        logger.info(`im-qqbot: qqbot_transcribe ${path} → ${chunks} 块 / ${text.length} 字 (${usedModel})`);
-        const result = { text, segments, chunks, model: usedModel };
+        const chunks = parts.length;
+        logger.info(`im-qqbot: qqbot_transcribe ${chunks} 块 / ${text.length} 字 (${model})`);
+        const result = { text, segments, chunks, model };
         if (!duration) return { ...result, partial: true, incompleteReason: 'duration_unknown' };
-        const nextStartSeconds = chunks * CHUNK_SECONDS;
-        if (nextStartSeconds < duration) return { ...result, partial: true, incompleteReason: 'chunk_failed', nextStartSeconds };
+        if (chunkError) return { ...result, partial: true, incompleteReason: 'chunk_failed', chunkError, nextStartSeconds: offset + chunks * CHUNK_SECONDS };
         return result;
       } finally {
         rmSync(work, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // homedir 指向不存在的路径，免得读到本机真实 ~/.dsh/.env 里的 key
@@ -25,11 +25,11 @@ function makeImage(name = 'a.png', bytes = 1024): string {
   return path;
 }
 
-function register(): ToolDef {
+function register(cwd?: string): ToolDef {
   const registered: ToolDef[] = [];
   registerReverseImageTool({
     get: (n: string) => (n === 'tools' ? { register: (d: ToolDef) => registered.push(d) } : undefined),
-  } as never, logger as never);
+  } as never, logger as never, cwd);
   return registered[0]!;
 }
 
@@ -72,6 +72,13 @@ afterEach(() => {
 });
 
 describe('qqbot_reverse_image', () => {
+  it('从守卫使用的工作目录解析相对路径，并禁止上传请求重定向', async () => {
+    const mock = stubFetch([['trace.moe', () => json(traceMoeHit)]]);
+    const tool = register(dirname(makeImage('local.png')));
+    expect((await tool.execute({ image: ' local.png ', source: 'anime' })).found).toBe(true);
+    expect(mock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: 'error' }));
+  });
+
   it('工具名正确', () => {
     stubFetch([]);
     expect(register().name).toBe(REVERSE_IMAGE_TOOL_NAME);

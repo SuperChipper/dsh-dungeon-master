@@ -6,8 +6,8 @@ import sharp from 'sharp';
 import { dndCommand } from '../commands/dnd.ts';
 import { AdventureLibrary, validateAdventure } from './adventure.ts';
 import { CampaignStore, createCampaign, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { planFog } from './book-map.ts';
 
 const book = () => ({

@@ -101,11 +101,11 @@ export function setChatKeyResolver(fn: KeyResolver | undefined): void {
 }
 
 /** 可选凭证解析：先查 credentials 服务，再查环境变量，均无则返回 undefined */
-export async function resolveOptionalKey(ref: string): Promise<string | undefined> {
+export async function resolveOptionalKey(ref: string, resolve = keyResolver): Promise<string | undefined> {
   const trimmed = ref.trim();
   if (trimmed === '') return undefined;
-  if (keyResolver !== undefined) {
-    const value = await keyResolver(trimmed);
+  if (resolve !== undefined) {
+    const value = await resolve(trimmed);
     if (value !== undefined && value !== '') return value;
   }
   const fromEnv = process.env[trimmed];

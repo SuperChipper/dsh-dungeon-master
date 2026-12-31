@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { rollD20, rollExpression, type Roller } from './dice.ts';
-import { critExpression } from './dnd-tools.ts';
+import { critExpression } from '../plugins/dnd/dnd-tools.ts';
 
 /** 按顺序吐出固定点数的骰子 */
 function seq(...values: number[]): Roller {

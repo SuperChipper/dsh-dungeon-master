@@ -42,25 +42,23 @@ export const DEFAULT_CAMPAIGN_FS_OPS: CampaignStoreFsOps = {
 
 export type CampaignTxPhase = 'preparing' | 'committing' | 'rolling_back';
 
-export type CampaignTxRecord =
+interface CampaignTxHeader {
+  version: 1;
+  txId: string;
+  key: string;
+  phase: CampaignTxPhase;
+  startedAt: number;
+}
+
+export type CampaignTxRecord = CampaignTxHeader & (
   | {
-      version: 1;
-      txId: string;
-      key: string;
       kind: 'archive';
-      phase: CampaignTxPhase;
-      startedAt: number;
       archiveId: string;
       hasHistory: boolean;
       hasCheckpoints: boolean;
     }
   | {
-      version: 1;
-      txId: string;
-      key: string;
       kind: 'replace_new';
-      phase: CampaignTxPhase;
-      startedAt: number;
       stageNextMain: string;
       archiveCurrent: boolean;
       archiveId?: string;
@@ -72,12 +70,7 @@ export type CampaignTxRecord =
       backupLiveCheckpoints?: string;
     }
   | {
-      version: 1;
-      txId: string;
-      key: string;
       kind: 'resume_baseline';
-      phase: CampaignTxPhase;
-      startedAt: number;
       stageNextMain: string;
       stageNextCheckpoints?: string;
       backupLiveMain: string;
@@ -85,12 +78,7 @@ export type CampaignTxRecord =
       hadLiveCheckpoints: boolean;
     }
   | {
-      version: 1;
-      txId: string;
-      key: string;
       kind: 'switch_archive';
-      phase: CampaignTxPhase;
-      startedAt: number;
       targetArchiveId: string;
       targetMainSha256: string;
       hasTargetHistory: boolean;
@@ -111,7 +99,8 @@ export type CampaignTxRecord =
       backupLiveMain?: string;
       backupOrphanHistory?: string;
       backupOrphanCheckpoints?: string;
-    };
+    }
+);
 
 export interface CampaignTxRecoveryResult {
   recovered: boolean;
@@ -338,158 +327,196 @@ function txArtifactFiles(tx: CampaignTxRecord): Array<string | undefined> {
   }
 }
 
-function rollbackArchiveTx(
-  ops: CampaignStoreFsOps,
-  paths: CampaignTxPaths,
-  tx: Extract<CampaignTxRecord, { kind: 'archive' }>,
-): void {
-  const archMain = paths.archivedMainPath(tx.archiveId);
-  const archHist = paths.archivedHistoryPath(tx.archiveId);
-  const archCps = paths.archivedCheckpointsPath(tx.archiveId);
-  if (ops.existsSync(archMain) && !ops.existsSync(paths.mainPath)) {
-    safeRename(ops, archMain, paths.mainPath);
-  }
-  if (tx.hasHistory && ops.existsSync(archHist) && !ops.existsSync(paths.historyPath)) {
-    safeRename(ops, archHist, paths.historyPath);
-  }
-  if (tx.hasCheckpoints && ops.existsSync(archCps) && !ops.existsSync(paths.checkpointsPath)) {
-    safeRename(ops, archCps, paths.checkpointsPath);
-  }
-  cleanupFiles(ops, [paths.journalPath]);
+type SwitchTx = Extract<CampaignTxRecord, { kind: 'switch_archive' }>;
+
+/** 主档、历史、检查点始终按此顺序提交。主档有独立原文备份；附属文件可以直接从上一个归档恢复。 */
+function switchFiles(paths: CampaignTxPaths, tx: SwitchTx) {
+  const previous = tx.prevArchiveId;
+  return [
+    {
+      live: paths.mainPath, target: paths.archivedMainPath(tx.targetArchiveId),
+      staged: tx.stageTargetMain, backup: tx.backupTargetMain, hasTarget: true,
+      prev: previous && paths.archivedMainPath(previous), stagePrev: tx.stagePrevMain,
+      hadLive: tx.hasLive, original: tx.backupLiveMain,
+    },
+    {
+      live: paths.historyPath, target: paths.archivedHistoryPath(tx.targetArchiveId),
+      staged: tx.stageTargetHistory, backup: tx.backupTargetHistory, hasTarget: tx.hasTargetHistory,
+      prev: previous && paths.archivedHistoryPath(previous), stagePrev: tx.stagePrevHistory,
+      hadLive: tx.hasLive && tx.hasLiveHistory, original: tx.backupOrphanHistory,
+    },
+    {
+      live: paths.checkpointsPath, target: paths.archivedCheckpointsPath(tx.targetArchiveId),
+      staged: tx.stageTargetCheckpoints, backup: tx.backupTargetCheckpoints, hasTarget: tx.hasTargetCheckpoints,
+      prev: previous && paths.archivedCheckpointsPath(previous), stagePrev: tx.stagePrevCheckpoints,
+      hadLive: tx.hasLive && tx.hasLiveCheckpoints, original: tx.backupOrphanCheckpoints,
+    },
+  ];
 }
 
-function rollbackReplaceNewTx(
-  ops: CampaignStoreFsOps,
-  paths: CampaignTxPaths,
-  tx: Extract<CampaignTxRecord, { kind: 'replace_new' }>,
-): void {
-  if (tx.archiveCurrent && tx.archiveId !== undefined) {
-    const archMain = paths.archivedMainPath(tx.archiveId);
-    const archHist = paths.archivedHistoryPath(tx.archiveId);
-    const archCps = paths.archivedCheckpointsPath(tx.archiveId);
-    if (ops.existsSync(archMain)) safeRename(ops, archMain, paths.mainPath);
-    if (tx.hasLiveHistory && ops.existsSync(archHist)) safeRename(ops, archHist, paths.historyPath);
-    if (tx.hasLiveCheckpoints && ops.existsSync(archCps)) safeRename(ops, archCps, paths.checkpointsPath);
-  } else {
-    if (tx.backupLiveMain !== undefined && ops.existsSync(tx.backupLiveMain)) {
-      safeRename(ops, tx.backupLiveMain, paths.mainPath);
-    } else if (!tx.hasLiveMain && ops.existsSync(paths.mainPath)) {
-      ops.unlinkSync(paths.mainPath);
-    }
-    if (tx.backupLiveHistory !== undefined && ops.existsSync(tx.backupLiveHistory)) {
-      safeRename(ops, tx.backupLiveHistory, paths.historyPath);
-    }
-    if (tx.backupLiveCheckpoints !== undefined && ops.existsSync(tx.backupLiveCheckpoints)) {
-      safeRename(ops, tx.backupLiveCheckpoints, paths.checkpointsPath);
-    }
-  }
-  cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
+function archiveFiles(paths: CampaignTxPaths, id: string, history: boolean, checkpoints: boolean) {
+  const files = [{ live: paths.mainPath, archived: paths.archivedMainPath(id) }];
+  if (history) files.push({ live: paths.historyPath, archived: paths.archivedHistoryPath(id) });
+  if (checkpoints) files.push({ live: paths.checkpointsPath, archived: paths.archivedCheckpointsPath(id) });
+  return files;
 }
 
-function rollbackResumeBaselineTx(
-  ops: CampaignStoreFsOps,
-  paths: CampaignTxPaths,
-  tx: Extract<CampaignTxRecord, { kind: 'resume_baseline' }>,
-): void {
-  if (ops.existsSync(tx.backupLiveMain)) {
-    safeRename(ops, tx.backupLiveMain, paths.mainPath);
-  }
-  if (tx.stageNextCheckpoints !== undefined) {
-    if (tx.backupLiveCheckpoints !== undefined && ops.existsSync(tx.backupLiveCheckpoints)) {
-      safeRename(ops, tx.backupLiveCheckpoints, paths.checkpointsPath);
-    } else if (!tx.hadLiveCheckpoints && ops.existsSync(paths.checkpointsPath)) {
-      ops.unlinkSync(paths.checkpointsPath);
-    }
-  }
-  cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
+function restore(ops: CampaignStoreFsOps, from: string | undefined, live: string, removeIfMissing = false): void {
+  if (from && ops.existsSync(from)) safeRename(ops, from, live);
+  else if (removeIfMissing && ops.existsSync(live)) ops.unlinkSync(live);
 }
 
-function rollbackSwitchArchiveTx(
+/** 首次失败只撤销已成功的改动。崩溃重放没有内存记录，逐项按原有备份恢复。 */
+function rollback(
   ops: CampaignStoreFsOps,
   paths: CampaignTxPaths,
-  tx: Extract<CampaignTxRecord, { kind: 'switch_archive' }>,
-  guards?: {
-    liveMainTouched: boolean;
-    liveHistTouched: boolean;
-    liveCpsTouched: boolean;
-    targetMainUnlinked: boolean;
-    targetHistUnlinked: boolean;
-    targetCpsUnlinked: boolean;
-  },
+  tx: CampaignTxRecord,
+  touched?: Set<string>,
 ): void {
-  const targetMainPath = paths.archivedMainPath(tx.targetArchiveId);
-  const targetHistPath = paths.archivedHistoryPath(tx.targetArchiveId);
-  const targetCpsPath = paths.archivedCheckpointsPath(tx.targetArchiveId);
-  const prevMainPath = tx.prevArchiveId !== undefined ? paths.archivedMainPath(tx.prevArchiveId) : undefined;
-  const prevHistPath = tx.prevArchiveId !== undefined ? paths.archivedHistoryPath(tx.prevArchiveId) : undefined;
-  const prevCpsPath = tx.prevArchiveId !== undefined ? paths.archivedCheckpointsPath(tx.prevArchiveId) : undefined;
-
-  // 若清理目标归档过程中曾删除部分文件，先从备份无损恢复目标归档
-  if ((guards === undefined || guards.targetMainUnlinked) && !ops.existsSync(targetMainPath) && ops.existsSync(tx.backupTargetMain)) {
-    safeRename(ops, tx.backupTargetMain, targetMainPath);
-  }
-  if ((guards === undefined || guards.targetHistUnlinked) && tx.hasTargetHistory && !ops.existsSync(targetHistPath) && tx.backupTargetHistory !== undefined && ops.existsSync(tx.backupTargetHistory)) {
-    safeRename(ops, tx.backupTargetHistory, targetHistPath);
-  }
-  if ((guards === undefined || guards.targetCpsUnlinked) && tx.hasTargetCheckpoints && !ops.existsSync(targetCpsPath) && tx.backupTargetCheckpoints !== undefined && ops.existsSync(tx.backupTargetCheckpoints)) {
-    safeRename(ops, tx.backupTargetCheckpoints, targetCpsPath);
-  }
-
-  if (tx.hasLive) {
-    if ((guards === undefined || guards.liveMainTouched) && tx.backupLiveMain !== undefined && ops.existsSync(tx.backupLiveMain)) {
-      safeRename(ops, tx.backupLiveMain, paths.mainPath);
-    }
-    if (guards === undefined || guards.liveHistTouched) {
-      if (tx.hasLiveHistory) {
-        if (prevHistPath !== undefined && ops.existsSync(prevHistPath)) {
-          safeRename(ops, prevHistPath, paths.historyPath);
-        } else if (tx.stagePrevHistory !== undefined && ops.existsSync(tx.stagePrevHistory)) {
-          safeRename(ops, tx.stagePrevHistory, paths.historyPath);
+  switch (tx.kind) {
+    case 'archive':
+      for (const { live, archived } of archiveFiles(paths, tx.archiveId, tx.hasHistory, tx.hasCheckpoints)) {
+        if (!ops.existsSync(live)) restore(ops, archived, live);
+      }
+      break;
+    case 'replace_new':
+      if (tx.archiveCurrent && tx.archiveId) {
+        for (const { live, archived } of archiveFiles(paths, tx.archiveId, tx.hasLiveHistory, tx.hasLiveCheckpoints)) {
+          restore(ops, archived, live);
         }
-      } else if (ops.existsSync(paths.historyPath)) {
-        ops.unlinkSync(paths.historyPath);
+      } else {
+        restore(ops, tx.backupLiveMain, paths.mainPath, !tx.hasLiveMain);
+        restore(ops, tx.backupLiveHistory, paths.historyPath);
+        restore(ops, tx.backupLiveCheckpoints, paths.checkpointsPath);
       }
-    }
-    if (guards === undefined || guards.liveCpsTouched) {
-      if (tx.hasLiveCheckpoints) {
-        if (prevCpsPath !== undefined && ops.existsSync(prevCpsPath)) {
-          safeRename(ops, prevCpsPath, paths.checkpointsPath);
-        } else if (tx.stagePrevCheckpoints !== undefined && ops.existsSync(tx.stagePrevCheckpoints)) {
-          safeRename(ops, tx.stagePrevCheckpoints, paths.checkpointsPath);
+      break;
+    case 'resume_baseline':
+      restore(ops, tx.backupLiveMain, paths.mainPath);
+      if (tx.stageNextCheckpoints) {
+        restore(ops, tx.backupLiveCheckpoints, paths.checkpointsPath, !tx.hadLiveCheckpoints);
+      }
+      break;
+    case 'switch_archive': {
+      const files = switchFiles(paths, tx);
+      // 删掉过的目标归档先还原，再还原活动文件。
+      for (const { target, backup, hasTarget } of files) {
+        if (hasTarget && (!touched || touched.has(target)) && !ops.existsSync(target)) restore(ops, backup, target);
+      }
+      for (const { live, prev, stagePrev, hadLive, original } of files) {
+        if (touched && !touched.has(live)) continue;
+        if (!tx.hasLive || live === paths.mainPath) {
+          restore(ops, original, live, !tx.hasLive);
+        } else if (hadLive) {
+          restore(ops, prev && ops.existsSync(prev) ? prev : stagePrev, live);
+        } else if (ops.existsSync(live)) {
+          ops.unlinkSync(live);
         }
-      } else if (ops.existsSync(paths.checkpointsPath)) {
-        ops.unlinkSync(paths.checkpointsPath);
       }
-    }
-    cleanupFiles(ops, [prevMainPath, prevHistPath, prevCpsPath]);
-  } else {
-    if ((guards === undefined || guards.liveMainTouched) && ops.existsSync(paths.mainPath)) {
-      ops.unlinkSync(paths.mainPath);
-    }
-    if (guards === undefined || guards.liveHistTouched) {
-      if (tx.backupOrphanHistory !== undefined && ops.existsSync(tx.backupOrphanHistory)) {
-        safeRename(ops, tx.backupOrphanHistory, paths.historyPath);
-      } else if (ops.existsSync(paths.historyPath)) {
-        ops.unlinkSync(paths.historyPath);
-      }
-    }
-    if (guards === undefined || guards.liveCpsTouched) {
-      if (tx.backupOrphanCheckpoints !== undefined && ops.existsSync(tx.backupOrphanCheckpoints)) {
-        safeRename(ops, tx.backupOrphanCheckpoints, paths.checkpointsPath);
-      } else if (ops.existsSync(paths.checkpointsPath)) {
-        ops.unlinkSync(paths.checkpointsPath);
-      }
+      if (tx.hasLive) cleanupFiles(ops, files.map(file => file.prev));
     }
   }
-  cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
 }
 
 /**
- * 幂等恢复未完成的磁盘事务日志：
- * - `preparing` 阶段：尚未进入提交点，安全清理暂存与日志，回滚到事务前原状；
- * - `rolling_back` 阶段：回滚中途失败/崩溃，按备份幂等重放回滚并清理产物；
- * - `committing` 阶段：暂存载荷已完整落盘，按事务类型安全前向补完（并在删目标归档前校验主档确属本事务目标，若实际已回滚主档则转入安全回滚），然后移除日志。
+ * 首次提交和崩溃重放共用落盘次序。重放时跳过已完成的移动，首次提交缺暂存文件则必须报错。
+ * 仅当恢复切档时发现目标不完整才返回 false，调用方必须先回滚再清理日志。
  */
+function commit(
+  ops: CampaignStoreFsOps,
+  paths: CampaignTxPaths,
+  tx: CampaignTxRecord,
+  touched?: Set<string>,
+): boolean {
+  const replay = touched === undefined;
+  const moveStaged = (src: string, dest: string) => {
+    if (replay && !ops.existsSync(src)) return;
+    safeRename(ops, src, dest);
+    touched?.add(dest);
+  };
+  const remove = (path: string) => {
+    if (!ops.existsSync(path)) return;
+    ops.unlinkSync(path);
+    touched?.add(path);
+  };
+  const archive = (id: string, history: boolean, checkpoints: boolean) => {
+    for (const { live, archived } of archiveFiles(paths, id, history, checkpoints)) {
+      if (replay && ops.existsSync(archived)) continue;
+      if (tx.kind === 'archive' && live === paths.mainPath) {
+        if (!replay) safeRename(ops, live, archived);
+      } else if (ops.existsSync(live)) {
+        safeRename(ops, live, archived);
+      }
+    }
+  };
+
+  switch (tx.kind) {
+    case 'archive':
+      archive(tx.archiveId, tx.hasHistory, tx.hasCheckpoints);
+      break;
+    case 'replace_new':
+      if (replay && !ops.existsSync(tx.stageNextMain)) break;
+      if (tx.archiveCurrent && tx.archiveId) {
+        archive(tx.archiveId, tx.hasLiveHistory, tx.hasLiveCheckpoints);
+      } else {
+        if (tx.hasLiveHistory) remove(paths.historyPath);
+        if (tx.hasLiveCheckpoints) remove(paths.checkpointsPath);
+      }
+      safeRename(ops, tx.stageNextMain, paths.mainPath);
+      break;
+    case 'resume_baseline':
+      moveStaged(tx.stageNextMain, paths.mainPath);
+      if (tx.stageNextCheckpoints) moveStaged(tx.stageNextCheckpoints, paths.checkpointsPath);
+      break;
+    case 'switch_archive': {
+      const files = switchFiles(paths, tx);
+      const matchesTarget = () => ops.existsSync(paths.mainPath)
+        && sha256Text(ops.readFileSync(paths.mainPath, 'utf8')) === tx.targetMainSha256;
+      // 回滚可能已经还原主档而日志仍是 committing，不得把原主档误当成目标并删掉归档。
+      if (replay && !ops.existsSync(tx.stageTargetMain) && !matchesTarget()) return false;
+      if (tx.hasLive) {
+        for (const { stagePrev, prev } of files) {
+          if (stagePrev && prev) moveStaged(stagePrev, prev);
+        }
+      }
+      for (const { live, staged } of files) {
+        if (staged) moveStaged(staged, live);
+        else remove(live);
+      }
+      if (replay && (!matchesTarget() || files.some(file => file.hasTarget && !ops.existsSync(file.live)))) return false;
+      for (const { target, hasTarget } of files) if (hasTarget) remove(target);
+    }
+  }
+  return true;
+}
+
+function cleanupTx(ops: CampaignStoreFsOps, paths: CampaignTxPaths, tx: CampaignTxRecord): void {
+  cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
+}
+
+/** 准备失败只清暂存，提交失败先记录回滚；若回滚自身失败，必须保留现场给重启恢复。 */
+function executeTx(ops: CampaignStoreFsOps, paths: CampaignTxPaths, tx: CampaignTxRecord, prepare?: () => void): void {
+  try {
+    writeJournal(ops, paths, tx);
+    prepare?.();
+    tx.phase = 'committing';
+    writeJournal(ops, paths, tx);
+  } catch (err) {
+    cleanupTx(ops, paths, tx);
+    throw err;
+  }
+  const touched = new Set<string>();
+  try {
+    commit(ops, paths, tx, touched);
+  } catch (err) {
+    markRollingBack(ops, paths, tx);
+    rollback(ops, paths, tx, touched);
+    cleanupTx(ops, paths, tx);
+    throw err;
+  }
+  cleanupTx(ops, paths, tx);
+}
+
+/** 重放 v1 日志，无日志时只清理同一团的残留暂存文件。 */
 export function recoverCampaignTx(
   ops: CampaignStoreFsOps,
   paths: CampaignTxPaths,
@@ -499,164 +526,44 @@ export function recoverCampaignTx(
     cleanupStrayStageFiles(ops, paths);
     return { recovered: false };
   }
-  let parsed: unknown;
+  let tx: unknown;
   try {
-    parsed = JSON.parse(ops.readFileSync(paths.journalPath, 'utf8'));
+    tx = JSON.parse(ops.readFileSync(paths.journalPath, 'utf8'));
   } catch {
     quarantineCorruptJournal(ops, paths);
     return { recovered: false };
   }
-  if (!isCampaignTxRecord(parsed)) {
+  if (!isCampaignTxRecord(tx) || (expectedKey !== undefined && tx.key !== expectedKey)) {
     quarantineCorruptJournal(ops, paths);
     return { recovered: false };
   }
-  const tx = parsed;
-  if (expectedKey !== undefined && tx.key !== expectedKey) {
-    quarantineCorruptJournal(ops, paths);
-    return { recovered: false };
-  }
-
-  if (tx.phase === 'preparing') {
-    cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-    return { recovered: true, action: 'rolled_back' };
-  }
-
+  let action: 'rolled_back' | 'completed' = 'rolled_back';
   if (tx.phase === 'rolling_back') {
-    switch (tx.kind) {
-      case 'archive':
-        rollbackArchiveTx(ops, paths, tx);
-        return { recovered: true, action: 'rolled_back' };
-      case 'replace_new':
-        rollbackReplaceNewTx(ops, paths, tx);
-        return { recovered: true, action: 'rolled_back' };
-      case 'resume_baseline':
-        rollbackResumeBaselineTx(ops, paths, tx);
-        return { recovered: true, action: 'rolled_back' };
-      case 'switch_archive':
-        rollbackSwitchArchiveTx(ops, paths, tx);
-        return { recovered: true, action: 'rolled_back' };
-    }
-  }
-
-  switch (tx.kind) {
-    case 'archive': {
-      const archMain = paths.archivedMainPath(tx.archiveId);
-      const archHist = paths.archivedHistoryPath(tx.archiveId);
-      const archCps = paths.archivedCheckpointsPath(tx.archiveId);
-      if (ops.existsSync(paths.mainPath) && !ops.existsSync(archMain)) {
-        cleanupFiles(ops, [paths.journalPath]);
-        return { recovered: true, action: 'rolled_back' };
-      }
-      if (tx.hasHistory && ops.existsSync(paths.historyPath) && !ops.existsSync(archHist)) {
-        safeRename(ops, paths.historyPath, archHist);
-      }
-      if (tx.hasCheckpoints && ops.existsSync(paths.checkpointsPath) && !ops.existsSync(archCps)) {
-        safeRename(ops, paths.checkpointsPath, archCps);
-      }
-      cleanupFiles(ops, [paths.journalPath]);
-      return { recovered: true, action: 'completed' };
-    }
-
-    case 'replace_new': {
-      if (ops.existsSync(tx.stageNextMain)) {
-        if (tx.archiveCurrent && tx.archiveId !== undefined) {
-          const archMain = paths.archivedMainPath(tx.archiveId);
-          const archHist = paths.archivedHistoryPath(tx.archiveId);
-          const archCps = paths.archivedCheckpointsPath(tx.archiveId);
-          if (ops.existsSync(paths.mainPath) && !ops.existsSync(archMain)) {
-            safeRename(ops, paths.mainPath, archMain);
-          }
-          if (tx.hasLiveHistory && ops.existsSync(paths.historyPath) && !ops.existsSync(archHist)) {
-            safeRename(ops, paths.historyPath, archHist);
-          }
-          if (tx.hasLiveCheckpoints && ops.existsSync(paths.checkpointsPath) && !ops.existsSync(archCps)) {
-            safeRename(ops, paths.checkpointsPath, archCps);
-          }
-        } else {
-          if (tx.hasLiveHistory && ops.existsSync(paths.historyPath)) ops.unlinkSync(paths.historyPath);
-          if (tx.hasLiveCheckpoints && ops.existsSync(paths.checkpointsPath)) ops.unlinkSync(paths.checkpointsPath);
-        }
-        safeRename(ops, tx.stageNextMain, paths.mainPath);
-      }
-      cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-      return { recovered: true, action: 'completed' };
-    }
-
-    case 'resume_baseline': {
-      if (ops.existsSync(tx.stageNextMain)) {
-        safeRename(ops, tx.stageNextMain, paths.mainPath);
-      }
-      if (tx.stageNextCheckpoints !== undefined && ops.existsSync(tx.stageNextCheckpoints)) {
-        safeRename(ops, tx.stageNextCheckpoints, paths.checkpointsPath);
-      }
-      cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-      return { recovered: true, action: 'completed' };
-    }
-
-    case 'switch_archive': {
-      // 防御极窄窗口：若进程在回滚已还原主档、但尚未落盘 rolling_back 日志时崩溃，
-      // 此时 stageTargetMain 已不在且 live 主档内容并不匹配本 tx 目标哈希 → 转入安全回滚，绝不误删目标归档！
-      if (!ops.existsSync(tx.stageTargetMain)) {
-        const liveMatchesTarget = ops.existsSync(paths.mainPath)
-          && sha256Text(ops.readFileSync(paths.mainPath, 'utf8')) === tx.targetMainSha256;
-        if (!liveMatchesTarget) {
-          markRollingBack(ops, paths, tx);
-          rollbackSwitchArchiveTx(ops, paths, tx);
-          return { recovered: true, action: 'rolled_back' };
-        }
-      }
-
-      if (tx.hasLive && tx.prevArchiveId !== undefined) {
-        if (tx.stagePrevMain !== undefined && ops.existsSync(tx.stagePrevMain)) {
-          safeRename(ops, tx.stagePrevMain, paths.archivedMainPath(tx.prevArchiveId));
-        }
-        if (tx.stagePrevHistory !== undefined && ops.existsSync(tx.stagePrevHistory)) {
-          safeRename(ops, tx.stagePrevHistory, paths.archivedHistoryPath(tx.prevArchiveId));
-        }
-        if (tx.stagePrevCheckpoints !== undefined && ops.existsSync(tx.stagePrevCheckpoints)) {
-          safeRename(ops, tx.stagePrevCheckpoints, paths.archivedCheckpointsPath(tx.prevArchiveId));
-        }
-      }
-      if (ops.existsSync(tx.stageTargetMain)) {
-        safeRename(ops, tx.stageTargetMain, paths.mainPath);
-      }
-      if (tx.stageTargetHistory !== undefined) {
-        if (ops.existsSync(tx.stageTargetHistory)) {
-          safeRename(ops, tx.stageTargetHistory, paths.historyPath);
-        }
-      } else if (ops.existsSync(paths.historyPath)) {
-        ops.unlinkSync(paths.historyPath);
-      }
-      if (tx.stageTargetCheckpoints !== undefined) {
-        if (ops.existsSync(tx.stageTargetCheckpoints)) {
-          safeRename(ops, tx.stageTargetCheckpoints, paths.checkpointsPath);
-        }
-      } else if (ops.existsSync(paths.checkpointsPath)) {
-        ops.unlinkSync(paths.checkpointsPath);
-      }
-
-      // 删目标归档前再次校验目标主档内容与附属文件均确已就位
-      const liveReady = ops.existsSync(paths.mainPath)
-        && sha256Text(ops.readFileSync(paths.mainPath, 'utf8')) === tx.targetMainSha256
-        && (!tx.hasTargetHistory || ops.existsSync(paths.historyPath))
-        && (!tx.hasTargetCheckpoints || ops.existsSync(paths.checkpointsPath));
-      if (!liveReady) {
+    rollback(ops, paths, tx);
+  } else if (tx.phase === 'committing') {
+    // 归档的主档尚未移动时，原文件均完好，仅清理日志。
+    const untouched = tx.kind === 'archive' && ops.existsSync(paths.mainPath) && !ops.existsSync(paths.archivedMainPath(tx.archiveId));
+    if (!untouched) {
+      if (commit(ops, paths, tx)) action = 'completed';
+      else {
         markRollingBack(ops, paths, tx);
-        rollbackSwitchArchiveTx(ops, paths, tx);
-        return { recovered: true, action: 'rolled_back' };
+        rollback(ops, paths, tx);
       }
-
-      const targetMain = paths.archivedMainPath(tx.targetArchiveId);
-      const targetHist = paths.archivedHistoryPath(tx.targetArchiveId);
-      const targetCps = paths.archivedCheckpointsPath(tx.targetArchiveId);
-      if (ops.existsSync(targetMain)) ops.unlinkSync(targetMain);
-      if (tx.hasTargetHistory && ops.existsSync(targetHist)) ops.unlinkSync(targetHist);
-      if (tx.hasTargetCheckpoints && ops.existsSync(targetCps)) ops.unlinkSync(targetCps);
-
-      cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-      return { recovered: true, action: 'completed' };
     }
   }
+  cleanupTx(ops, paths, tx);
+  return { recovered: true, action };
+}
+
+function copyToStage(ops: CampaignStoreFsOps, src: string, stage?: string, backup?: string): void {
+  if (!stage) return;
+  const text = ops.readFileSync(src, 'utf8');
+  ops.writeTextAtomic(stage, text);
+  if (backup) ops.writeTextAtomic(backup, text);
+}
+
+function journal<K extends CampaignTxRecord['kind']>(kind: K, key: string, startedAt: number) {
+  return { version: 1, txId: randomUUID(), key, kind, phase: 'preparing', startedAt } as const;
 }
 
 export function executeArchiveTx(
@@ -668,51 +575,14 @@ export function executeArchiveTx(
   recoverCampaignTx(ops, paths, key);
   if (!ops.existsSync(paths.mainPath)) return undefined;
 
-  const txId = randomUUID();
   const archiveId = allocateArchiveId(ops, paths, now);
-  const archMain = paths.archivedMainPath(archiveId);
-  const archHist = paths.archivedHistoryPath(archiveId);
-  const archCps = paths.archivedCheckpointsPath(archiveId);
-  const hasHistory = ops.existsSync(paths.historyPath);
-  const hasCheckpoints = ops.existsSync(paths.checkpointsPath);
-
-  const tx: Extract<CampaignTxRecord, { kind: 'archive' }> = {
-    version: 1,
-    txId,
-    key,
-    kind: 'archive',
-    phase: 'preparing',
-    startedAt: now,
+  executeTx(ops, paths, {
+    ...journal('archive', key, now),
     archiveId,
-    hasHistory,
-    hasCheckpoints,
-  };
-
-  try {
-    writeJournal(ops, paths, tx);
-    tx.phase = 'committing';
-    writeJournal(ops, paths, tx);
-  } catch (err) {
-    cleanupFiles(ops, [paths.journalPath]);
-    throw err;
-  }
-
-  try {
-    safeRename(ops, paths.mainPath, archMain);
-    if (hasHistory && ops.existsSync(paths.historyPath)) {
-      safeRename(ops, paths.historyPath, archHist);
-    }
-    if (hasCheckpoints && ops.existsSync(paths.checkpointsPath)) {
-      safeRename(ops, paths.checkpointsPath, archCps);
-    }
-    cleanupFiles(ops, [paths.journalPath]);
-    return { path: archMain, archiveId };
-  } catch (err) {
-    markRollingBack(ops, paths, tx);
-    // 回滚必须全部成功才清理 journal，任何一步再失败则保留日志供恢复
-    rollbackArchiveTx(ops, paths, tx);
-    throw err;
-  }
+    hasHistory: ops.existsSync(paths.historyPath),
+    hasCheckpoints: ops.existsSync(paths.checkpointsPath),
+  });
+  return { path: paths.archivedMainPath(archiveId), archiveId };
 }
 
 export function executeReplaceNewTx(
@@ -723,81 +593,34 @@ export function executeReplaceNewTx(
   options: { archiveCurrent?: boolean; now: number },
 ): { archivedPath?: string; archiveId?: string } {
   recoverCampaignTx(ops, paths, key);
-
-  const txId = randomUUID();
+  const meta = journal('replace_new', key, options.now);
   const hasLiveMain = ops.existsSync(paths.mainPath);
   const hasLiveHistory = ops.existsSync(paths.historyPath);
   const hasLiveCheckpoints = ops.existsSync(paths.checkpointsPath);
   const archiveCurrent = hasLiveMain && (options.archiveCurrent ?? true);
   const archiveId = archiveCurrent ? allocateArchiveId(ops, paths, options.now) : undefined;
-  const stageNextMain = stageFile(paths, txId, 'next-main');
-  const backupLiveMain = !archiveCurrent && hasLiveMain ? stageFile(paths, txId, 'backup-main') : undefined;
-  const backupLiveHistory = !archiveCurrent && hasLiveHistory ? stageFile(paths, txId, 'backup-hist') : undefined;
-  const backupLiveCheckpoints = !archiveCurrent && hasLiveCheckpoints ? stageFile(paths, txId, 'backup-cps') : undefined;
-
-  const tx: Extract<CampaignTxRecord, { kind: 'replace_new' }> = {
-    version: 1,
-    txId,
-    key,
-    kind: 'replace_new',
-    phase: 'preparing',
-    startedAt: options.now,
-    stageNextMain,
+  const backup = (present: boolean, role: string) => !archiveCurrent && present
+    ? stageFile(paths, meta.txId, role)
+    : undefined;
+  const tx: CampaignTxRecord = {
+    ...meta,
+    stageNextMain: stageFile(paths, meta.txId, 'next-main'),
     archiveCurrent,
-    ...(archiveId !== undefined ? { archiveId } : {}),
+    archiveId,
     hasLiveMain,
     hasLiveHistory,
     hasLiveCheckpoints,
-    ...(backupLiveMain !== undefined ? { backupLiveMain } : {}),
-    ...(backupLiveHistory !== undefined ? { backupLiveHistory } : {}),
-    ...(backupLiveCheckpoints !== undefined ? { backupLiveCheckpoints } : {}),
+    backupLiveMain: backup(hasLiveMain, 'backup-main'),
+    backupLiveHistory: backup(hasLiveHistory, 'backup-hist'),
+    backupLiveCheckpoints: backup(hasLiveCheckpoints, 'backup-cps'),
   };
-
-  try {
-    // 先写 preparing 日志再落暂存文件，确保崩溃后一定能靠日志清干净
-    writeJournal(ops, paths, tx);
-    ops.writeJsonAtomic(stageNextMain, nextCampaign, { indent: 2, trailingNewline: true });
-    if (backupLiveMain !== undefined) {
-      ops.writeTextAtomic(backupLiveMain, ops.readFileSync(paths.mainPath, 'utf8'));
-    }
-    if (backupLiveHistory !== undefined) {
-      ops.writeTextAtomic(backupLiveHistory, ops.readFileSync(paths.historyPath, 'utf8'));
-    }
-    if (backupLiveCheckpoints !== undefined) {
-      ops.writeTextAtomic(backupLiveCheckpoints, ops.readFileSync(paths.checkpointsPath, 'utf8'));
-    }
-    tx.phase = 'committing';
-    writeJournal(ops, paths, tx);
-  } catch (err) {
-    cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-    throw err;
-  }
-
-  const archMain = archiveId !== undefined ? paths.archivedMainPath(archiveId) : undefined;
-  const archHist = archiveId !== undefined ? paths.archivedHistoryPath(archiveId) : undefined;
-  const archCps = archiveId !== undefined ? paths.archivedCheckpointsPath(archiveId) : undefined;
-
-  try {
-    if (archiveCurrent && archMain !== undefined && archHist !== undefined && archCps !== undefined) {
-      if (ops.existsSync(paths.mainPath)) safeRename(ops, paths.mainPath, archMain);
-      if (hasLiveHistory && ops.existsSync(paths.historyPath)) safeRename(ops, paths.historyPath, archHist);
-      if (hasLiveCheckpoints && ops.existsSync(paths.checkpointsPath)) safeRename(ops, paths.checkpointsPath, archCps);
-    } else {
-      if (hasLiveHistory && ops.existsSync(paths.historyPath)) ops.unlinkSync(paths.historyPath);
-      if (hasLiveCheckpoints && ops.existsSync(paths.checkpointsPath)) ops.unlinkSync(paths.checkpointsPath);
-    }
-    safeRename(ops, stageNextMain, paths.mainPath);
-    cleanupFiles(ops, [backupLiveMain, backupLiveHistory, backupLiveCheckpoints, paths.journalPath]);
-    return {
-      ...(archMain !== undefined ? { archivedPath: archMain } : {}),
-      ...(archiveId !== undefined ? { archiveId } : {}),
-    };
-  } catch (err) {
-    markRollingBack(ops, paths, tx);
-    // 回滚全部成功才清除 backup 与 journal；回滚自身失败则保留日志与备份以便恢复
-    rollbackReplaceNewTx(ops, paths, tx);
-    throw err;
-  }
+  executeTx(ops, paths, tx, () => {
+    ops.writeJsonAtomic(tx.stageNextMain, nextCampaign, { indent: 2, trailingNewline: true });
+    copyToStage(ops, paths.mainPath, tx.backupLiveMain);
+    copyToStage(ops, paths.historyPath, tx.backupLiveHistory);
+    copyToStage(ops, paths.checkpointsPath, tx.backupLiveCheckpoints);
+  });
+  return archiveId ? { archivedPath: paths.archivedMainPath(archiveId), archiveId } : {};
 }
 
 export function executeResumeBaselineTx(
@@ -811,57 +634,23 @@ export function executeResumeBaselineTx(
     nextCheckpoints?: unknown;
   },
 ): void {
-  const txId = randomUUID();
-  const stageNextMain = stageFile(paths, txId, 'next-main');
-  const stageNextCheckpoints = params.nextCheckpoints !== undefined ? stageFile(paths, txId, 'next-cps') : undefined;
-  const backupLiveMain = stageFile(paths, txId, 'backup-main');
+  const meta = journal('resume_baseline', key, params.now);
   const hadLiveCheckpoints = ops.existsSync(paths.checkpointsPath);
-  const backupLiveCheckpoints = stageNextCheckpoints !== undefined && hadLiveCheckpoints
-    ? stageFile(paths, txId, 'backup-cps')
-    : undefined;
-
-  const tx: Extract<CampaignTxRecord, { kind: 'resume_baseline' }> = {
-    version: 1,
-    txId,
-    key,
-    kind: 'resume_baseline',
-    phase: 'preparing',
-    startedAt: params.now,
-    stageNextMain,
-    ...(stageNextCheckpoints !== undefined ? { stageNextCheckpoints } : {}),
-    backupLiveMain,
-    ...(backupLiveCheckpoints !== undefined ? { backupLiveCheckpoints } : {}),
+  const updateCheckpoints = params.nextCheckpoints !== undefined;
+  const tx: CampaignTxRecord = {
+    ...meta,
+    stageNextMain: stageFile(paths, meta.txId, 'next-main'),
+    stageNextCheckpoints: updateCheckpoints ? stageFile(paths, meta.txId, 'next-cps') : undefined,
+    backupLiveMain: stageFile(paths, meta.txId, 'backup-main'),
+    backupLiveCheckpoints: updateCheckpoints && hadLiveCheckpoints ? stageFile(paths, meta.txId, 'backup-cps') : undefined,
     hadLiveCheckpoints,
   };
-
-  try {
-    writeJournal(ops, paths, tx);
-    ops.writeJsonAtomic(stageNextMain, params.nextCampaign, { indent: 2, trailingNewline: true });
-    if (stageNextCheckpoints !== undefined) {
-      ops.writeJsonAtomic(stageNextCheckpoints, params.nextCheckpoints);
-    }
-    ops.writeTextAtomic(backupLiveMain, params.rawLiveMain);
-    if (backupLiveCheckpoints !== undefined) {
-      ops.writeTextAtomic(backupLiveCheckpoints, ops.readFileSync(paths.checkpointsPath, 'utf8'));
-    }
-    tx.phase = 'committing';
-    writeJournal(ops, paths, tx);
-  } catch (err) {
-    cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-    throw err;
-  }
-
-  try {
-    safeRename(ops, stageNextMain, paths.mainPath);
-    if (stageNextCheckpoints !== undefined) {
-      safeRename(ops, stageNextCheckpoints, paths.checkpointsPath);
-    }
-    cleanupFiles(ops, [backupLiveMain, backupLiveCheckpoints, paths.journalPath]);
-  } catch (err) {
-    markRollingBack(ops, paths, tx);
-    rollbackResumeBaselineTx(ops, paths, tx);
-    throw err;
-  }
+  executeTx(ops, paths, tx, () => {
+    ops.writeJsonAtomic(tx.stageNextMain, params.nextCampaign, { indent: 2, trailingNewline: true });
+    if (tx.stageNextCheckpoints) ops.writeJsonAtomic(tx.stageNextCheckpoints, params.nextCheckpoints);
+    ops.writeTextAtomic(tx.backupLiveMain, params.rawLiveMain);
+    copyToStage(ops, paths.checkpointsPath, tx.backupLiveCheckpoints);
+  });
 }
 
 export function executeSwitchArchiveTx(
@@ -876,177 +665,55 @@ export function executeSwitchArchiveTx(
     archivedLiveCampaign?: unknown;
   },
 ): { prevArchiveId?: string } {
-  const txId = randomUUID();
-  const targetMainPath = paths.archivedMainPath(params.targetArchiveId);
-  const targetHistPath = paths.archivedHistoryPath(params.targetArchiveId);
-  const targetCpsPath = paths.archivedCheckpointsPath(params.targetArchiveId);
-  const hasTargetHistory = ops.existsSync(targetHistPath);
-  const hasTargetCheckpoints = ops.existsSync(targetCpsPath);
-
+  const meta = journal('switch_archive', key, params.now);
+  const stage = (role: string) => stageFile(paths, meta.txId, role);
+  const { targetArchiveId, hasLive } = params;
+  const targetHist = paths.archivedHistoryPath(targetArchiveId);
+  const targetCps = paths.archivedCheckpointsPath(targetArchiveId);
+  const hasTargetHistory = ops.existsSync(targetHist);
+  const hasTargetCheckpoints = ops.existsSync(targetCps);
   const hasLiveHistory = ops.existsSync(paths.historyPath);
   const hasLiveCheckpoints = ops.existsSync(paths.checkpointsPath);
-  const prevArchiveId = params.hasLive
-    ? allocateArchiveId(ops, paths, params.now, params.targetArchiveId)
-    : undefined;
-
+  const prevArchiveId = hasLive ? allocateArchiveId(ops, paths, params.now, targetArchiveId) : undefined;
   const serializedRestored = `${JSON.stringify(params.restoredCampaign, null, 2)}\n`;
-  const targetMainSha256 = sha256Text(serializedRestored);
-
-  const stageTargetMain = stageFile(paths, txId, 'target-main');
-  const stageTargetHistory = hasTargetHistory ? stageFile(paths, txId, 'target-hist') : undefined;
-  const stageTargetCheckpoints = hasTargetCheckpoints ? stageFile(paths, txId, 'target-cps') : undefined;
-  const backupTargetMain = stageFile(paths, txId, 'backup-target-main');
-  const backupTargetHistory = hasTargetHistory ? stageFile(paths, txId, 'backup-target-hist') : undefined;
-  const backupTargetCheckpoints = hasTargetCheckpoints ? stageFile(paths, txId, 'backup-target-cps') : undefined;
-
-  const stagePrevMain = params.hasLive ? stageFile(paths, txId, 'prev-main') : undefined;
-  const stagePrevHistory = params.hasLive && hasLiveHistory ? stageFile(paths, txId, 'prev-hist') : undefined;
-  const stagePrevCheckpoints = params.hasLive && hasLiveCheckpoints ? stageFile(paths, txId, 'prev-cps') : undefined;
-  const backupLiveMain = params.hasLive ? stageFile(paths, txId, 'backup-live-main') : undefined;
-  const backupOrphanHistory = !params.hasLive && hasLiveHistory ? stageFile(paths, txId, 'backup-orphan-hist') : undefined;
-  const backupOrphanCheckpoints = !params.hasLive && hasLiveCheckpoints ? stageFile(paths, txId, 'backup-orphan-cps') : undefined;
-
-  const tx: Extract<CampaignTxRecord, { kind: 'switch_archive' }> = {
-    version: 1,
-    txId,
-    key,
-    kind: 'switch_archive',
-    phase: 'preparing',
-    startedAt: params.now,
-    targetArchiveId: params.targetArchiveId,
-    targetMainSha256,
+  const tx: SwitchTx = {
+    ...meta,
+    targetArchiveId,
+    targetMainSha256: sha256Text(serializedRestored),
     hasTargetHistory,
     hasTargetCheckpoints,
-    stageTargetMain,
-    ...(stageTargetHistory !== undefined ? { stageTargetHistory } : {}),
-    ...(stageTargetCheckpoints !== undefined ? { stageTargetCheckpoints } : {}),
-    backupTargetMain,
-    ...(backupTargetHistory !== undefined ? { backupTargetHistory } : {}),
-    ...(backupTargetCheckpoints !== undefined ? { backupTargetCheckpoints } : {}),
-    hasLive: params.hasLive,
-    ...(prevArchiveId !== undefined ? { prevArchiveId } : {}),
+    stageTargetMain: stage('target-main'),
+    stageTargetHistory: hasTargetHistory ? stage('target-hist') : undefined,
+    stageTargetCheckpoints: hasTargetCheckpoints ? stage('target-cps') : undefined,
+    backupTargetMain: stage('backup-target-main'),
+    backupTargetHistory: hasTargetHistory ? stage('backup-target-hist') : undefined,
+    backupTargetCheckpoints: hasTargetCheckpoints ? stage('backup-target-cps') : undefined,
+    hasLive,
+    prevArchiveId,
     hasLiveHistory,
     hasLiveCheckpoints,
-    ...(stagePrevMain !== undefined ? { stagePrevMain } : {}),
-    ...(stagePrevHistory !== undefined ? { stagePrevHistory } : {}),
-    ...(stagePrevCheckpoints !== undefined ? { stagePrevCheckpoints } : {}),
-    ...(backupLiveMain !== undefined ? { backupLiveMain } : {}),
-    ...(backupOrphanHistory !== undefined ? { backupOrphanHistory } : {}),
-    ...(backupOrphanCheckpoints !== undefined ? { backupOrphanCheckpoints } : {}),
+    stagePrevMain: hasLive ? stage('prev-main') : undefined,
+    stagePrevHistory: hasLive && hasLiveHistory ? stage('prev-hist') : undefined,
+    stagePrevCheckpoints: hasLive && hasLiveCheckpoints ? stage('prev-cps') : undefined,
+    backupLiveMain: hasLive ? stage('backup-live-main') : undefined,
+    backupOrphanHistory: !hasLive && hasLiveHistory ? stage('backup-orphan-hist') : undefined,
+    backupOrphanCheckpoints: !hasLive && hasLiveCheckpoints ? stage('backup-orphan-cps') : undefined,
   };
 
-  try {
-    writeJournal(ops, paths, tx);
-    ops.writeTextAtomic(stageTargetMain, serializedRestored);
-    ops.writeTextAtomic(backupTargetMain, ops.readFileSync(targetMainPath, 'utf8'));
-    if (stageTargetHistory !== undefined && backupTargetHistory !== undefined) {
-      const raw = ops.readFileSync(targetHistPath, 'utf8');
-      ops.writeTextAtomic(stageTargetHistory, raw);
-      ops.writeTextAtomic(backupTargetHistory, raw);
+  executeTx(ops, paths, tx, () => {
+    ops.writeTextAtomic(tx.stageTargetMain, serializedRestored);
+    copyToStage(ops, paths.archivedMainPath(targetArchiveId), tx.backupTargetMain);
+    copyToStage(ops, targetHist, tx.stageTargetHistory, tx.backupTargetHistory);
+    copyToStage(ops, targetCps, tx.stageTargetCheckpoints, tx.backupTargetCheckpoints);
+    if (tx.stagePrevMain && tx.backupLiveMain) {
+      const raw = ops.readFileSync(paths.mainPath, 'utf8');
+      ops.writeTextAtomic(tx.backupLiveMain, raw);
+      // 损坏的旧主档仍以原文归档，不因无法解析而丢失。
+      if (params.archivedLiveCampaign === undefined) ops.writeTextAtomic(tx.stagePrevMain, raw);
+      else ops.writeJsonAtomic(tx.stagePrevMain, params.archivedLiveCampaign, { indent: 2, trailingNewline: true });
     }
-    if (stageTargetCheckpoints !== undefined && backupTargetCheckpoints !== undefined) {
-      const raw = ops.readFileSync(targetCpsPath, 'utf8');
-      ops.writeTextAtomic(stageTargetCheckpoints, raw);
-      ops.writeTextAtomic(backupTargetCheckpoints, raw);
-    }
-    if (params.hasLive && stagePrevMain !== undefined && backupLiveMain !== undefined) {
-      const rawLive = ops.readFileSync(paths.mainPath, 'utf8');
-      ops.writeTextAtomic(backupLiveMain, rawLive);
-      if (params.archivedLiveCampaign !== undefined) {
-        ops.writeJsonAtomic(stagePrevMain, params.archivedLiveCampaign, { indent: 2, trailingNewline: true });
-      } else {
-        // 原主档存在但解析失败时，原文保留进归档而非静默丢弃
-        ops.writeTextAtomic(stagePrevMain, rawLive);
-      }
-      if (stagePrevHistory !== undefined) {
-        ops.writeTextAtomic(stagePrevHistory, ops.readFileSync(paths.historyPath, 'utf8'));
-      }
-      if (stagePrevCheckpoints !== undefined) {
-        ops.writeTextAtomic(stagePrevCheckpoints, ops.readFileSync(paths.checkpointsPath, 'utf8'));
-      }
-    } else {
-      if (backupOrphanHistory !== undefined) {
-        ops.writeTextAtomic(backupOrphanHistory, ops.readFileSync(paths.historyPath, 'utf8'));
-      }
-      if (backupOrphanCheckpoints !== undefined) {
-        ops.writeTextAtomic(backupOrphanCheckpoints, ops.readFileSync(paths.checkpointsPath, 'utf8'));
-      }
-    }
-    tx.phase = 'committing';
-    writeJournal(ops, paths, tx);
-  } catch (err) {
-    cleanupFiles(ops, [...txArtifactFiles(tx), paths.journalPath]);
-    throw err;
-  }
-
-  const prevMainPath = prevArchiveId !== undefined ? paths.archivedMainPath(prevArchiveId) : undefined;
-  const prevHistPath = prevArchiveId !== undefined ? paths.archivedHistoryPath(prevArchiveId) : undefined;
-  const prevCpsPath = prevArchiveId !== undefined ? paths.archivedCheckpointsPath(prevArchiveId) : undefined;
-
-  const guards = {
-    liveMainTouched: false,
-    liveHistTouched: false,
-    liveCpsTouched: false,
-    targetMainUnlinked: false,
-    targetHistUnlinked: false,
-    targetCpsUnlinked: false,
-  };
-
-  try {
-    // 1) 把上一份主档与附属历史/检查点暂存迁入正式归档位
-    if (params.hasLive && stagePrevMain !== undefined && prevMainPath !== undefined && prevHistPath !== undefined && prevCpsPath !== undefined) {
-      safeRename(ops, stagePrevMain, prevMainPath);
-      if (stagePrevHistory !== undefined) safeRename(ops, stagePrevHistory, prevHistPath);
-      if (stagePrevCheckpoints !== undefined) safeRename(ops, stagePrevCheckpoints, prevCpsPath);
-    }
-
-    // 2) 把目标归档主档与附属历史/检查点完整迁入活动主位置（裸归档则清理旧残留）
-    safeRename(ops, stageTargetMain, paths.mainPath);
-    guards.liveMainTouched = true;
-    if (stageTargetHistory !== undefined) {
-      safeRename(ops, stageTargetHistory, paths.historyPath);
-      guards.liveHistTouched = true;
-    } else if (ops.existsSync(paths.historyPath)) {
-      ops.unlinkSync(paths.historyPath);
-      guards.liveHistTouched = true;
-    }
-    if (stageTargetCheckpoints !== undefined) {
-      safeRename(ops, stageTargetCheckpoints, paths.checkpointsPath);
-      guards.liveCpsTouched = true;
-    } else if (ops.existsSync(paths.checkpointsPath)) {
-      ops.unlinkSync(paths.checkpointsPath);
-      guards.liveCpsTouched = true;
-    }
-
-    // 3) 仅在目标主档、history、checkpoints 全数就位后，才删除目标归档文件
-    if (ops.existsSync(targetMainPath)) {
-      ops.unlinkSync(targetMainPath);
-      guards.targetMainUnlinked = true;
-    }
-    if (hasTargetHistory && ops.existsSync(targetHistPath)) {
-      ops.unlinkSync(targetHistPath);
-      guards.targetHistUnlinked = true;
-    }
-    if (hasTargetCheckpoints && ops.existsSync(targetCpsPath)) {
-      ops.unlinkSync(targetCpsPath);
-      guards.targetCpsUnlinked = true;
-    }
-
-    // 4) 清理备份与事务日志
-    cleanupFiles(ops, [
-      backupTargetMain,
-      backupTargetHistory,
-      backupTargetCheckpoints,
-      backupLiveMain,
-      backupOrphanHistory,
-      backupOrphanCheckpoints,
-      paths.journalPath,
-    ]);
-    return { ...(prevArchiveId !== undefined ? { prevArchiveId } : {}) };
-  } catch (err) {
-    markRollingBack(ops, paths, tx);
-    // 只有回滚完全成功才清除备份与日志；回滚自身再遇异常时保留全部现场产物供后续恢复
-    rollbackSwitchArchiveTx(ops, paths, tx, guards);
-    throw err;
-  }
+    copyToStage(ops, paths.historyPath, tx.stagePrevHistory ?? tx.backupOrphanHistory);
+    copyToStage(ops, paths.checkpointsPath, tx.stagePrevCheckpoints ?? tx.backupOrphanCheckpoints);
+  });
+  return prevArchiveId ? { prevArchiveId } : {};
 }

@@ -5,12 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readPrepQueueFile } from './adaptation.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, playerStatus, setCharacterAbsent, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { preparationLines } from './session-recovery.ts';
-import { DndToolScope, PAUSED_DND_TOOLS } from './tool-scope.ts';
+import { DndToolScope, PAUSED_DND_TOOLS } from '../plugins/dnd/tool-scope.ts';
 import { CONSULT_READONLY_TOOLS, type DndToolDefinition, type DndToolView } from './tool-views.ts';
-import { createConsultToolGuard } from '../gateway/dnd-wiring.ts';
+import { createConsultToolGuard } from '../plugins/dnd/index.ts';
 
 const tempDirs: string[] = [];
 

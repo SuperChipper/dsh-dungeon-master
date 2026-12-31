@@ -1,3 +1,4 @@
+import { ACK } from '../shared/interaction.ts';
 import { randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm';
@@ -14,7 +15,6 @@ const FEATURES = {
 } as const;
 export type GroupAccessFeature = keyof typeof FEATURES;
 const TTL_MS = 10 * 60 * 1000;
-const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 type Op = 'grant' | 'revoke';
 interface AccessArgs { action: 'status' | Op; group?: string }
 interface Pending {

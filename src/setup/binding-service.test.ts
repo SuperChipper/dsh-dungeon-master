@@ -169,7 +169,7 @@ describe('BindingService', () => {
     const timeout = new AbortController();
     const spy = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(timeout.signal);
     const save = vi.fn(() => ({ persisted: false as const, error: '写入失败' }));
-    const { service } = createService(fake, { save });
+    const { service } = createService(fake, { save, hasPanel: () => true });
     try {
       const result = service.start();
       fake.latest.callbacks.onSuccess([sample]);
@@ -199,7 +199,7 @@ describe('BindingService', () => {
   it('写入失败后可以重新扫码，卸载清除旧授权且不再写入', async () => {
     const fake = new FakeConnect();
     const save = vi.fn(() => ({ persisted: false as const, error: '写入失败' }));
-    const { service } = createService(fake, { save });
+    const { service } = createService(fake, { save, hasPanel: () => true });
     const result = service.start();
     fake.latest.callbacks.onSuccess([sample]);
     await flush();
@@ -217,6 +217,72 @@ describe('BindingService', () => {
     expect(service.retrySave(latest.requestId)).toBe(false);
     await expect(result).resolves.toBeNull();
     expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it('纯终端写入失败立即报错并退出，不空等、不自动重扫', async () => {
+    const fake = new FakeConnect();
+    const save = vi.fn(() => ({ persisted: false as const, error: '写入失败' }));
+    const { service } = createService(fake, { save, hasPanel: () => false });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = service.start();
+      fake.latest.callbacks.onSuccess([sample]);
+      await expect(result).resolves.toBeNull();
+      expect(service.wireState()).toEqual({ phase: 'failed', reason: '写入失败' });
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('写入失败'));
+      expect(service.start()).toBe(result);
+      expect(save).toHaveBeenCalledOnce();
+      expect(fake.sessions).toHaveLength(1);
+    } finally { error.mockRestore(); service.dispose(); }
+  });
+
+  it('面板晚到后仅重启一个扫码任务，已保存或卸载不得重启', async () => {
+    const fake = new FakeConnect();
+    let panel = false;
+    const save = vi.fn(() => ({ persisted: true as const }));
+    const { service } = createService(fake, { save, hasPanel: () => panel });
+    const old = service.start();
+    fake.latest.callbacks.onFailure(new Error('连接失败'));
+    await expect(old).resolves.toBeNull();
+    panel = true;
+    expect(service.refresh('stale')).toBe(false);
+    expect(service.refresh()).toBe(true);
+    expect(service.refresh()).toBe(false);
+    const restarted = service.start();
+    expect(restarted).not.toBe(old);
+    await flush();
+    expect(fake.sessions).toHaveLength(2);
+    fake.latest.callbacks.onSuccess([sample]);
+    await expect(restarted).resolves.toBeNull();
+    expect(save).toHaveBeenCalledExactlyOnceWith(sample);
+    expect(service.refresh()).toBe(false);
+    service.dispose();
+    expect(service.refresh()).toBe(false);
+  });
+
+  it('晚到重扫的同一时刻卸载，待启动的任务不再连接', async () => {
+    const fake = new FakeConnect();
+    const { service } = createService(fake);
+    const old = service.start();
+    fake.latest.callbacks.onFailure(new Error('连接失败'));
+    await old;
+    expect(service.refresh()).toBe(true);
+    service.dispose();
+    await expect(service.start()).resolves.toBeNull();
+    expect(fake.sessions).toHaveLength(1);
+  });
+
+  it('无 profile 时原网关仍能拿到晚到面板重试得到的临时凭据', async () => {
+    const fake = new FakeConnect();
+    const { service } = createService(fake, { hasPanel: () => false });
+    const result = service.start(true);
+    fake.latest.callbacks.onFailure(new Error('连接失败'));
+    await flush();
+    expect(service.refresh()).toBe(true);
+    await flush();
+    fake.latest.callbacks.onSuccess([sample]);
+    await expect(result).resolves.toEqual(sample);
+    expect(service.refresh()).toBe(false);
   });
 
   it('普通扫码失败后通过绑定页重新取码，无需刷新浏览器或重载插件', async () => {

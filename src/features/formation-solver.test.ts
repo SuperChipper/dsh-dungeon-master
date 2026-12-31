@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { solveFormation, type FormationCandidate, type FormationProblem } from './formation-solver.ts';
+import { solveFormation, type FormationCandidate, type FormationProblem } from '../dnd/formation-solver.ts';
 
 function point(x: number, depth: number, anchorDistance = 0): FormationCandidate {
   return { x, y: 0, depth, anchorDistance, rankDeviation: 0, hazardous: false };

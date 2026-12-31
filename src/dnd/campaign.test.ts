@@ -33,9 +33,9 @@ import {
   visibleExits,
 } from './campaign.ts';
 import { validateDungeon } from './dungeon.ts';
-import { DndService } from './dnd-service.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
 import { buildMapSvg } from './map-render.ts';
-import { combatJoinHint, critExpression, diceCount, greatWeaponRoller } from './dnd-tools.ts';
+import { combatJoinHint, critExpression, diceCount, greatWeaponRoller } from '../plugins/dnd/dnd-tools.ts';
 import { rollExpression } from './dice.ts';
 import type { Adventure } from './adventure.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
@@ -326,10 +326,10 @@ describe('战斗风格、专精、魔法武器', () => {
   });
 
   it('巨武器战斗重投只重投武器骰里的 1、2，附加骰不动', () => {
-    const gwf = greatWeaponRoller(fixed(1, 7, 2, 5, 1), diceCount(critExpression('1d12')));
+    const gwf = greatWeaponRoller(fixed(1, 7, 2, 5, 1), diceCount(critExpression('1d12')), '5e');
     const r = rollExpression('2d12+3+1d6', gwf.roller);
     expect(r.total).toBe(7 + 5 + 3 + 1);
-    expect(gwf.rerolls).toEqual(['1→7', '2→5']);
+    expect(gwf.changes).toEqual(['1→7', '2→5']);
     expect(diceCount('2d6+3+1d4')).toBe(3);
   });
 });

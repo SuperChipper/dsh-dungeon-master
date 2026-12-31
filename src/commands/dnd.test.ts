@@ -1,17 +1,26 @@
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { dndCommand } from './dnd.ts';
-import { DndService } from '../dnd/dnd-service.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
 import { CampaignStore, upsertCharacter } from '../dnd/campaign.ts';
 import { AdventureLibrary } from '../dnd/adventure.ts';
+
+function commandManager(dndService: DndService, dndButtons?: { openCheckIn: unknown }) {
+  return createSessionManagerHarness({
+    dndService, dndButtons: dndButtons && { ...dndButtons, resetSession: vi.fn() },
+    sessionKey: (scope: string, id: string) => scope + ':' + id,
+    sessionIdFor: () => 'test-chat', logger: { warn: vi.fn() },
+  });
+}
 
 function setup(openCheckIn?: (...args: unknown[]) => Promise<boolean>) {
   const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-'));
   const dndService = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
   const dndButtons = openCheckIn === undefined ? undefined : { openCheckIn: vi.fn(openCheckIn) };
-  const manager = { dndService, dndButtons, sessionKey: (s: string, id: string) => `${s}:${id}` };
+  const manager = commandManager(dndService, dndButtons);
   const cmd = dndCommand({ manager, config: {} } as never);
   const run = (raw: string, kind: 'group' | 'c2c' = 'group') => cmd.handler({
     message: { kind, groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
@@ -58,13 +67,8 @@ describe('/dnd 子命令只认英文', () => {
     const dndService = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
     let nextOutcome: unknown = { status: 'handed_off' };
     const endDndSession = vi.fn(async () => nextOutcome);
-    const waitForDndTransition = vi.fn(async () => {});
-    const manager = {
-      dndService,
-      sessionKey: (s: string, id: string) => `${s}:${id}`,
-      endDndSession,
-      waitForDndTransition,
-    };
+    const manager = Object.assign(commandManager(dndService), { endDndSession });
+    const startDndSession = vi.spyOn(manager, 'startDndSession');
     const cmd = dndCommand({ manager, config: {} } as never);
     const run = (raw: string) => cmd.handler({
       message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
@@ -91,15 +95,15 @@ describe('/dnd 子命令只认英文', () => {
     nextOutcome = { status: 'error', message: '摘要过长，未保存' };
     expect(await run('end 很长')).toBe('摘要过长，未保存');
 
-    await run('start sunken-bell');
-    expect(waitForDndTransition).toHaveBeenCalledWith('group', 'G1');
+    expect(await run('start sunken-bell')).toContain('开团');
+    expect(startDndSession).toHaveBeenCalledWith(expect.objectContaining({ scope: 'group', peerId: 'G1' }));
   });
 
   it('重复 /dnd start 同模组已开团时幂等提示，不重发签到也不清暂离/托管', async () => {
     const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-idem-'));
     const dndService = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
     const openCheckIn = vi.fn(() => Promise.resolve(true));
-    const manager = { dndService, dndButtons: { openCheckIn }, sessionKey: (s: string, id: string) => `${s}:${id}` };
+    const manager = commandManager(dndService, { openCheckIn });
     const cmd = dndCommand({ manager, config: {} } as never);
     const run = (raw: string) => cmd.handler({
       message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },
@@ -113,7 +117,7 @@ describe('/dnd 子命令只认英文', () => {
     dndService.store.update(key, (c) => {
       upsertCharacter(c, { name: '卡厄斯', kind: 'pc', player: '小卡', playerId: 'U1', maxHp: 30 });
       c.characters[0]!.absent = true;
-      c.characters[0]!.delegated = { mode: 'dm', at: Date.now() };
+      c.characters[0]!.delegated = { mode: 'dm', since: Date.now() };
     });
     const beforeStartedAt = dndService.store.load(key)!.sessionStartedAt;
 
@@ -311,7 +315,7 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
   it('/dnd delegate 统一自助托管入口：查看、本人设为 DM/队友托管、同步待结算窗口、拦截陌生人并允许管理员代管', async () => {
     const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-del-'));
     const service = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
-    const manager = { dndService: service, sessionKey: (s: string, id: string) => `${s}:${id}` };
+    const manager = commandManager(service);
     const cmd = dndCommand({ manager, config: { ownerOpenid: 'ADMIN' } } as never);
     const runAs = (senderId: string, raw: string) => cmd.handler({
       message: { kind: 'group', groupOpenid: 'G1', senderId, messageId: 'M1' },
@@ -436,8 +440,8 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
     // 人工塞入一个历史裸归档（无配套 history/checkpoints）和一个损坏归档
     const legacy = structuredClone(service.store.load(key)!);
     legacy.ruleset = '5e';
-    legacy.characters = [{ name: '旧英雄', kind: 'pc', maxHp: 40, hp: 40, ac: 15, str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10, conditions: [] }];
-    writeFileSync(join(service.store.root, 'group_G1.1700000000000.json'), JSON.stringify(legacy), 'utf8');
+    const oldParty = [{ name: '旧英雄', kind: 'pc', maxHp: 40, hp: 40, ac: 15, str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10, conditions: [] }];
+    writeFileSync(join(service.store.root, 'group_G1.1700000000000.json'), JSON.stringify({ ...legacy, characters: oldParty }), 'utf8');
     writeFileSync(join(service.store.root, 'group_G1.1799999999999.json'), '{not-valid-json', 'utf8');
 
     const listed = await run('switch');
@@ -458,7 +462,7 @@ describe('/dnd map 和 DM 发的是同一张图', () => {
 function setupWithService(logger?: { warn: ReturnType<typeof vi.fn> }) {
   const root = mkdtempSync(join(tmpdir(), 'dnd-cmd-'));
   const service = new DndService({ store: new CampaignStore(join(root, 'campaigns')), library: new AdventureLibrary(), mapDir: root });
-  const manager = { dndService: service, sessionKey: (s: string, id: string) => `${s}:${id}` };
+  const manager = commandManager(service);
   const cmd = dndCommand({ manager, config: {}, ...(logger !== undefined ? { logger } : {}) } as never);
   const run = (raw: string) => cmd.handler({
     message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' },

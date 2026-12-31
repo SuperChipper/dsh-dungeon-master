@@ -1,10 +1,50 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertSafeHostname,
+  DownloadLimitError,
+  fetchSafe,
   isPrivateAddress,
+  nodeHostResolver,
   resolveHostAddresses,
   type HostResolver,
 } from './attachment.ts';
+
+describe('fetchSafe', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('按实际字节数截断并取消超限响应，不信任过小的 Content-Length', async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Uint8Array.of(1, 2, 3));
+        controller.enqueue(Uint8Array.of(4, 5, 6));
+      },
+      cancel,
+    });
+    vi.spyOn(nodeHostResolver, 'lookup').mockResolvedValue(['8.8.8.8']);
+    vi.stubGlobal('fetch', async () => new Response(body, { headers: { 'Content-Length': '2' } }));
+    await expect(fetchSafe('https://example.org/image', 5)).rejects.toBeInstanceOf(DownloadLimitError);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('允许已配置的局域网网关和公网 HTTPS 跳转，离开网关后禁止跳回私网', async () => {
+    const gatewayOrigin = 'http://127.0.0.1:8100';
+    const lookup = vi.spyOn(nodeHostResolver, 'lookup').mockImplementation(async (host) =>
+      [host === 'cdn.example.org' ? '8.8.8.8' : '127.0.0.1']);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: '/same' } }))
+      .mockResolvedValueOnce(Response.redirect('https://cdn.example.org/image'))
+      .mockResolvedValueOnce(Response.redirect('https://private.example.org/file'));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchSafe(gatewayOrigin + '/image', 10, { gatewayOrigin })).rejects.toThrow(/SSRF/);
+    expect(lookup.mock.calls).toEqual([['cdn.example.org'], ['private.example.org']]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchMock.mock.calls) expect(init.redirect).toBe('manual');
+  });
+});
 
 const resolver = (overrides: Partial<HostResolver>): HostResolver => ({
   lookup: async () => [],

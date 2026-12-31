@@ -6,6 +6,7 @@
  *   - 默认仅主人私聊、完全权限会话与允许生图群可调用；可在配置开启 allowAllGroups 放开全部群；
  *   - 仅存盘，检查或处理后由 qqbot_send_file 投递。
  */
+import { hostKeyResolver } from '../../host-adapter/index.ts';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
@@ -20,7 +21,7 @@ import {
 } from '../../config.ts';
 import { canUseImageGen } from '../../features/group-access-policy.ts';
 import type { ToolHost } from '../../gateway/tool-host.ts';
-import { fetchSafe } from '../../transport/attachment.ts';
+import { DownloadLimitError, fetchSafe } from '../../transport/attachment.ts';
 import type { Logger } from '../../types.ts';
 import { getToolRegistrar } from '../../shared/tool-registrar.ts';
 import { resolveOptionalKey } from '../../media/chat-gateway.ts';
@@ -41,10 +42,6 @@ const BACKGROUNDS = ['auto', 'transparent', 'opaque'] as const;
 type ImageBackground = (typeof BACKGROUNDS)[number];
 
 let fileSeq = 0;
-
-interface CredentialsLike {
-  resolve(ref: string): Promise<{ value: string } | undefined>;
-}
 
 interface ImageGenArgs {
   prompt: string;
@@ -115,10 +112,7 @@ async function resolveImageGenApiKey(
   const direct = config.imageGen.apiKey?.trim();
   if (direct) return direct;
   const keyRef = config.imageGen.apiKeyEnv?.trim() || 'OPENAI_API_KEY';
-  const credentials = ctx.get('credentials') as CredentialsLike | undefined;
-  const fromCreds = (await credentials?.resolve(keyRef))?.value;
-  if (fromCreds !== undefined && fromCreds !== '') return fromCreds;
-  const fallback = await resolveOptionalKey(keyRef);
+  const fallback = await resolveOptionalKey(keyRef, hostKeyResolver(ctx));
   if (fallback !== undefined && fallback !== '') return fallback;
   throw new Error(`qqbot_image_gen: 缺少 API Key，请配置 imageGen.apiKey 或凭证/环境变量 ${keyRef}`);
 }
@@ -154,23 +148,6 @@ async function readCheckedImage(absPath: string, requirePng = false): Promise<{ 
     throw new Error(`qqbot_image_gen: mask 必须是 PNG 图片，收到 ${mime}: ${absPath}`);
   }
   return { data, mime };
-}
-
-async function fetchImageUrl(
-  url: string,
-  baseUrl: string,
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<Buffer> {
-  const targetUrl = new URL(url);
-  const gatewayUrl = new URL(baseUrl);
-  // 同一中转域名（含自建局域网网关）直接按配置超时拉取；外域链接强制走 fetchSafe 防 SSRF
-  if (targetUrl.origin === gatewayUrl.origin) {
-    const resp = await fetch(targetUrl.href, { signal });
-    if (!resp.ok) throw new ImageOutputError(`下载生成图失败 (HTTP ${resp.status})`);
-    return Buffer.from(await resp.arrayBuffer());
-  }
-  return fetchSafe(url, MAX_DOWNLOAD_BYTES, { signal, timeoutMs });
 }
 
 /** 注册 qqbot_image_gen 生图工具 */
@@ -433,6 +410,7 @@ export function registerImageGenTool(
       try {
         response = await fetch(`${baseUrl}/images/${generating ? 'generations' : 'edits'}`, {
           method: 'POST',
+          redirect: 'error',
           headers: {
             authorization: `Bearer ${apiKey}`,
             ...(generating ? { 'content-type': 'application/json' } : {}),
@@ -483,7 +461,9 @@ export function registerImageGenTool(
             bytes = Buffer.from(item.b64_json, 'base64');
           } else if (typeof item.url === 'string' && item.url.trim() !== '') {
             requestSignal.throwIfAborted();
-            bytes = await fetchImageUrl(item.url.trim(), baseUrl, ig.timeoutMs || 180_000, requestSignal);
+            bytes = await fetchSafe(item.url.trim(), MAX_DOWNLOAD_BYTES, {
+              signal: requestSignal, timeoutMs: ig.timeoutMs || 180_000, gatewayOrigin: new URL(baseUrl).origin,
+            });
           } else {
             throw new ImageOutputError('未返回图片数据或链接');
           }
@@ -503,6 +483,7 @@ export function registerImageGenTool(
         } catch (err) {
           exec.signal?.throwIfAborted();
           const reason = err instanceof ImageOutputError ? err.message
+            : err instanceof DownloadLimitError ? '生成图超过 50MB 上限'
             : requestSignal.aborted ? '下载超时' : '图片下载或保存失败';
           errors.push(`第 ${i + 1} 张：${reason}`);
         }

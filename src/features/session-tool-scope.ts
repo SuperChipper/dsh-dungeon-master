@@ -6,6 +6,7 @@
  * 既减少无用 schema token 占用、避免模型误调报错，又完全不改全局工具名与提示词前缀；
  * 若当前集合与上次一致则直接跳过，保持 prompt prefix cache 稳定。
  */
+import { getHostScopeKey } from '../host-adapter/index.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import type { ChatScope, Logger } from '../types.ts';
 import { AGENT_TOOLS, SHELL_TOOLS, type ToolGuardSession } from '../shared/tool-guard.ts';
@@ -72,16 +73,6 @@ export interface ScopedAgent {
   ctx: { get(name: string): unknown };
 }
 
-/** 找出 agent.ctx 上的 dsh.scope key，确保 tools.view(scope) 与 tools.restrict() 使用完全一致的作用域键 */
-function getScopeKey(ctx: object): unknown {
-  for (let cur: object | null = ctx; cur !== null; cur = Object.getPrototypeOf(cur)) {
-    for (const sym of Object.getOwnPropertySymbols(cur)) {
-      if (sym.description === 'dsh.scope') return (ctx as Record<symbol, unknown>)[sym];
-    }
-  }
-  return undefined;
-}
-
 /**
  * dsh-tools 的 restrict() 会校验 deny 里每个名字都已全局注册（未知或未启用的工具会抛错，
  * 例如未启用 B 站工具时的 qqbot_bili_auth 或非 Linux 上的 bash）。这里先按当前全局可限制工具过滤。
@@ -92,7 +83,7 @@ export function filterRestrictable(
   agent: ScopedAgent,
 ): string[] {
   const unique = [...new Set(candidates)];
-  const scopeKey = getScopeKey(agent.ctx);
+  const scopeKey = getHostScopeKey(agent.ctx);
   const restrictable = tools.view?.(scopeKey ?? agent)?.restrictableNames;
   if (restrictable !== undefined && typeof restrictable.has === 'function') {
     return unique.filter((name) => restrictable.has(name)).sort();

@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, pushLog, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { MAX_SOURCE_CHARS, lookupModuleSource } from './source-lookup.ts';
 
 function buildFixture() {

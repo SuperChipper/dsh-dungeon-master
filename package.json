@@ -10,6 +10,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./dnd": {
+      "types": "./dist/plugins/dnd/index.d.ts",
+      "import": "./dist/plugins/dnd/index.js"
+    },
+    "./dnd/engine": {
+      "types": "./dist/dnd/engine.d.ts",
+      "import": "./dist/dnd/engine.js"
+    },
     "./image": {
       "types": "./dist/plugins/image/index.d.ts",
       "import": "./dist/plugins/image/index.js"

@@ -9,8 +9,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { AdventureLibrary, adventureFromDungeon } from './adventure.ts';
 import { CampaignStore, createCampaign, findCharacter, startInitiative, upsertCharacter } from './campaign.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { attackRangeNote, battleGridLines, battleLines, cellOf, moveOnGrid, moveResultText, setBattleMap, setPositions, turnPositionNote } from './battlefield.ts';
 import { parseBattleMap } from './terrain.ts';
 

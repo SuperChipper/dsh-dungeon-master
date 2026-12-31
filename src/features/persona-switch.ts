@@ -4,6 +4,7 @@
  * 按钮对所有人可点（QQ 的按钮权限管不到 openid 名单），是否放行看回调里点击者的 openid，
  * 模型改不了，也不提供切换人设的工具：否则群友能把 bot 说动，或者往 system prompt 里塞东西。
  */
+import { ACK } from '../shared/interaction.ts';
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.ts';
 import { privilegedOpenids } from '../shared/permissions.ts';
@@ -11,8 +12,6 @@ import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import { BUTTONS_PER_ROW, buttonLabel, decodeButtonData, encodeButtonData } from './button-utils.ts';
 import { DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME, type PersonaStore } from './persona-store.ts';
 
-/** acknowledgeInteraction 返回码（与 dnd/turn-buttons 的 ACK 一致） */
-const ACK = { ok: 0, failed: 1, duplicate: 3, denied: 4 } as const;
 
 /** QQ 键盘最多 5 行：4 行人设，留 1 行翻页 */
 const PAGE_SIZE = 4 * BUTTONS_PER_ROW;

@@ -51,7 +51,7 @@ describe('StickerStore', () => {
     const index = JSON.parse(readFileSync(join(root, 'index.json'), 'utf8')) as Array<Record<string, unknown>>;
     expect(index).toHaveLength(1);
     expect(index[0]).toMatchObject({ emotion: '被萌到', file: 'default_被萌到.png', auto: true, note: '这张很适合撒娇' });
-    expect(String(index[0].sha256)).toHaveLength(64);
+    expect(String(index[0]!.sha256)).toHaveLength(64);
 
     const sections = store.promptSections();
     expect(sections.map((section) => section.name)).toEqual(['qqbot:sticker-capture', 'qqbot:sticker-catalog']);
@@ -194,9 +194,18 @@ describe('StickerStore', () => {
     expect(store.match(source, true)?.file).toBe(saved.file);
     const fake = writeImage(base, 'fake.png', 'plain-text');
     expect(() => store.save({ source: fake, emotion: '测试' }, true)).toThrow(/图片格式/);
+    expect(() => store.match(fake, true)).toThrow(/图片格式/);
     const large = writeImage(base, 'large.gif', 'GIF89a-very-large');
     expect(() => store.save({ source: large, emotion: '测试' }, true)).toThrow(/过大/);
     expect(() => store.match(large, true)).toThrow(/过大/);
+  });
+
+  it.each([true, false])('无后缀真图可收藏和匹配，主人放宽目录 = %s', (owner) => {
+    const { store, media, base } = setup();
+    const source = writeImage(owner ? base : media, 'upload', 'GIF89a-meme');
+    const saved = store.save({ source, emotion: '测试' }, owner);
+    expect(saved.file).toMatch(/\.gif$/);
+    expect(store.match(source, owner)?.file).toBe(saved.file);
   });
 
   it('主人私聊不能通过收藏或匹配读取凭据文件', () => {

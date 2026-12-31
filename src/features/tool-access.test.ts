@@ -48,7 +48,7 @@ describe('qqbot_tool_access', () => {
     writeFileSync(file, 'x');
     const store = new ToolAccessStore(join(file, 'grants.json'));
     for (let i = 0; i < 2; i++) {
-      expect(() => store.apply('grant', 'group', GROUP)).toThrow('权限未变');
+      expect(() => store.apply('grant', 'group', GROUP)).toThrow(/权限未变.*重新申请/);
       expect(store.groups).toEqual([]);
     }
   });

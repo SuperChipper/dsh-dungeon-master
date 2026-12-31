@@ -1,7 +1,7 @@
 import type { ImQQBotConfig } from '../config.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import { isSensitivePath } from '../shared/file-access.ts';
-import { canonical, sensitivePathsApply, type ToolGuardSession } from '../shared/tool-guard.ts';
+import { sensitivePathsApply, type ToolGuardSession } from '../shared/tool-guard.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 
@@ -33,8 +33,7 @@ export function createToolHost(config: ImQQBotConfig, manager: Pick<SessionManag
       return record && { scope: record.scope, peerId: record.peerId };
     },
     isFullAccess,
-    isSensitive: (peer, path) => sensitivePathsApply(config, isFullAccess(peer))
-      && (isSensitivePath(path, config) || isSensitivePath(canonical(path), config)),
+    isSensitive: (peer, path) => sensitivePathsApply(config, isFullAccess(peer)) && isSensitivePath(path, config),
     onFileDelivered(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };

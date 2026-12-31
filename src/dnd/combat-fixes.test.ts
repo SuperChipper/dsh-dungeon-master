@@ -22,8 +22,8 @@ import {
   upsertCharacter,
 } from './campaign.ts';
 import { areaReport, setBattleMap, setPositions, unplaced } from './battlefield.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { pendingTriggers, roomActiveFlags } from './story.ts';
 

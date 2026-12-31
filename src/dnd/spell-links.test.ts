@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import { AdventureLibrary, adventureFromDungeon } from './adventure.ts';
 import { type Campaign, CampaignStore, createCampaign, findCharacter, setResource, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { partySizeHint, registerDndTools } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { partySizeHint, registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { type UrlCheck, huijiSearchUrl, mergeSpells, resolveSpells, spellListText, wikidotSlug } from './spell-links.ts';
-import { ACK, DndTurnButtons, buildTurnKeyboard } from './turn-buttons.ts';
+import { ACK, DndTurnButtons, buildTurnKeyboard } from '../plugins/dnd/turn-buttons.ts';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };

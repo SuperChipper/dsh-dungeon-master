@@ -27,5 +27,5 @@ node scripts/source-stats.mjs    # 结构体检：>1000 行文件、>200 行函�
   - 提交格式 `feat(scope): ...` / `fix(scope): ...`（scope 如 `settings` `media` `dnd` `notes`）。
 - **子目录规范与指南**：
   - `src/setup/AGENTS.md` — 设置页路由、配置四处同步自查、脱敏与 `cordis.patch.yml` 最小写入。
-  - `src/dnd/AGENTS.md` — 跑团开发约束、新增 `dnd_*` 工具清单与排障（DM 运行期守则在 `src/dnd/dnd-service.ts`，不写进 `AGENTS.md`）。
+  - `src/dnd/AGENTS.md` — 跑团开发约束、新增 `dnd_*` 工具清单与排障（DM 运行期守则在 `src/plugins/dnd/dnd-service.ts`，不写进 `AGENTS.md`）。
   - `docs/AGENT_GUIDE.md` — 面向终端用户的 Agent 安装、排障与跨版本迁移操作手册（随 npm 包发布）。

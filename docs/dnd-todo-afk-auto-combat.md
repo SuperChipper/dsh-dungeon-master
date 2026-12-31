@@ -5,7 +5,7 @@
 ## 一、背景与当前局限
 
 ### 1. 当前机制
-- 为防止模型擅自替玩家消耗法术位/激励骰，绑定了 `playerId` 的 `pc` 在触发反应（护盾术、尖刻言语、借机攻击等）时，受 `src/dnd/pending-attack.ts`（`assertReactionAuthorized`）和 `src/dnd/tools/dice.ts` 的一次性服务端令牌 `authorization` 硬锁保护。
+- 为防止模型擅自替玩家消耗法术位/激励骰，绑定了 `playerId` 的 `pc` 在触发反应（护盾术、尖刻言语、借机攻击等）时，受 `src/dnd/pending-attack.ts`（`assertReactionAuthorized`）和 `src/plugins/dnd/tools/dice.ts` 的一次性服务端令牌 `authorization` 硬锁保护。
 - 玩家临时挂机（AFK）或口头说「帮我自动打到底」时：
   - **反应窗口**：战斗代理没有 `authorization` 令牌，**只能传 `decline` 替玩家跳过反应**，不能代开护盾术/借机攻击。
   - **主动回合**：超过 `recentSenders` 活跃窗口后，未委托时只能 `next dm_override=true` 跳过回合。
@@ -14,7 +14,7 @@
 短期测试可在演练模式或临时用 `dnd_character update kind="npc"` 变通（不会丢失卡上的 `playerId`），但正式跑团长期用有三个硬伤：
 1. **0 HP 直接暴毙**：`src/dnd/campaign.ts`（`applyDamage`）中仅 `kind === 'pc'` 归零进「昏迷 + 死亡豁免」，`npc` 归零直接判 `死亡`（只能 `dnd_undo` 回滚）。
 2. **被攻击不自动挂起反应**：`src/dnd/pending-attack.ts`（`eligibleReactors`）只扫描 `kind === 'pc'`；改成 `npc` 后怪物攻击命中直接落账扣血，除非模型提前预判传 `hold=true`，否则来不及替他开护盾术。
-3. **停团与跨团限制**：停团改卡（`src/dnd/tools/character.ts`）和 `/dnd new` 跨模组带卡（`src/dnd/dnd-service.ts`）只认 `kind === 'pc'`，收团前忘了改回 `pc` 会影响后续流程。
+3. **停团与跨团限制**：停团改卡（`src/plugins/dnd/tools/character.ts`）和 `/dnd new` 跨模组带卡（`src/plugins/dnd/dnd-service.ts`）只认 `kind === 'pc'`，收团前忘了改回 `pc` 会影响后续流程。
 
 ---
 
@@ -38,17 +38,17 @@
     - 仅匹配 `cmdCtx.message.senderId === ch.playerId` 的本人 PC 卡（无参切换开关，带文字则开启并写入 `afkNote`，传 `off` 关闭）。
     - 回复明确回显当前托管状态与策略，例如：`🤖 丛云已开启挂机托管（策略：有战斗英姿就开，危急时允许交护盾术）。发 /dnd afk off 随时接回手动控制。`
 
-- [ ] **3. 禁止模型工具篡改托管位（`src/dnd/tools/character.ts`）**
+- [ ] **3. 禁止模型工具篡改托管位（`src/plugins/dnd/tools/character.ts`）**
   - `dnd_character` 的 Schema 与 `upsertCharacter` 参数**不暴露 `afk` / `afkNote`**，更新角色卡时原样保留已有 `afk` 状态，确保模型不能自己给自己签发托管权限。
   - 顺带评估：是否限制战斗代理在战斗中把绑定了 `playerId` 的 `pc` 改成 `kind="npc"`，彻底堵死绕过反应锁的旁路。
 
-- [ ] **4. 反应与借机窗口适配（`src/dnd/pending-attack.ts`、`src/dnd/battlefield.ts`、`src/dnd/tools/dice.ts`）**
+- [ ] **4. 反应与借机窗口适配（`src/dnd/pending-attack.ts`、`src/dnd/battlefield.ts`、`src/plugins/dnd/tools/dice.ts`）**
   - `eligibleReactors` 与 `moveOnGrid` 依然保持扫描参战 `pc`（因此怪物打托管 PC 时**照常自动挂起 `pending` 窗口**，不会直接把血扣死）。
   - 对 `ch.afk === true` 的反应项打上 `npc: true`（或 `afk: true`）标记：
-    - `src/dnd/turn-buttons.ts` 不为托管角色弹群内阻塞按钮，不卡住等真人点击；
+    - `src/plugins/dnd/turn-buttons.ts` 不为托管角色弹群内阻塞按钮，不卡住等真人点击；
     - `assertReactionAuthorized` 与 `dice.ts` 借机攻击分支：当 `ch.afk === true` 且 `!p.declined.includes(ch.name)` 时，免除一次性 `authorization` UUID 校验，允许战斗代理直接按 `afkNote` 策略调用 `dnd_apply reaction=...` 或 `decline=[ch.name]` 当场结算。
 
-- [ ] **5. 回合与挂起提示注入（`src/dnd/tools/shared.ts`）**
+- [ ] **5. 回合与挂起提示注入（`src/plugins/dnd/tools/shared.ts`）**
   - `combatTurnPrompt` 与 `holdNotice` / 团况行：当目标角色 `ch.afk === true` 时，直接提示战斗代理：`【挂机托管】该角色由玩家本人开启托管（策略：${ch.afkNote ?? '按常规战术行动，节省高阶资源'}），无需停下询问本人，直接代为结算本回合/本次反应并推进。`
   - 注意放在动态团况/工具返回值中，**不写进子代理静态 `systemPrompt.section`**，保证战斗中开关 `/dnd afk` 也不影响缓存命中。
 

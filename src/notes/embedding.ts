@@ -23,18 +23,19 @@ export interface Embedder {
   embed(texts: readonly string[], signal?: AbortSignal): Promise<number[][]>;
 }
 
-/** 读取接口密钥（配置为空时退到环境变量） */
-export function resolveEmbeddingApiKey(semantic: NotesSemanticConfig): string {
-  return semantic.apiKey || process.env.QQBOT_EMBEDDING_API_KEY || '';
-}
+export type EmbeddingKeyResolver = (ref: string) => Promise<string | undefined>;
 
 /** POST {baseUrl}/embeddings，按 index 还原顺序 */
-export function createOpenAIEmbedder(semantic: NotesSemanticConfig, fetchImpl: typeof fetch = fetch): Embedder {
+export function createOpenAIEmbedder(
+  semantic: NotesSemanticConfig, fetchImpl: typeof fetch = fetch, resolveKey?: EmbeddingKeyResolver,
+): Embedder {
   const url = `${semantic.baseUrl.replace(/\/+$/, '')}/embeddings`;
   return {
     model: semantic.model,
     async embed(texts, signal) {
-      const apiKey = resolveEmbeddingApiKey(semantic);
+      // 保留旧配置和环境变量的优先级。宿主可独立提供密钥，本地无鉴权服务仍可使用。
+      const apiKey = semantic.apiKey || process.env.QQBOT_EMBEDDING_API_KEY
+        || await resolveKey?.('QQBOT_EMBEDDING_API_KEY').catch(() => undefined);
       const resp = await fetchImpl(url, {
         method: 'POST',
         headers: {

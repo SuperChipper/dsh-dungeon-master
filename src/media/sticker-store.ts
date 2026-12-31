@@ -18,7 +18,7 @@ import {
 } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { DEFAULT_PERSONA_ID, resolveStickerPrefix } from '../features/persona-store.ts';
-import { credentialFile, isWithin, isWithinReal } from '../shared/tool-guard.ts';
+import { credentialFile, inSensitiveRoots, isWithinReal } from '../shared/tool-guard.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { sniffImageExt } from './image-sniff.ts';
 import type { Logger } from '../types.ts';
@@ -161,13 +161,13 @@ export class StickerStore {
   }
 
   /** 主人私聊只放宽来源根目录，敏感目录及凭据仍禁止读取。 */
-  private checkSource(path: string, privateOwner: boolean, action: '收藏' | '匹配'): string {
+  private readSource(path: string, privateOwner: boolean, action: '收藏' | '匹配') {
     const source = resolve(path);
     if (!existsSync(source)) throw new Error(`图片不存在: ${source}`);
     if (!privateOwner && !this.allowedRoots.some((root) => isWithinReal(source, root))) {
       throw new Error(`图片不在允许的目录内: ${source}（允许: ${this.allowedRoots.join('、')}）`);
     }
-    if (this.sensitivePaths.some((root) => isWithin(source, root) || isWithinReal(source, root))) {
+    if (inSensitiveRoots(source, this.sensitivePaths)) {
       throw new Error(`图片位于敏感目录，禁止${action}: ${source}`);
     }
     if (privateOwner && credentialFile(source)) throw new Error(`禁止${action}凭据文件`);
@@ -179,13 +179,7 @@ export class StickerStore {
       throw new Error(`图片过大: ${stat.size} bytes（上限 ${this.maxBytes} bytes）`);
     }
 
-    return source;
-  }
-
-  /** 同步完成校验、哈希、复制和索引写回。重复内容沿用原文件名，跨人设也不另存。 */
-  save(input: SaveStickerInput, privateOwner = false): SaveStickerResult {
-    const emotion = normalizeEmotion(input.emotion);
-    const source = this.checkSource(input.source, privateOwner, '收藏');
+    // 两个入口都优先按文件头识别。仅受控媒体目录允许用原扩展名兜底。
     const sourceExt = extname(source).toLowerCase();
     const bytes = readFileSync(source);
     const sniffed = sniffImageExt(bytes);
@@ -193,8 +187,13 @@ export class StickerStore {
     if (sniffedExt === undefined && (privateOwner || !IMAGE_EXTS.has(sourceExt))) {
       throw new Error(`不支持的图片格式: ${sourceExt || '(无扩展名)'}`);
     }
-    const saveExt = sniffedExt ?? sourceExt;
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return { bytes, saveExt: sniffedExt ?? sourceExt, sha256: createHash('sha256').update(bytes).digest('hex') };
+  }
+
+  /** 同步完成校验、哈希、复制和索引写回。重复内容沿用原文件名，跨人设也不另存。 */
+  save(input: SaveStickerInput, privateOwner = false): SaveStickerResult {
+    const emotion = normalizeEmotion(input.emotion);
+    const { bytes, saveExt, sha256 } = this.readSource(input.source, privateOwner, '收藏');
     const entries = this.readIndex();
     this.backfillHashes(entries);
 
@@ -252,11 +251,7 @@ export class StickerStore {
    * 命中时返回情绪/备注/文件；未命中返回 undefined。
    */
   match(source: string, privateOwner = false): StickerMatchResult | undefined {
-    const resolved = this.checkSource(source, privateOwner, '匹配');
-    const ext = extname(resolved).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) throw new Error(`不支持的图片格式: ${ext || '(无扩展名)'}`);
-
-    const sha256 = createHash('sha256').update(readFileSync(resolved)).digest('hex');
+    const { sha256 } = this.readSource(source, privateOwner, '匹配');
     const entries = this.readIndex();
     this.backfillHashes(entries);
     const found = entries.find((entry) => entry.sha256 === sha256);

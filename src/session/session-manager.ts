@@ -16,10 +16,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { ImQQBotConfig } from '../config.ts';
-import type { DndCombatAgents } from '../dnd/combat-agent.ts';
-import { DndSnapshotGate, type DndService } from '../dnd/dnd-service.ts';
-import type { DndToolScope } from '../dnd/tool-scope.ts';
-import type { DndTurnButtons } from '../dnd/turn-buttons.ts';
+import type { DndCombatAgents, DndService, DndToolScope, DndTurnButtons } from '../plugins/dnd/index.ts';
 import type { ApprovalChannel } from '../features/approval-channel.ts';
 import { ContextLockManager, latestContextTokens } from '../features/compact-policy.ts';
 import type { EffortSwitch } from '../features/effort-switch.ts';
@@ -164,8 +161,6 @@ export class SessionManager {
   public sessionToolScope?: SessionToolScope;
   /** 一段对话内锁住的 system prompt 文字（表情清单、本群笔记目录），见 PromptLatch */
   private readonly promptLatch: PromptLatch;
-  /** 跑团团况 runtime-context 单轮锁定与跨轮次节流门控 */
-  private readonly dndSnapshotGate = new DndSnapshotGate();
   /** 短时入站自动 steer 阶段跟踪器（与出站事件、流式帧同步） */
   public readonly turnSteer = new TurnSteerTracker();
   public mediaReview?: MediaReviewCoordinator;
@@ -783,7 +778,6 @@ export class SessionManager {
       get ctx() { return owner.ctx; },
       get config() { return owner.config; },
       promptLatch: this.promptLatch,
-      dndSnapshotGate: this.dndSnapshotGate,
       sessions: this.sessions,
       retiredSessionIds: this.retiredSessionIds,
       get agents() { return owner.agents; },

@@ -6,8 +6,8 @@ import type { Roller } from './dice.ts';
 import { AdventureLibrary, adventureFromDungeon } from './adventure.ts';
 import { CampaignStore, applyDamage, changeCondition, checkAllAirborneCrashes, createCampaign, findCharacter, nextTurn, startInitiative, summarize, upsertCharacter } from './campaign.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
-import { DndService } from './dnd-service.ts';
-import { combatTurnPrompt, registerDndTools, srdMonsterInput } from './dnd-tools.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { combatTurnPrompt, registerDndTools, srdMonsterInput } from '../plugins/dnd/dnd-tools.ts';
 import { areaReport, attackRangeNote, battleGridLines, battleLines, cellOf, dismountOnGrid, distanceFeet, distancesFrom, mountOf, mountOnGrid, moveOnGrid, moveResultText, ridersOf, setBattleMap, setPositions, turnPositionNote, unplaced } from './battlefield.ts';
 
 const BELL = adventureFromDungeon(SUNKEN_BELL);

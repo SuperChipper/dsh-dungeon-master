@@ -42,8 +42,6 @@ import { makeSenderLabeler, MENTION_MARK, type SenderLabeler } from '../features
 import { getSenderAliases } from '../features/sender-alias.ts';
 import { createHostCommandBridgeMiddleware, parseHostSlashInput, resolveHostCommand } from '../features/host-commands.ts';
 import type { HostCommandDescriptor } from '../host-adapter/index.ts';
-import { reactionWindow } from '../dnd/campaign.ts';
-import { classifyReactionReply, recordReactionReply, reactionReplyNote } from '../dnd/pending-attack.ts';
 
 /** 多条排队消息携带不同引用时，在 state.mergedQuotes 中按顺序保留每条引用及发送者 */
 export interface MergedQuoteItem {
@@ -210,27 +208,6 @@ export function mergeWithSenders(buffered: MiddlewareContext[], label: SenderLab
   return survivor;
 }
 
-/** 这条群消息是不是在回应待结算攻击的反应询问 */
-export function pendingReactionReply(
-  message: MiddlewareContext['message'],
-  manager: Pick<SessionManager, 'sessionKey' | 'dndService'>,
-  commit = false,
-): { note: string } | undefined {
-  const groupId = message.groupOpenid;
-  if (message.kind !== 'group' || groupId === undefined) return undefined;
-  const campaign = manager.dndService?.active(manager.sessionKey('group', groupId))?.campaign;
-  if (campaign === undefined || reactionWindow(campaign) === undefined) return undefined;
-  const reply = classifyReactionReply(campaign, message.senderId, String(message.content ?? ''));
-  if (reply === undefined) return undefined;
-  if (commit && message.messageId) {
-    return manager.dndService!.store.update(manager.sessionKey('group', groupId), (c) => {
-      const decision = recordReactionReply(c, message.senderId, reply, message.messageId);
-      return { note: reactionReplyNote(c, decision) };
-    }, '玩家反应答复', { recordHistory: reply.kind !== 'question' });
-  }
-  return { note: reactionReplyNote(campaign, reply) };
-}
-
 /** 只有私聊和显式 @bot 的消息允许自动插话，隐式接话和显式排队除外。 */
 export function canAutoSteer(ctx: MiddlewareContext): boolean {
   if (ctx.state.explicitQueue === true) return false;
@@ -284,6 +261,7 @@ export function setupMiddlewares(
   llm?: JudgeLlm,
   selfSent?: SelfSentIndex,
   groupTurnHooks?: GroupTurnHooks,
+  pendingReactionReply?: typeof import('../plugins/dnd/index.ts').pendingReactionReply,
 ): (peer: string, scope?: 'group' | 'c2c') => boolean {
   const commands = buildCommandList({ manager, config, logger });
   const localCommandNames = new Set(commands.flatMap(({ name }) => name).map((name) => name.toLowerCase()));
@@ -406,7 +384,7 @@ export function setupMiddlewares(
     isImplicitMention: (ctx) => {
       if (ctx.message.kind !== 'group') return false;
       // 待结算期间的反应回应不靠 @ 也不靠概率：玩家等着它落账，漏了这条窗口就白开了
-      if (pendingReactionReply(ctx.message, manager) !== undefined) return true;
+      if (pendingReactionReply?.(ctx.message, manager) !== undefined) return true;
       const p = trigger.implicitProbability;
       if (!(p > 0 && Math.random() < p)) return false;
       const groupId = ctx.message.groupOpenid;
@@ -440,7 +418,7 @@ export function setupMiddlewares(
   // 6.5. 待结算期间给反应回应打标记：模型据此不把它当成新的回合行动
   //      放在清洗之后、合并之前，几个人的话合并成一条时每行还带着自己的标记
   bot.use(async (ctx, next) => {
-    const reply = pendingReactionReply(ctx.message, manager, true);
+    const reply = pendingReactionReply?.(ctx.message, manager, true);
     if (reply !== undefined) {
       const msg = ctx.message as { content?: string };
       msg.content = `${String(msg.content ?? '')}\n${reply.note}`;

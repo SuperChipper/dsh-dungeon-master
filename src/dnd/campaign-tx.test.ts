@@ -12,7 +12,7 @@ import {
   createCampaign,
   upsertCharacter,
 } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
 
 function setupEnv(prefix = 'dnd-tx-') {
   const root = mkdtempSync(join(tmpdir(), prefix));

@@ -3,11 +3,10 @@
  */
 import { resolve } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
-import { isWithin, isWithinReal } from './tool-guard.ts';
+import { inSensitiveRoots, resolveSensitiveRoots } from './tool-guard.ts';
 
-/** 判断绝对路径是否命中敏感路径（拦截名单） */
+/** 与工具执行保持一致，相对路径和敏感目录都按 Agent 工作目录解析。 */
 export function isSensitivePath(path: string, config: ImQQBotConfig): boolean {
-  const abs = resolve(path);
-  // 字面路径和真实位置任一命中就算：链接进敏感目录、或从敏感目录里链接出去的，都拦
-  return (config.fileAccess?.sensitivePaths ?? []).some((root) => isWithin(abs, resolve(root)) || isWithinReal(abs, root));
+  const abs = resolve(config.cwd || process.cwd(), path);
+  return inSensitiveRoots(abs, resolveSensitiveRoots(config));
 }

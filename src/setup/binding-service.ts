@@ -61,26 +61,13 @@ export class BindingService {
   private phase: BindPhase = { kind: 'idle' };
   private readonly listeners = new Set<() => void>();
   private readonly presenters: QrPresenter[] = [];
-  private readonly connectFn: ConnectFn;
-  private readonly renderQrFn: typeof renderQrSvgDataUrl;
-  private readonly source: string;
-  private readonly logger: Logger;
-
-  private readonly options: BindingServiceOptions;
   private refreshCtl: AbortController | null = null;
-  private runId = 0;
   private startPromise: Promise<SetupCredentials | null> | null = null;
   private disposed = false;
   private answer?: (decision: OwnerDecision) => void;
   private retry?: () => void;
 
-  constructor(options: BindingServiceOptions) {
-    this.options = options;
-    this.source = options.source;
-    this.logger = options.logger;
-    this.connectFn = options.connect ?? startQrConnect;
-    this.renderQrFn = options.renderQr ?? renderQrSvgDataUrl;
-  }
+  constructor(private readonly options: BindingServiceOptions) {}
 
   /** 当前相位（路由轮询读取） */
   get currentPhase(): BindPhase {
@@ -120,26 +107,28 @@ export class BindingService {
     }
   }
 
-  /** 启动绑定流程（幂等） */
-  start(): Promise<SetupCredentials | null> {
-    if (this.startPromise === null) {
-      this.startPromise = this.run().finally(() => {
-        this.refreshCtl = null;
-      });
-    }
-    return this.startPromise;
+  /** 临时绑定没有 HMR，Web 晚到时仍需把凭据交给最初启动网关的调用方。 */
+  start(waitForTemporary = false): Promise<SetupCredentials | null> {
+    return this.startPromise ??= this.run(waitForTemporary);
   }
 
   /** 用户请求刷新：废弃当前二维码任务，run 循环会重建 */
   refresh(requestId?: string): boolean {
-    if (this.disposed || !this.refreshCtl) return false;
+    if (this.disposed || this.refreshCtl?.signal.aborted) return false;
+    if (!this.refreshCtl) {
+      // CLI 流程已失败退出，随后 webServer 才挂载。同步切出 failed，合并同一轮的重复请求。
+      if (this.phase.kind !== 'failed' || requestId !== undefined) return false;
+      this.setPhase({ kind: 'idle' });
+      this.startPromise = Promise.resolve().then(() => this.run(false));
+      return true;
+    }
     if (this.phase.kind === 'confirm-owner') {
       if (this.phase.requestId !== requestId || !this.answer) return false;
     } else if (this.phase.kind === 'save-failed') {
       if (this.phase.requestId !== requestId || !this.retry) return false;
     } else if (requestId !== undefined || !['waiting', 'idle', 'failed'].includes(this.phase.kind)) return false;
     console.log('正在刷新二维码…\n');
-    this.refreshCtl?.abort();
+    this.refreshCtl.abort();
     this.setPhase({ kind: 'idle' });
     return true;
   }
@@ -158,11 +147,14 @@ export class BindingService {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
     while (!deadline.aborted) {
       this.setPhase({ kind: 'saving' });
+      if (deadline.aborted) return false;
       const result = save(credentials);
       if (result.persisted) {
         this.setPhase({ kind: 'saved' });
         return true;
       }
+      // 没有可点击“重试保存”的面板时，交给失败出口提示原因并释放本次凭据。
+      if (!this.options.hasPanel?.()) throw new Error(result.error);
       await new Promise<void>(resolve => {
         const resume = () => {
           deadline.removeEventListener('abort', resume);
@@ -195,7 +187,7 @@ export class BindingService {
     const abort = AbortSignal.any([signal, timeout]);
     const terminal = this.options.terminalPrompt?.(prompt, abort);
     if (terminal) return terminal;
-    this.logger.info('请在 DSH 的「插件 → QQ 机器人」确认是否将扫码账号设为主人。');
+    this.options.logger.info('请在 DSH 的「插件 → QQ 机器人」确认是否将扫码账号设为主人。');
     return new Promise<OwnerDecision>((resolve) => {
       const cancel = () => finish('cancel');
       const finish = (decision: OwnerDecision) => {
@@ -218,13 +210,12 @@ export class BindingService {
     this.listeners.clear();
   }
 
-  private async run(): Promise<SetupCredentials | null> {
+  private async run(waitForTemporary: boolean): Promise<SetupCredentials | null> {
     while (!this.disposed) {
-      const generation = ++this.runId;
       const ctl = new AbortController();
       this.refreshCtl = ctl;
       try {
-        const credentials = await this.connectOnce(generation, ctl.signal);
+        const credentials = await this.connectOnce(ctl.signal);
         if (!credentials || ctl.signal.aborted) continue;
         const { appId, appSecret } = credentials;
         const scanner = scannerOpenid(credentials.userOpenid);
@@ -238,7 +229,7 @@ export class BindingService {
             }
             if (decision === 'confirm') confirmedOwnerOpenid = scanner;
           }
-          if (!confirmedOwnerOpenid) this.logger.warn('尚未设置主人。请私聊机器人发送 /bot-me，在设置页填写个人 openid 并核对私聊权限。');
+          if (!confirmedOwnerOpenid) this.options.logger.warn('尚未设置主人。请私聊机器人发送 /bot-me，在设置页填写个人 openid 并核对私聊权限。');
         }
         const scanned = { appId, appSecret, ...(confirmedOwnerOpenid ? { confirmedOwnerOpenid } : {}) };
         if (!this.options.save) {
@@ -252,20 +243,22 @@ export class BindingService {
         const reason = err instanceof Error ? err.message : String(err);
         this.setPhase({ kind: 'failed', reason });
         console.error(`[im-qqbot] 扫码绑定失败: ${reason}`);
-        if (!this.options.hasPanel?.()) return null;
+        if (ctl.signal.aborted) continue;
+        if (!waitForTemporary && !this.options.hasPanel?.()) return null;
         // 等待用户主动重试；连接器失败后不会自行重建二维码。
-        if (!ctl.signal.aborted) {
-          await new Promise<void>(resolve => ctl.signal.addEventListener('abort', () => resolve(), { once: true }));
-        }
+        await new Promise<void>(resolve => ctl.signal.addEventListener('abort', () => resolve(), { once: true }));
+      } finally {
+        this.refreshCtl = null;
       }
     }
     return null;
   }
 
-  private connectOnce(generation: number, signal: AbortSignal): Promise<QrConnectCredentials | null> {
+  private connectOnce(signal: AbortSignal): Promise<QrConnectCredentials | null> {
     return new Promise((resolve, reject) => {
       signal.addEventListener('abort', () => resolve(null), { once: true });
-      this.connectFn(
+      const connect = this.options.connect ?? startQrConnect;
+      connect(
         {
           onSuccess: (credentials: QrConnectCredentials[]) => {
             const cred = credentials[0];
@@ -284,39 +277,38 @@ export class BindingService {
             }
             reject(error);
           },
-          onQrDisplayed: (url: string) => { void this.handleQrDisplayed(generation, url); },
-          onQrExpired: () => { this.handleQrExpired(generation); },
+          onQrDisplayed: (url: string) => { void this.handleQrDisplayed(signal, url); },
+          onQrExpired: () => {
+            if (this.refreshCtl?.signal === signal && !signal.aborted) {
+              for (const presenter of this.presenters) presenter.onQrExpired?.();
+            }
+          },
         },
         {
           displayQrCodeToConsole: this.presenters.some((p) => p.printQrToConsole),
           signal,
-          source: this.source,
+          source: this.options.source,
         },
       );
     });
   }
 
-  private async handleQrDisplayed(generation: number, url: string): Promise<void> {
-    if (generation !== this.runId || this.disposed) return;
+  private async handleQrDisplayed(signal: AbortSignal, url: string): Promise<void> {
+    if (signal.aborted || this.refreshCtl?.signal !== signal) return;
     // 终端链接指引先于 SVG 渲染：指引是二维码渲染错位时的自救通道，
     // 必须与 connector 的二维码打印同步衔接，不隔任何异步间隙
     for (const presenter of this.presenters) presenter.onQrDisplayed(url);
 
     let qrSvg: string | undefined;
     try {
-      qrSvg = await this.renderQrFn(url);
+      qrSvg = await (this.options.renderQr ?? renderQrSvgDataUrl)(url);
     } catch (err) {
-      this.logger.warn(`im-qqbot: 二维码 SVG 渲染失败（页面将降级为链接）: ${err instanceof Error ? err.message : String(err)}`);
+      this.options.logger.warn(`im-qqbot: 二维码 SVG 渲染失败（页面将降级为链接）: ${err instanceof Error ? err.message : String(err)}`);
     }
     // 渲染期间可能已被 refresh/dispose 淘汰
-    if (generation !== this.runId || this.disposed ||
+    if (signal.aborted || this.refreshCtl?.signal !== signal ||
         (this.phase.kind !== 'idle' && this.phase.kind !== 'waiting')) return;
     this.setPhase({ kind: 'waiting', url, qrSvg, issuedAt: Date.now() });
-  }
-
-  private handleQrExpired(generation: number): void {
-    if (generation !== this.runId) return;
-    for (const presenter of this.presenters) presenter.onQrExpired?.();
   }
 
   private setPhase(phase: BindPhase): void {

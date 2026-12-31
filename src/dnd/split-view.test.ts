@@ -1,3 +1,4 @@
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { planFog } from './book-map.ts';
 import { createCampaign, moveParty, upsertCharacter } from './campaign.ts';
 import { publicScene, sceneHint, sceneView } from './scene.ts';
 import { atRoom, sharedCampaign, viewerRoom } from './split-view.ts';
-import { updateScene } from './tools/scene.ts';
+import { updateScene } from '../plugins/dnd/tools/scene.ts';
 
 const room = (id: string, name: string, x: number) => ({
   id, name, x, y: 0, w: 2, h: 2, playerView: '', dmNotes: '', exits: [],
@@ -41,7 +42,11 @@ function setup() {
       active: () => ({ campaign: c, adventure: adv }), switchArchive: () => ({ switchedTo: c, adventure: adv }),
       mapDir: adv.dir, sendImage, globalEffects: () => ({}),
     };
-    const cmd = dndCommand({ manager: { dndService, sessionKey: () => c.key }, config: {} } as never);
+    const manager = createSessionManagerHarness({
+      dndService: { ...dndService, store: { load: () => undefined } },
+      sessionKey: () => c.key, sessionIdFor: () => 'split-view',
+    });
+    const cmd = dndCommand({ manager, config: {} as never });
     return cmd.handler({ message: { kind: 'group', groupOpenid: 'G', senderId, messageId: 'M' }, command: { raw } } as never);
   };
   return { c, adv, act, run };

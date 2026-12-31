@@ -21,6 +21,29 @@ function fakeEmbedder(fail = false): Embedder & { calls: string[][] } {
 }
 
 describe('createOpenAIEmbedder', () => {
+  it('显式配置和旧环境变量优先，缺省时按请求读取宿主凭据，未配置时仍支持本地服务', async () => {
+    const seen: (string | null)[] = [];
+    const request: typeof fetch = async (_, init) => {
+      seen.push(new Headers(init?.headers).get('authorization'));
+      return Response.json({ data: [{ index: 0, embedding: [1] }] });
+    };
+    const resolve = vi.fn().mockResolvedValueOnce('host-one').mockResolvedValueOnce('host-two')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    const embedder = createOpenAIEmbedder({ ...semanticConfig, apiKey: '' }, request, resolve);
+    try {
+      vi.stubEnv('QQBOT_EMBEDDING_API_KEY', 'old-env');
+      await createOpenAIEmbedder(semanticConfig, request, resolve).embed(['a']);
+      await embedder.embed(['b']);
+      expect(resolve).not.toHaveBeenCalled();
+      vi.stubEnv('QQBOT_EMBEDDING_API_KEY', undefined);
+      for (const input of ['c', 'd', 'e']) await embedder.embed([input]);
+      expect(resolve).toHaveBeenCalledWith('QQBOT_EMBEDDING_API_KEY');
+      expect(seen).toEqual(['Bearer sk-test', 'Bearer old-env', 'Bearer host-one', 'Bearer host-two', null]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('POST {baseUrl}/embeddings，带密钥，按 index 还原顺序', async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
       data: [{ index: 1, embedding: [0, 1] }, { index: 0, embedding: [1, 0] }],

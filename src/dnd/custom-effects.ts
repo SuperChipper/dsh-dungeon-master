@@ -465,38 +465,141 @@ export const BUILTIN_EFFECTS: Readonly<Record<string, CustomEffectDef>> = {
   },
 };
 
-function checkDice(expr: string | undefined, label: string): void {
-  if (expr === undefined) return;
-  if (expr.trim().length === 0) throw new Error(`${label} 不能为空字符串`);
-  rollExpression(expr, () => 1);
+type RawHook = Record<string, unknown>;
+
+function asHook(value: unknown): RawHook | undefined {
+  return value !== null && typeof value === 'object' ? value as RawHook : undefined;
 }
 
-function checkFormula(expr: string | undefined, label: string): void {
+/** 只接受各钩子列出的字段。省略未提供的字段，保留显式 false 和 0。 */
+function defined<T extends object>(fields: T): T {
+  for (const key in fields) if (fields[key] === undefined) delete fields[key];
+  return fields;
+}
+
+function textValue(value: unknown) {
+  return typeof value === 'string' ? value.trim() : undefined;
+}
+
+function strings(value: unknown) {
+  if (!Array.isArray(value)) return undefined;
+  const list = value.map(textValue).filter((s): s is string => !!s);
+  return list.length ? list : undefined;
+}
+
+function booleanValue(value: unknown) {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function integer(value: unknown, min: number, max = Infinity) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
+function advantage(value: unknown): AttackModHook['advantage'] {
+  return value === 'advantage' || value === 'disadvantage' ? value : undefined;
+}
+
+function checkDice(expr: string | undefined, label: string) {
+  if (expr === undefined) return;
+  if (!expr.trim()) throw new Error(`${label} 不能为空字符串`);
+  rollExpression(expr, () => 1);
+  return expr;
+}
+
+function checkFormula(expr: string | undefined, label: string) {
   if (expr === undefined) return;
   try {
     validateFormula(expr);
   } catch (err) {
     throw new Error(`${label} 公式不合法：${err instanceof Error ? err.message : String(err)}`);
   }
+  return expr || undefined;
+}
+
+// 攻击和附伤共享布尔谓词。两个输入拼法并存时优先采用驼峰字段。
+function enabled<K extends keyof HitRiderHook>(raw: RawHook, ...keys: K[]) {
+  const fields: Partial<Record<K, true>> = {};
+  for (const key of keys) {
+    const snake = key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
+    if ((raw[key] ?? raw[snake]) === true) fields[key] = true;
+  }
+  return fields;
+}
+
+function parseHitRider(r: RawHook): HitRiderHook {
+  const damageDice = textValue(r.damageDice ?? r.damage_dice);
+  const scaling = asHook(r.scalingDice ?? r.scaling_dice);
+  let scalingDice: HitRiderHook['scalingDice'];
+  if (scaling) {
+    const countFormula = textValue(scaling.countFormula ?? scaling.count_formula);
+    const sides = integer(scaling.sides, 2, 100);
+    if (!countFormula || sides === undefined) {
+      throw new Error('hit_rider.scaling_dice 需要合法的 count_formula 与 sides (2-100 整数)');
+    }
+    checkFormula(countFormula, 'hit_rider.scaling_dice.count_formula');
+    scalingDice = { countFormula, sides };
+  }
+  const weaponDie = (r.weaponDie ?? r.weapon_die) === true;
+  const bonusFormula = textValue(r.bonusFormula ?? r.bonus_formula);
+  const damageType = textValue(r.damageType ?? r.damage_type);
+  if (!damageDice && !bonusFormula && !scalingDice && !weaponDie) {
+    throw new Error('hit_rider 至少需要 damage_dice、scaling_dice、weapon_die 或 bonus_formula 之一');
+  }
+  if (!damageType) throw new Error('hit_rider 需要 damage_type（如 "闪电"、"光耀" 或 "武器同型"）');
+  return defined({
+    damageDice: checkDice(damageDice, 'hit_rider.damage_dice'),
+    scalingDice,
+    weaponDie: weaponDie || undefined,
+    bonusFormula: checkFormula(bonusFormula, 'hit_rider.bonus_formula'),
+    damageType,
+    ...enabled(r, 'markedTargetOnly', 'weaponOnly', 'meleeOnly', 'rangedOnly', 'finesseOrRangedOnly',
+      'strAttackOnly', 'advantageOnly', 'noDisadvantage', 'targetBelowMaxHp', 'targetHalfHp'),
+    targetConditions: strings(r.targetConditions ?? r.target_conditions),
+    ...enabled(r, 'allyAdjacentToTarget', 'advantageOrAllyAdjacent', 'firstRoundOnly', 'critOnly', 'ownTurnOnly'),
+    requiresStates: strings(r.requiresStates ?? r.requires_states),
+    ...enabled(r, 'oncePerTurn'),
+  });
+}
+
+function parseAura(a: RawHook): AuraHook {
+  const radius = integer(a.radius, 5);
+  if (radius === undefined) throw new Error('aura.radius 必须是不小于 5 的整数尺数');
+  const saveBonusFormula = checkFormula(textValue(a.saveBonusFormula ?? a.save_bonus_formula), 'aura.save_bonus_formula');
+  const slow = a.slowFactor ?? a.slow_factor;
+  const h = asHook(a.hazard);
+  let hazard: AuraHazardSpec | undefined;
+  if (h) {
+    const damageDice = String(h.damageDice ?? h.damage_dice ?? '').trim();
+    const damageType = String(h.damageType ?? h.damage_type ?? '').trim();
+    const saveAbility = parseAbility(String(h.saveAbility ?? h.save_ability ?? ''));
+    if (!damageDice || !damageType || !saveAbility) {
+      throw new Error('aura.hazard 需要 damage_dice、damage_type 与合法的 save_ability');
+    }
+    checkDice(damageDice, 'aura.hazard.damage_dice');
+    hazard = defined({
+      damageDice, damageType, saveAbility,
+      upcastPerSlot: checkDice(textValue(h.upcastPerSlot ?? h.upcast_per_slot), 'aura.hazard.upcast_per_slot'),
+      baseSlot: integer(h.baseSlot ?? h.base_slot, 1),
+      halfOnSave: (h.halfOnSave ?? h.half_on_save) !== false,
+    });
+  }
+  return defined<AuraHook>({
+    radius, radiusAt18: integer(a.radiusAt18 ?? a.radius_at_18, radius),
+    target: a.target === 'enemies' || a.target === 'all' ? a.target : 'allies',
+    includeSelf: (a.includeSelf ?? a.include_self) === false ? false : undefined,
+    saveBonusFormula,
+    slowFactor: typeof slow === 'number' && slow > 0 && slow < 1 ? slow : undefined,
+    hazard,
+  });
 }
 
 /** 校验并规整模型或文件传入的自定义规则定义 */
-export function parseCustomEffectDef(raw: unknown): CustomEffectDef {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('规则定义必须是对象');
-  }
-  const o = raw as Record<string, unknown>;
-  const name = typeof o.name === 'string' ? o.name.trim() : '';
-  if (name.length === 0) throw new Error('规则 name 不能为空');
-  const aliases = Array.isArray(o.aliases)
-    ? o.aliases.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
-    : undefined;
-  const description = typeof o.description === 'string' && o.description.trim().length > 0 ? o.description.trim() : undefined;
-  const passive = typeof o.passive === 'boolean' ? o.passive : undefined;
-  const classFilterRaw = typeof (o.classFilter ?? o.class_filter) === 'string'
-    ? String(o.classFilter ?? o.class_filter).trim()
-    : undefined;
-  const classFilter = classFilterRaw && classFilterRaw.length > 0 ? classFilterRaw : undefined;
+export function parseCustomEffectDef(input: unknown): CustomEffectDef {
+  const o = asHook(input);
+  if (!o || Array.isArray(o)) throw new Error('规则定义必须是对象');
+  const name = textValue(o.name);
+  if (!name) throw new Error('规则 name 不能为空');
+  const classFilter = textValue(o.classFilter ?? o.class_filter) || undefined;
   if (classFilter !== undefined) {
     try {
       new RegExp(classFilter, 'i');
@@ -504,35 +607,19 @@ export function parseCustomEffectDef(raw: unknown): CustomEffectDef {
       throw new Error(`class_filter 正则不合法：${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  const concentration = typeof o.concentration === 'boolean' ? o.concentration : undefined;
-  const transferable = typeof o.transferable === 'boolean' ? o.transferable : undefined;
-  const defaultRounds = typeof o.defaultRounds === 'number' && Number.isInteger(o.defaultRounds) && o.defaultRounds > 0
-    ? o.defaultRounds
-    : (typeof o.default_rounds === 'number' && Number.isInteger(o.default_rounds) && o.default_rounds > 0 ? o.default_rounds : undefined);
-
-  const strArr = (v: unknown): string[] | undefined => {
-    if (!Array.isArray(v)) return undefined;
-    const list = v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim());
-    return list.length > 0 ? list : undefined;
-  };
-
-  const def: CustomEffectDef = {
-    name,
-    ...(aliases && aliases.length > 0 ? { aliases } : {}),
-    ...(description !== undefined ? { description } : {}),
-    ...(passive !== undefined ? { passive } : {}),
-    ...(classFilter !== undefined ? { classFilter } : {}),
-    ...(concentration !== undefined ? { concentration } : {}),
-    ...(transferable !== undefined ? { transferable } : {}),
-    ...(defaultRounds !== undefined ? { defaultRounds } : {}),
-  };
+  const def: CustomEffectDef = defined({
+    name, aliases: strings(o.aliases), description: textValue(o.description) || undefined,
+    passive: booleanValue(o.passive), classFilter,
+    concentration: booleanValue(o.concentration), transferable: booleanValue(o.transferable),
+    defaultRounds: integer(o.defaultRounds, 1) ?? integer(o.default_rounds, 1),
+  });
 
   if (o.ongoing !== undefined) {
     if (o.ongoing === null || typeof o.ongoing !== 'object' || Array.isArray(o.ongoing)) {
       throw new Error('ongoing 必须是对象');
     }
     const raw = o.ongoing as Record<string, unknown>;
-    const conditions = strArr(raw.conditions);
+    const conditions = strings(raw.conditions);
     if (raw.conditions !== undefined && (conditions === undefined || conditions.length !== (raw.conditions as unknown[]).length)) {
       throw new Error('ongoing.conditions 要填非空状态名列表');
     }
@@ -555,274 +642,94 @@ export function parseCustomEffectDef(raw: unknown): CustomEffectDef {
     if ([endOnDamage, wakeAsAction, zeroSpeed].some((value) => value !== undefined && typeof value !== 'boolean')) {
       throw new Error('ongoing 的解除和速度开关必须是布尔值');
     }
-    def.ongoing = {
-      ...(conditions !== undefined ? { conditions } : {}),
-      ...(typeof required === 'string' ? { requiresCondition: required.trim() } : {}),
-      ...(repeatSave !== undefined ? { repeatSave } : {}),
-      ...(typeof endOnDamage === 'boolean' ? { endOnDamage } : {}),
-      ...(typeof wakeAsAction === 'boolean' ? { wakeAsAction } : {}),
-      ...(typeof zeroSpeed === 'boolean' ? { zeroSpeed } : {}),
-    };
+    def.ongoing = defined({
+      conditions, requiresCondition: textValue(required), repeatSave,
+      endOnDamage: booleanValue(endOnDamage), wakeAsAction: booleanValue(wakeAsAction), zeroSpeed: booleanValue(zeroSpeed),
+    });
   }
 
-  const rawAtk = (o.attackMod ?? o.attack_mod) as Record<string, unknown> | undefined;
-  if (rawAtk !== undefined && rawAtk !== null && typeof rawAtk === 'object') {
-    const toHitFormula = typeof (rawAtk.toHitFormula ?? rawAtk.to_hit_formula) === 'string'
-      ? String(rawAtk.toHitFormula ?? rawAtk.to_hit_formula).trim()
-      : undefined;
-    const bonusDice = typeof (rawAtk.bonusDice ?? rawAtk.bonus_dice) === 'string'
-      ? String(rawAtk.bonusDice ?? rawAtk.bonus_dice).trim()
-      : undefined;
-    checkFormula(toHitFormula, 'attack_mod.to_hit_formula');
-    checkDice(bonusDice, 'attack_mod.bonus_dice');
-    const advantage = rawAtk.advantage === 'advantage' || rawAtk.advantage === 'disadvantage' ? rawAtk.advantage : undefined;
-    const critRaw = rawAtk.critOn ?? rawAtk.crit_on;
-    const critOn = typeof critRaw === 'number' && Number.isInteger(critRaw) && critRaw >= 18 && critRaw <= 20 ? critRaw : undefined;
-    const targetConditions = strArr(rawAtk.targetConditions ?? rawAtk.target_conditions);
-    const requiresStates = strArr(rawAtk.requiresStates ?? rawAtk.requires_states);
-    def.attackMod = {
-      ...(toHitFormula ? { toHitFormula } : {}),
-      ...(bonusDice ? { bonusDice } : {}),
-      ...(advantage ? { advantage } : {}),
-      ...(critOn !== undefined ? { critOn } : {}),
-      ...((rawAtk.weaponOnly ?? rawAtk.weapon_only) === true ? { weaponOnly: true } : {}),
-      ...((rawAtk.meleeOnly ?? rawAtk.melee_only) === true ? { meleeOnly: true } : {}),
-      ...((rawAtk.rangedOnly ?? rawAtk.ranged_only) === true ? { rangedOnly: true } : {}),
-      ...((rawAtk.targetBelowMaxHp ?? rawAtk.target_below_max_hp) === true ? { targetBelowMaxHp: true } : {}),
-      ...((rawAtk.targetHalfHp ?? rawAtk.target_half_hp) === true ? { targetHalfHp: true } : {}),
-      ...(targetConditions ? { targetConditions } : {}),
-      ...((rawAtk.allyAdjacentToTarget ?? rawAtk.ally_adjacent_to_target) === true ? { allyAdjacentToTarget: true } : {}),
-      ...((rawAtk.firstRoundOnly ?? rawAtk.first_round_only) === true ? { firstRoundOnly: true } : {}),
-      ...(requiresStates ? { requiresStates } : {}),
-    };
+  const attack = asHook(o.attackMod ?? o.attack_mod);
+  if (attack) {
+    def.attackMod = defined({
+      toHitFormula: checkFormula(textValue(attack.toHitFormula ?? attack.to_hit_formula), 'attack_mod.to_hit_formula'),
+      bonusDice: checkDice(textValue(attack.bonusDice ?? attack.bonus_dice), 'attack_mod.bonus_dice'),
+      advantage: advantage(attack.advantage),
+      critOn: integer(attack.critOn ?? attack.crit_on, 18, 20),
+      ...enabled(attack, 'weaponOnly', 'meleeOnly', 'rangedOnly', 'targetBelowMaxHp', 'targetHalfHp'),
+      targetConditions: strings(attack.targetConditions ?? attack.target_conditions),
+      ...enabled(attack, 'allyAdjacentToTarget', 'firstRoundOnly'),
+      requiresStates: strings(attack.requiresStates ?? attack.requires_states),
+    });
+  }
+  const rider = asHook(o.hitRider ?? o.hit_rider);
+  if (rider) def.hitRider = parseHitRider(rider);
+
+  const defense = asHook(o.defenseMod ?? o.defense_mod);
+  if (defense) {
+    const ac = defense.acBonus ?? defense.ac_bonus;
+    def.defenseMod = defined({
+      acBonus: typeof ac === 'number' && Number.isFinite(ac)
+        ? Math.trunc(ac)
+        : checkFormula(textValue(ac) || undefined, 'defense_mod.ac_bonus'),
+      resistant: strings(defense.resistant), immune: strings(defense.immune), vulnerable: strings(defense.vulnerable),
+      attackerAdvantage: advantage(defense.attackerAdvantage ?? defense.attacker_advantage),
+      whileAlive: strings(defense.whileAlive ?? defense.while_alive),
+    });
   }
 
-  const rawRider = (o.hitRider ?? o.hit_rider) as Record<string, unknown> | undefined;
-  if (rawRider !== undefined && rawRider !== null && typeof rawRider === 'object') {
-    const damageDice = typeof (rawRider.damageDice ?? rawRider.damage_dice) === 'string'
-      ? String(rawRider.damageDice ?? rawRider.damage_dice).trim()
-      : undefined;
-    const rawScaling = (rawRider.scalingDice ?? rawRider.scaling_dice) as Record<string, unknown> | undefined;
-    let scalingDice: HitRiderHook['scalingDice'];
-    if (rawScaling !== undefined && rawScaling !== null && typeof rawScaling === 'object') {
-      const countFormula = typeof (rawScaling.countFormula ?? rawScaling.count_formula) === 'string'
-        ? String(rawScaling.countFormula ?? rawScaling.count_formula).trim()
-        : '';
-      const sidesRaw = rawScaling.sides;
-      const sides = typeof sidesRaw === 'number' && Number.isInteger(sidesRaw) && sidesRaw >= 2 && sidesRaw <= 100
-        ? sidesRaw
-        : undefined;
-      if (!countFormula || sides === undefined) {
-        throw new Error('hit_rider.scaling_dice 需要合法的 count_formula 与 sides (2-100 整数)');
-      }
-      checkFormula(countFormula, 'hit_rider.scaling_dice.count_formula');
-      scalingDice = { countFormula, sides };
-    }
-    const weaponDie = (rawRider.weaponDie ?? rawRider.weapon_die) === true;
-    const bonusFormula = typeof (rawRider.bonusFormula ?? rawRider.bonus_formula) === 'string'
-      ? String(rawRider.bonusFormula ?? rawRider.bonus_formula).trim()
-      : undefined;
-    const damageType = typeof (rawRider.damageType ?? rawRider.damage_type) === 'string'
-      ? String(rawRider.damageType ?? rawRider.damage_type).trim()
-      : '';
-    if (!damageDice && !bonusFormula && !scalingDice && !weaponDie) {
-      throw new Error('hit_rider 至少需要 damage_dice、scaling_dice、weapon_die 或 bonus_formula 之一');
-    }
-    if (!damageType) throw new Error('hit_rider 需要 damage_type（如 "闪电"、"光耀" 或 "武器同型"）');
-    checkDice(damageDice, 'hit_rider.damage_dice');
-    checkFormula(bonusFormula, 'hit_rider.bonus_formula');
-    const targetConditions = strArr(rawRider.targetConditions ?? rawRider.target_conditions);
-    const requiresStates = strArr(rawRider.requiresStates ?? rawRider.requires_states);
-    def.hitRider = {
-      ...(damageDice ? { damageDice } : {}),
-      ...(scalingDice ? { scalingDice } : {}),
-      ...(weaponDie ? { weaponDie: true } : {}),
-      ...(bonusFormula ? { bonusFormula } : {}),
-      damageType,
-      ...((rawRider.markedTargetOnly ?? rawRider.marked_target_only) === true ? { markedTargetOnly: true } : {}),
-      ...((rawRider.weaponOnly ?? rawRider.weapon_only) === true ? { weaponOnly: true } : {}),
-      ...((rawRider.meleeOnly ?? rawRider.melee_only) === true ? { meleeOnly: true } : {}),
-      ...((rawRider.rangedOnly ?? rawRider.ranged_only) === true ? { rangedOnly: true } : {}),
-      ...((rawRider.finesseOrRangedOnly ?? rawRider.finesse_or_ranged_only) === true ? { finesseOrRangedOnly: true } : {}),
-      ...((rawRider.strAttackOnly ?? rawRider.str_attack_only) === true ? { strAttackOnly: true } : {}),
-      ...((rawRider.advantageOnly ?? rawRider.advantage_only) === true ? { advantageOnly: true } : {}),
-      ...((rawRider.noDisadvantage ?? rawRider.no_disadvantage) === true ? { noDisadvantage: true } : {}),
-      ...((rawRider.targetBelowMaxHp ?? rawRider.target_below_max_hp) === true ? { targetBelowMaxHp: true } : {}),
-      ...((rawRider.targetHalfHp ?? rawRider.target_half_hp) === true ? { targetHalfHp: true } : {}),
-      ...(targetConditions ? { targetConditions } : {}),
-      ...((rawRider.allyAdjacentToTarget ?? rawRider.ally_adjacent_to_target) === true ? { allyAdjacentToTarget: true } : {}),
-      ...((rawRider.advantageOrAllyAdjacent ?? rawRider.advantage_or_ally_adjacent) === true ? { advantageOrAllyAdjacent: true } : {}),
-      ...((rawRider.firstRoundOnly ?? rawRider.first_round_only) === true ? { firstRoundOnly: true } : {}),
-      ...((rawRider.critOnly ?? rawRider.crit_only) === true ? { critOnly: true } : {}),
-      ...((rawRider.ownTurnOnly ?? rawRider.own_turn_only) === true ? { ownTurnOnly: true } : {}),
-      ...(requiresStates ? { requiresStates } : {}),
-      ...((rawRider.oncePerTurn ?? rawRider.once_per_turn) === true ? { oncePerTurn: true } : {}),
-    };
-  }
-
-  const rawDef = (o.defenseMod ?? o.defense_mod) as Record<string, unknown> | undefined;
-  if (rawDef !== undefined && rawDef !== null && typeof rawDef === 'object') {
-    const acRaw = rawDef.acBonus ?? rawDef.ac_bonus;
-    let acBonus: number | string | undefined;
-    if (typeof acRaw === 'number' && Number.isFinite(acRaw)) acBonus = Math.trunc(acRaw);
-    else if (typeof acRaw === 'string' && acRaw.trim().length > 0) {
-      acBonus = acRaw.trim();
-      checkFormula(acBonus, 'defense_mod.ac_bonus');
-    }
-    const resistant = strArr(rawDef.resistant);
-    const immune = strArr(rawDef.immune);
-    const vulnerable = strArr(rawDef.vulnerable);
-    const advRaw = rawDef.attackerAdvantage ?? rawDef.attacker_advantage;
-    const attackerAdvantage = advRaw === 'advantage' || advRaw === 'disadvantage' ? advRaw : undefined;
-    const whileAlive = strArr(rawDef.whileAlive ?? rawDef.while_alive);
-    def.defenseMod = {
-      ...(acBonus !== undefined ? { acBonus } : {}),
-      ...(resistant ? { resistant } : {}),
-      ...(immune ? { immune } : {}),
-      ...(vulnerable ? { vulnerable } : {}),
-      ...(attackerAdvantage ? { attackerAdvantage } : {}),
-      ...(whileAlive ? { whileAlive } : {}),
-    };
-  }
-
-  const rawSave = (o.saveMod ?? o.save_mod) as Record<string, unknown> | undefined;
-  if (rawSave !== undefined && rawSave !== null && typeof rawSave === 'object') {
+  const save = asHook(o.saveMod ?? o.save_mod);
+  if (save) {
     let abilities: Ability[] | 'all' | undefined;
-    if (rawSave.abilities === 'all') abilities = 'all';
-    else if (Array.isArray(rawSave.abilities)) {
-      const parsed = rawSave.abilities.map((x) => parseAbility(String(x)));
+    if (save.abilities === 'all') abilities = 'all';
+    else if (Array.isArray(save.abilities)) {
+      const parsed = save.abilities.map((x) => parseAbility(String(x)));
       if (parsed.some((x) => x === undefined)) {
         throw new Error(`save_mod.abilities 含未知属性；可用：${ABILITIES.join(', ')} 或 "all"`);
       }
       abilities = parsed as Ability[];
     }
-    const bonusFormula = typeof (rawSave.bonusFormula ?? rawSave.bonus_formula) === 'string'
-      ? String(rawSave.bonusFormula ?? rawSave.bonus_formula).trim()
-      : undefined;
-    const bonusDice = typeof (rawSave.bonusDice ?? rawSave.bonus_dice) === 'string'
-      ? String(rawSave.bonusDice ?? rawSave.bonus_dice).trim()
-      : undefined;
-    checkFormula(bonusFormula, 'save_mod.bonus_formula');
-    checkDice(bonusDice, 'save_mod.bonus_dice');
-    const advantage = rawSave.advantage === 'advantage' || rawSave.advantage === 'disadvantage' ? rawSave.advantage : undefined;
-    const vsRaw = rawSave.vsTags ?? rawSave.vs_tags;
-    const vsTags = Array.isArray(vsRaw)
-      ? vsRaw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
-      : undefined;
-    def.saveMod = {
-      ...(abilities !== undefined ? { abilities } : {}),
-      ...(bonusFormula ? { bonusFormula } : {}),
-      ...(bonusDice ? { bonusDice } : {}),
-      ...(advantage ? { advantage } : {}),
-      ...(vsTags && vsTags.length > 0 ? { vsTags } : {}),
-    };
+    def.saveMod = defined({
+      abilities,
+      bonusFormula: checkFormula(textValue(save.bonusFormula ?? save.bonus_formula), 'save_mod.bonus_formula'),
+      bonusDice: checkDice(textValue(save.bonusDice ?? save.bonus_dice), 'save_mod.bonus_dice'),
+      advantage: advantage(save.advantage),
+      vsTags: strings(save.vsTags ?? save.vs_tags),
+    });
   }
 
-  const rawAura = o.aura as Record<string, unknown> | undefined;
-  if (rawAura !== undefined && rawAura !== null && typeof rawAura === 'object') {
-    const radius = typeof rawAura.radius === 'number' && Number.isInteger(rawAura.radius) && rawAura.radius >= 5
-      ? rawAura.radius
-      : undefined;
-    if (radius === undefined) throw new Error('aura.radius 必须是不小于 5 的整数尺数');
-    const r18Raw = rawAura.radiusAt18 ?? rawAura.radius_at_18;
-    const radiusAt18 = typeof r18Raw === 'number' && Number.isInteger(r18Raw) && r18Raw >= radius ? r18Raw : undefined;
-    const target = rawAura.target === 'allies' || rawAura.target === 'enemies' || rawAura.target === 'all' ? rawAura.target : 'allies';
-    const saveBonusFormula = typeof (rawAura.saveBonusFormula ?? rawAura.save_bonus_formula) === 'string'
-      ? String(rawAura.saveBonusFormula ?? rawAura.save_bonus_formula).trim()
-      : undefined;
-    checkFormula(saveBonusFormula, 'aura.save_bonus_formula');
-    const slowRaw = rawAura.slowFactor ?? rawAura.slow_factor;
-    const slowFactor = typeof slowRaw === 'number' && slowRaw > 0 && slowRaw < 1 ? slowRaw : undefined;
-    let hazard: AuraHazardSpec | undefined;
-    const rawHaz = rawAura.hazard as Record<string, unknown> | undefined;
-    if (rawHaz !== undefined && rawHaz !== null && typeof rawHaz === 'object') {
-      const damageDice = String(rawHaz.damageDice ?? rawHaz.damage_dice ?? '').trim();
-      const damageType = String(rawHaz.damageType ?? rawHaz.damage_type ?? '').trim();
-      const saveAb = parseAbility(String(rawHaz.saveAbility ?? rawHaz.save_ability ?? ''));
-      if (!damageDice || !damageType || saveAb === undefined) {
-        throw new Error('aura.hazard 需要 damage_dice、damage_type 与合法的 save_ability');
-      }
-      checkDice(damageDice, 'aura.hazard.damage_dice');
-      const upcastPerSlot = typeof (rawHaz.upcastPerSlot ?? rawHaz.upcast_per_slot) === 'string'
-        ? String(rawHaz.upcastPerSlot ?? rawHaz.upcast_per_slot).trim()
-        : undefined;
-      checkDice(upcastPerSlot, 'aura.hazard.upcast_per_slot');
-      const baseSlotRaw = rawHaz.baseSlot ?? rawHaz.base_slot;
-      const baseSlot = typeof baseSlotRaw === 'number' && Number.isInteger(baseSlotRaw) && baseSlotRaw >= 1 ? baseSlotRaw : undefined;
-      hazard = {
-        damageDice,
-        damageType,
-        saveAbility: saveAb,
-        ...(upcastPerSlot ? { upcastPerSlot } : {}),
-        ...(baseSlot !== undefined ? { baseSlot } : {}),
-        ...((rawHaz.halfOnSave ?? rawHaz.half_on_save) === false ? { halfOnSave: false } : { halfOnSave: true }),
-      };
-    }
-    def.aura = {
-      radius,
-      ...(radiusAt18 !== undefined ? { radiusAt18 } : {}),
-      target,
-      ...((rawAura.includeSelf ?? rawAura.include_self) === false ? { includeSelf: false } : {}),
-      ...(saveBonusFormula ? { saveBonusFormula } : {}),
-      ...(slowFactor !== undefined ? { slowFactor } : {}),
-      ...(hazard !== undefined ? { hazard } : {}),
-    };
+  const aura = asHook(o.aura);
+  if (aura) def.aura = parseAura(aura);
+
+  const heal = asHook(o.healMod ?? o.heal_mod);
+  if (heal) {
+    def.healMod = defined({
+      bonusFormula: checkFormula(textValue(heal.bonusFormula ?? heal.bonus_formula), 'heal_mod.bonus_formula'),
+      selfHealOnOtherFormula: checkFormula(
+        textValue(heal.selfHealOnOtherFormula ?? heal.self_heal_on_other_formula), 'heal_mod.self_heal_on_other_formula',
+      ),
+      poolFormula: checkFormula(textValue(heal.poolFormula ?? heal.pool_formula), 'heal_mod.pool_formula'),
+      capAtHalfMaxHp: (heal.capAtHalfMaxHp ?? heal.cap_at_half_max_hp) === true || undefined,
+    });
   }
 
-  const rawHeal = (o.healMod ?? o.heal_mod) as Record<string, unknown> | undefined;
-  if (rawHeal !== undefined && rawHeal !== null && typeof rawHeal === 'object') {
-    const bonusFormula = typeof (rawHeal.bonusFormula ?? rawHeal.bonus_formula) === 'string'
-      ? String(rawHeal.bonusFormula ?? rawHeal.bonus_formula).trim()
-      : undefined;
-    const selfHeal = typeof (rawHeal.selfHealOnOtherFormula ?? rawHeal.self_heal_on_other_formula) === 'string'
-      ? String(rawHeal.selfHealOnOtherFormula ?? rawHeal.self_heal_on_other_formula).trim()
-      : undefined;
-    const poolFormula = typeof (rawHeal.poolFormula ?? rawHeal.pool_formula) === 'string'
-      ? String(rawHeal.poolFormula ?? rawHeal.pool_formula).trim()
-      : undefined;
-    checkFormula(bonusFormula, 'heal_mod.bonus_formula');
-    checkFormula(selfHeal, 'heal_mod.self_heal_on_other_formula');
-    checkFormula(poolFormula, 'heal_mod.pool_formula');
-    def.healMod = {
-      ...(bonusFormula ? { bonusFormula } : {}),
-      ...(selfHeal ? { selfHealOnOtherFormula: selfHeal } : {}),
-      ...(poolFormula ? { poolFormula } : {}),
-      ...((rawHeal.capAtHalfMaxHp ?? rawHeal.cap_at_half_max_hp) === true ? { capAtHalfMaxHp: true } : {}),
-    };
-  }
-
-  const rawPhase = (o.phaseShift ?? o.phase_shift) as Record<string, unknown> | undefined;
-  if (rawPhase !== undefined && rawPhase !== null && typeof rawPhase === 'object') {
-    const trigRaw = rawPhase.trigger;
-    const trigger = trigRaw === undefined || trigRaw === 'zero_hp' ? 'zero_hp'
-      : (trigRaw === 'half_hp' ? 'half_hp' : undefined);
-    if (trigger === undefined) throw new Error('phase_shift.trigger 只能是 "zero_hp" 或 "half_hp"');
-    const restoreRaw = rawPhase.restoreHpFormula ?? rawPhase.restore_hp_formula;
-    const restoreHpFormula = typeof restoreRaw === 'number' && Number.isFinite(restoreRaw)
-      ? String(Math.trunc(restoreRaw))
-      : (typeof restoreRaw === 'string' && restoreRaw.trim().length > 0 ? restoreRaw.trim() : undefined);
-    checkFormula(restoreHpFormula, 'phase_shift.restore_hp_formula');
-    const tempRaw = rawPhase.tempHpFormula ?? rawPhase.temp_hp_formula;
-    const tempHpFormula = typeof tempRaw === 'number' && Number.isFinite(tempRaw)
-      ? String(Math.trunc(tempRaw))
-      : (typeof tempRaw === 'string' && tempRaw.trim().length > 0 ? tempRaw.trim() : undefined);
-    checkFormula(tempHpFormula, 'phase_shift.temp_hp_formula');
-    const clearRaw = rawPhase.clearConditions ?? rawPhase.clear_conditions;
-    const clearConditions = typeof clearRaw === 'boolean' ? clearRaw : undefined;
-    const addStates = strArr(rawPhase.addStates ?? rawPhase.add_states);
-    const usesRaw = rawPhase.uses;
-    const uses = typeof usesRaw === 'number' && Number.isInteger(usesRaw) && usesRaw >= 1 && usesRaw <= 10 ? usesRaw : undefined;
-    if (usesRaw !== undefined && uses === undefined) throw new Error('phase_shift.uses 须为 1-10 的整数');
-    const note = typeof rawPhase.note === 'string' && rawPhase.note.trim().length > 0 ? rawPhase.note.trim().slice(0, 200) : undefined;
-    def.phaseShift = {
-      trigger,
-      ...(restoreHpFormula !== undefined ? { restoreHpFormula } : {}),
-      ...(tempHpFormula !== undefined ? { tempHpFormula } : {}),
-      ...(clearConditions !== undefined ? { clearConditions } : {}),
-      ...(addStates ? { addStates } : {}),
-      ...(uses !== undefined ? { uses } : {}),
-      ...(note !== undefined ? { note } : {}),
-    };
+  const phase = asHook(o.phaseShift ?? o.phase_shift);
+  if (phase) {
+    const trigger = phase.trigger === undefined ? 'zero_hp' : phase.trigger;
+    if (trigger !== 'zero_hp' && trigger !== 'half_hp') throw new Error('phase_shift.trigger 只能是 "zero_hp" 或 "half_hp"');
+    const hp = (value: unknown, label: string) => checkFormula(
+      typeof value === 'number' && Number.isFinite(value) ? String(Math.trunc(value)) : textValue(value) || undefined,
+      label,
+    );
+    const restoreHpFormula = hp(phase.restoreHpFormula ?? phase.restore_hp_formula, 'phase_shift.restore_hp_formula');
+    const tempHpFormula = hp(phase.tempHpFormula ?? phase.temp_hp_formula, 'phase_shift.temp_hp_formula');
+    const uses = integer(phase.uses, 1, 10);
+    if (phase.uses !== undefined && uses === undefined) throw new Error('phase_shift.uses 须为 1-10 的整数');
+    def.phaseShift = defined<PhaseShiftHook>({
+      trigger, restoreHpFormula, tempHpFormula,
+      clearConditions: booleanValue(phase.clearConditions ?? phase.clear_conditions),
+      addStates: strings(phase.addStates ?? phase.add_states),
+      uses, note: textValue(phase.note)?.slice(0, 200) || undefined,
+    });
   }
 
   const hasAnyHook = def.attackMod !== undefined || def.hitRider !== undefined || def.defenseMod !== undefined

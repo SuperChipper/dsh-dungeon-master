@@ -9,9 +9,9 @@ import type { DshAgent, SessionRecord } from '../session/types.ts';
 import { dndCommand } from '../commands/dnd.ts';
 import { AdventureLibrary } from './adventure.ts';
 import { addSummary, campaignState, CampaignStore, playerStatus, pushLog, startInitiative, upsertCharacter } from './campaign.ts';
-import { DndCombatAgents } from './combat-agent.ts';
-import { DndService } from './dnd-service.ts';
-import { registerDndTools } from './dnd-tools.ts';
+import { DndCombatAgents } from '../plugins/dnd/combat-agent.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerDndTools } from '../plugins/dnd/dnd-tools.ts';
 import { applyProgressPatch, parseProgress } from './progress-patch.ts';
 
 type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): Promise<{ text: string }> };
@@ -25,18 +25,21 @@ function setup() {
     upsertCharacter(c, { name: '狼', kind: 'monster', maxHp: 11, room: c.currentRoom });
   });
   const tools = new Map<string, Tool>();
-  const record = { sessionKey: key };
-  const manager = { dndService: service, findByAgent: () => record, sessionKey: () => key };
+  const agent = { status: 'idle', followup: vi.fn(), whenIdle: async () => {} };
+  const record = { sessionKey: key, agent };
+  const manager = createSessionManagerHarness({
+    dndService: service, sessions: new Map([[key, record]]), sessionKey: () => key,
+  });
   const sendImage = vi.fn();
   registerDndTools({ get: () => ({ register: (t: Tool) => tools.set(t.name, t) }) } as never, {
-    service, manager: manager as never, sendImage,
+    service, manager, sendImage,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
   });
   const command = dndCommand({ manager, config: {} } as never);
   const run = (raw: string) => command.handler({
     message: { kind: 'group', groupOpenid: 'G1', senderId: 'U1', messageId: 'M1' }, command: { raw },
   } as never);
-  const call = async (name: string, args: object = {}) => (await tools.get(name)!.execute(args, { agent: {} })).text;
+  const call = async (name: string, args: object = {}) => (await tools.get(name)!.execute(args, { agent })).text;
   return { service, key, call, run, sendImage };
 }
 

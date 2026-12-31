@@ -1,10 +1,11 @@
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, startInitiative, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
 import type { Roller } from './dice.ts';
 import {
   formatSrdForRuleset,
@@ -13,9 +14,9 @@ import {
   type SrdFetcher,
   type SrdFetchResponse,
 } from './srd-lookup.ts';
-import { requireSrdMonsterInput } from './tools/srd-data.ts';
-import { registerSrdTools } from './tools/srd.ts';
-import { createToolKit, type DndToolDeps } from './tools/shared.ts';
+import { requireSrdMonsterInput } from '../plugins/dnd/tools/srd-data.ts';
+import { registerSrdTools } from '../plugins/dnd/tools/srd.ts';
+import { createToolKit, type DndToolDeps } from '../plugins/dnd/tools/shared.ts';
 import { dndCommand } from '../commands/dnd.ts';
 import type { Logger } from '../types.ts';
 
@@ -62,12 +63,12 @@ function makeDndSetup(defaultRuleset?: '5e' | '5r') {
     ...(defaultRuleset !== undefined ? { defaultRuleset } : {}),
   });
   const key = 'group:G5R';
-  const manager = {
-    dndService: service,
+  const manager = createSessionManagerHarness({
+    dndService: service, sessionIdFor: () => 'test-5r', logger: silentLogger,
     sessionKey: (s: string, id: string) => `${s}:${id}`,
     findByAgent: () => ({ sessionKey: key, agent: {} }),
-  };
-  const cmd = dndCommand({ manager: manager as never, config: {} as never });
+  });
+  const cmd = dndCommand({ manager, config: {} as never });
   const runCmd = (raw: string) => cmd.handler({
     message: { kind: 'group', groupOpenid: 'G5R', senderId: 'U1', messageId: 'M1' },
     command: { raw },

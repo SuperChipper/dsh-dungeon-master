@@ -12,7 +12,7 @@ import { releaseObstacles } from './devices.ts';
 import { findRoom } from './dungeon.ts';
 import { SUNKEN_BELL } from './dungeons/sunken-bell.ts';
 import { ensureBattleMap } from './grid-position.ts';
-import { captureScene, commitScene } from './tools/scene-events.ts';
+import { captureScene, commitScene } from '../plugins/dnd/tools/scene-events.ts';
 
 const grid = { cx: 60, cy: 60, lx: 11, ly: 9, feet: 10, legend: 'legend.png' };
 const adv = adventureFromDungeon(structuredClone(SUNKEN_BELL));

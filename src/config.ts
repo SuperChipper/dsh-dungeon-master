@@ -578,6 +578,11 @@ export const CleanupRuleSchema: Schema<CleanupRuleConfig> = Schema.object({
   maxTotalMB: Schema.number().default(0).description('总量上限(MB)，0=不限'),
 });
 
+/** 整组缺省时与逐字段缺省使用同一份值，防止编辑器默认配置与运行时漂移。 */
+function withFieldDefaults<T>(schema: Schema<T>): Schema<T> {
+  return schema.default(schema());
+}
+
 /** 清理配置子 Schema */
 export const CleanupSchema: Schema<CleanupConfig> = Schema.object({
   dryRun: Schema.boolean().default(false).description('只记日志不删除'),
@@ -689,9 +694,9 @@ export const NotesSchema: Schema<NotesConfig> = Schema.object({
   judge: NoteJudgeSchema.description('注入相关性打分'),
 });
 
-export const ReverseImageSchema: Schema<ReverseImageConfig> = Schema.object({
+export const ReverseImageSchema: Schema<ReverseImageConfig> = withFieldDefaults(Schema.object({
   enabled: Schema.boolean().default(false).description('是否注册 qqbot_reverse_image 以图搜图工具'),
-}).default({ enabled: false });
+}));
 
 export const FanartSchema: Schema<FanartConfig> = Schema.object({
   enabled: Schema.boolean().default(false).description('是否启用 qqbot_fanart 搜图工具'),
@@ -762,20 +767,15 @@ export const ReplyDesireSchema: Schema<ReplyDesireConfig> = Schema.object({
 });
 
 /** 富媒体理解子 Schema（独立导出：config 面板的服务端校验复用） */
-export const MediaSchema: Schema<MediaConfig> = Schema.object({
+export const MediaSchema: Schema<MediaConfig> = withFieldDefaults<MediaConfig>(Schema.object({
   enabled: Schema.boolean().default(true).description('是否启用富媒体理解（图片/视频下载 + 工具分析）'),
   maxMB: Schema.number().default(200).description('富媒体下载大小上限(MB)'),
   ttlHours: Schema.number().default(24).description('富媒体存活时长(小时)，0=永不过期'),
   maxTotalMB: Schema.number().default(1024).description('media 目录总量上限(MB)，超出从最旧的删，0=不限'),
-}).default({
-  enabled: true,
-  maxMB: 200,
-  ttlHours: 24,
-  maxTotalMB: 1024,
-});
+}));
 
 /** 视觉理解子 Schema */
-export const VisionSchema: Schema<VisionConfig> = Schema.object({
+export const VisionSchema: Schema<VisionConfig> = withFieldDefaults(Schema.object({
   enabled: Schema.boolean().default(false).description('是否启用视觉理解（qqbot_describe_image 工具）'),
   native: Schema.boolean().default(false).description('是否把图片作为原生 ImageBlock 直接交给主模型（主模型路由需声明 image 输入）'),
   provider: Schema.string().default('').description('视觉模型 provider（dsh 注册的 llm adapter，如 pi-ai）'),
@@ -784,16 +784,7 @@ export const VisionSchema: Schema<VisionConfig> = Schema.object({
   maxBytes: Schema.number().default(10 * 1024 * 1024).description('图片字节上限'),
   maxTokens: Schema.number().default(1024).description('输出 token 上限'),
   timeoutMs: Schema.number().default(120000).description('视觉调用超时(ms)'),
-}).default({
-  enabled: false,
-  native: false,
-  provider: '',
-  model: '',
-  defaultPrompt: 'Describe this image in detail.',
-  maxBytes: 10 * 1024 * 1024,
-  maxTokens: 1024,
-  timeoutMs: 120000,
-});
+}));
 
 /** 语音识别子 Schema（apiKey 不随表单回传，服务端在写入时保留旧值） */
 /** 语音识别备用接口子 Schema */
@@ -851,7 +842,7 @@ export const AsrSchema: Schema<AsrConfig> = Schema.object({
 });
 
 /** 视频理解子 Schema */
-export const VideoSchema: Schema<VideoConfig> = Schema.object({
+export const VideoSchema: Schema<VideoConfig> = withFieldDefaults<VideoConfig>(Schema.object({
   enabled: Schema.boolean().default(true).description('是否注册统一视频理解工具 qqbot_describe_video（支持本地与 B 站视频及高清抽帧；需 vision/视频直传 + ffmpeg）'),
   ffmpegPath: Schema.string().default('').description('ffmpeg 路径（空=PATH 里的 ffmpeg）'),
   maxFrames: Schema.number().default(8).description('每段降级抽帧时的最大帧数（拼成宫格图）'),
@@ -862,18 +853,7 @@ export const VideoSchema: Schema<VideoConfig> = Schema.object({
   apiKeyEnv: Schema.string().default('').description('整段视频直传凭证环境变量名（空=QQBOT_VIDEO_KEY_REF 或跟随 chat 转写凭证）'),
   apiKey: Schema.string().default('').description('整段视频直填密钥（优先于环境变量，不上表单回显）'),
   reasoningEffort: Schema.string().default('').description('视频直传 reasoning_effort（空=跟随 chat 转写；填 omit 表示不传）'),
-}).default({
-  enabled: true,
-  ffmpegPath: '',
-  maxFrames: 8,
-  maxSeconds: 300,
-  directEnabled: true,
-  baseUrl: '',
-  model: '',
-  apiKeyEnv: '',
-  apiKey: '',
-  reasoningEffort: '',
-});
+}));
 
 export const IMAGE_GEN_DEFAULTS: ImageGenConfig = {
   enabled: false,
@@ -907,13 +887,10 @@ export const ImageGenSchema: Schema<ImageGenConfig> = Schema.object({
 }).default(IMAGE_GEN_DEFAULTS);
 
 /** 附件发送子 Schema */
-export const SendFileSchema: Schema<SendFileConfig> = Schema.object({
+export const SendFileSchema: Schema<SendFileConfig> = withFieldDefaults(Schema.object({
   restrictPaths: Schema.boolean().default(true).description('是否启用路径白名单（默认 true，仅允许 media + cwd + extraRoots）'),
   extraRoots: Schema.array(Schema.string()).default([]).description('额外允许访问的根目录'),
-}).default({
-  restrictPaths: true,
-  extraRoots: [],
-});
+}));
 
 export const SPEAK_DEFAULTS: SpeakConfig = {
   enabled: true,
@@ -973,17 +950,11 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   tmpDir: Schema.string().default('').description('Agent 临时目录（空=工作目录/tmp）'),
   tmpTtlHours: Schema.number().default(72).description('临时目录条目多少小时未改动后自动清理（0=不清理）'),
   tmpMaxTotalMB: Schema.number().default(4096).description('临时目录总量上限(MB)，超出从最旧的条目删，0=不限'),
-  cleanup: CleanupSchema.default({ dryRun: false, rules: [] }).description('定期清理（内置 media/tmp 之外的额外目录）'),
+  cleanup: withFieldDefaults(CleanupSchema).description('定期清理（内置 media/tmp 之外的额外目录）'),
   groupTriggerMode: GroupTriggerModeSchema.description('群聊触发模式：mention=仅@回复，probability=固定概率接话，desire=回复欲望打分，all=全部回复'),
   requireMention: Schema.boolean().default(true).description('群聊是否需要@bot触发'),
   groupReplyProbability: Schema.number().default(0).description('群聊未@时随机回复概率(0-1)，0=关闭'),
-  replyDesire: ReplyDesireSchema.default({
-    enabled: false,
-    threshold: 0.6,
-    engagedMs: 90000,
-    engagedMaxTurns: 8,
-    judge: REPLY_JUDGE_DEFAULTS,
-  }).description('群聊回复欲望门控'),
+  replyDesire: withFieldDefaults(ReplyDesireSchema).description('群聊回复欲望门控'),
   groupPrompt: Schema.string().description('群聊额外system prompt'),
   directPrompt: Schema.string().description('私聊额外system prompt'),
   groupProvider: Schema.string().default('').description('群聊默认 provider（空=跟随全局）'),
@@ -1010,12 +981,7 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   idleCompactTokens: Schema.number().min(0).default(100000).description('空闲压缩的上下文下限（token），低于它不压'),
   idleCompactProviders: Schema.string().default('google, */*gemini*')
     .description('空闲压缩生效的 provider 或模型规则，逗号分隔（支持 provider、provider/model 或 model:*gemini* 通配）；留空=全部（只有提示缓存几分钟就过期的上游/模型才需要）'),
-  access: AccessControlSchema.default({
-    c2cMode: 'open',
-    c2cAllow: [],
-    groupMode: 'open',
-    groupAllow: [],
-  }).description('访问控制'),
+  access: withFieldDefaults(AccessControlSchema).description('访问控制'),
   showToolResults: Schema.boolean().default(false).description('是否展示工具调用结果（关闭时私聊仍展示错误，群聊不展示）'),
   debug: Schema.boolean().default(false),
   media: MediaSchema.description('富媒体理解配置'),
@@ -1027,37 +993,10 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   imageGen: ImageGenSchema.description('GPT Image 生图与参考图编辑配置'),
   ownerOpenid: Schema.string().description('bot 主人 QQ openid（私聊识别，文件访问白名单）'),
   adminOpenids: Schema.array(Schema.string()).default([]).description('额外的配置管理员 openid（可修改模型/preset、点击审批）'),
-  fileAccess: FileAccessSchema.default({
-    sensitivePaths: [],
-  }).description('文件访问白名单'),
-  toolAccess: ToolAccessSchema.default({
-    enabled: true,
-    ownerPrivateFiles: false,
-    fullAccessGroups: [],
-    fullAccessUsers: [],
-    readRoots: [],
-  }).description('工具权限（终端白名单群、受限会话可访问的目录）'),
-  modelFailover: ModelFailoverSchema.default({
-    enabled: false,
-    intervalMinutes: 10,
-    failThreshold: 1,
-    recoverThreshold: 3,
-    primaryProvider: '',
-    primaryModel: '',
-    primaryApiKeyEnv: '',
-    backupProvider: '',
-    backupModel: '',
-    backupApiKeyEnv: '',
-    ttftThresholdMs: 8000,
-    notify: true,
-  }).description('上游状态监测：异常时自动切到备用模型'),
-  stickers: StickersSchema.default({
-    enabled: true,
-    root: '',
-    extraRoots: [],
-    maxBytes: 8 * 1024 * 1024,
-    maxAutoEntries: 200,
-  }).description('表情自动收藏配置'),
+  fileAccess: withFieldDefaults(FileAccessSchema).description('文件访问白名单'),
+  toolAccess: withFieldDefaults(ToolAccessSchema).description('工具权限（终端白名单群、受限会话可访问的目录）'),
+  modelFailover: withFieldDefaults(ModelFailoverSchema).description('上游状态监测：异常时自动切到备用模型'),
+  stickers: withFieldDefaults(StickersSchema).description('表情自动收藏配置'),
   personas: PersonasSchema.description('外置聊天人设目录配置'),
   personaConsult: Schema.boolean().default(false).description('允许主人私聊向已用人设发起单轮文字咨询'),
   notes: NotesSchema.default({
@@ -1080,18 +1019,6 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
     judge: NOTE_JUDGE_DEFAULTS,
   }).description('共享笔记库配置'),
   reverseImage: ReverseImageSchema.description('以图搜图工具开关（默认关闭）'),
-  fanart: FanartSchema.default({
-    enabled: false,
-    proxy: '',
-    poolDir: '',
-  }).description('搜图工具配置（默认关闭）'),
-  dnd: DndSchema.default({
-    enabled: true,
-    root: '',
-    turnButtons: true,
-    interjections: true,
-    defaultRuleset: '5e',
-    snapshotIntervalTurns: DND_DEFAULT_SNAPSHOT_INTERVAL_TURNS,
-    combatAgent: DND_COMBAT_AGENT_DEFAULTS,
-  }).description('跑团配置'),
+  fanart: withFieldDefaults(FanartSchema).description('搜图工具配置（默认关闭）'),
+  dnd: withFieldDefaults(DndSchema).description('跑团配置'),
 });

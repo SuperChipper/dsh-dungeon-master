@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AdventureLibrary } from './adventure.ts';
 import { CampaignStore, requireCharacter, upsertCharacter } from './campaign.ts';
-import { DndService } from './dnd-service.ts';
-import { registerCombatTools } from './tools/combat.ts';
-import { createToolKit } from './tools/shared.ts';
+import { DndService } from '../plugins/dnd/dnd-service.ts';
+import { registerCombatTools } from '../plugins/dnd/tools/combat.ts';
+import { createToolKit } from '../plugins/dnd/tools/shared.ts';
 
 function table() {
   const root = mkdtempSync(join(tmpdir(), 'dnd-combat-'));

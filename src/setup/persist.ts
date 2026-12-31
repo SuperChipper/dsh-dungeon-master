@@ -100,6 +100,19 @@ interface PatchEntry {
   [key: string]: unknown;
 }
 
+/** 每条写入路径都可能重写同文件中的凭据，统一限制新文件权限，禁止非原子降级。 */
+function writePatch(path: string, entries: PatchEntry[], header = ''): void {
+  writeTextAtomic(path, header + yaml.dump(entries), { mode: 0o600, exclusive: true });
+}
+
+function editBot(path: string): { entries: PatchEntry[]; entry: PatchEntry } {
+  const entries = readPatch(path);
+  const existing = entries.find(row => row.id === 'im-qqbot');
+  const entry = existing ?? { id: 'im-qqbot' };
+  if (!existing) entries.push(entry);
+  return { entries, entry };
+}
+
 export type CredentialSaveResult = { persisted: true } | { persisted: false; error: string };
 
 // 只返回可公开的诊断。YAML 异常可能带凭据片段，系统异常可能包含用户目录。
@@ -150,29 +163,15 @@ export function saveCredentialsToProfile(
   const patchPath = resolve(dir, 'cordis.patch.yml');
 
   try {
-    // 1. 解析现有条目（文件不存在/为空才重建；解析失败会抛错，保留原文件）
-    let entries: PatchEntry[] = [];
-    if (existsSync(patchPath)) {
-      entries = parsePatchEntries(readFileSync(patchPath, 'utf8'));
-    }
-
-    // 2. 查找已有 im-qqbot 条目
-    const existing = entries.find((e) => e.id === 'im-qqbot');
-
-    const saved = existing?.config ?? inheritedAccessConfig(effectiveConfig);
-    const config = {
+    const { entries, entry } = editBot(patchPath);
+    const saved = entry.config ?? inheritedAccessConfig(effectiveConfig);
+    entry.config = {
       ...saved,
       appId: credentials.appId,
       appSecret: credentials.appSecret,
       ...confirmedOwnerPatch(credentials.confirmedOwnerOpenid, effectiveConfig, saved),
     };
-    if (existing) existing.config = config;
-    else entries.push({ id: 'im-qqbot', config });
-
-    // 3. dump 写回（保证合法 YAML）
-    //    先确保 profile 目录存在（文件不存在时也能正常创建，而非误入 ENOENT）
-    const output = `# QQ 机器人凭据（扫码绑定自动生成）\n${yaml.dump(entries)}`;
-    writeTextAtomic(patchPath, output, { mode: 0o600, exclusive: true });
+    writePatch(patchPath, entries, '# QQ 机器人凭据（扫码绑定自动生成）\n');
     log.info(`✔ 凭据已写入: ${patchPath}`);
     log.info(`  下次启动将自动使用保存的凭据`);
     return { persisted: true };
@@ -204,7 +203,7 @@ export function removeCredentialsFromProfile(
   try {
     if (!existsSync(patchPath)) return true; // 无 patch 文件 = 无凭据，幂等成功
 
-    const entries = parsePatchEntries(readFileSync(patchPath, 'utf8'));
+    const entries = readPatch(patchPath);
     const entry = entries.find((e) => e.id === 'im-qqbot');
     if (entry?.config !== undefined) {
       delete entry.config.appId;
@@ -214,7 +213,7 @@ export function removeCredentialsFromProfile(
     // 无条件写回：幂等场景（凭据字段已不存在）也更新 mtime——
     // 宿主 HMR 靠文件变化触发重载，不写则 bound fiber 永不卸载，
     // 解绑后状态会一直停留在 bound
-    writeTextAtomic(patchPath, yaml.dump(entries), { mode: 0o600, exclusive: true });
+    writePatch(patchPath, entries);
     log.info(`✔ 凭据已移除: ${patchPath}`);
     log.info(`  插件将重新进入绑定流程`);
     return true;
@@ -247,32 +246,16 @@ export function updateProfileConfig(
   const patchPath = resolve(profileDir, 'cordis.patch.yml');
 
   try {
-    let entries: PatchEntry[] = [];
-    if (existsSync(patchPath)) {
-      entries = parsePatchEntries(readFileSync(patchPath, 'utf8'));
-    }
-
-    const entry = entries.find((e) => e.id === 'im-qqbot');
-    if (entry !== undefined) {
-      const existing = (entry.config ?? {}) as Record<string, unknown>;
-      // 只覆盖提交键；appId/appSecret 由绑定流程管理，防御性保留，并顺手清理已下线/迁出的 browser / bili / sing 字段
-      const next: Record<string, unknown> = { ...existing };
-      delete next.browser;
-      delete next.bili;
-      delete next.sing;
-      for (const [key, value] of Object.entries(configPatch)) {
-        if (key === 'appId' || key === 'appSecret') continue;
-        next[key] = value;
-      }
-      removeLegacyReplyNames(next);
-      entry.config = next;
-    } else {
-      const { appId: _a, appSecret: _s, ...rest } = configPatch;
-      removeLegacyReplyNames(rest);
-      entries.push({ id: 'im-qqbot', config: rest });
-    }
-
-    writeTextAtomic(patchPath, yaml.dump(entries));
+    const { entries, entry } = editBot(patchPath);
+    // 扫码凭据不接受设置页写入，清掉已下线的旧字段，其余字段只更新提交项。
+    const { appId: _id, appSecret: _secret, ...patch } = configPatch;
+    const next: Record<string, unknown> = { ...entry.config, ...patch };
+    delete next.browser;
+    delete next.bili;
+    delete next.sing;
+    removeLegacyReplyNames(next);
+    entry.config = next;
+    writePatch(patchPath, entries);
     log.info(`✔ 配置已保存: ${patchPath}`);
     log.info(`  插件将自动重载`);
     return true;
@@ -290,33 +273,22 @@ export function updateProfileAllowedGroups(
   expectedGroups?: readonly string[],
 ): boolean {
   if (!profileDir || section !== 'imageGen') return false;
-  const isMap = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date);
   const validIds = (value: unknown): value is string[] => Array.isArray(value) && value.every((id) => typeof id === 'string' && id.trim() !== '');
   const normalize = (ids: readonly string[]) => [...new Set(ids.map((id) => id.trim()))].sort();
   const path = resolve(profileDir, 'cordis.patch.yml');
   try {
     if (!validIds(groups)) throw new Error('invalid groups');
-    const original = existsSync(path) ? readFileSync(path, 'utf8') : '';
-    const parsed: unknown = yaml.load(original);
-    if (parsed != null && !Array.isArray(parsed)) throw new Error('invalid patch');
-    const rows: unknown[] = [...(parsed ?? [])];
-    if (rows.length && (!rows.every(isMap) || !rows.some((row) => isMap(row) && typeof row.id === 'string'))) throw new Error('not a profile');
-    const indexes = rows.flatMap((row, i) => isMap(row) && row.id === 'im-qqbot' ? [i] : []);
-    if (indexes.length > 1) throw new Error('ambiguous plugin entry');
-    const index = indexes[0] ?? rows.length;
-    const row = (rows[index] ?? { id: 'im-qqbot' }) as Record<string, unknown>;
-    if (row.config !== undefined && !isMap(row.config)) throw new Error('invalid plugin config');
-    const config = row.config ?? {};
+    const { entries, entry } = editBot(path);
+    const config = entry.config ?? {};
     const part = config[section];
-    if (part !== undefined && !isMap(part)) throw new Error('invalid section');
+    if (part !== undefined && !isRecord(part)) throw new Error('invalid section');
     const stored = part?.allowedGroups;
     if (stored !== undefined && !validIds(stored)) throw new Error('invalid stored groups');
     // If a settings save changed membership before the plugin was recomposed, ask for a new
     // approval rather than overwriting that edit with the old in-memory list.
     if (expectedGroups && stored !== undefined && JSON.stringify(normalize(stored)) !== JSON.stringify(normalize(expectedGroups))) throw new Error('stale groups');
-    rows[index] = { ...row, config: { ...config, [section]: { ...part, allowedGroups: [...new Set(groups.map((id) => id.trim()))] } } };
-    writeTextAtomic(path, yaml.dump(rows), { mode: 0o600, exclusive: true });
+    entry.config = { ...config, [section]: { ...part, allowedGroups: [...new Set(groups.map((id) => id.trim()))] } };
+    writePatch(path, entries);
     return true;
   } catch {
     // YAML errors may quote the surrounding lines, which can contain credentials.
@@ -335,10 +307,9 @@ export function updateProfileAllowedGroups(
  *   整体重写会破坏其原有内容）
  * - 非数组结构 / YAML 语法错误 → 抛错（由调用方保留原文件，避免覆盖用户其他配置）
  */
-function parsePatchEntries(content: string): PatchEntry[] {
-  if (!content.trim()) return [];
-
-  const parsed = yaml.load(content);
+function readPatch(path: string): PatchEntry[] {
+  if (!existsSync(path)) return [];
+  const parsed = yaml.load(readFileSync(path, 'utf8'));
   // 仅注释/空白 → null/undefined，等价于空文件，允许重建
   if (parsed === null || parsed === undefined) return [];
   if (!Array.isArray(parsed)) {

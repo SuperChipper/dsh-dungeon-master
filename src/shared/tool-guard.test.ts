@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import type { ImQQBotConfig } from '../config.ts';
+import { isSensitivePath } from './file-access.ts';
 import {
   createToolGuard, credentialFile, hasFullToolAccess, ownerPrivateFilesAllowed, resolveSensitiveRoots, type ToolGuardSession,
 } from './tool-guard.ts';
@@ -162,9 +163,33 @@ describe('createToolGuard', () => {
       { name: 'qqbot_save_sticker', arguments: { image: '.env' } },
       { name: 'qqbot_match_sticker', arguments: { image: '.env' } },
       { name: 'qqbot_describe_image', arguments: { images: ['project/ok.png', '.credentials.yaml'] } },
-      { name: 'qqbot_transcribe', arguments: { audio: 'sops/input.wav' } },
+      { name: 'qqbot_transcribe', arguments: { file: ' .env ' } },
+      { name: 'qqbot_reverse_image', arguments: { image: 'sops/input.png' } },
       { name: 'qqbot_sing', arguments: { song: '.ssh/input.mp3' } },
     ]) expect(guard({ ...call, agent }), call.name).toMatch(/凭据/);
+  });
+
+  it.each([['qqbot_reverse_image', 'image'], ['qqbot_transcribe', 'file']])(
+    '%s 只能从获准的目录上传文件，关闭工具访问限制时仍保护敏感路径', (name, key) => {
+      for (const enabled of [false, true]) {
+        const { guard, agentFor } = setup(makeConfig({ enabled }, ['media/private', ' ']));
+        for (const scope of ['group', 'c2c'] as const) {
+          const agent = agentFor({ scope, peerId: 'ordinary' });
+          const check = (file: string) => guard({ name, agent, arguments: { [key]: file } });
+          expect(check('media/a.png')).toBeUndefined();
+          expect(check(' media/private/file ')).toMatch(/敏感路径/);
+          if (enabled) expect(check('media/../other.txt')).toMatch(/不在允许范围/);
+        }
+      }
+    },
+  );
+
+  it('媒体工具敏感路径按配置目录解析，忽略空行，不屏蔽进程工作目录', () => {
+    const { cwd } = setup();
+    const cfg = { ...makeConfig({}, ['reports', '', '  ']), cwd };
+    expect(isSensitivePath(join(cwd, 'reports', 'a.png'), cfg)).toBe(true);
+    expect(isSensitivePath('reports/a.png', cfg)).toBe(true);
+    expect(isSensitivePath(join(process.cwd(), 'reports', 'a.png'), cfg)).toBe(false);
   });
 
   it.each([false, true])('主人额外文件开关为 %s 时按工作目录拦截任意命名的敏感媒体路径', (ownerPrivateFiles) => {
@@ -261,6 +286,8 @@ describe('createToolGuard', () => {
       { name: 'qqbot_send_file', arguments: { file_path: join(toa, 'text-zh', 'ch1.md') } },
       { name: 'qqbot_image_gen', arguments: { prompt: 'x', images: [join(toa, 'img', 'map.png')] } },
       { name: 'qqbot_image_gen', arguments: { prompt: 'x', out_dir: toa } },
+      { name: 'qqbot_reverse_image', arguments: { image: join(toa, 'img', 'map.png') } },
+      { name: 'qqbot_transcribe', arguments: { file: join(toa, 'speech.wav') } },
       { name: 'qqbot_describe_video', arguments: { video: join(toa, 'clip.mp4'), timestamps: [0] } },
     ]) {
       const denied = guard({ ...call, agent: withCampaign });

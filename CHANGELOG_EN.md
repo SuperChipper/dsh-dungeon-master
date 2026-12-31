@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] Based on 0.15.0
 
+- The bundled `qqbot-dnd` plugin reuses existing settings, saves and commands. Disabling D&D skips the engine. Unloading removes only this plugin's tool restrictions. The standalone engine is available at `dsh-dungeon-master/dnd/engine`.
+- Fixed protected file checks for transcription and reverse image search, relative sensitive paths and private profile writes. Image downloads check redirects and enforce streaming limits. Sticker matching and saving use the same file content checks. Note embeddings can use host credentials when both the configured key and environment variable are empty.
+- Fixed binding retries, form resets during binding updates, consultation during steering and cancellation of concurrent file sends. Corrected access request and voice labels.
+- `qqbot_transcribe` accepts `start_seconds` to resume after a failed chunk. A natural end of audio no longer triggers a failure. Interrupted transcriptions include a redacted diagnostic and resume position.
+
 - Moved image search, reverse search and generation into the bundled `qqbot-image` plugin. The same tool names, permissions and three opt-in switches apply. Removed unused registrations superseded by the combined sticker and fan art tools.
 
 - Added opt-in owner DM consultations (`personaConsult` / `qqbot_persona_ask`, off by default). Ask a previously used persona once without switching the current session. Busy requests are not queued.

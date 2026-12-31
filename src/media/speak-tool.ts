@@ -8,6 +8,7 @@
  *
  * QQ 语音不支持 caption，后续文字由出站队列留出间隔后独立发送。
  */
+import { hostKeyResolver } from '../host-adapter/index.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -39,10 +40,6 @@ const VOICE_HINTS = 'zh-CN-XiaoyiNeural/XiaoxiaoNeural/XiaomoNeural/XiaoshuangNe
 
 interface VoiceSenderLike {
   sendVoice(target: ReplyTarget, source: { localPath?: string }): Promise<{ upload: { file_uuid: string }; message?: { id?: string } }>;
-}
-
-interface CredentialsLike {
-  resolve(ref: string): Promise<{ value: string } | undefined>;
 }
 
 export interface RegisterSpeakToolOptions {
@@ -104,10 +101,7 @@ async function resolveSpeakApiKey(
 ): Promise<string | undefined> {
   const direct = directKey?.trim();
   if (direct) return direct;
-  const credentials = ctx.get('credentials') as CredentialsLike | undefined;
-  const fromCreds = (await credentials?.resolve(keyRef))?.value?.trim();
-  if (fromCreds) return fromCreds;
-  const fromEnv = (await resolveOptionalKey(keyRef))?.trim();
+  const fromEnv = (await resolveOptionalKey(keyRef, hostKeyResolver(ctx)))?.trim();
   if (fromEnv) return fromEnv;
   return resolveEnvValueFromFiles(envFiles, keyRef);
 }
@@ -530,16 +524,17 @@ export function registerSpeakTool(
           ? manager.personaStore?.defaultPersona(replyTarget.scope)
           : manager.personaStore?.list(replyTarget.scope).find(p => p.id.toLowerCase() === roleKey)
         : undefined;
-      const personaVoiceId = sessionInfo?.personaVoiceId
+      const personaVoice = sessionInfo?.personaVoiceId
         ?? (caller === undefined
           ? selected?.voiceId
           : (!personaId || personaId === 'default'
             ? manager.personaStore?.defaultPersona?.(caller.scope)?.voiceId
             : manager.personaStore?.current?.(caller.peerId, caller.scope)?.voiceId));
+      const personaVoiceId = personaVoice?.trim() || undefined;
 
       const lookupKey = caller !== undefined ? personaId : normalizedExplicitRole;
       const mappedVoice = explicitVoice
-        ?? (personaVoiceId?.trim() || undefined)
+        ?? personaVoiceId
         ?? lookupRoleVoice(speak.roleVoices, lookupKey)
         ?? (speak.defaultVoice.trim() || undefined);
 
@@ -577,7 +572,7 @@ export function registerSpeakTool(
           finalPath = materialized.path;
           ownedFinalPath = materialized.owned;
           backend = provider.id;
-          voiceLabel = produced.label?.trim() || (personaVoiceId ? personaId : mappedVoice) || personaId;
+          voiceLabel = produced.label?.trim() || explicitVoice || (personaVoiceId ? personaId : mappedVoice) || personaId;
           break;
         } catch (err) {
           if (exec.signal.aborted) throw err;
