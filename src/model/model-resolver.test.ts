@@ -31,6 +31,7 @@ describe('分人设模型偏好', () => {
     const { open, path, disk } = fixture(data, () => active);
     const resolver = open();
     expect(readStoredPrefsSnapshot(path).knownKeys).toContain(chat);
+    expect(resolver.hasOverride(chat)).toBe(true);
     expect(disk()).toEqual(data);
     active = 'author';
     expect(resolver.getEffectiveRoute(chat, 'guest')).toEqual(backup);

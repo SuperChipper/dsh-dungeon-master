@@ -318,12 +318,20 @@ export class SessionModels {
     return this.state.modelResolver.listKnownSessionKeys(prefix).find(k => this.state.currentSessionId(k) === sessionId);
   }
 
+  private hostResetReason(scope: ChatScope, route: ModelRoute, active: boolean): string | undefined {
+    const { modelResolver } = this.state;
+    if (modelResolver.getFailover()) return;
+    // Web 先广播选模再保存宿主默认。仅活跃人设跟随该默认，非活跃人设要保留独立选择。
+    if (modelResolver.isFollowingHostDefault(scope)) return active ? 'following host default' : undefined;
+    if (sameModelRoute(route, modelResolver.resolveDefault(scope))) return 'back to default';
+  }
+
   /** 只按当前代的真实绑定反查，不使用退休会话、派生候选 ID 或 Web 历史里的旧选模。 */
   private syncInactiveSelection(sessionId: string, route: ModelRoute): boolean {
     const store = this.bot.personaStore;
     if (!store) return false;
     const { modelResolver } = this.state;
-    let match: { key: string; id: string } | undefined;
+    let match: { key: string; id: string; scope: ChatScope } | undefined;
     for (const { scope, peerId, activePersonaId, sessions } of store.listPeerSessions(sessionId)) {
       const key = this.bot.sessionKey(scope, peerId);
       const active = modelResolver.getSessionId(key);
@@ -332,11 +340,20 @@ export class SessionModels {
       for (const [id, sid] of Object.entries(sessions)) {
         if (sid !== sessionId || id === activePersonaId || personaSession(store, key, peerId, id, scope) !== sid) continue;
         if (match) return false;
-        match = { key, id };
+        match = { key, id, scope };
       }
     }
-    if (!match || sameModelRoute(modelResolver.getOverride(match.key, match.id), route)) return false;
-    modelResolver.setOverride(match.key, route, match.id);
+    if (!match) return false;
+    const { key, id, scope } = match;
+    const reason = this.hostResetReason(scope, route, false);
+    if (reason) {
+      if (!modelResolver.clearOverride(key, id)) return false;
+    } else {
+      if (sameModelRoute(modelResolver.getOverride(key, id), route)) return false;
+      modelResolver.setOverride(key, route, id);
+    }
+    const action = reason ? `cleared from host (${reason})` : 'synced from host';
+    this.state.logger.info(`model pref ${action}: key=${key} persona=${id} sessionId=${sessionId} → ${routeLabel(route)}`);
     return true;
   }
 
@@ -366,17 +383,13 @@ export class SessionModels {
     if (matchedAgent) markLiveSelectionWatermark(matchedAgent);
     else coldPersonaSessions.delete(sessionId);
 
-    if (!this.state.modelResolver.getFailover()) {
-      // 宿主先广播选择，再保存全局默认。跟随模式下不能把新选择固化成会话覆盖。
-      const following = this.state.modelResolver.isFollowingHostDefault(scope);
-      if (following || sameModelRoute(nextRoute, this.state.modelResolver.resolveDefault(scope))) {
-        const cleared = this.state.modelResolver.clearOverride(matchedKey);
-        if (cleared) {
-          const reason = following ? 'following host default' : 'back to default';
-          this.state.logger.info(`model pref cleared from host (${reason}): key=${matchedKey} sessionId=${sessionId} → ${nextRoute.provider}/${nextRoute.model}`);
-        }
-        return cleared;
+    const reason = this.hostResetReason(scope, nextRoute, true);
+    if (reason) {
+      const cleared = this.state.modelResolver.clearOverride(matchedKey);
+      if (cleared) {
+        this.state.logger.info(`model pref cleared from host (${reason}): key=${matchedKey} sessionId=${sessionId} → ${routeLabel(nextRoute)}`);
       }
+      return cleared;
     }
 
     const existing = this.state.modelResolver.getOverride(matchedKey);
@@ -424,6 +437,12 @@ export class SessionModels {
   /** 故障转移和恢复都跳过手动选模及忙碌的会话。恢复时按群聊、私聊分别取默认路由。 */
   private applyFailover(records: SessionRecord[], failover?: ModelRoute) {
     const { modelResolver, modelSelection, ctx, logger } = this.state;
+    // 按 ID 标记尚未挂载的会话。不要推进存活 agent 的事件水位，否则会覆盖重载期间的新 Web 选择。
+    const prefix = `qqbot:${this.state.config.appId}:`;
+    for (const key of modelResolver.listKnownSessionKeys(prefix)) {
+      if (this.state.sessions.has(key) || modelResolver.hasOverride(key)) continue;
+      coldPersonaSessions.add(this.state.currentSessionId(key));
+    }
     let switched = 0;
     let busy = 0;
     for (const { sessionKey, agent, scope } of records) {

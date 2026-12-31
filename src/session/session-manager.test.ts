@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sessionSignal } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
+import { ModelResolver } from '../model/model-resolver.ts';
 import type { ModelRoute } from '../model/types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../features/persona-store.ts';
@@ -13,6 +14,7 @@ import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-
 import { handleInbound, sessionFailureReply } from '../transport/inbound.ts';
 import { SessionArchivedError, SessionBusyError } from './errors.ts';
 import { SessionManager } from './session-manager.ts';
+import { markLiveSelectionWatermark, needsPersonaSync } from './session-model-selection.ts';
 import type { DshAgent, DshAgentRegistry } from './types.ts';
 
 const dirs: string[] = [];
@@ -161,6 +163,109 @@ async function firstFollowup(agents: DshAgentRegistry, creation: number) {
   const msg = vi.mocked(agent.followup).mock.calls[0]?.[0] as { content: Array<{ text?: string }> };
   return msg.content.map(c => c.text ?? '').join('\n');
 }
+
+describe('Web 人设选模与故障转移', () => {
+  const backup = { provider: 'backup', model: 'standby' };
+  const manual = { provider: 'custom', model: 'chosen' };
+
+  function fixture(scope: 'group' | 'c2c') {
+    const dir = makeTempDir('routes-');
+    const ctx = makeContext();
+    const config = makeConfig({ groupProvider: 'g', groupModel: 'group-main' });
+    const logger = makeLogger();
+    const prefsPath = join(dir, 'model-prefs.json');
+    const modelResolver = new ModelResolver(ctx, config, logger, undefined, prefsPath);
+    const personaStore = new PersonaStore({ dir, statePath: join(dir, 'persona-state.json') });
+    const live = new Map<string, DshAgent>();
+    const manager = createSessionManagerHarness({
+      ctx, config, logger, modelResolver, personaStore, prefsPath, memoryDir: dir,
+      agents: { get: (sid: string) => live.get(sid) }, ensureDndDiskRecoveredOnce: vi.fn(),
+    });
+    const key = manager.sessionKey(scope, 'peer');
+    const sid = derivedIdFor(dir + key);
+    modelResolver.setSessionId(key, sid);
+    personaStore.rememberSession('peer', 'guest', 'guest-session', scope);
+    return { manager, live, config, logger, key, sid, resolver: modelResolver };
+  }
+
+  it.each(['group', 'c2c'] as const)('%s 非活跃人设选回配置默认时解除绑定，保留当前人设和显式档位', async scope => {
+    const { manager, config, logger, resolver, key } = fixture(scope);
+    resolver.setOverride(key, manual);
+    const select = (route: ModelRoute) => manager.syncHostModelSelection('guest-session', route);
+    const initial = resolver.resolveDefault(scope);
+    expect(select(initial)).toBe(false);
+    const explicit = { ...initial, reasoningEffort: 'high' };
+    expect(select(explicit)).toBe(true);
+    expect(resolver.getOverride(key, 'guest')).toEqual(explicit);
+    expect(select(explicit)).toBe(false);
+    expect(select(initial)).toBe(true);
+    expect(select(initial)).toBe(false);
+    expect(resolver.hasOverride(key, 'guest')).toBe(false);
+    expect(logger.info.mock.calls.filter(([line]) => line.includes('persona=guest'))).toHaveLength(2);
+    if (scope === 'group') config.groupModel = 'new-main';
+    else config.model = 'new-main';
+    expect(resolver.getEffectiveRoute(key, 'guest')?.model).toBe('new-main');
+    await manager.switchAllSessions(backup);
+    expect(resolver.getEffectiveRoute(key, 'guest')).toEqual(backup);
+    expect(select(resolver.resolveDefault(scope))).toBe(true);
+    expect(resolver.getOverride(key, 'guest')?.model).toBe('new-main');
+    expect(resolver.getOverride(key)).toEqual(manual);
+  });
+
+  it.each(['cold', 'live'] as const)('%s 未挂载会话在故障转移和恢复时随首用对齐，浏览不改偏好', async kind => {
+    const { manager, live, resolver, key, sid } = fixture('group');
+    const primary = resolver.resolveDefault('group');
+    let current = primary;
+    const agent = makeFakeAgent(sid);
+    const select = vi.fn((route: ModelRoute) => { current = route; });
+    Object.assign(agent, { model: { current: () => current, select } });
+    if (kind === 'live') live.set(sid, agent);
+    await manager.switchAllSessions(backup);
+    live.set(sid, agent);
+    expect(select).not.toHaveBeenCalled();
+    await manager.getOrCreate('group', 'peer', 'user', { scope: 'group', targetId: 'peer' });
+    expect(current).toEqual(backup);
+    manager['sessions'].clear();
+    if (kind === 'cold') live.clear();
+    await manager.clearFailoverRoute();
+    live.set(sid, agent);
+    expect(await manager.resolveScheduleAgent(sid, vi.fn())).toBe(agent);
+    expect(current).toEqual(primary);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(resolver.hasOverride(key)).toBe(false);
+    expect(needsPersonaSync(agent)).toBe(false);
+  });
+
+  it('跟随宿主默认时，给非活跃人设选相同模型也要保留其独立绑定', () => {
+    const { manager, resolver, key } = fixture('c2c');
+    vi.spyOn(resolver, 'isFollowingHostDefault').mockReturnValue(true);
+    const selected = resolver.resolveDefault('c2c');
+    expect(manager.syncHostModelSelection('guest-session', selected)).toBe(true);
+    expect(resolver.getOverride(key, 'guest')).toEqual(selected);
+    expect(resolver.getOverride(key)).toBeUndefined();
+  });
+
+  it('未挂载时跳过其他机器人和手动绑定；保留重载间隙较新的 Web 选择', async () => {
+    const { manager, live, resolver, key, sid } = fixture('c2c');
+    const events: { type: string; seq: number; data: ModelRoute }[] = [];
+    const agent = makeFakeAgent(sid);
+    Object.assign(agent.session, { snapshotEvents: () => events });
+    live.set(sid, agent);
+    markLiveSelectionWatermark(agent);
+    events.push({ type: 'model/selection', seq: 0, data: manual });
+    const other = makeFakeAgent('other-app'), pinned = makeFakeAgent('pinned');
+    resolver.setSessionId('qqbot:other:c2c:test', other.session.id);
+    resolver.setSessionId('qqbot:app-test:c2c:pinned', pinned.session.id);
+    resolver.setOverride('qqbot:app-test:c2c:pinned', manual);
+    await manager.clearFailoverRoute();
+    expect(needsPersonaSync(agent)).toBe(false);
+    await manager.switchAllSessions(backup);
+    expect(needsPersonaSync(other)).toBe(false);
+    expect(needsPersonaSync(pinned)).toBe(false);
+    await manager.getOrCreate('c2c', 'peer', 'peer', { scope: 'c2c', targetId: 'peer' });
+    expect(resolver.getOverride(key)).toEqual(manual);
+  });
+});
 
 describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent', () => {
   it('resolveScheduleAgent 接管本 bot 当前活跃 QQ 会话（含 model-prefs / 派生默认 ID），非活跃/旧人设/Web/孤儿会话放行 next()', async () => {

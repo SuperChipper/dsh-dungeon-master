@@ -146,6 +146,8 @@ export class PrefsStore {
   }
 
   hasOverride(sessionKey: string, personaId?: string): boolean {
+    // 旧偏好必归当前人设。批量检查故障转移资格时无需提前迁移尚未访问的聊天。
+    if (personaId === undefined && this.overrides.has(sessionKey)) return true;
     return this.getOverride(sessionKey, personaId) !== undefined;
   }
 
