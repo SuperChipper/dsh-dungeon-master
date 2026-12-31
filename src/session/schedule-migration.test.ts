@@ -15,7 +15,7 @@ import {
   savePendingScheduleMigrations,
   type ScheduleServiceLike,
 } from './schedule-migration.ts';
-import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
 import { DEFAULT_PERSONA_ID } from '../features/persona-store.ts';
 import type { ChatScope } from '../types.ts';
 
@@ -594,8 +594,7 @@ describe('SessionManager schedule migration', () => {
       'schedule-a': dailyTask('schedule-a', oldSession),
       'schedule-b': dailyTask('schedule-b', 'middle'),
     }));
-    let finish!: () => void;
-    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const { promise: wait, resolve: finish } = sessionSignal();
     const edit = vi.fn(async ({ id }: { id: string }) => {
       if (id === 'schedule-a') await wait;
       return { id };

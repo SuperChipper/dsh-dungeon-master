@@ -5,7 +5,7 @@
  */
 import type { InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
 import type { UserQuestion } from './question-channel.ts';
-import { BUTTONS_PER_ROW, buttonLabel, encodeButtonData } from './button-utils.ts';
+import { buttonLabel, buttonRows, callbackButton } from './button-utils.ts';
 
 /**
  * 为「单选、带选项」的问题构建内联键盘；不适用时返回 undefined。
@@ -20,31 +20,12 @@ export function buildKeyboard(question: UserQuestion): InlineKeyboard | undefine
   const opts = question.options ?? [];
   if (opts.length === 0 || question.multiSelect) return undefined;
 
-  const rows: InlineKeyboard['content']['rows'] = [];
-  for (let i = 0; i < opts.length; i += BUTTONS_PER_ROW) {
-    rows.push({
-      buttons: opts.slice(i, i + BUTTONS_PER_ROW).map((o, offset) => {
-        const idx = i + offset;
-        return {
-          id: `q-${question.id}-opt-${idx}`,
-          render_data: {
-            label: buttonLabel(o.label),
-            visited_label: '✓ 已选',
-            style: 1,
-          },
-          action: {
-            type: 1,
-            permission: { type: 2 },
-            click_limit: 1,
-            data: encodeButtonData({ t: 'question', q: question.id, i: idx }),
-          },
-          // 同一题的选项共享分组：点一个后其余变灰（单选互斥）
-          group_id: `q-${question.id}`,
-        };
-      }),
-    });
-  }
-  return { content: { rows } };
+  const group = `q-${question.id}`;
+  const buttons = opts.map((option, i) => callbackButton(
+    `${group}-opt-${i}`, buttonLabel(option.label), 1,
+    { t: 'question', q: question.id, i }, { group, visited: '✓ 已选' },
+  ));
+  return { content: { rows: buttonRows(buttons) } };
 }
 
 /** 单条提问卡片内联展示 detail（如计划书）的最大字符数；超过时由调用方先分片发出正文 */

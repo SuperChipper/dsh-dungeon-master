@@ -54,8 +54,7 @@ export function helpCommand(
       }
 
       lines.push('', `> dsh-qqbot v${PLUGIN_VERSION}`);
-      await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
-      return { kind: 'noop' as const };
+      return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
     },
   };
 }

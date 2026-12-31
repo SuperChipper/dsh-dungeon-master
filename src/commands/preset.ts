@@ -5,20 +5,14 @@
  */
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.ts';
-import { isPrivilegedSender } from '../shared/permissions.ts';
+import { authorizeSetting } from '../shared/permissions.ts';
 
 export function presetCommand({ manager, config }: CommandDeps): CategorizedCommand {
   return {
     name: 'preset',
     category: 'agent',
     description: '查看或切换 agent preset（用法: /preset [id]）',
-    authorized: (ctx) => {
-      // 无参数只是查看/列出 preset，不限制；reset/指定 id 才是修改
-      const raw = (ctx.command?.raw ?? '').trim();
-      if (raw === '') return true;
-      return isPrivilegedSender(ctx.message.senderId, config)
-        || '⚠️ 只有 bot 主人或管理员可以修改 preset。';
-    },
+    authorized: authorizeSetting(config, '⚠️ 只有 bot 主人或管理员可以修改 preset。'),
     handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
       const args = (cmdCtx.command?.raw ?? '').trim();
@@ -42,8 +36,7 @@ export function presetCommand({ manager, config }: CommandDeps): CategorizedComm
         }
         lines.push('', '手动指定: `/preset <id>`，重置默认: `/preset reset`');
 
-        await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
-        return { kind: 'noop' as const };
+        return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
       }
 
       // reset / default：清除 per-peer 覆盖，回到默认

@@ -94,61 +94,36 @@ function IconModelGlyph(): ReactNode {
   );
 }
 
-function IconChevronDown({ open }: { open: boolean }): ReactNode {
+function strokeIcon(size: number, d: string, strokeWidth: number, className?: string, roundJoin = true): ReactNode {
   return createElement('svg', {
-    className: `imqb2-mp-chevron${open ? ' imqb2-mp-chevron--open' : ''}`,
-    width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
+    className, width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
   },
     createElement('path', {
-      d: 'M4.25 6.25L8 10L11.75 6.25',
-      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+      d, stroke: 'currentColor', strokeWidth, strokeLinecap: 'round',
+      strokeLinejoin: roundJoin ? 'round' : undefined,
     }),
   );
+}
+
+function IconChevronDown({ open }: { open: boolean }): ReactNode {
+  const className = `imqb2-mp-chevron${open ? ' imqb2-mp-chevron--open' : ''}`;
+  return strokeIcon(14, 'M4.25 6.25L8 10L11.75 6.25', 1.4, className);
 }
 
 function IconChevronRight(): ReactNode {
-  return createElement('svg', {
-    className: 'imqb2-mp-cell-chevron',
-    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
-  },
-    createElement('path', {
-      d: 'M6.25 4.25L10 8L6.25 11.75',
-      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
-    }),
-  );
+  return strokeIcon(13, 'M6.25 4.25L10 8L6.25 11.75', 1.4, 'imqb2-mp-cell-chevron');
 }
 
 function IconChevronLeft(): ReactNode {
-  return createElement('svg', {
-    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
-  },
-    createElement('path', {
-      d: 'M9.75 4.25L6 8L9.75 11.75',
-      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
-    }),
-  );
+  return strokeIcon(13, 'M9.75 4.25L6 8L9.75 11.75', 1.4);
 }
 
 function IconCheck(): ReactNode {
-  return createElement('svg', {
-    width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
-  },
-    createElement('path', {
-      d: 'M3.5 8.5L6.5 11.5L12.5 4.75',
-      stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
-    }),
-  );
+  return strokeIcon(14, 'M3.5 8.5L6.5 11.5L12.5 4.75', 1.6);
 }
 
 function IconClose(): ReactNode {
-  return createElement('svg', {
-    width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
-  },
-    createElement('path', {
-      d: 'M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5',
-      stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round',
-    }),
-  );
+  return strokeIcon(12, 'M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5', 1.5, undefined, false);
 }
 
 function renderInputBadge(model: ModelCatalogModelWire | undefined, input: ModelRoutePickerProps['highlightInput']): ReactNode {

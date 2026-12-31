@@ -1,9 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { NotesStore, cutSection } from './notes-store.ts';
-import { NoteMetricsStore } from './note-metrics.ts';
+import { createNotesDir, openTestMetrics } from '../../tests/notes-fixtures.ts';
 import { NOTES_MANAGE_TOOL_NAME, NOTES_TOOL_NAME, registerNotesTools } from './notes-tools.ts';
 import { pickNoteStats, renderNoteStats } from '../features/note-stats.ts';
 import { notesCommand, parseNotesArgs } from '../commands/notes.ts';
@@ -38,38 +37,44 @@ type Tool = { name: string; execute(args: unknown, exec: { agent?: unknown }): P
   output: { render(args: unknown, value: unknown): Array<{ text: string }> } };
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
-function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', peerId: 'OWNER' }) {
-  const record = recordOrNull ?? undefined;
-  const root = mkdtempSync(join(tmpdir(), 'notes-manage-'));
-  mkdirSync(join(root, 'chats', 'group_G1'), { recursive: true });
-  writeFileSync(join(root, '观察日记.md'), DIARY, 'utf8');
-  writeFileSync(join(root, '单篇.md'), '# 单篇\n\n只有这一段内容', 'utf8');
-  writeFileSync(join(root, 'chats', 'group_G1', '点歌.md'), '# 点歌\n\n群里的点歌约定', 'utf8');
-  const store = new NotesStore(root);
-  const metrics = new NoteMetricsStore(join(root, '.metrics.json'));
+function registerTools(store: NotesStore, manager: ReturnType<typeof createSessionManagerHarness>) {
   const tools = new Map<string, Tool>();
   const ctx = { get: () => ({ register: (d: Tool) => tools.set(d.name, d) }) };
+  registerNotesTools(ctx as never, store, manager, logger as never, { ownerOpenid: 'OWNER' });
+  return tools;
+}
+
+function setup(recordOrNull: Record<string, unknown> | null = { scope: 'c2c', peerId: 'OWNER' }) {
+  const record = recordOrNull ?? undefined;
+  const root = createNotesDir({
+    '观察日记.md': DIARY,
+    '单篇.md': '# 单篇\n\n只有这一段内容',
+    'chats/group_G1/点歌.md': '# 点歌\n\n群里的点歌约定',
+  });
+  const store = new NotesStore(root);
+  const metrics = openTestMetrics(join(root, '.metrics.json'));
   const notes = { autoInject: true, injectTopK: 2, injectMaxChars: 600, judge: { enabled: true, muteBelow: 0.4 } };
   const manager = createSessionManagerHarness({
     findByAgent: () => record, noteMetrics: metrics, notesStore: store, config: { notes, ownerOpenid: 'OWNER' },
     getEffectiveModel: () => undefined,
   });
-  registerNotesTools(ctx as never, store, manager, logger as never, { ownerOpenid: 'OWNER' });
+  const tools = registerTools(store, manager);
   const execCtx = (agentOver?: Record<string, unknown>) => (record === undefined && agentOver === undefined ? {} : { agent: agentOver ?? {} });
   const call = (args: Record<string, unknown>) => tools.get(NOTES_MANAGE_TOOL_NAME)!.execute(args, execCtx()) as Promise<{ message: string }>;
   const callSave = (args: Record<string, unknown>) => tools.get(NOTES_TOOL_NAME)!.execute({ action: 'save', ...args }, execCtx());
-  const callSearch = (args: Record<string, unknown>, agentOver?: Record<string, unknown>) => tools.get(NOTES_TOOL_NAME)!.execute({ action: 'search', ...args }, execCtx(agentOver));
+  const callSearch = (args: Record<string, unknown>, agentOver?: Record<string, unknown>) =>
+    tools.get(NOTES_TOOL_NAME)!.execute({ action: 'search', ...args }, execCtx(agentOver)) as Promise<{ hits: Array<{ file: string; why?: string }> }>;
   const archived = (): string[] => {
     const dir = join(root, '.archive');
     return existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((name) => name.endsWith('.md')) : [];
   };
-  return { root, store, metrics, call, callSave, callSearch, archived, manager, notes, tools };
+  const single = { file: '单篇.md', heading: '单篇' };
+  return { root, store, metrics, call, callSave, callSearch, archived, manager, notes, tools, single };
 }
 
 describe('主人私聊：检索和注入分账', () => {
   it('同一节可以有注入与主动检索；归档后报表不再展开标题，旧注入计数不变', async () => {
-    const { manager, metrics, store, callSearch } = setup();
-    const note = { file: '单篇.md', heading: '单篇' };
+    const { manager, metrics, store, callSearch, single: note } = setup();
     metrics.recordInjection([{ ...note, score: 1 }]);
     metrics.recordOwnerUsage('OWNER', { type: 'turn', hits: [note, note] });
     await callSearch({ query: '单篇', purpose: 'user' });
@@ -80,7 +85,6 @@ describe('主人私聊：检索和注入分账', () => {
     store.archive(note);
     expect(manager.noteStats('search', 10)).not.toContain('单篇');
     expect(metrics.summary()[0]?.injected).toBe(1);
-    metrics.dispose();
   });
 
   it('按次记录用途和空查，查重不混进任务，标题来自笔记而非查询文本', async () => {
@@ -101,19 +105,17 @@ describe('主人私聊：检索和注入分账', () => {
     const path = join(root, '.metrics.json');
     const disk = readFileSync(path, 'utf8');
     for (const secret of ['sensitiveQuery789', 'OWNER', '第一条正文', '观察日记.md']) expect(disk).not.toContain(secret);
-    manager.noteMetrics = new NoteMetricsStore(path);
+    manager.noteMetrics = openTestMetrics(path);
     expect(manager.noteStats('search', 10)).toBe(report);
-    manager.noteMetrics.dispose();
   });
 
   it('群聊、别的私聊和本地检索不进入主人统计；管理员看不到私人视图', async () => {
     for (const record of [null, { scope: 'group', peerId: 'G1' }, { scope: 'c2c', peerId: 'X' }]) {
-      const { callSearch, metrics, manager } = setup(record);
+      const { callSearch, manager } = setup(record);
       await callSearch({ query: '单篇', purpose: 'task' });
       expect(manager.noteStats('search', 10)).toContain('搜索 0 次');
       const command = notesCommand({ manager, config: { ownerOpenid: 'OWNER', adminOpenids: ['ADMIN'] } } as never);
       expect(await command.handler({ message: { kind: 'c2c', senderId: 'ADMIN' }, command: { raw: 'types' } } as never)).toContain('仅限主人');
-      metrics.dispose();
     }
   });
 });
@@ -218,9 +220,10 @@ describe('qqbot_notes_manage', () => {
   });
 
   it('stats 列出注入和均分', async () => {
-    const { metrics, call } = setup();
-    metrics.recordInjection([{ file: '单篇.md', heading: '单篇', score: 3 }, { file: '观察日记.md', heading: '观察日记', score: 1 }]);
-    metrics.recordJudgement([{ file: '单篇.md', heading: '单篇' }, { file: '观察日记.md', heading: '观察日记' }], [0, 1], { minSamples: 8, muteBelow: 0 });
+    const { metrics, call, single } = setup();
+    const diary = { file: '观察日记.md', heading: '观察日记' };
+    metrics.recordInjection([{ ...single, score: 3 }, { ...diary, score: 1 }]);
+    metrics.recordJudgement([single, diary], [0, 1], { minSamples: 8, muteBelow: 0 });
     const { message } = await call({ action: 'stats' });
     expect(message).toContain('2 段、共注入 2 次');
     // 均分低的排前面
@@ -229,7 +232,7 @@ describe('qqbot_notes_manage', () => {
   });
 
   it('两个低分入口只列当前可注入的小节，不会更新账本或改变历史视图', async () => {
-    const { root, store, metrics, manager, notes, call } = setup();
+    const { root, store, metrics, manager, notes, call, single: active } = setup();
     const archived = { file: '观察日记.md', heading: '观察日记 › 001 第一条' };
     const add = (name: string, meta = '') => {
       const file = `${name}.md`;
@@ -242,7 +245,6 @@ describe('qqbot_notes_manage', () => {
     const manual = add('手动静音');
     const auto = add('仍自动静音');
     const updated = add('已修订笔记');
-    const active = { file: '单篇.md', heading: '单篇' };
     const filtered = [archived, searchOnly, zeroBudget, outdated, manual, auto];
     const entries = [...filtered, updated, active];
     metrics.recordInjection(entries.map((entry) => ({ ...entry, score: 1 })));
@@ -277,15 +279,15 @@ describe('qqbot_notes_manage', () => {
   });
 
   it('mute / unmute：没注入过的段也能静音，写错路径会被拦下', async () => {
-    const { metrics, call } = setup();
+    const { metrics, call, single } = setup();
     await expect(call({ action: 'mute', file: '单篇.md', heading: '写错了' })).rejects.toThrow(/没有/);
     await expect(call({ action: 'mute', file: '单篇.md' })).rejects.toThrow(/heading/);
-    await call({ action: 'mute', file: '单篇.md', heading: '单篇' });
+    await call({ action: 'mute', ...single });
     expect(metrics.mutedManually('单篇.md', '单篇')).toBe(true);
     expect((await call({ action: 'stats', view: 'muted' })).message).toContain('🔇手动');
-    await call({ action: 'unmute', file: '单篇.md', heading: '单篇' });
+    await call({ action: 'unmute', ...single });
     expect(metrics.mutedAt('单篇.md', '单篇')).toBeUndefined();
-    expect((await call({ action: 'unmute', file: '单篇.md', heading: '单篇' })).message).toContain('本来就没有静音');
+    expect((await call({ action: 'unmute', ...single })).message).toContain('本来就没有静音');
   });
 
   it('archive：整篇和小节都走笔记库的归档，会话私有笔记也能归档', async () => {
@@ -343,7 +345,7 @@ describe('qqbot_notes_manage', () => {
     const projRes = await local.callSearch(
       { query: '保护指数怎么设' },
       { session: { header: { cwd: join(local.root, '..', 'voice-lab', 'scripts') } } },
-    ) as { hits: Array<Record<string, unknown>> };
+    );
     expect(projRes.hits[0]).toMatchObject({
       file: 'RVC 参数约定.md',
       scope: '项目:voice-lab',
@@ -352,18 +354,16 @@ describe('qqbot_notes_manage', () => {
     expect(String(projRes.hits[0]!.why)).toContain('触发词「保护指数」');
 
     // 本机会话默认不命中仅限 group + 哈基米的人设笔记；传 all_scopes=true 可跨范围排查
-    const noRp = await local.callSearch({ query: '小笨猫 霸总腔' }) as { hits: Array<Record<string, unknown>> };
+    const noRp = await local.callSearch({ query: '小笨猫 霸总腔' });
     expect(noRp.hits).toEqual([]);
-    const allRp = await local.callSearch({ query: '小笨猫 霸总腔', all_scopes: true }) as { hits: Array<Record<string, unknown>> };
+    const allRp = await local.callSearch({ query: '小笨猫 霸总腔', all_scopes: true });
     expect(allRp.hits[0]?.file).toBe('哈基米炸毛规则.md');
-    const privateSearch = await local.callSearch({ query: '点歌约定', all_scopes: true }) as { hits: Array<{ file: string }> };
+    const privateSearch = await local.callSearch({ query: '点歌约定', all_scopes: true });
     expect(privateSearch.hits.some((hit) => hit.file.startsWith('chats/'))).toBe(false);
 
     // 2. 普通群聊传 all_scopes=true 被忽略，既拿不到跨范围人设/项目，也绝对拿不到别的群或当前未匹配项目的私有记录
-    const groupTools = new Map<string, Tool>();
-    const groupCtx = { get: () => ({ register: (d: Tool) => groupTools.set(d.name, d) }) };
     const groupManager = { findByAgent: () => ({ scope: 'group', peerId: 'G2' }), noteMetrics: local.metrics };
-    registerNotesTools(groupCtx as never, local.store, groupManager as never, logger as never, { ownerOpenid: 'OWNER' });
+    const groupTools = registerTools(local.store, groupManager as never);
     const groupRes = await groupTools.get(NOTES_TOOL_NAME)!.execute(
       { action: 'search', query: '小笨猫 点歌 保护指数', all_scopes: true, project: 'voice-lab', persona: '哈基米' },
       { agent: {} },
@@ -378,11 +378,11 @@ describe('qqbot_notes_manage', () => {
     writeFileSync(join(local.root, 'chats', 'c2c_OWNER', '私聊约定.md'), '# 私聊约定\n\n召回正文：主人私聊约定旧版\n依据：测试', 'utf8');
     writeFileSync(join(local.root, 'chats', 'c2c_OTHER', '他人约定.md'), '# 他人约定\n\n他人私有约定内容', 'utf8');
 
-    const ownerHits = await local.callSearch({ query: '主人私聊约定' }) as { hits: Array<{ file: string }> };
+    const ownerHits = await local.callSearch({ query: '主人私聊约定' });
     expect(ownerHits.hits.some((hit) => hit.file === 'chats/c2c_OWNER/私聊约定.md')).toBe(true);
-    const otherHits = await local.callSearch({ query: '他人私有约定', all_scopes: true }) as { hits: Array<{ file: string }> };
+    const otherHits = await local.callSearch({ query: '他人私有约定', all_scopes: true });
     expect(otherHits.hits.some((hit) => hit.file.includes('c2c_OTHER'))).toBe(false);
-    const groupHits = await local.callSearch({ query: '点歌约定', all_scopes: true }) as { hits: Array<{ file: string }> };
+    const groupHits = await local.callSearch({ query: '点歌约定', all_scopes: true });
     expect(groupHits.hits.some((hit) => hit.file.includes('group_G1'))).toBe(false);
 
     await expect(local.call({

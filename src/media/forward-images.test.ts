@@ -1,9 +1,7 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { fakeDownloader } from '../../tests/media-fixtures.ts';
 import { describe, it, expect, vi } from 'vitest';
 import type { MediaConfig } from '../config.ts';
-import type { Logger, RawAttachment } from '../types.ts';
+import type { Logger } from '../types.ts';
 import {
   createForwardTagger,
   downloadForwardImages,
@@ -40,18 +38,6 @@ const FORWARD = [
   '--- 第1条 ---',
   `    [附件1] 类型:图片 文件名:C.jpg 尺寸:10x10 大小:1KB URL:${URL_C}`,
 ].join('\n');
-
-/** 假下载器：每个 URL 写一个临时文件，返回本地路径 */
-function fakeDownloader(fail: Set<string> = new Set()) {
-  const dir = mkdtempSync(join(tmpdir(), 'fwd-img-'));
-  return vi.fn(async (atts: RawAttachment[]) => atts
-    .filter((a) => !fail.has(a.url))
-    .map((a) => {
-      const localPath = join(dir, a.filename);
-      writeFileSync(localPath, 'x');
-      return { filename: a.filename, contentType: 'image' as const, localPath };
-    }));
-}
 
 describe('extractForwardImages', () => {
   it('按出现顺序提取图片附件行（含 \\r 行尾和嵌套的关联消息），跳过非图片', () => {

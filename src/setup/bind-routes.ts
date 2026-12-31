@@ -238,9 +238,8 @@ const EDITABLE_CONFIG_SCHEMAS = {
   stickers: (v) => StickersSchema(v as never),
   personaConsult: (v) => booleanSchema(v, 'personaConsult'),
   personas: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('personas 必须是对象');
-    const obj = v as Record<string, unknown>;
-    if ('root' in obj && typeof obj.root !== 'string') throw new TypeError('personas.root 必须是字符串');
+    requireObject(v, 'personas');
+    if ('root' in v && typeof v.root !== 'string') throw new TypeError('personas.root 必须是字符串');
     return PersonasSchema(v as never);
   },
   notes: (v) => {
@@ -255,7 +254,7 @@ const EDITABLE_CONFIG_SCHEMAS = {
     return notes;
   },
   toolAccess: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('toolAccess 必须是对象');
+    requireObject(v, 'toolAccess');
     if ('ownerPrivateFiles' in v) booleanSchema(v.ownerPrivateFiles, 'toolAccess.ownerPrivateFiles');
     return ToolAccessSchema(v as never);
   },
@@ -263,30 +262,28 @@ const EDITABLE_CONFIG_SCHEMAS = {
   media: (v) => MediaSchema(v as never),
   vision: (v) => VisionSchema(v as never),
   asr: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('asr 必须是对象');
+    requireObject(v, 'asr');
     if ('native' in v) booleanSchema(v.native, 'asr.native');
     return AsrSchema(v as never);
   },
   video: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('video 必须是对象');
+    requireObject(v, 'video');
     return VideoSchema(v as never);
   },
   imageGen: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('imageGen 必须是对象');
-    const obj = v as Record<string, unknown>;
-    if ('defaultQuality' in obj && !IMAGE_GEN_QUALITIES.includes(obj.defaultQuality as never)) {
+    requireObject(v, 'imageGen');
+    if ('defaultQuality' in v && !IMAGE_GEN_QUALITIES.includes(v.defaultQuality as never)) {
       throw new TypeError(`imageGen.defaultQuality 必须是 ${IMAGE_GEN_QUALITIES.join('/')}`);
     }
-    if ('defaultComplexity' in obj && !IMAGE_GEN_COMPLEXITIES.includes(obj.defaultComplexity as never)) {
+    if ('defaultComplexity' in v && !IMAGE_GEN_COMPLEXITIES.includes(v.defaultComplexity as never)) {
       throw new TypeError('imageGen.defaultComplexity 必须是空字符串或 low/medium/high');
     }
     return ImageGenSchema(v as never);
   },
   sendFile: (v) => SendFileSchema(v as never),
   speak: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('speak 必须是对象');
-    const obj = v as Record<string, unknown>;
-    if ('mode' in obj && !SPEAK_MODES.includes(obj.mode as never)) {
+    requireObject(v, 'speak');
+    if ('mode' in v && !SPEAK_MODES.includes(v.mode as never)) {
       throw new TypeError(`speak.mode 必须是 ${SPEAK_MODES.join('/')}`);
     }
     return SpeakSchema(v as never);
@@ -296,13 +293,12 @@ const EDITABLE_CONFIG_SCHEMAS = {
   fanart: (v) => FanartSchema(v as never),
   // combatAgent 与跑团共用顶层键，仍由唯一真源校验模型路由、人设 ID 和交接字数。
   dnd: (v) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new TypeError('dnd 必须是对象');
-    const obj = v as { defaultRuleset?: unknown; combatAgent?: unknown };
-    if ('defaultRuleset' in obj && !DND_RULESETS.includes(obj.defaultRuleset as never)) {
+    requireObject(v, 'dnd');
+    if ('defaultRuleset' in v && !DND_RULESETS.includes(v.defaultRuleset as never)) {
       throw new TypeError(`dnd.defaultRuleset 必须是 ${DND_RULESETS.join('/')}`);
     }
-    const combat = obj.combatAgent && typeof obj.combatAgent === 'object'
-      ? obj.combatAgent as { persona?: unknown }
+    const combat = v.combatAgent && typeof v.combatAgent === 'object'
+      ? v.combatAgent as { persona?: unknown }
       : undefined;
     if (combat !== undefined && 'persona' in combat) {
       if (typeof combat.persona !== 'string') throw new TypeError('dnd.combatAgent.persona 必须是字符串');
@@ -327,6 +323,10 @@ function readOnlyReason(key: string): string {
     case 'browser': return 'browser（Playwright）已于 0.9.0 下线移除';
     default: return '不支持的字段';
   }
+}
+
+function requireObject(value: unknown, name: string): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError(`${name} 必须是对象`);
 }
 
 function booleanSchema(value: unknown, name: string): boolean {
@@ -385,62 +385,29 @@ export function registerBindRoutes(
 
   const updateCache: UpdateCheckCache = { entry: null };
 
+  // 在路由入口统一做来源与方法检查，早于读取请求体或访问配置。
+  const route = (path: string, methods: readonly string[], handle: WebRoute['handler']) =>
+    webServer.register({
+      kind: 'exact',
+      path,
+      handler(req, res) {
+        if (!trusted(req)) return sendJson(res, 403, { error: 'forbidden' });
+        if (!methods.includes(req.method ?? '')) return sendJson(res, 405, { error: 'method not allowed' });
+        return handle(req, res);
+      },
+    });
   const disposers = [
-    webServer.register({
-      kind: 'exact',
-      path: BIND_STATE_PATH,
-      handler: (req, res) => { handleState(req, res, service, options); },
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_REFRESH_PATH,
-      handler: (req, res) => handleScanAction(req, res, service, 'refresh'),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_CONFIRM_PATH,
-      handler: (req, res) => handleScanAction(req, res, service, 'confirm'),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_RETRY_PATH,
-      handler: (req, res) => handleScanAction(req, res, service, 'retry'),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_MANUAL_PATH,
-      handler: (req, res) => handleManual(req, res, handleManualSubmit),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_UNBIND_PATH,
-      handler: (req, res) => handleUnbind(req, res, options),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_CONFIG_PATH,
-      handler: (req, res) => handleConfig(req, res, options),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_PERSONAS_PATH,
-      handler: (req, res) => handlePersonas(req, res, options),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_PERSONAS_OPEN_PATH,
-      handler: (req, res) => handlePersonasOpen(req, res, options, logger),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_UPDATE_CHECK_PATH,
-      handler: (req, res) => handleUpdateCheck(req, res, options, updateCache),
-    }),
-    webServer.register({
-      kind: 'exact',
-      path: BIND_MODELS_PATH,
-      handler: (req, res) => handleModels(req, res, options),
-    }),
+    route(BIND_STATE_PATH, ['GET', 'HEAD'], (_, res) => handleState(res, service, options)),
+    route(BIND_REFRESH_PATH, ['POST'], (req, res) => handleScanAction(req, res, service, 'refresh')),
+    route(BIND_CONFIRM_PATH, ['POST'], (req, res) => handleScanAction(req, res, service, 'confirm')),
+    route(BIND_RETRY_PATH, ['POST'], (req, res) => handleScanAction(req, res, service, 'retry')),
+    route(BIND_MANUAL_PATH, ['POST'], (req, res) => handleManual(req, res, handleManualSubmit)),
+    route(BIND_UNBIND_PATH, ['POST'], (req, res) => handleUnbind(req, res, options)),
+    route(BIND_CONFIG_PATH, ['GET', 'POST'], (req, res) => handleConfig(req, res, options)),
+    route(BIND_PERSONAS_PATH, ['GET', 'POST'], (req, res) => handlePersonas(req, res, options)),
+    route(BIND_PERSONAS_OPEN_PATH, ['POST'], (req, res) => handlePersonasOpen(req, res, options, logger)),
+    route(BIND_UPDATE_CHECK_PATH, ['GET', 'HEAD'], (req, res) => handleUpdateCheck(req, res, options, updateCache)),
+    route(BIND_MODELS_PATH, ['GET', 'HEAD'], (_, res) => handleModels(res, options)),
   ];
   logger.info(`im-qqbot: 端内绑定页已就绪: ${BIND_STATE_PATH}`);
   return () => { for (const dispose of disposers) dispose(); };
@@ -472,19 +439,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function handleState(
-  req: IncomingMessage,
   res: ServerResponse,
   service: BindingService | null,
   options: BindRoutesOptions,
 ): void {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   // 已绑定优先（appSecret 不回传，appId 非机密可回显）
   const boundAppId = options.boundAppId?.() ?? null;
   if (boundAppId !== null) {
@@ -505,14 +463,6 @@ function handleState(
 async function handleScanAction(
   req: IncomingMessage, res: ServerResponse, service: BindingService | null, action: 'refresh' | 'confirm' | 'retry',
 ): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   let body: unknown;
   try {
     body = await readJsonBody(req, action === 'refresh');
@@ -573,14 +523,6 @@ async function handleManual(
   res: ServerResponse,
   submit: (credentials: SetupCredentials) => ManualSubmitResult,
 ): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   let body: unknown;
   try {
     body = await readJsonBody(req);
@@ -604,14 +546,6 @@ async function handleManual(
 
 /** 解绑：仅已绑定态可执行；移除 profile patch 中的凭据并触发 HMR 重载 */
 function handleUnbind(req: IncomingMessage, res: ServerResponse, options: BindRoutesOptions): void {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   req.resume();
   if ((options.boundAppId?.() ?? null) === null) {
     sendJson(res, 409, { ok: false, error: '当前未绑定' });
@@ -646,15 +580,6 @@ function handleUnbind(req: IncomingMessage, res: ServerResponse, options: BindRo
  * - POST：白名单 + 子 Schema 校验 → 最小写入 profile patch → HMR 重载
  */
 async function handleConfig(req: IncomingMessage, res: ServerResponse, options: BindRoutesOptions): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
-
   if (req.method === 'GET') {
     const config = configForPanel(options.currentConfig?.() ?? {});
     sendJson(res, 200, { config });
@@ -896,14 +821,6 @@ export async function openDirectoryInOs(
 
 /** 人设清单读取与新建自定义人设 */
 async function handlePersonas(req: IncomingMessage, res: ServerResponse, options: BindRoutesOptions): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
 
   const dir = resolveActivePersonasDir(options);
   if (req.method === 'GET') {
@@ -1005,14 +922,6 @@ async function handlePersonasOpen(
   options: BindRoutesOptions,
   logger: Logger,
 ): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   req.resume();
 
   const dir = resolve(resolveActivePersonasDir(options));
@@ -1119,15 +1028,6 @@ async function handleUpdateCheck(
   options: BindRoutesOptions,
   cache: UpdateCheckCache,
 ): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
-
   const meta = readPackageMeta();
   const packageName = meta.packageName;
   const currentVersion = options.currentVersion ?? meta.currentVersion;
@@ -1140,63 +1040,32 @@ async function handleUpdateCheck(
   }
 
   const now = Date.now();
-  if (!force && cache.entry !== null && now - cache.entry.checkedAt < UPDATE_CHECK_CACHE_TTL_MS) {
-    const latestVersion = cache.entry.latestVersion;
-    const payload: UpdateCheckResponse = {
-      packageName,
-      currentVersion,
-      latestVersion,
-      hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-      releaseUrl: DEFAULT_RELEASE_URL,
-      checkedAt: cache.entry.checkedAt,
-      cached: true,
-    };
-    sendJson(res, 200, payload);
-    return;
+  const base = { packageName, currentVersion, releaseUrl: DEFAULT_RELEASE_URL };
+  let entry = cache.entry;
+  const cached = !force && entry !== null && now - entry.checkedAt < UPDATE_CHECK_CACHE_TTL_MS;
+  if (!cached || !entry) {
+    try {
+      const fetcher = options.checkLatestVersion ?? fetchLatestNpmVersion;
+      entry = { latestVersion: (await fetcher(packageName)).trim(), checkedAt: now };
+      cache.entry = entry;
+    } catch (err) {
+      return sendJson(res, 200, {
+        ...base, hasUpdate: false, checkedAt: now, cached: false,
+        error: err instanceof Error ? err.message : String(err),
+      } satisfies UpdateCheckResponse);
+    }
   }
-
-  const fetcher = options.checkLatestVersion ?? fetchLatestNpmVersion;
-  try {
-    const latestVersion = (await fetcher(packageName)).trim();
-    cache.entry = { latestVersion, checkedAt: now };
-    const payload: UpdateCheckResponse = {
-      packageName,
-      currentVersion,
-      latestVersion,
-      hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
-      releaseUrl: DEFAULT_RELEASE_URL,
-      checkedAt: now,
-      cached: false,
-    };
-    sendJson(res, 200, payload);
-  } catch (err) {
-    const payload: UpdateCheckResponse = {
-      packageName,
-      currentVersion,
-      hasUpdate: false,
-      releaseUrl: DEFAULT_RELEASE_URL,
-      checkedAt: now,
-      cached: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-    sendJson(res, 200, payload);
-  }
+  sendJson(res, 200, {
+    ...base, ...entry, cached,
+    hasUpdate: compareSemver(entry.latestVersion, currentVersion) > 0,
+  } satisfies UpdateCheckResponse);
 }
 
 /** 只读返回宿主可用模型目录（按 Provider 分组，含推理档位与输入模态，绝不含密钥或网关 URL） */
 async function handleModels(
-  req: IncomingMessage,
   res: ServerResponse,
   options: BindRoutesOptions,
 ): Promise<void> {
-  if (!trusted(req)) {
-    sendJson(res, 403, { error: 'forbidden' });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendJson(res, 405, { error: 'method not allowed' });
-    return;
-  }
   if (options.listModelCatalog === undefined) {
     const empty: ModelsCatalogResponse = { groups: [], failures: [], source: 'empty' };
     sendJson(res, 200, empty);

@@ -140,19 +140,13 @@ export async function loadImageBytes(
       throw new Error(`qqbot_describe_image: image ref not found or expired: ${image.trim()}`);
     }
     filename = entry.filename;
-    if (entry.localPath !== undefined && existsSync(entry.localPath)) {
-      const info = await stat(entry.localPath).catch(() => null);
-      if (info?.isFile()) {
-        if (info.size > maxBytes) throw new Error(`qqbot_describe_image: image too large (${info.size} bytes)`);
-        data = new Uint8Array(await readFile(entry.localPath));
-        localPath = entry.localPath;
-        filename ??= basename(entry.localPath);
-      } else {
-        const fetcher = deps?.fetchUrl ?? fetchSafe;
-        const buf = await fetcher(entry.url, maxBytes, { signal });
-        if (buf.length > maxBytes) throw new Error(`qqbot_describe_image: image too large (${buf.length} bytes)`);
-        data = new Uint8Array(buf);
-      }
+    const info = entry.localPath !== undefined && existsSync(entry.localPath)
+      ? await stat(entry.localPath).catch(() => null) : null;
+    if (entry.localPath !== undefined && info?.isFile()) {
+      if (info.size > maxBytes) throw new Error(`qqbot_describe_image: image too large (${info.size} bytes)`);
+      data = new Uint8Array(await readFile(entry.localPath));
+      localPath = entry.localPath;
+      filename ??= basename(entry.localPath);
     } else {
       const fetcher = deps?.fetchUrl ?? fetchSafe;
       const buf = await fetcher(entry.url, maxBytes, { signal });

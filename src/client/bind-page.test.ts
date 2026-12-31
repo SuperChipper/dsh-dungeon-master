@@ -111,6 +111,8 @@ function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElemen
   return out;
 }
 
+const unmountHooks = new Set<() => void>();
+
 function mountHookComponent<T>(render: () => T): {
   current: () => T;
   rerender: () => void;
@@ -157,15 +159,14 @@ function mountHookComponent<T>(render: () => T): {
       }
     } while (needsRerender && !unmounted);
   };
+  function unmount() {
+    unmountHooks.delete(unmount);
+    unmounted = true;
+    for (const eff of rt.effects) eff.cleanup?.();
+  }
+  unmountHooks.add(unmount);
   runRender();
-  return {
-    current: () => latest,
-    rerender: () => { runRender(); },
-    unmount: () => {
-      unmounted = true;
-      for (const eff of rt.effects) eff.cleanup?.();
-    },
-  };
+  return { current: () => latest, rerender: runRender, unmount };
 }
 
 function hasClass(el: ReactElement, cls: string): boolean {
@@ -180,6 +181,7 @@ function button(node: ReactNode, label: string) {
 
 describe('bind-page', () => {
   afterEach(() => {
+    for (const unmount of unmountHooks) unmount();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -368,48 +370,44 @@ describe('bind-page', () => {
       vi.stubGlobal('fetch', fetchMock);
 
       const mounted = mountHookComponent(() => ManualForm({}));
-      try {
-        const inputs = collectElements(mounted.current()).filter((el) => el.type === 'input');
-        // 空/纯空白提交被共享校验拦截，不发网络请求
-        (inputs[0]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: '  ' } });
-        (inputs[1]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: 'sec' } });
-        const form0 = collectElements(mounted.current()).find((el) => el.type === 'form')!;
-        (form0.props as { onSubmit: (e: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
-        expect(fetchMock).not.toHaveBeenCalled();
-        expect(collectElements(mounted.current()).some((el) => hasClass(el, 'imqb-error'))).toBe(true);
-
-        // 填写有效凭据并提交 -> 打开二次确认弹层
-        const inputs1 = collectElements(mounted.current()).filter((el) => el.type === 'input');
-        (inputs1[0]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: ' 12345 ' } });
-        (inputs1[1]!.props as { onChange: (e: { currentTarget: { value: string } }) => void }).onChange({ currentTarget: { value: ' secret ' } });
-        const form1 = collectElements(mounted.current()).find((el) => el.type === 'form')!;
-        (form1.props as { onSubmit: (e: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
-
-        await vi.waitFor(() => {
-          const dlg = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog);
-          expect((dlg?.props as { open?: boolean }).open).toBe(true);
-        });
-
-        // 点击「继续保存」：弹层保持 open=true 且 busy=true（显示「正在保存…」）
-        const dlgBefore = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
-        (dlgBefore.props as { onConfirm: () => void }).onConfirm();
-
-        const dlgDuring = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
-        expect((dlgDuring.props as { open?: boolean; busy?: boolean }).open).toBe(true);
-        expect((dlgDuring.props as { open?: boolean; busy?: boolean }).busy).toBe(true);
-        const dialogButtonsDuring = collectElements(OpenPrivateChatConfirmDialog(dlgDuring.props as Parameters<typeof OpenPrivateChatConfirmDialog>[0]))
-          .filter((el) => el.type === 'button');
-        expect(dialogButtonsDuring.some((btn) => (btn.props as { children?: unknown }).children === '正在保存…')).toBe(true);
-
-        // 服务端返回成功 -> 关闭弹层并切换到成功视图
-        resolveSave(new Response(JSON.stringify({ ok: true, message: '凭据已保存' }), { status: 200 }));
-        await vi.waitFor(() => {
-          const titles = collectElements(mounted.current()).filter((el) => hasClass(el, 'imqb-status-title'));
-          expect(titles.some((el) => (el.props as { children?: unknown }).children === '凭据已保存')).toBe(true);
-        });
-      } finally {
-        mounted.unmount();
+      function submit(id: string, secret: string) {
+        const inputs = collectElements(mounted.current()).filter(el => el.type === 'input');
+        for (const [i, value] of [id, secret].entries()) {
+          const input = inputs[i]!.props as { onChange(e: { currentTarget: { value: string } }): void };
+          input.onChange({ currentTarget: { value } });
+        }
+        const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
+        (form.props as { onSubmit(e: FormEvent): void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
       }
+      // 空/纯空白提交被共享校验拦截，不发网络请求
+      submit('  ', 'sec');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(collectElements(mounted.current()).some((el) => hasClass(el, 'imqb-error'))).toBe(true);
+
+      // 填写有效凭据并提交 -> 打开二次确认弹层
+      submit(' 12345 ', ' secret ');
+      await vi.waitFor(() => {
+        const dlg = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog);
+        expect((dlg?.props as { open?: boolean }).open).toBe(true);
+      });
+
+      // 点击「继续保存」：弹层保持 open=true 且 busy=true（显示「正在保存…」）
+      const dlgBefore = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
+      (dlgBefore.props as { onConfirm: () => void }).onConfirm();
+
+      const dlgDuring = collectElements(mounted.current()).find((el) => el.type === OpenPrivateChatConfirmDialog)!;
+      expect((dlgDuring.props as { open?: boolean; busy?: boolean }).open).toBe(true);
+      expect((dlgDuring.props as { open?: boolean; busy?: boolean }).busy).toBe(true);
+      const dialogButtonsDuring = collectElements(OpenPrivateChatConfirmDialog(dlgDuring.props as Parameters<typeof OpenPrivateChatConfirmDialog>[0]))
+        .filter((el) => el.type === 'button');
+      expect(dialogButtonsDuring.some((btn) => (btn.props as { children?: unknown }).children === '正在保存…')).toBe(true);
+
+      // 服务端返回成功 -> 关闭弹层并切换到成功视图
+      resolveSave(new Response(JSON.stringify({ ok: true, message: '凭据已保存' }), { status: 200 }));
+      await vi.waitFor(() => {
+        const titles = collectElements(mounted.current()).filter((el) => hasClass(el, 'imqb-status-title'));
+        expect(titles.some((el) => (el.props as { children?: unknown }).children === '凭据已保存')).toBe(true);
+      });
     });
   });
 
@@ -425,26 +423,22 @@ describe('bind-page', () => {
       const post = vi.fn(async () => Response.json(path === BIND_REFRESH_PATH ? { phase: 'starting' } : { ok: true }));
       vi.stubGlobal('fetch', post);
       const mounted = mountHookComponent(() => ConfirmOwnerView({ state, recheck }));
-      try {
-        const rendered = JSON.stringify(mounted.current());
-        expect(rendered).toContain(state.scannerHint);
-        expect(rendered).toContain('终端命令');
-        expect(rendered).toContain('原白名单');
-        expect(rendered).not.toContain(state.requestId);
-        expect(post).not.toHaveBeenCalled();
-        const click = button(mounted.current(), label).onClick;
-        click();
-        click();
-        button(mounted.current(), '仅绑定机器人').onClick();
-        expect(post).toHaveBeenCalledTimes(1);
-        expect(post).toHaveBeenCalledWith(path, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(expected),
-        });
-        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
-        expect(button(mounted.current(), '确认设为主人').disabled).toBe(true);
-      } finally {
-        mounted.unmount();
-      }
+      const rendered = JSON.stringify(mounted.current());
+      expect(rendered).toContain(state.scannerHint);
+      expect(rendered).toContain('终端命令');
+      expect(rendered).toContain('原白名单');
+      expect(rendered).not.toContain(state.requestId);
+      expect(post).not.toHaveBeenCalled();
+      const click = button(mounted.current(), label).onClick;
+      click();
+      click();
+      button(mounted.current(), '仅绑定机器人').onClick();
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(path, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(expected),
+      });
+      await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+      expect(button(mounted.current(), '确认设为主人').disabled).toBe(true);
     });
 
     it('禁用私聊时提示仍保持关闭。过期或网络异常不回显服务端原文、不自动重试', async () => {
@@ -454,20 +448,16 @@ describe('bind-page', () => {
         .mockRejectedValueOnce(new Error('PRIVATE_TEST_MARKER'));
       vi.stubGlobal('fetch', post);
       const mounted = mountHookComponent(() => ConfirmOwnerView({ state: { ...state, restricted: true }, recheck }));
-      try {
-        expect(JSON.stringify(mounted.current())).toContain('私聊仍保持关闭');
-        button(mounted.current(), '确认设为主人').onClick();
-        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
-        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
-        expect(post).toHaveBeenCalledTimes(1);
-        button(mounted.current(), '取消并重新扫码').onClick();
-        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到确认结果'));
-        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
-        expect(recheck).toHaveBeenCalledTimes(2);
-        expect(post).toHaveBeenCalledTimes(2);
-      } finally {
-        mounted.unmount();
-      }
+      expect(JSON.stringify(mounted.current())).toContain('私聊仍保持关闭');
+      button(mounted.current(), '确认设为主人').onClick();
+      await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
+      expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
+      expect(post).toHaveBeenCalledTimes(1);
+      button(mounted.current(), '取消并重新扫码').onClick();
+      await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到确认结果'));
+      expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_TEST_MARKER');
+      expect(recheck).toHaveBeenCalledTimes(2);
+      expect(post).toHaveBeenCalledTimes(2);
     });
 
     it('不同扫码请求切换卡片，进入已绑定时只通知一次，未设置主人时传递提示标志', async () => {
@@ -479,28 +469,20 @@ describe('bind-page', () => {
         .mockImplementation(async () => Response.json({ phase: 'bound', appId: 'app', ownerMissing: true }));
       vi.stubGlobal('fetch', fetchMock);
       const mounted = mountHookComponent(() => BindPanelBody({ onBound }));
-      try {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-1' });
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-2' });
-        expect(onBound).not.toHaveBeenCalled();
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(mounted.current()).toMatchObject({ type: BoundView, props: { ownerMissing: true } });
-        await vi.advanceTimersByTimeAsync(10_000);
-        expect(onBound).toHaveBeenCalledTimes(1);
-      } finally {
-        mounted.unmount();
-      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-1' });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(mounted.current()).toMatchObject({ type: ConfirmOwnerView, key: 'scan-2' });
+      expect(onBound).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(mounted.current()).toMatchObject({ type: BoundView, props: { ownerMissing: true } });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onBound).toHaveBeenCalledTimes(1);
     });
 
     it.each([undefined, false, true])('只有明确未设主人时提示 /bot-me，ownerMissing=%s', ownerMissing => {
       const mounted = mountHookComponent(() => BoundView({ appId: 'app', ownerMissing, offline: false, recheck: vi.fn() }));
-      try {
-        expect(JSON.stringify(mounted.current()).includes('/bot-me')).toBe(ownerMissing === true);
-      } finally {
-        mounted.unmount();
-      }
+      expect(JSON.stringify(mounted.current()).includes('/bot-me')).toBe(ownerMissing === true);
     });
 
     it('同步扫码后的主人和私聊白名单，保留群权限等草稿，保存时不回写旧值', async () => {
@@ -525,33 +507,29 @@ describe('bind-page', () => {
       const mounted = mountHookComponent(() => ConfigPanel({ bindingRevision: revision }));
       const section = () => collectElements(mounted.current()).find(el => el.type === QuickStartCoreSection)?.props as
         { form: ConfigWire; patch: PatchFn } | undefined;
-      try {
-        await vi.waitFor(() => expect(section()).toBeDefined());
-        section()!.patch('access', { ...section()!.form.access!, groupMode: 'allowlist', groupAllow: ['group'] });
-        section()!.patch('debug', true);
-        revision += 1;
-        mounted.rerender();
-        // 绑定更新尚未返回时，保持同一棵表单及折叠面板挂载，阻止保存旧身份。
-        const pending = collectElements(mounted.current());
-        expect(pending.find(el => el.type === 'form')).toBeDefined();
-        expect(pending.find(el => el.type === 'button' && (el.props as { type?: string }).type === 'submit')?.props)
-          .toMatchObject({ disabled: true });
-        expect(section()?.form.debug).toBe(true);
-        const retry = () => collectElements(mounted.current()).find(el =>
-          el.type === 'button' && (el.props as { children?: string }).children === '重新加载');
-        await vi.waitFor(() => expect(retry()).toBeDefined());
-        expect(section()?.form.debug).toBe(true);
-        section()!.patch('streaming', true);
-        (retry()!.props as { onClick: () => void }).onClick();
-        await vi.waitFor(() => expect(section()?.form.ownerOpenid).toBe('scanner'));
-        const expected = { ...bound, groupMode: 'allowlist', groupAllow: ['group'] };
-        expect(section()?.form.access).toEqual(expected);
-        const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
-        (form.props as { onSubmit: (event: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
-        expect(submitted).toEqual([{ access: expected, debug: true, streaming: true }]);
-      } finally {
-        mounted.unmount();
-      }
+      await vi.waitFor(() => expect(section()).toBeDefined());
+      section()!.patch('access', { ...section()!.form.access!, groupMode: 'allowlist', groupAllow: ['group'] });
+      section()!.patch('debug', true);
+      revision += 1;
+      mounted.rerender();
+      // 绑定更新尚未返回时，保持同一棵表单及折叠面板挂载，阻止保存旧身份。
+      const pending = collectElements(mounted.current());
+      expect(pending.find(el => el.type === 'form')).toBeDefined();
+      expect(pending.find(el => el.type === 'button' && (el.props as { type?: string }).type === 'submit')?.props)
+        .toMatchObject({ disabled: true });
+      expect(section()?.form.debug).toBe(true);
+      const retry = () => collectElements(mounted.current()).find(el =>
+        el.type === 'button' && (el.props as { children?: string }).children === '重新加载');
+      await vi.waitFor(() => expect(retry()).toBeDefined());
+      expect(section()?.form.debug).toBe(true);
+      section()!.patch('streaming', true);
+      (retry()!.props as { onClick: () => void }).onClick();
+      await vi.waitFor(() => expect(section()?.form.ownerOpenid).toBe('scanner'));
+      const expected = { ...bound, groupMode: 'allowlist', groupAllow: ['group'] };
+      expect(section()?.form.access).toEqual(expected);
+      const form = collectElements(mounted.current()).find(el => el.type === 'form')!;
+      (form.props as { onSubmit: (event: FormEvent) => void }).onSubmit({ preventDefault: vi.fn() } as unknown as FormEvent);
+      expect(submitted).toEqual([{ access: expected, debug: true, streaming: true }]);
     });
   });
 
@@ -570,24 +548,20 @@ describe('bind-page', () => {
         .mockResolvedValueOnce(Response.json({ phase: 'temporary' }));
       vi.stubGlobal('fetch', mock);
       const mounted = mountHookComponent(() => BindPanelBody({ onBound }));
-      try {
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(JSON.stringify(mounted.current())).toContain('正在保存');
-        expect(JSON.stringify(mounted.current())).not.toMatch(/已保存|扫码成功|正在连接机器人/);
-        await vi.advanceTimersByTimeAsync(500);
-        expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-1', props: { state } });
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-2' });
-        await vi.advanceTimersByTimeAsync(2000);
-        expect(JSON.stringify(mounted.current())).toContain('已保存');
-        expect(JSON.stringify(mounted.current())).toContain('等待插件重载');
-        await vi.advanceTimersByTimeAsync(500);
-        expect(JSON.stringify(mounted.current())).toContain('临时绑定');
-        expect(JSON.stringify(mounted.current())).not.toContain('已保存');
-        expect(onBound).not.toHaveBeenCalled();
-      } finally {
-        mounted.unmount();
-      }
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(JSON.stringify(mounted.current())).toContain('正在保存');
+      expect(JSON.stringify(mounted.current())).not.toMatch(/已保存|扫码成功|正在连接机器人/);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-1', props: { state } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(mounted.current()).toMatchObject({ type: BindFailureView, key: 'failure-2' });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(JSON.stringify(mounted.current())).toContain('已保存');
+      expect(JSON.stringify(mounted.current())).toContain('等待插件重载');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(JSON.stringify(mounted.current())).toContain('临时绑定');
+      expect(JSON.stringify(mounted.current())).not.toContain('已保存');
+      expect(onBound).not.toHaveBeenCalled();
     });
 
     it.each([['重试保存', BIND_RETRY_PATH], ['重新扫码', BIND_REFRESH_PATH]])('「%s」只提交当次请求 ID，等待宿主返回写入结果', async (label, path) => {
@@ -595,26 +569,22 @@ describe('bind-page', () => {
       const post = vi.fn(async () => Response.json(path === BIND_REFRESH_PATH ? { phase: 'starting' } : { ok: true }));
       vi.stubGlobal('fetch', post);
       const mounted = mountHookComponent(() => BindFailureView({ state, recheck }));
-      try {
-        const text = JSON.stringify(mounted.current());
-        expect(text).toContain('绑定配置保存失败');
-        expect(text).toContain(state.reason);
-        expect(text).toContain('5 分钟');
-        expect(post).not.toHaveBeenCalled();
-        const click = button(mounted.current(), label).onClick;
-        click();
-        click();
-        expect(post).toHaveBeenCalledTimes(1);
-        expect(post).toHaveBeenCalledWith(path, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId: state.requestId }),
-        });
-        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
-        expect(button(mounted.current(), '重试保存').disabled).toBe(true);
-        expect(button(mounted.current(), '重新扫码').disabled).toBe(true);
-        expect(JSON.stringify(mounted.current())).not.toContain('已保存');
-      } finally {
-        mounted.unmount();
-      }
+      const text = JSON.stringify(mounted.current());
+      expect(text).toContain('绑定配置保存失败');
+      expect(text).toContain(state.reason);
+      expect(text).toContain('5 分钟');
+      expect(post).not.toHaveBeenCalled();
+      const click = button(mounted.current(), label).onClick;
+      click();
+      click();
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(path, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId: state.requestId }),
+      });
+      await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+      expect(button(mounted.current(), '重试保存').disabled).toBe(true);
+      expect(button(mounted.current(), '重新扫码').disabled).toBe(true);
+      expect(JSON.stringify(mounted.current())).not.toContain('已保存');
     });
 
     it('网络失败后可重试，过期请求刷新状态，不显示原始报错', async () => {
@@ -624,19 +594,15 @@ describe('bind-page', () => {
         .mockResolvedValueOnce(Response.json({ ok: false, error: 'PRIVATE_MARKER' }, { status: 409 }));
       vi.stubGlobal('fetch', post);
       const mounted = mountHookComponent(() => BindFailureView({ state, recheck }));
-      try {
-        button(mounted.current(), '重试保存').onClick();
-        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到保存结果'));
-        expect(button(mounted.current(), '重试保存').disabled).toBe(false);
-        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
-        button(mounted.current(), '重试保存').onClick();
-        await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
-        expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
-        expect(post).toHaveBeenCalledTimes(2);
-        expect(recheck).toHaveBeenCalledTimes(2);
-      } finally {
-        mounted.unmount();
-      }
+      button(mounted.current(), '重试保存').onClick();
+      await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('未收到保存结果'));
+      expect(button(mounted.current(), '重试保存').disabled).toBe(false);
+      expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
+      button(mounted.current(), '重试保存').onClick();
+      await vi.waitFor(() => expect(JSON.stringify(mounted.current())).toContain('本次扫码已失效'));
+      expect(JSON.stringify(mounted.current())).not.toContain('PRIVATE_MARKER');
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(recheck).toHaveBeenCalledTimes(2);
     });
 
     it('普通扫码失败时只能重新获取二维码', async () => {
@@ -644,15 +610,11 @@ describe('bind-page', () => {
       const post = vi.fn(async () => Response.json({ phase: 'starting' }));
       vi.stubGlobal('fetch', post);
       const mounted = mountHookComponent(() => BindFailureView({ state: { phase: 'failed', reason: '扫码失败' }, recheck }));
-      try {
-        expect(JSON.stringify(mounted.current())).not.toContain('重试保存');
-        button(mounted.current(), '重新扫码').onClick();
-        await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
-        expect(post).toHaveBeenCalledWith(BIND_REFRESH_PATH, expect.objectContaining({ method: 'POST', body: undefined }));
-        expect(button(mounted.current(), '重新扫码').disabled).toBe(false);
-      } finally {
-        mounted.unmount();
-      }
+      expect(JSON.stringify(mounted.current())).not.toContain('重试保存');
+      button(mounted.current(), '重新扫码').onClick();
+      await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+      expect(post).toHaveBeenCalledWith(BIND_REFRESH_PATH, expect.objectContaining({ method: 'POST', body: undefined }));
+      expect(button(mounted.current(), '重新扫码').disabled).toBe(false);
     });
   });
 
@@ -745,93 +707,67 @@ describe('bind-page', () => {
   });
 
   describe('BoundView', () => {
+    function mountBound(options: Partial<Parameters<typeof BoundView>[0]> = {}) {
+      return mountHookComponent(() => BoundView({ appId: '1001', offline: false, recheck: vi.fn(), ...options }));
+    }
+
     it('旧服务端未带 connection 时不展示状态点，保持正常解绑入口', () => {
-      const mounted = mountHookComponent(() => BoundView({ appId: '1001', offline: false, recheck: vi.fn() }));
-      try {
-        const els = collectElements(mounted.current());
-        expect(els.some((el) => hasClass(el, 'imqb-conn'))).toBe(false);
-        expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
-        const unbindBtn = els.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑');
-        expect(unbindBtn).toBeDefined();
-        expect(hasClass(unbindBtn!, 'imqb-btn--danger')).toBe(true);
-      } finally {
-        mounted.unmount();
-      }
+      const mounted = mountBound();
+      const els = collectElements(mounted.current());
+      expect(els.some((el) => hasClass(el, 'imqb-conn'))).toBe(false);
+      expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
+      const unbindBtn = els.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑');
+      expect(unbindBtn).toBeDefined();
+      expect(hasClass(unbindBtn!, 'imqb-btn--danger')).toBe(true);
     });
 
     it('在线时状态词包在 role="status" 内，ping 放其外且不渲染原因行', () => {
-      const mounted = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const mounted = mountBound({
         connection: { state: 'connected', since: 1, ping: 42 },
-        offline: false,
-        recheck: vi.fn(),
-      }));
-      try {
-        const els = collectElements(mounted.current());
-        const conn = els.find((el) => hasClass(el, 'imqb-conn'));
-        expect(conn).toBeDefined();
-        expect(hasClass(conn!, 'imqb-conn--connected')).toBe(true);
+      });
+      const els = collectElements(mounted.current());
+      const conn = els.find((el) => hasClass(el, 'imqb-conn'));
+      expect(conn).toBeDefined();
+      expect(hasClass(conn!, 'imqb-conn--connected')).toBe(true);
 
-        const status = els.find((el) => (el.props as { role?: string }).role === 'status');
-        expect(status).toBeDefined();
-        expect((status!.props as { children?: unknown }).children).toBe('在线');
+      const status = els.find((el) => (el.props as { role?: string }).role === 'status');
+      expect(status).toBeDefined();
+      expect((status!.props as { children?: unknown }).children).toBe('在线');
 
-        const detail = els.find((el) => hasClass(el, 'imqb-conn-detail'));
-        expect(detail).toBeDefined();
-        expect((detail!.props as { children?: unknown }).children).toBe('42ms');
-        // ping 不在 role="status" 内
-        expect(collectElements(status!).some((el) => hasClass(el, 'imqb-conn-detail'))).toBe(false);
-        expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
-      } finally {
-        mounted.unmount();
-      }
+      const detail = els.find((el) => hasClass(el, 'imqb-conn-detail'));
+      expect(detail).toBeDefined();
+      expect((detail!.props as { children?: unknown }).children).toBe('42ms');
+      // ping 不在 role="status" 内
+      expect(collectElements(status!).some((el) => hasClass(el, 'imqb-conn-detail'))).toBe(false);
+      expect(els.some((el) => hasClass(el, 'imqb-conn-reason'))).toBe(false);
     });
 
     it('异常状态渲染 .imqb-conn-reason 行，本机断网立即显「网络已断开」但不覆盖终态 disconnected', () => {
-      const reconnecting = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const reconnecting = mountBound({
         connection: { state: 'connecting', since: 1, attempts: 3, reason: '连接已断开' },
-        offline: false,
-        recheck: vi.fn(),
-      }));
-      try {
-        const els = collectElements(reconnecting.current());
-        expect(hasClass(els.find((el) => hasClass(el, 'imqb-conn'))!, 'imqb-conn--connecting')).toBe(true);
-        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('重连中');
-        const reason = els.find((el) => hasClass(el, 'imqb-conn-reason'));
-        expect(reason).toBeDefined();
-        expect((reason!.props as { children?: unknown }).children).toBe('第 3 次重连，连接已断开');
-      } finally {
-        reconnecting.unmount();
-      }
+      });
+      const reconnectingEls = collectElements(reconnecting.current());
+      expect(hasClass(reconnectingEls.find((el) => hasClass(el, 'imqb-conn'))!, 'imqb-conn--connecting')).toBe(true);
+      expect((reconnectingEls.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('重连中');
+      const reconnectingReason = reconnectingEls.find((el) => hasClass(el, 'imqb-conn-reason'));
+      expect(reconnectingReason).toBeDefined();
+      expect((reconnectingReason!.props as { children?: unknown }).children).toBe('第 3 次重连，连接已断开');
 
-      const localOffline = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const localOffline = mountBound({
         connection: { state: 'connected', since: 1, ping: 12 },
         offline: true,
-        recheck: vi.fn(),
-      }));
-      try {
-        const els = collectElements(localOffline.current());
-        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('网络已断开');
-      } finally {
-        localOffline.unmount();
-      }
+      });
+      const localOfflineEls = collectElements(localOffline.current());
+      expect((localOfflineEls.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('网络已断开');
 
-      const terminalOffline = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const terminalOffline = mountBound({
         connection: { state: 'disconnected', since: 1, reason: 'AppID 或 AppSecret 不正确', action: 'rebind' },
         offline: true,
-        recheck: vi.fn(),
-      }));
-      try {
-        const els = collectElements(terminalOffline.current());
-        expect((els.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('离线');
-        const reason = els.find((el) => hasClass(el, 'imqb-conn-reason'));
-        expect((reason!.props as { children?: unknown }).children).toBe('AppID 或 AppSecret 不正确');
-      } finally {
-        terminalOffline.unmount();
-      }
+      });
+      const terminalOfflineEls = collectElements(terminalOffline.current());
+      expect((terminalOfflineEls.find((el) => (el.props as { role?: string }).role === 'status')!.props as { children?: unknown }).children).toBe('离线');
+      const terminalOfflineReason = terminalOfflineEls.find((el) => hasClass(el, 'imqb-conn-reason'));
+      expect((terminalOfflineReason!.props as { children?: unknown }).children).toBe('AppID 或 AppSecret 不正确');
     });
 
     it('rebind=true 时升级为主按钮「解绑并重新扫码」（免 confirm，busy 防连点，成功立即 recheck）', async () => {
@@ -845,38 +781,32 @@ describe('bind-page', () => {
       vi.stubGlobal('window', { confirm: confirmMock });
       const recheck = vi.fn();
 
-      const mounted = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const mounted = mountBound({
         connection: { state: 'disconnected', since: 1, reason: 'AppID 或 AppSecret 不正确', action: 'rebind' },
-        offline: false,
         recheck,
-      }));
-      try {
-        const els0 = collectElements(mounted.current());
-        const rebindBtn = els0.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑并重新扫码');
-        expect(rebindBtn).toBeDefined();
-        expect(hasClass(rebindBtn!, 'imqb-btn--primary')).toBe(true);
+      });
+      const els0 = collectElements(mounted.current());
+      const rebindBtn = els0.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑并重新扫码');
+      expect(rebindBtn).toBeDefined();
+      expect(hasClass(rebindBtn!, 'imqb-btn--primary')).toBe(true);
 
-        // 点击触发解绑：跳过 confirm，置 busy 防连点
-        (rebindBtn!.props as { onClick: () => void }).onClick();
-        expect(confirmMock).not.toHaveBeenCalled();
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+      // 点击触发解绑：跳过 confirm，置 busy 防连点
+      (rebindBtn!.props as { onClick: () => void }).onClick();
+      expect(confirmMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
 
-        const elsBusy = collectElements(mounted.current());
-        const busyBtn = elsBusy.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '正在解绑…');
-        expect(busyBtn).toBeDefined();
-        expect((busyBtn!.props as { disabled?: boolean }).disabled).toBe(true);
-        // 连点不会重复发请求
-        (busyBtn!.props as { onClick: () => void }).onClick();
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+      const elsBusy = collectElements(mounted.current());
+      const busyBtn = elsBusy.find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '正在解绑…');
+      expect(busyBtn).toBeDefined();
+      expect((busyBtn!.props as { disabled?: boolean }).disabled).toBe(true);
+      // 连点不会重复发请求
+      (busyBtn!.props as { onClick: () => void }).onClick();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
 
-        resolveUnbind(new Response(JSON.stringify({ ok: true, message: '已解绑' }), { status: 200 }));
-        await vi.waitFor(() => {
-          expect(recheck).toHaveBeenCalledTimes(1);
-        });
-      } finally {
-        mounted.unmount();
-      }
+      resolveUnbind(new Response(JSON.stringify({ ok: true, message: '已解绑' }), { status: 200 }));
+      await vi.waitFor(() => {
+        expect(recheck).toHaveBeenCalledTimes(1);
+      });
     });
 
     it('普通解绑经 window.confirm 确认，取消时不发请求，确认后带 busy 防连点', async () => {
@@ -886,28 +816,22 @@ describe('bind-page', () => {
       vi.stubGlobal('window', { confirm: confirmMock });
       const recheck = vi.fn();
 
-      const mounted = mountHookComponent(() => BoundView({
-        appId: '1001',
+      const mounted = mountBound({
         connection: { state: 'connected', since: 1 },
-        offline: false,
         recheck,
-      }));
-      try {
-        const unbindBtn = collectElements(mounted.current())
-          .find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑')!;
-        (unbindBtn.props as { onClick: () => void }).onClick();
-        expect(confirmMock).toHaveBeenCalledTimes(1);
-        expect(fetchMock).not.toHaveBeenCalled();
+      });
+      const unbindBtn = collectElements(mounted.current())
+        .find((el) => el.type === 'button' && (el.props as { children?: unknown }).children === '解绑')!;
+      (unbindBtn.props as { onClick: () => void }).onClick();
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).not.toHaveBeenCalled();
 
-        confirmMock.mockReturnValue(true);
-        (unbindBtn.props as { onClick: () => void }).onClick();
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        await vi.waitFor(() => {
-          expect(recheck).toHaveBeenCalledTimes(1);
-        });
-      } finally {
-        mounted.unmount();
-      }
+      confirmMock.mockReturnValue(true);
+      (unbindBtn.props as { onClick: () => void }).onClick();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => {
+        expect(recheck).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

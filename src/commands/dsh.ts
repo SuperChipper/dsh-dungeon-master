@@ -32,8 +32,7 @@ export function dshCommand({ manager, config }: CommandDeps): CategorizedCommand
           '',
           ...catalog,
         ];
-        await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
-        return { kind: 'noop' as const };
+        return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
       }
 
       const normalizedCandidate = raw.startsWith('/') ? raw : `/${raw}`;
@@ -57,8 +56,7 @@ export function dshCommand({ manager, config }: CommandDeps): CategorizedCommand
       switch (outcome.status) {
         case 'ok':
           if (outcome.markdown) {
-            await sendMarkdownChunked(cmdCtx, outcome.reply, config.textChunkLimit);
-            return { kind: 'noop' as const };
+            return sendMarkdownChunked(cmdCtx, outcome.reply, config.textChunkLimit);
           }
           return outcome.reply;
         case 'denied':

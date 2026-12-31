@@ -32,11 +32,7 @@ export class StreamingWriter {
   private throttleTimer: ReturnType<typeof setTimeout> | null = null;
   private chain: Promise<void> = Promise.resolve();
 
-  private readonly deps: StreamingWriterDeps;
-
-  public constructor(deps: StreamingWriterDeps) {
-    this.deps = deps;
-  }
+  public constructor(private readonly deps: StreamingWriterDeps) {}
 
   /** 是否应降级为静态发送：从未成功发送过任何分片 */
   public get shouldFallback(): boolean {

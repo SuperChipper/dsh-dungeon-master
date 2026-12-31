@@ -7,12 +7,9 @@
  *
  * 打分在回复发出之后异步跑，不拖慢回复；失败、超时、解析不出都只是少一个样本。
  */
-import { createUserMessage, BlockAssembler } from '@deepseek-ai/dsh-llm';
-import type { ContentBlock, GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { NoteJudgeConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
-import { pickLowestEffort, type JudgeLine, type JudgeLlm } from './reply-judge.ts';
-import { QQBOT_MESSAGE_SOURCE } from '../shared/message-source.ts';
+import { generateJudgeText, judgeClock, parseJudgment, pickLowestEffort, type JudgeLine, type JudgeLlm } from './judge.ts';
 
 export interface JudgedNote {
   file: string;
@@ -55,16 +52,11 @@ const PRIOR_SCORE = 0.5;
 
 type ModelEffortList = ReadonlyArray<{ id: string; name: string }>;
 
-function clock(ts: number): string {
-  const d = new Date(ts);
-  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
-}
-
 function formatContextLines(lines: readonly JudgeLine[]): string {
   return lines.slice(-CONTEXT_MAX_LINES).map((line) => {
     const who = line.sender === undefined ? '[bot]' : line.sender;
     const text = line.text.replace(/\s+/g, ' ').trim().slice(0, CONTEXT_LINE_MAX_CHARS);
-    return line.timestamp > 0 ? `${clock(line.timestamp)} ${who}: ${text}` : `${who}: ${text}`;
+    return line.timestamp > 0 ? `${judgeClock(line.timestamp)} ${who}: ${text}` : `${who}: ${text}`;
   }).join('\n');
 }
 
@@ -162,45 +154,19 @@ export class NoteJudge {
     const { provider, model } = route;
     const effort = await this.resolveEffort(provider, model, route.reasoningEffort?.trim() ?? '', signal);
     signal.throwIfAborted();
-    const options: GenerateOptions = {
-      provider, model, system, signal, maxTokens: JUDGE_MAX_TOKENS,
-      ...(effort !== undefined ? { reasoningEffort: effort as GenerateOptions['reasoningEffort'] } : {}),
-      messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: QQBOT_MESSAGE_SOURCE })],
-    };
-    const assembler = new BlockAssembler();
-    let finishReason: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined;
-    for await (const chunk of this.llm.stream(options)) {
-      assembler.push(chunk);
-      if (chunk.type === 'finish') finishReason = chunk.reason;
-    }
-    const text = assembler.blocks().filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
-      .map(block => block.text).join(' ');
-    return { text, finishReason };
+    return generateJudgeText(this.llm, {
+      provider, model, system, signal, effort, maxTokens: JUDGE_MAX_TOKENS,
+      content: [{ type: 'text', text: prompt }],
+    });
   }
 
   /** 每段 0-1；超时、出错、解析不出都返回 undefined */
   public async score(request: NoteJudgeRequest): Promise<number[] | undefined> {
     const signal = AbortSignal.timeout(this.config().timeoutMs);
     try {
-      const { text, finishReason } = await this.generate(request, buildNoteJudgeSystem(),
+      const result = await this.generate(request, buildNoteJudgeSystem(),
         buildNoteJudgePrompt(request.query, request.notes, request), signal);
-      if (finishReason?.kind === 'error') {
-        this.logger.warn(`note-judge: 打分失败 (${finishReason.failure.code}): ${finishReason.failure.message}`);
-        return undefined;
-      }
-      if (finishReason?.kind === 'aborted') {
-        this.logger.warn(`note-judge: 打分超时或中断: ${finishReason.failure.message}`);
-        return undefined;
-      }
-      const scores = parseNoteScores(text, request.notes.length);
-      if (scores === undefined) {
-        if (finishReason?.kind === 'max-tokens') {
-          this.logger.warn(`note-judge: 思考耗尽 maxTokens，未产出完整打分: ${text.slice(0, 120)}`);
-        } else {
-          this.logger.warn(`note-judge: 解析不出打分: ${text.slice(0, 120)}`);
-        }
-      }
-      return scores;
+      return parseJudgment('note-judge', this.logger, result, text => parseNoteScores(text, request.notes.length));
     } catch (err) {
       this.logger.warn(`note-judge: 打分失败: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;

@@ -6,18 +6,12 @@
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { chunkMarkdownText } from '../transport/chunker.ts';
 
-/**
- * 分块发送 markdown（长内容自动切分）
- */
+/** 内容已由 QQ 分块发出，返回 noop 让命令中间件不再补发。 */
 export async function sendMarkdownChunked(
-  cmdCtx: MiddlewareContext,
-  content: string,
-  chunkLimit: number,
-): Promise<void> {
-  const bot = (cmdCtx as unknown as Record<string, unknown>).bot as { sendMarkdown(target: unknown, content: string): Promise<unknown> };
-  const replyTarget = (cmdCtx as unknown as Record<string, unknown>).replyTarget;
-  const chunks = chunkMarkdownText(content, chunkLimit);
-  for (const chunk of chunks) {
+  { bot, replyTarget }: MiddlewareContext, content: string, chunkLimit: number,
+): Promise<{ kind: 'noop' }> {
+  for (const chunk of chunkMarkdownText(content, chunkLimit)) {
     await bot.sendMarkdown(replyTarget, chunk);
   }
+  return { kind: 'noop' };
 }

@@ -1,32 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { MessageEvent } from './events.ts';
 import { createOutboundHandler } from './outbound.ts';
-import type { QQBotSender, StreamSessionLike } from './outbound-buffer.ts';
+import type { QQBotSender } from './outbound-buffer.ts';
 import type { SessionManager, SessionRecord } from '../session/index.ts';
 import type { ImQQBotConfig } from '../config.ts';
-import type { Logger, ReplyTarget } from '../types.ts';
+import type { ReplyTarget } from '../types.ts';
+import { createBot, createLogger, createSession, c2cTarget, groupTarget } from '../../tests/outbound-fixtures.ts';
 import { PeerSendQueue } from './peer-send-queue.ts';
 import { AUTO_STEER_CANCEL_REASON, TurnSteerTracker } from './turn-steer.ts';
 import { getEngagementTracker } from '../features/reply-desire.ts';
 import type { SilentCaptureChannel, SilentCaptureResult } from './index.ts';
 import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
-
-function createLogger(): Logger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-}
-
-function createSession(): StreamSessionLike {
-  return { update: vi.fn().mockResolvedValue(undefined), complete: vi.fn().mockResolvedValue(undefined) };
-}
-
-function createBot(session: StreamSessionLike): QQBotSender {
-  return {
-    sendMarkdown: vi.fn().mockResolvedValue(undefined),
-    openStream: vi.fn(() => session),
-  };
-}
-
-const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
-const groupTarget: ReplyTarget = { scope: 'group', targetId: 'group1', msgId: 'msg1' };
 
 function createRecord(target: ReplyTarget, sessionId = 'sess-qq'): SessionRecord {
   return {
@@ -52,7 +36,7 @@ function createConfig(overrides?: Partial<ImQQBotConfig>): ImQQBotConfig {
 /** 组装 handler：manager 按 sessionId 返回 record（默认 c2c 私聊） */
 function setup(opts?: { record?: SessionRecord | undefined; config?: ImQQBotConfig }) {
   const session = createSession();
-  const bot = createBot(session);
+  const bot = createBot(() => session);
   const record = 'record' in (opts ?? {}) ? opts!.record : createRecord(c2cTarget);
   const manager = {
     findBySessionId: vi.fn((id: string) => (id === 'sess-qq' ? record : undefined)),
@@ -65,9 +49,26 @@ function setup(opts?: { record?: SessionRecord | undefined; config?: ImQQBotConf
   return { outbound, bot, session, manager, logger };
 }
 
+const sess = { header: { id: 'sess-qq' } };
+const endSuccess = { type: 'turn/end', data: { reason: { kind: 'completed' } } };
+const steerAbortEnd = {
+  type: 'turn/end',
+  data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
+};
+
+function assistant(text: string, extra?: Pick<MessageEvent, 'usage' | 'interrupted'>) {
+  return { type: 'assistant/message', data: { ...extra, message: { content: [{ type: 'text', text }] } } };
+}
+
+function callTool(callId: string, name: string, args: string) {
+  return { type: 'tool/call', data: { callId, name, arguments: args } };
+}
+
+function finishTool(callId: string, error?: { name: string; code: string }) {
+  return { type: 'tool/result', data: { message: { source: { callId } }, ...(error && { error }) } };
+}
+
 describe('Outbound media review integration', () => {
-  const sess = { header: { id: 'sess-qq' } };
-  const message = (text: string) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } });
   const end = { type: 'turn/end', data: { reason: { kind: 'success' } } };
 
   it('holds streaming and durable media replies until approved turn end', async () => {
@@ -75,7 +76,7 @@ describe('Outbound media review integration', () => {
     outbound.armMediaReview('sess-qq', { evidence: { complete: false }, fallbackText: 'Review incomplete.' });
     outbound.routeStreamFrame('sess-qq', start('a1'));
     outbound.routeStreamFrame('sess-qq', delta('a1', 'truncated transient'));
-    outbound.routeSessionEvent(sess, message('Complete durable reply'));
+    outbound.routeSessionEvent(sess, assistant('Complete durable reply'));
     expect(bot.openStream).not.toHaveBeenCalled();
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
     expect(outbound.getMediaReviewState('sess-qq')?.drafts).toEqual(['Complete durable reply']);
@@ -91,7 +92,7 @@ describe('Outbound media review integration', () => {
   it('sends an explicit fallback without leaking unreviewed claims, retaining originals', async () => {
     const { outbound, bot, manager } = setup();
     outbound.armMediaReview('sess-qq', { evidence: 'failed', fallbackText: 'Review incomplete.' });
-    outbound.routeSessionEvent(sess, message('I watched the whole video.'));
+    outbound.routeSessionEvent(sess, assistant('I watched the whole video.'));
     expect(() => outbound.clearMediaReview('sess-qq')).toThrow('still active');
     outbound.routeSessionEvent(sess, end);
     await Promise.resolve();
@@ -104,7 +105,7 @@ describe('Outbound media review integration', () => {
     const { outbound, bot, manager } = setup();
     vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('offline'));
     outbound.armMediaReview('sess-qq', { evidence: 'failed', fallbackText: 'Review incomplete.' });
-    outbound.routeSessionEvent(sess, message('unsupported'));
+    outbound.routeSessionEvent(sess, assistant('unsupported'));
     outbound.routeSessionEvent(sess, end);
     await Promise.resolve();
     await Promise.resolve();
@@ -115,7 +116,7 @@ describe('Outbound media review integration', () => {
     const record = createRecord(c2cTarget, 'replacement-session');
     const { outbound, manager, bot } = setup({ record });
     outbound.armMediaReview('sess-qq', { evidence: 'partial', fallbackText: 'Review incomplete.' });
-    outbound.routeSessionEvent(sess, message('Retired session draft'));
+    outbound.routeSessionEvent(sess, assistant('Retired session draft'));
     outbound.routeSessionEvent(sess, end);
     await Promise.resolve();
     expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, 'Review incomplete.');
@@ -216,10 +217,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     outbound.routeStreamFrame('sess-qq', delta('a1', 'group reply'));
     await vi.advanceTimersByTimeAsync(200);
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: 'group reply' }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('group reply'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(bot.openStream).not.toHaveBeenCalled();
@@ -238,9 +236,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     const failed = '丙'.repeat(300);
     const text = '💭[::dnd_move::]{"room":"r1"}[::/dnd_move::]' + first + second + failed + '尚未尝试';
     if (mode === 'buffer') outbound.routeStreamFrame('sess-qq', delta('a1', text));
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant(text));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(send.mock.calls.map(([, part]) => part)).toEqual([first, second + failed, second, failed]);
@@ -251,9 +247,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
     vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('API Error: 按钮长度超长'));
     const text = '这段内容本身没有超过长度限制';
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant(text));
     await vi.advanceTimersByTimeAsync(0);
     expect(bot.sendMarkdown).toHaveBeenCalledExactlyOnceWith(groupTarget, text);
     expect(manager.addUnsent).toHaveBeenCalledExactlyOnceWith('k', text);
@@ -265,10 +259,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
 
     outbound.routeStreamFrame('sess-qq', start('a1'));
     outbound.routeStreamFrame('sess-qq', delta('a1', 'late reply'));
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: 'late reply' }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('late reply'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(manager.addUnsent).toHaveBeenCalledWith('k', 'late reply');
@@ -278,10 +269,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
     vi.mocked(bot.sendMarkdown).mockRejectedValue(new Error('msg_id expired'));
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: '💭[::dnd_move::]{"room":"r1"}[::/dnd_move::]走到浴场了' }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('💭[::dnd_move::]{"room":"r1"}[::/dnd_move::]走到浴场了'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(manager.addUnsent).toHaveBeenCalledWith('k', '走到浴场了');
@@ -290,13 +278,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
   it('正文里写成文字的工具调用：记下工具名，留给下一条用户消息提醒模型', async () => {
     const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{
-        type: 'text',
-        text: '💭[::call:default_api:dnd_move::]{"room":"r1"}[::/call:default_api:dnd_move::]已经挪过去了',
-      }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('💭[::call:default_api:dnd_move::]{"room":"r1"}[::/call:default_api:dnd_move::]已经挪过去了'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(manager.addSkippedCalls).toHaveBeenCalledWith('k', ['dnd_move']);
@@ -306,10 +288,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
   it('真正的工具调用和代码示例里的标记不算', async () => {
     const { outbound, manager } = setup({ record: createRecord(groupTarget) });
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: '格式长这样：`[::dnd_move::]{"room":"r1"}[::/dnd_move::]`' }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('格式长这样：`[::dnd_move::]{"room":"r1"}[::/dnd_move::]`'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(manager.addSkippedCalls).not.toHaveBeenCalled();
@@ -317,15 +296,14 @@ describe('OutboundRouter.routeStreamFrame', () => {
 
   it('轮次结束时结算笔记注入：正常结束算数，异常结束不算', () => {
     const { outbound, manager } = setup();
-    const sess = { header: { id: 'sess-qq' } };
-    outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    outbound.routeSessionEvent(sess, endSuccess);
     expect(manager.settleNoteInjection).toHaveBeenLastCalledWith(expect.objectContaining({ sessionKey: expect.any(String) }), true);
     outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'error', code: 'UPSTREAM', message: 'boom' } } });
     expect(manager.settleNoteInjection).toHaveBeenLastCalledWith(expect.anything(), false);
   });
 
   it('语音后的模型文字完整另发一条，间隔内不抢发；下一轮恢复流式', async () => {
-    const record = createRecord(c2cTarget), session = createSession(), bot = createBot(session);
+    const record = createRecord(c2cTarget), session = createSession(), bot = createBot(() => session);
     const queue = new PeerSendQueue();
     const manager = { findBySessionId: () => record, addUnsent: vi.fn(), settleNoteInjection: vi.fn() } as unknown as SessionManager;
     const sender: QQBotSender = {
@@ -333,15 +311,12 @@ describe('OutboundRouter.routeStreamFrame', () => {
       openStream: (target) => queue.stream(target, () => bot.openStream(target)),
     };
     const outbound = createOutboundHandler(manager, sender, createConfig(), createLogger());
-    const sess = { header: { id: 'sess-qq' } };
     await queue.run(c2cTarget, async () => {}, true);
     record.voiceReplySentAt = Date.now();
     outbound.routeStreamFrame('sess-qq', start('after-voice'));
     outbound.routeStreamFrame('sess-qq', delta('after-voice', '语音读完了。还有一点补充给你。'));
-    outbound.routeSessionEvent(sess, { type: 'assistant/message', data: {
-      message: { content: [{ type: 'text', text: '语音读完了。还有一点补充给你。' }] },
-    } });
-    outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    outbound.routeSessionEvent(sess, assistant('语音读完了。还有一点补充给你。'));
+    outbound.routeSessionEvent(sess, endSuccess);
     await vi.advanceTimersByTimeAsync(1199);
     expect(bot.openStream).not.toHaveBeenCalled();
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -363,10 +338,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     outbound.routeStreamFrame('sess-qq', delta('a1', 'hello'));
     await vi.advanceTimersByTimeAsync(200);
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: 'hello' }] } },
-    });
+    outbound.routeSessionEvent(sess, assistant('hello'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(session.complete).toHaveBeenCalledTimes(1);
@@ -374,32 +346,26 @@ describe('OutboundRouter.routeStreamFrame', () => {
   });
 
   describe('caption 复读去重', () => {
-    const sess = { header: { id: 'sess-qq' } };
     const caption = '才不是大肥鱼！这张给你';
     const sendWithCaption = (outbound: ReturnType<typeof setup>['outbound'], callId = 'c1') => {
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId, name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/a.png', caption }) },
-      });
+      outbound.routeSessionEvent(sess, callTool(callId, 'qqbot_send_file', JSON.stringify({ file_path: 'C:/a.png', caption })));
       outbound.recordSentCaption(sess.header.id, caption);
-      outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId } } } });
+      outbound.routeSessionEvent(sess, finishTool(callId));
     };
 
     it('PTC 内嵌发送无需顶层工具事件即可过滤配文', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
       outbound.recordSentCaption(sess.header.id, caption);
-      outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: caption }] } } });
+      outbound.routeSessionEvent(sess, assistant(caption));
       await vi.advanceTimersByTimeAsync(0);
       expect(bot.sendMarkdown).not.toHaveBeenCalled();
     });
 
     it('跳过重复文件的成功结果不能吞掉未送达的新配文', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call', data: { callId: 'dup', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'a.png', caption }) },
-      });
-      outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId: 'dup' } } } });
-      outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: caption }] } } });
+      outbound.routeSessionEvent(sess, callTool('dup', 'qqbot_send_file', JSON.stringify({ file_path: 'a.png', caption })));
+      outbound.routeSessionEvent(sess, finishTool('dup'));
+      outbound.routeSessionEvent(sess, assistant(caption));
       await vi.advanceTimersByTimeAsync(0);
       expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, caption);
     });
@@ -410,10 +376,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       sendWithCaption(outbound);
       outbound.routeStreamFrame('sess-qq', start('a1'));
       outbound.routeStreamFrame('sess-qq', delta('a1', caption));
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: caption }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant(caption));
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -438,10 +401,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
 
       sendWithCaption(outbound);
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: `${caption}\n\n顺便说下明天放假` }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant(`${caption}\n\n顺便说下明天放假`));
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '顺便说下明天放假');
@@ -471,16 +431,10 @@ describe('OutboundRouter.routeStreamFrame', () => {
 
     it('完成回复时把清洗后的实际回复与调用工具一并传给 settleNoteInjection', () => {
       const { outbound, manager } = setup({ record: createRecord(groupTarget) });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 'n1', name: 'qqbot_notes_search', arguments: '{"query":"深渊巨口"}' },
-      });
-      outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId: 'n1' } } } });
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '💭[::dnd_move::]{}[::/dnd_move::]深渊巨口海报在第三版存档里' }] } },
-      });
-      outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+      outbound.routeSessionEvent(sess, callTool('n1', 'qqbot_notes_search', '{"query":"深渊巨口"}'));
+      outbound.routeSessionEvent(sess, finishTool('n1'));
+      outbound.routeSessionEvent(sess, assistant('💭[::dnd_move::]{}[::/dnd_move::]深渊巨口海报在第三版存档里'));
+      outbound.routeSessionEvent(sess, endSuccess);
       expect(manager.settleNoteInjection).toHaveBeenLastCalledWith(
         expect.anything(),
         true,
@@ -491,24 +445,18 @@ describe('OutboundRouter.routeStreamFrame', () => {
     it('发完图只回一个句号收尾：不发出去', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
       sendWithCaption(outbound);
-      outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '。' }] } } });
-      outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+      outbound.routeSessionEvent(sess, assistant('。'));
+      outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
       expect(vi.mocked(bot.sendMarkdown)).not.toHaveBeenCalled();
     });
 
     it('发送失败的 caption 不参与去重；turn/end 后清空', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
-      const message = { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: caption }] } } };
+      const message = assistant(caption);
 
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 'bad', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/a.png', caption }) },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/result',
-        data: { message: { source: { callId: 'bad' } }, error: { name: 'Error', code: 'TOOL_FAILED' } },
-      });
+      outbound.routeSessionEvent(sess, callTool('bad', 'qqbot_send_file', JSON.stringify({ file_path: 'C:/a.png', caption })));
+      outbound.routeSessionEvent(sess, finishTool('bad', { name: 'Error', code: 'TOOL_FAILED' }));
       outbound.routeSessionEvent(sess, message);
       await vi.advanceTimersByTimeAsync(0);
       const captionSends = () => vi.mocked(bot.sendMarkdown).mock.calls.filter(([, text]) => text === caption).length;
@@ -523,23 +471,16 @@ describe('OutboundRouter.routeStreamFrame', () => {
   });
 
   describe('只有标点的占位回复', () => {
-    const sess = { header: { id: 'sess-qq' } };
     const stickerSent = (outbound: ReturnType<typeof setup>['outbound']) => {
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 's1', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/a.png' }) },
-      });
-      outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId: 's1' } } } });
+      outbound.routeSessionEvent(sess, callTool('s1', 'qqbot_send_file', JSON.stringify({ file_path: 'C:/a.png' })));
+      outbound.routeSessionEvent(sess, finishTool('s1'));
     };
 
     it.each(['.', '。', '…', ' . ', '！'])('群聊：发完表情补的 %s 不发出去', async (tail) => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
 
       stickerSent(outbound);
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: tail }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant(tail));
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -548,10 +489,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     it('带文字的回复照常发送', async () => {
       const { outbound, bot } = setup({ record: createRecord(groupTarget) });
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '好耶 🐟' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('好耶 🐟'));
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '好耶 🐟');
@@ -561,20 +499,13 @@ describe('OutboundRouter.routeStreamFrame', () => {
   it('assistant/message 的 usage 记为会话上下文大小（输入 + 缓存命中 + 输出）', async () => {
     const record = createRecord(groupTarget);
     const { outbound } = setup({ record });
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
-      type: 'assistant/message',
-      data: {
-        message: { content: [{ type: 'text', text: 'hi' }] },
-        usage: { inputTokens: 419, outputTokens: 206, cacheReadTokens: 64896 },
-      },
-    });
+    outbound.routeSessionEvent(sess, assistant('hi', { usage: { inputTokens: 419, outputTokens: 206, cacheReadTokens: 64896 } }));
     await vi.advanceTimersByTimeAsync(0);
     expect(record.contextTokens).toBe(419 + 206 + 64896);
   });
 
   it('每条带 usage 的 assistant/message 记一行用量日志，没有 usage 不记', async () => {
     const { outbound, logger } = setup({ record: createRecord(groupTarget) });
-    const sess = { header: { id: 'sess-qq' } };
     outbound.routeSessionEvent(sess, {
       type: 'assistant/message',
       data: {
@@ -582,30 +513,23 @@ describe('OutboundRouter.routeStreamFrame', () => {
         usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 300 },
       },
     });
-    outbound.routeSessionEvent(sess, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'hi' }] } } });
+    outbound.routeSessionEvent(sess, assistant('hi'));
     await vi.advanceTimersByTimeAsync(0);
     const lines = vi.mocked(logger.info).mock.calls.map(([m]) => m).filter((m) => m.includes('usage'));
     expect(lines).toEqual(['im-qqbot: usage key=k input=100 cache=300 hit=75% output=20 reasoning=0 tools=dnd_check']);
   });
 
   describe('工具报错展示', () => {
-    const sess = { header: { id: 'sess-qq' } };
     const failWebFetch = (outbound: ReturnType<typeof setup>['outbound']) => {
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 'w1', name: 'web_fetch', arguments: JSON.stringify({ url: 'http://app.myzaker.com/x' }) },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/result',
-        data: { message: { source: { callId: 'w1' } }, error: { name: 'WebError', code: 'WEB_REDIRECT_BLOCKED' } },
-      });
+      outbound.routeSessionEvent(sess, callTool('w1', 'web_fetch', JSON.stringify({ url: 'http://app.myzaker.com/x' })));
+      outbound.routeSessionEvent(sess, finishTool('w1', { name: 'WebError', code: 'WEB_REDIRECT_BLOCKED' }));
     };
 
     it('即使显示工具详情，也不把跨人格咨询的原始回信或错误直接贴到 QQ', async () => {
       const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
       for (const isError of [false, true]) {
         const callId = `consult-${isError}`;
-        outbound.routeSessionEvent(sess, { type: 'tool/call', data: { name: 'qqbot_persona_ask', callId, arguments: '{}' } });
+        outbound.routeSessionEvent(sess, callTool(callId, 'qqbot_persona_ask', '{}'));
         outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId }, isError,
           content: [{ type: 'text', text: '仅发件人可见' }] } } });
       }
@@ -617,7 +541,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const { outbound, manager, bot } = setup({ config: createConfig({ showToolResults: true }) });
       Object.assign(manager, { personaConsult: { consumePrivateResult: (_agent: unknown, id: string) => id === 'consult' } });
       for (const callId of ['consult', 'regular']) {
-        outbound.routeSessionEvent(sess, { type: 'tool/call', data: { name: 'run_code', callId, arguments: '{}' } });
+        outbound.routeSessionEvent(sess, callTool(callId, 'run_code', '{}'));
         outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId },
           content: [{ type: 'text', text: callId === 'consult' ? '仅发件人可见' : '普通结果' }] } } });
       }
@@ -651,7 +575,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
   it('旧通道回归：durable assistant/chunk 事件仍进 buffer', async () => {
     const { outbound, bot, session } = setup();
 
-    outbound.routeSessionEvent({ header: { id: 'sess-qq' } }, {
+    outbound.routeSessionEvent(sess, {
       type: 'assistant/chunk',
       data: { chunk: { type: 'text-delta', text: 'legacy' } },
     });
@@ -662,34 +586,29 @@ describe('OutboundRouter.routeStreamFrame', () => {
   });
 
   describe('短时自动 steer 出站抑制与流式续写', () => {
-    const sess = { header: { id: 'sess-qq' } };
-    const steerAbortEnd = {
-      type: 'turn/end',
-      data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
-    };
-
-    it('群聊被打断时：丢弃半截草稿、不提前结算笔记，续轮完成后只发最终回复并结算一次', async () => {
-      const turnSteer = new TurnSteerTracker();
-      const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
-      (manager as unknown as { turnSteer: TurnSteerTracker }).turnSteer = turnSteer;
-
-      // 第一轮开始思考并输出了半截正文，随后触发短时自动 steer 打断
-      outbound.routeStreamFrame('sess-qq', start('a1'));
-      outbound.routeStreamFrame('sess-qq', delta('a1', '好的，你直接砍向蛇头1……'));
-      const ownerAgent = {
+    function interrupt(tracker: TurnSteerTracker, message: string) {
+      const owner = {
         status: 'running' as const,
         session: { id: 'sess-qq' },
         followup: vi.fn(),
         cancel: vi.fn(),
         whenIdle: async () => {},
       };
-      await turnSteer.steerIntoTurn(ownerAgent, ownerAgent, () => true, '先开咒剑诅咒', new AbortController().signal, () => {});
+      return tracker.steerIntoTurn(owner, owner, () => true, message, new AbortController().signal, () => {});
+    }
+
+    it('群聊被打断时：丢弃半截草稿、不提前结算笔记，续轮完成后只发最终回复并结算一次', async () => {
+      const turnSteer = new TurnSteerTracker();
+      const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
+      Object.assign(manager, { turnSteer });
+
+      // 第一轮开始思考并输出了半截正文，随后触发短时自动 steer 打断
+      outbound.routeStreamFrame('sess-qq', start('a1'));
+      outbound.routeStreamFrame('sess-qq', delta('a1', '好的，你直接砍向蛇头1……'));
+      await interrupt(turnSteer, '先开咒剑诅咒');
 
       // 宿主结算第一轮的半截消息与 aborted turn/end → 不应发送到群，也不应提前结算笔记
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { interrupted: true, message: { content: [{ type: 'text', text: '好的，你直接砍向蛇头1……' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('好的，你直接砍向蛇头1……', { interrupted: true }));
       outbound.routeSessionEvent(sess, steerAbortEnd);
       await vi.advanceTimersByTimeAsync(0);
       expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -698,11 +617,8 @@ describe('OutboundRouter.routeStreamFrame', () => {
       // 续轮正常完成 → 只发出合并后的最终回复并结算一次笔记
       outbound.routeStreamFrame('sess-qq', start('a2'));
       outbound.routeStreamFrame('sess-qq', delta('a2', '你先降下咒剑诅咒，随后挥剑斩向蛇头1！'));
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '你先降下咒剑诅咒，随后挥剑斩向蛇头1！' }] } },
-      });
-      outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+      outbound.routeSessionEvent(sess, assistant('你先降下咒剑诅咒，随后挥剑斩向蛇头1！'));
+      outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.sendMarkdown).toHaveBeenCalledTimes(1);
@@ -718,7 +634,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
     it('私聊已发出流式分片后被打断：保留流式气泡，续轮新内容原地重写同一条消息', async () => {
       const turnSteer = new TurnSteerTracker();
       const { outbound, bot, session, manager } = setup();
-      (manager as unknown as { turnSteer: TurnSteerTracker }).turnSteer = turnSteer;
+      Object.assign(manager, { turnSteer });
 
       outbound.routeStreamFrame('sess-qq', start('a1'));
       outbound.routeStreamFrame('sess-qq', delta('a1', '半截旧回答'));
@@ -726,19 +642,9 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(bot.openStream).toHaveBeenCalledTimes(1);
       expect(session.update).toHaveBeenCalledWith('半截旧回答');
 
-      const ownerAgent = {
-        status: 'running' as const,
-        session: { id: 'sess-qq' },
-        followup: vi.fn(),
-        cancel: vi.fn(),
-        whenIdle: async () => {},
-      };
-      await turnSteer.steerIntoTurn(ownerAgent, ownerAgent, () => true, '补充条件', new AbortController().signal, () => {});
+      await interrupt(turnSteer, '补充条件');
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { interrupted: true, message: { content: [{ type: 'text', text: '半截旧回答' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('半截旧回答', { interrupted: true }));
       outbound.routeSessionEvent(sess, steerAbortEnd);
       expect(session.complete).not.toHaveBeenCalled();
 
@@ -746,10 +652,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       outbound.routeStreamFrame('sess-qq', start('a2'));
       outbound.routeStreamFrame('sess-qq', delta('a2', '结合补充后的完整回答'));
       await vi.advanceTimersByTimeAsync(200);
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '结合补充后的完整回答' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('结合补充后的完整回答'));
       await vi.advanceTimersByTimeAsync(0);
 
       expect(bot.openStream).toHaveBeenCalledTimes(1);
@@ -760,8 +663,6 @@ describe('OutboundRouter.routeStreamFrame', () => {
   });
 
   describe('主 DM 静默捕获通道 (SilentCaptureChannel)', () => {
-    const sess = { header: { id: 'sess-qq' } };
-    const endSuccess = { type: 'turn/end', data: { reason: { kind: 'completed' } } };
 
     beforeEach(() => {
       vi.useFakeTimers();
@@ -798,10 +699,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(env.session.update).not.toHaveBeenCalled();
       expect(env.bot.sendMarkdown).not.toHaveBeenCalled();
 
-      env.outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '私下裁定：允许法师利用柱子掩护。' }] } },
-      });
+      env.outbound.routeSessionEvent(sess, assistant('私下裁定：允许法师利用柱子掩护。'));
       expect(onSessionEventSpy).not.toHaveBeenCalled();
       expect(observe).toHaveBeenCalledTimes(2);
 
@@ -822,13 +720,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const pending = outbound.armSilentCapture('sess-qq');
 
       // 1) interrupted && steerAborted 消息被忽略
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: {
-          interrupted: true,
-          message: { content: [{ type: 'text', text: '被打断的半截草稿' }] },
-        },
-      });
+      outbound.routeSessionEvent(sess, assistant('被打断的半截草稿', { interrupted: true }));
 
       // 2) 调工具同一跳以 💭 开头的思考被整段丢弃
       outbound.routeSessionEvent(sess, {
@@ -845,18 +737,10 @@ describe('OutboundRouter.routeStreamFrame', () => {
       });
 
       // 3) 无 tool-call 的泄露 💭 CoT 与伪工具块被 sanitizePseudoToolText 清洗，且不写 addSkippedCalls
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: {
-          message: {
-            content: [{
-              type: 'text',
-              text: '💭Let us check the rule. 裁定如下：该通道未坍塌。[::dnd_move::]{"room":"r1"}[::/dnd_move::]',
-            }],
-          },
-          usage: { inputTokens: 150, outputTokens: 40, cacheReadTokens: 250 },
-        },
-      });
+      outbound.routeSessionEvent(sess, assistant(
+        '💭Let us check the rule. 裁定如下：该通道未坍塌。[::dnd_move::]{"room":"r1"}[::/dnd_move::]',
+        { usage: { inputTokens: 150, outputTokens: 40, cacheReadTokens: 250 } },
+      ));
 
       outbound.routeSessionEvent(sess, endSuccess);
       const result = await pending;
@@ -879,26 +763,11 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const pending = outbound.armSilentCapture('sess-qq');
       const leakedCaption = '这是咨询期间不该进 captions 的文本';
       outbound.recordSentCaption(sess.header.id, leakedCaption);
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 'c-file', name: 'qqbot_send_file', arguments: JSON.stringify({ file_path: 'C:/x.png', caption: leakedCaption }) },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/result',
-        data: { message: { source: { callId: 'c-file' } } },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 'c-err', name: 'web_fetch', arguments: '{"url":"http://example.com"}' },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/result',
-        data: { message: { source: { callId: 'c-err' } }, error: { name: 'WebError', code: 'FETCH_FAILED' } },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '仅私下可见裁定' }] } },
-      });
+      outbound.routeSessionEvent(sess, callTool('c-file', 'qqbot_send_file', JSON.stringify({ file_path: 'C:/x.png', caption: leakedCaption })));
+      outbound.routeSessionEvent(sess, finishTool('c-file'));
+      outbound.routeSessionEvent(sess, callTool('c-err', 'web_fetch', '{"url":"http://example.com"}'));
+      outbound.routeSessionEvent(sess, finishTool('c-err', { name: 'WebError', code: 'FETCH_FAILED' }));
+      outbound.routeSessionEvent(sess, assistant('仅私下可见裁定'));
       outbound.routeSessionEvent(sess, endSuccess);
 
       expect(await pending).toEqual({ ok: true, text: '仅私下可见裁定' });
@@ -906,10 +775,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(manager.settleNoteInjection).not.toHaveBeenCalled();
 
       // 下一轮普通回复若说出相同文本，不应被上一轮静默捕获中的 caption 错误去重
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: leakedCaption }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant(leakedCaption));
       outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
 
@@ -928,23 +794,17 @@ describe('OutboundRouter.routeStreamFrame', () => {
         record,
         config: createConfig({
           replyDesire: { engagedMs: 60_000 } as unknown as ImQQBotConfig['replyDesire'],
-          groupTrigger: { mode: 'desire' } as unknown as ImQQBotConfig['groupTrigger'],
+          groupTriggerMode: 'desire',
         }),
       });
       const touchSpy = vi.spyOn(getEngagementTracker(), 'touch');
 
       const pending = outbound.armSilentCapture('sess-qq');
       // auto-steer turn/end 不应提前结束静默捕获
-      outbound.routeSessionEvent(sess, {
-        type: 'turn/end',
-        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
-      });
+      outbound.routeSessionEvent(sess, steerAbortEnd);
       expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '正常裁定文本' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('正常裁定文本'));
       outbound.routeSessionEvent(sess, endSuccess);
 
       expect(await pending).toEqual({ ok: true, text: '正常裁定文本' });
@@ -958,10 +818,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const { outbound, bot, manager } = setup({ record: createRecord(groupTarget) });
       const pending = outbound.armSilentCapture('sess-qq');
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '半截裁定' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('半截裁定'));
       outbound.routeSessionEvent(sess, {
         type: 'turn/end',
         data: { reason: { kind: 'error', error: { code: 'UPSTREAM', message: 'gateway timeout' } } },
@@ -998,13 +855,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const pending = outbound.armSilentCapture('sess-qq');
 
       // 非 steer 取消（steerAborted === false）产生的 interrupted: true 半截消息也必须丢弃
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: {
-          interrupted: true,
-          message: { content: [{ type: 'text', text: '被中断的半截私下草稿' }] },
-        },
-      });
+      outbound.routeSessionEvent(sess, assistant('被中断的半截私下草稿', { interrupted: true }));
       outbound.routeSessionEvent(sess, {
         type: 'turn/end',
         data: { reason },
@@ -1028,7 +879,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
         config: createConfig({
           showToolResults: true,
           replyDesire: { engagedMs: 60_000 } as unknown as ImQQBotConfig['replyDesire'],
-          groupTrigger: { mode: 'desire' } as unknown as ImQQBotConfig['groupTrigger'],
+          groupTriggerMode: 'desire',
         }),
       });
       const turnSteer = new TurnSteerTracker();
@@ -1048,27 +899,12 @@ describe('OutboundRouter.routeStreamFrame', () => {
       // 残余轮次的流式帧、工具报错、interrupted/普通 assistant/message 与 aborted turn/end 全部零外发
       outbound.routeStreamFrame('sess-qq', start('drain-1'));
       outbound.routeStreamFrame('sess-qq', delta('drain-1', '迟到的私密流式碎片'));
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/call',
-        data: { callId: 't-drain', name: 'web_fetch', arguments: '{"url":"https://example.com"}' },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'tool/result',
-        data: { message: { source: { callId: 't-drain' } }, error: { name: 'Err', code: 'ABORTED' } },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { interrupted: true, message: { content: [{ type: 'text', text: '迟到半截裁定' }] } },
-      });
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '迟到完整裁定' }] } },
-      });
+      outbound.routeSessionEvent(sess, callTool('t-drain', 'web_fetch', '{"url":"https://example.com"}'));
+      outbound.routeSessionEvent(sess, finishTool('t-drain', { name: 'Err', code: 'ABORTED' }));
+      outbound.routeSessionEvent(sess, assistant('迟到半截裁定', { interrupted: true }));
+      outbound.routeSessionEvent(sess, assistant('迟到完整裁定'));
       // auto-steer turn/end 不应提前解除 draining
-      outbound.routeSessionEvent(sess, {
-        type: 'turn/end',
-        data: { reason: { kind: 'aborted', reason: { kind: 'hook', reason: AUTO_STEER_CANCEL_REASON } } },
-      });
+      outbound.routeSessionEvent(sess, steerAbortEnd);
       expect(outbound.isSilentCapturing('sess-qq')).toBe(true);
 
       // 非 auto-steer 的残余 turn/end 到来后才真正解除 draining，且不触达群发/笔记结算/engagement
@@ -1088,10 +924,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       // 下一轮普通回复恢复正常
       Object.assign(record.agent, { status: 'idle' });
       outbound.routeSessionEvent(sess, { type: 'turn/start', data: {} });
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '排空后的正常群聊回复' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('排空后的正常群聊回复'));
       outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
 
@@ -1121,10 +954,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
       expect(onSessionEventSpy).toHaveBeenCalledWith('sess-qq', { type: 'turn/start', data: {} });
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '新回合正常回复' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('新回合正常回复'));
       outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
 
@@ -1148,10 +978,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       expect(() => env3.outbound.armSilentCapture('sess-qq')).toThrow('active outbound turn');
 
       const env4 = setup();
-      env4.outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: 'already published' }] } },
-      });
+      env4.outbound.routeSessionEvent(sess, assistant('already published'));
       expect(() => env4.outbound.armSilentCapture('sess-qq')).toThrow('active outbound turn');
     });
 
@@ -1159,10 +986,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       const { outbound, bot, session, manager } = setup();
       const pending = outbound.armSilentCapture('sess-qq');
 
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '未完成咨询' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('未完成咨询'));
       outbound.clearSilentCapture('sess-qq');
       expect(outbound.isSilentCapturing('sess-qq')).toBe(false);
       // 再次调用保持幂等，不抛错
@@ -1180,10 +1004,7 @@ describe('OutboundRouter.routeStreamFrame', () => {
       outbound.routeStreamFrame('sess-qq', start('normal-1'));
       outbound.routeStreamFrame('sess-qq', delta('normal-1', '恢复正常群聊回复'));
       await vi.advanceTimersByTimeAsync(200);
-      outbound.routeSessionEvent(sess, {
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: '恢复正常群聊回复' }] } },
-      });
+      outbound.routeSessionEvent(sess, assistant('恢复正常群聊回复'));
       outbound.routeSessionEvent(sess, endSuccess);
       await vi.advanceTimersByTimeAsync(0);
 
@@ -1203,7 +1024,6 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  const sid = { header: { id: 'sess-qq' } };
   const toolCall = (callId: string, name = 'bash') => ({
     type: 'tool/call',
     data: { turn: 1, step: 1, callId, name, arguments: '{"command":"ls -l"}' },
@@ -1220,8 +1040,8 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   it('开关打开时把工具结果发到当前会话', async () => {
     const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
 
-    outbound.routeSessionEvent(sid, toolCall('call-1'));
-    outbound.routeSessionEvent(sid, toolResult('call-1', 'total 0'));
+    outbound.routeSessionEvent(sess, toolCall('call-1'));
+    outbound.routeSessionEvent(sess, toolResult('call-1', 'total 0'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '🔧 `bash` 完成\ntotal 0');
@@ -1230,8 +1050,8 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   it('开关关闭时不发成功结果', async () => {
     const { outbound, bot } = setup();
 
-    outbound.routeSessionEvent(sid, toolCall('call-1'));
-    outbound.routeSessionEvent(sid, toolResult('call-1', 'total 0'));
+    outbound.routeSessionEvent(sess, toolCall('call-1'));
+    outbound.routeSessionEvent(sess, toolResult('call-1', 'total 0'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -1240,8 +1060,8 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   it('私聊工具错误（message.isError）始终发送，即使开关关闭', async () => {
     const { outbound, bot } = setup();
 
-    outbound.routeSessionEvent(sid, toolCall('call-1'));
-    outbound.routeSessionEvent(sid, toolResult('call-1', 'exit code 1', true));
+    outbound.routeSessionEvent(sess, toolCall('call-1'));
+    outbound.routeSessionEvent(sess, toolResult('call-1', 'exit code 1', true));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '❌ 工具 `bash` 执行失败\nexit code 1');
@@ -1249,14 +1069,14 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
 
   it('群聊未开 showToolResults 时不刷 isError 工具报错，开启后展示', async () => {
     const closed = setup({ record: createRecord(groupTarget) });
-    closed.outbound.routeSessionEvent(sid, toolCall('call-g1'));
-    closed.outbound.routeSessionEvent(sid, toolResult('call-g1', 'exit code 1', true));
+    closed.outbound.routeSessionEvent(sess, toolCall('call-g1'));
+    closed.outbound.routeSessionEvent(sess, toolResult('call-g1', 'exit code 1', true));
     await vi.advanceTimersByTimeAsync(0);
     expect(closed.bot.sendMarkdown).not.toHaveBeenCalled();
 
     const opened = setup({ record: createRecord(groupTarget), config: createConfig({ showToolResults: true }) });
-    opened.outbound.routeSessionEvent(sid, toolCall('call-g2'));
-    opened.outbound.routeSessionEvent(sid, toolResult('call-g2', 'exit code 1', true));
+    opened.outbound.routeSessionEvent(sess, toolCall('call-g2'));
+    opened.outbound.routeSessionEvent(sess, toolResult('call-g2', 'exit code 1', true));
     await vi.advanceTimersByTimeAsync(0);
     expect(opened.bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '❌ 工具 `bash` 执行失败\nexit code 1');
   });
@@ -1264,7 +1084,7 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   it('未登记过的 callId 不投递（避免重放/迟到结果刷屏）', async () => {
     const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
 
-    outbound.routeSessionEvent(sid, toolResult('call-x', 'orphan'));
+    outbound.routeSessionEvent(sess, toolResult('call-x', 'orphan'));
     await vi.advanceTimersByTimeAsync(0);
 
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
@@ -1273,13 +1093,13 @@ describe('OutboundRouter: tool/result 与 TURN_BLOCKED', () => {
   it('turn/end 为 blocked 且会话已归档时发送 ARCHIVED_SESSION_NOTICE，未归档时发通用友好提示', async () => {
     const envArchived = setup();
     Object.assign(envArchived.manager, { isSessionArchived: vi.fn(() => true) });
-    envArchived.outbound.routeSessionEvent(sid, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+    envArchived.outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
     await vi.advanceTimersByTimeAsync(0);
     expect(envArchived.bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, ARCHIVED_SESSION_NOTICE);
 
     const envBlocked = setup();
     Object.assign(envBlocked.manager, { isSessionArchived: vi.fn(() => false) });
-    envBlocked.outbound.routeSessionEvent(sid, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+    envBlocked.outbound.routeSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'blocked' } } });
     await vi.advanceTimersByTimeAsync(0);
     expect(envBlocked.bot.sendMarkdown).toHaveBeenCalledWith(
       c2cTarget,

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
 import { personaCommand } from '../commands/persona.ts';
 import { newCommand } from '../commands/session.ts';
 import { PersonaHandoffStore } from '../features/persona-handoff.ts';
@@ -61,10 +61,11 @@ function fixture(scope: 'group' | 'c2c' = 'group') {
     if (!events) throw new Error('session not found');
     return handle(resumeSessionId, events);
   });
-  const stream = vi.fn(async function* () {
+  const stream = vi.fn(async function* (_request: { system: string; messages: { content: { text: string }[] }[] }) {
     yield { type: 'block-end', index: 0, block: { type: 'text', text: '早期工作摘要' } };
     yield { type: 'finish', reason: { kind: 'stop' } };
   });
+  const failSummary = () => stream.mockImplementationOnce(async function* () { throw new Error('offline'); });
   const compactNow = vi.fn();
   const services = new Map<string, unknown>([
     ['agentPresets', { resolve: async (id: string) => ({ id }), mount: vi.fn() }],
@@ -106,7 +107,7 @@ function fixture(scope: 'group' | 'c2c' = 'group') {
   const inbox = () => logs.get(active)!.flatMap(e => e.type === 'agent/inbox/spliced'
     ? (e.data?.inserted as { content: { text: string }[] }[]).map(m => m.content[0]!.text) : []);
   const rebind = (id: string) => { active = id; };
-  return { manager, make, key, open, run, handoffs, source, create, resume, compactNow, stream, logs, current: () => active, rebind, swap, say, inbox, services };
+  return { manager, make, key, failSummary, open, run, handoffs, source, create, resume, compactNow, stream, logs, current: () => active, rebind, swap, say, inbox, services };
 }
 
 function addLongHistory(h: ReturnType<typeof fixture>) {
@@ -155,8 +156,8 @@ describe('私聊交接和重开', () => {
   it('私聊摘要和旧句柄释放尚未完成时，健康的新会话已收到定时任务；换人设提示重试', async () => {
     const h = fixture('c2c');
     const old = await h.open();
-    const summary = Promise.withResolvers<void>();
-    const dispose = Promise.withResolvers<void>();
+    const summary = sessionSignal();
+    const dispose = sessionSignal();
     vi.mocked(old.handle.dispose).mockImplementationOnce(() => dispose.promise);
     const edit = vi.fn(async () => ({ id: 'job' }));
     h.services.set('schedule', { edit, catalog: async () => [{
@@ -195,7 +196,7 @@ describe('私聊交接和重开', () => {
     manager.personaSwitch = new PersonaSwitch(manager, manager.personaStore!, { sendMarkdown: vi.fn() }, {} as never, console);
     const cmd = personaCommand({ manager } as never);
     const switchBack = () => cmd.handler({ message: { kind: 'c2c', senderId: 'peer' }, command: { raw: '默认' } } as never);
-    const summary = Promise.withResolvers<void>();
+    const summary = sessionSignal();
     h.source.push({ type: 'tool/result', seq: 8, data: { message: { content: '待整理' } } });
     h.stream.mockImplementationOnce(async function* () { await summary.promise; throw new Error('offline'); });
     await h.run();
@@ -234,8 +235,8 @@ describe('/new 交接', () => {
     const h = fixture();
     if (mode === 'create') await h.run();
     const expected = h.current();
-    const gate = Promise.withResolvers<void>();
-    const entering = Promise.withResolvers<void>();
+    const gate = sessionSignal();
+    const entering = sessionSignal();
     const open = mode === 'create' ? h.create : h.resume;
     const original = open.getMockImplementation()!;
     open.mockImplementationOnce(async opts => {
@@ -273,7 +274,7 @@ describe('/new 交接', () => {
   it('手动压缩占用维护阶段时普通与空白重开都返回忙', async () => {
     const h = fixture();
     const old = await h.open();
-    const gate = Promise.withResolvers<void>();
+    const gate = sessionSignal();
     h.compactNow.mockImplementationOnce(async () => { await gate.promise; return null; });
     const compact = h.manager.compact('group', 'peer');
     try {
@@ -341,7 +342,7 @@ describe('/new 交接', () => {
   it('摘要失败后无新增消息重开仍保留不完整标记，空白重开后不再提示', async () => {
     const h = fixture();
     h.source.push({ type: 'tool/result', seq: 8, data: { message: { content: '待整理' } } });
-    h.stream.mockImplementationOnce(async function* () { throw new Error('offline'); });
+    h.failSummary();
     await h.run(); await h.open();
     expect(h.handoffs.read(h.key).window?.incomplete).toBe(true);
     await h.run(); await h.open(h.make());
@@ -355,7 +356,7 @@ describe('/new 交接', () => {
     await h.open();
     for (let i = 8; i < 25; i++) h.say('原话-' + i);
     addLongHistory(h);
-    const gate = Promise.withResolvers<void>();
+    const gate = sessionSignal();
     h.stream.mockImplementationOnce(async function* () {
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '首段草稿' } };
       yield { type: 'finish', reason: { kind: 'stop' } };
@@ -396,7 +397,7 @@ describe('/new 交接', () => {
       source: { kind: 'compact-checkpoint', compactionId: 'compact-a' }, content: 'HOST_SUM',
     } });
     h.source.push({ type: 'tool/result', seq: h.source.length, data: { message: { content: '工具证据' } } });
-    h.stream.mockImplementationOnce(async function* () { throw new Error('offline'); });
+    h.failSummary();
     await h.run(); await h.open();
     const fallback = h.inbox().join('');
     const stored = h.handoffs.read(h.key).window?.summary ?? '';
@@ -410,8 +411,7 @@ describe('/new 交接', () => {
 
   it('首份摘要未完成时，新工具回合后重开也保留窗口之外的旧证据', async () => {
     const h = fixture();
-    let complete!: () => void;
-    const gate = new Promise<void>(resolve => { complete = resolve; });
+    const { promise: gate, resolve: complete } = sessionSignal();
     h.stream.mockImplementationOnce(async function* () {
       await gate;
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '过期的迟到结果' } };
@@ -472,7 +472,7 @@ describe('/new 交接', () => {
     await h.run();
     await h.open();
     h.say('新话-A'); h.say('新话-B');
-    h.stream.mockImplementationOnce(async function* () { throw new Error('offline'); });
+    h.failSummary();
     await h.run();
     await h.open();
     const text = h.inbox().join('\n');
@@ -499,8 +499,7 @@ describe('/new 交接', () => {
 
   it('等待长摘要时首句可用，完成后只补摘要，补充不能重复', async () => {
     const h = fixture();
-    let done!: () => void;
-    const gate = new Promise<void>(resolve => { done = resolve; });
+    const { promise: gate, resolve: done } = sessionSignal();
     h.stream.mockImplementationOnce(async function* () {
       await gate;
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '后来补充的要点' } };
@@ -557,8 +556,7 @@ describe('/new 交接', () => {
 
   it('空白重开取消旧任务，旧摘要即使晚到也不能回写', async () => {
     const h = fixture();
-    let done!: () => void;
-    const gate = new Promise<void>(resolve => { done = resolve; });
+    const { promise: gate, resolve: done } = sessionSignal();
     h.stream.mockImplementationOnce(async function* () {
       await gate;
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '应作废的旧结果' } };
@@ -632,7 +630,7 @@ describe('/new 交接', () => {
 
   it('摘要失败仍保留上次摘要与当前原话；工具数据不能冒充用户原话', async () => {
     const h = fixture();
-    h.stream.mockImplementationOnce(async function* () { throw new Error('offline'); });
+    h.failSummary();
     h.source.push({ type: 'compaction/summary', seq: 8, data: { summary: [{ type: 'text', text: '旧摘要' }], shadowedSeqs: [0] } },
       { type: 'tool/result', seq: 9, data: { message: { content: '私有工具结果' } } });
     await h.run();
@@ -681,8 +679,7 @@ describe('/new 交接', () => {
 
   it('连续重开仍领取同一次尚未完成的摘要，不重复生成', async () => {
     const h = fixture();
-    let complete!: () => void;
-    const gate = new Promise<void>(resolve => { complete = resolve; });
+    const { promise: gate, resolve: complete } = sessionSignal();
     h.stream.mockImplementationOnce(async function* () {
       await gate;
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '延迟送达的摘要' } };

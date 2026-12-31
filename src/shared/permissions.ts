@@ -6,7 +6,7 @@
  * - `adminOpenids` 是额外的配置管理员；
  * - 两者都为空时保持旧部署行为（不额外限制），因此建议至少设置 ownerOpenid。
  */
-import type { AccessPolicy } from '@tencent-connect/qqbot-nodejs';
+import type { AccessPolicy, SlashCommand } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.ts';
 
 /** 去重后的主人 + 管理员 openid 列表（忽略空值） */
@@ -28,6 +28,11 @@ export function isPrivilegedSender(senderId: string | undefined, config: ImQQBot
   if (ids.length === 0) return true;
   if (senderId === undefined || senderId.length === 0) return false;
   return ids.includes(senderId);
+}
+
+/** 模型、推理强度和 preset 命令均允许无参数查看，有参数时才按配置校验权限。 */
+export function authorizeSetting(config: ImQQBotConfig, denied: string): NonNullable<SlashCommand['authorized']> {
+  return ctx => !ctx.command?.raw?.trim() || isPrivilegedSender(ctx.message.senderId, config) || denied;
 }
 
 /**

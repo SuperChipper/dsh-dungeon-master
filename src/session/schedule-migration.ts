@@ -119,29 +119,17 @@ interface RawRecordFields {
   scheduledAt?: unknown;
 }
 
-interface RawStoredTask {
-  id?: unknown;
+/** catalog 行直接平铺字段，磁盘行包在 record 中。 */
+interface RawStoredTask extends RawRecordFields {
   sessionId?: unknown;
   status?: unknown;
   /** v2 行把投递目标写在顶层 target；v1 行没有这个字段，用 sessionId 兜底 */
   target?: unknown;
-  record?: RawRecordFields;
+  record?: unknown;
   lastDelivery?: unknown;
   pendingDelivery?: unknown;
   executionActive?: unknown;
   unacknowledged?: unknown;
-  // catalog() 返回的是扁平化的 ScheduleCatalogEntry（record 字段平铺在顶层）
-  kind?: unknown;
-  title?: unknown;
-  prompt?: unknown;
-  rrule?: unknown;
-  time?: unknown;
-  timeZone?: unknown;
-  weekdays?: unknown;
-  expression?: unknown;
-  everySeconds?: unknown;
-  afterSeconds?: unknown;
-  scheduledAt?: unknown;
 }
 
 const ISO_WEEKDAYS: readonly string[] = ['', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
@@ -157,15 +145,8 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function normalizeStatus(raw: unknown): 'active' | 'paused' | 'ended' | undefined {
-  if (raw === undefined || raw === 'active') return 'active';
-  if (raw === 'paused') return 'paused';
-  if (raw === 'ended' || raw === 'inactive') return 'ended';
-  return undefined;
-}
-
 function extractRecordFields(raw: RawStoredTask): RawRecordFields | undefined {
-  if (isRecord(raw.record)) return raw.record as RawRecordFields;
+  if (isRecord(raw.record)) return raw.record;
   if (typeof raw.kind === 'string' && typeof raw.prompt === 'string') return raw;
   return undefined;
 }
@@ -178,13 +159,9 @@ function extractTarget(raw: RawStoredTask): {
   const topSessionId = nonEmptyString(raw.sessionId);
   if (isRecord(raw.target)) {
     const kind = raw.target.kind;
-    if (kind === 'session') {
-      const sid = nonEmptyString(raw.target.sessionId);
-      return { targetKind: 'session', ...(sid !== undefined ? { sessionId: sid } : {}), isLegacyV1: false };
-    }
-    if (kind === 'new_once') {
-      const sid = nonEmptyString(raw.target.sessionId) ?? topSessionId;
-      return { targetKind: 'new_once', ...(sid !== undefined ? { sessionId: sid } : {}), isLegacyV1: false };
+    if (kind === 'session' || kind === 'new_once') {
+      const sid = nonEmptyString(raw.target.sessionId) ?? (kind === 'new_once' ? topSessionId : undefined);
+      return { targetKind: kind, ...(sid !== undefined ? { sessionId: sid } : {}), isLegacyV1: false };
     }
     if (kind === 'new') {
       return { targetKind: 'new', isLegacyV1: false };
@@ -203,21 +180,16 @@ function formatLegacyRule(record: RawRecordFields): { timingKind: NormalizedSche
     const rrule = nonEmptyString(record.rrule);
     return { timingKind: 'rrule', ...(rrule !== undefined ? { rrule } : {}) };
   }
-  if (kind === 'daily') {
+  const tz = nonEmptyString(record.timeZone) ?? 'Asia/Shanghai';
+  if (kind === 'daily' || kind === 'weekly') {
     const time = nonEmptyString(record.time) ?? '?';
-    const tz = nonEmptyString(record.timeZone) ?? 'Asia/Shanghai';
-    return { timingKind: 'daily', legacyRule: `daily ${time} (${tz})` };
-  }
-  if (kind === 'weekly') {
-    const time = nonEmptyString(record.time) ?? '?';
-    const tz = nonEmptyString(record.timeZone) ?? 'Asia/Shanghai';
-    const days = Array.isArray(record.weekdays) ? record.weekdays.join(',') : '?';
-    return { timingKind: 'weekly', legacyRule: `weekly [${days}] ${time} (${tz})` };
+    const days = kind === 'weekly' && Array.isArray(record.weekdays) ? record.weekdays.join(',') : '?';
+    const prefix = kind === 'weekly' ? `weekly [${days}]` : 'daily';
+    return { timingKind: kind, legacyRule: `${prefix} ${time} (${tz})` };
   }
   if (kind === 'cron') {
     const expr = nonEmptyString(record.expression) ?? '?';
-    const tz = nonEmptyString(record.timeZone) ?? 'Asia/Shanghai';
-    return { timingKind: 'cron', legacyRule: `cron ${expr} (${tz})` };
+    return { timingKind: kind, legacyRule: `cron ${expr} (${tz})` };
   }
   if (kind === 'every') {
     const sec = typeof record.everySeconds === 'number' ? record.everySeconds : '?';
@@ -235,237 +207,147 @@ function formatLegacyRule(record: RawRecordFields): { timingKind: NormalizedSche
   return { timingKind: 'unknown' };
 }
 
-function normalizeRawTask(rawKey: string | undefined, raw: unknown): NormalizedScheduleTask | undefined {
-  if (!isRecord(raw)) return undefined;
-  const stored = raw as RawStoredTask;
-  const status = normalizeStatus(stored.status);
-  if (status === undefined) return undefined;
-  const record = extractRecordFields(stored);
-  if (record === undefined) return undefined;
+/** 审计与迁移共用同一组启用条件，v2 缺省 status 视为 active。 */
+interface ActiveTask {
+  raw: RawStoredTask;
+  record: RawRecordFields;
+  target: NonNullable<ReturnType<typeof extractTarget>>;
+  prompt: string;
+  id?: string;
+}
+
+function activeTask(raw: unknown, key?: string): ActiveTask | undefined {
+  if (!isRecord(raw) || (raw.status !== undefined && raw.status !== 'active')) return;
+  const record = extractRecordFields(raw);
+  const target = extractTarget(raw);
+  if (!record || !target) return;
   const prompt = nonEmptyString(record.prompt);
-  if (prompt === undefined) return undefined;
-  const id = nonEmptyString(record.id) ?? nonEmptyString(stored.id) ?? nonEmptyString(rawKey);
-  if (id === undefined) return undefined;
-  const target = extractTarget(stored);
-  if (target === undefined) return undefined;
+  if (!prompt) return;
+  const id = nonEmptyString(record.id) ?? nonEmptyString(raw.id) ?? nonEmptyString(key);
+  return { raw, record, target, prompt, id };
+}
 
+function normalizeRawTask({ raw: stored, record, target, prompt, id }: ActiveTask): NormalizedScheduleTask | undefined {
+  if (id === undefined) return;
+  const { isLegacyV1, ...destination } = target;
   const title = (nonEmptyString(record.title) ?? prompt).slice(0, 120);
-  const timing = formatLegacyRule(record);
-  const lastDelivery = isRecord(stored.lastDelivery) ? stored.lastDelivery : undefined;
-  const lastDeliveryAt = nonEmptyString(lastDelivery?.deliveredAt);
-  const unacknowledged = stored.unacknowledged === true
-    || isRecord(stored.pendingDelivery)
-    || stored.executionActive === true
-    ? true
-    : undefined;
-
+  const lastDeliveryAt = isRecord(stored.lastDelivery) ? nonEmptyString(stored.lastDelivery.deliveredAt) : undefined;
+  const unacknowledged = stored.unacknowledged === true || isRecord(stored.pendingDelivery) || stored.executionActive === true;
   return {
-    id,
-    title,
-    prompt,
-    status,
-    targetKind: target.targetKind,
-    ...(target.sessionId !== undefined ? { sessionId: target.sessionId } : {}),
-    timingKind: timing.timingKind,
-    ...(timing.rrule !== undefined ? { rrule: timing.rrule } : {}),
-    ...(timing.legacyRule !== undefined ? { legacyRule: timing.legacyRule } : {}),
-    ...(lastDeliveryAt !== undefined ? { lastDeliveryAt } : {}),
-    ...(unacknowledged !== undefined ? { unacknowledged } : {}),
-    isLegacyV1: target.isLegacyV1,
+    id, title, prompt, status: 'active',
+    ...destination, ...formatLegacyRule(record),
+    ...(lastDeliveryAt && { lastDeliveryAt }),
+    ...(unacknowledged && { unacknowledged }),
+    isLegacyV1,
   };
 }
 
-function readRawStoredTasksFromDisk(dshHome: string): Array<[string, RawStoredTask]> {
-  const path = join(dshHome, 'storages', 'schedule.json');
+function readActive<T>(home: string, project: (entry: ActiveTask) => T | undefined): T[] {
+  const path = join(home, 'storages', 'schedule.json');
   if (!existsSync(path)) return [];
+  let tasks: unknown;
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
-      tables?: { tasks?: Record<string, unknown> };
-    };
-    const tasks = parsed.tables?.tasks;
-    if (!isRecord(tasks)) return [];
-    const out: Array<[string, RawStoredTask]> = [];
-    for (const [key, value] of Object.entries(tasks)) {
-      if (isRecord(value)) out.push([key, value as RawStoredTask]);
-    }
-    return out;
+    tasks = JSON.parse(readFileSync(path, 'utf8'))?.tables?.tasks;
   } catch {
     return [];
   }
+  if (!isRecord(tasks)) return [];
+  return Object.entries(tasks)
+    .map(([key, raw]) => activeTask(raw, key))
+    .filter(entry => entry !== undefined)
+    .map(project)
+    .filter(item => item !== undefined);
 }
 
-/**
- * 读取本地 `storages/schedule.json` 中的全部 active 定时任务（归一化视图）。
- * 兼容 DSH v2（`target.sessionId` + 缺省 `status` 默认 active + `rrule`）与 v1（顶层 `sessionId`）。
- */
+/** 以宿主目录为准，包括空目录。未提供目录或读取失败时才回退磁盘。 */
+async function listActive<T>(
+  service: ScheduleServiceLike | undefined, home: string, project: (entry: ActiveTask) => T | undefined,
+): Promise<T[]> {
+  if (typeof service?.catalog === 'function') {
+    try {
+      const entries = await service.catalog();
+      if (Array.isArray(entries)) {
+        return entries.map(raw => activeTask(raw))
+          .filter(entry => entry !== undefined)
+          .map(project)
+          .filter(item => item !== undefined);
+      }
+    } catch {
+      // 旧宿主或临时不可用，继续从磁盘读取。
+    }
+  }
+  return readActive(home, project);
+}
+
 export function readAllActiveScheduleTasks(dshHome: string): NormalizedScheduleTask[] {
-  const out: NormalizedScheduleTask[] = [];
-  for (const [key, raw] of readRawStoredTasksFromDisk(dshHome)) {
-    const normalized = normalizeRawTask(key, raw);
-    if (normalized !== undefined && normalized.status === 'active') {
-      out.push(normalized);
-    }
-  }
-  return out;
+  return readActive(dshHome, normalizeRawTask);
 }
 
-/**
- * 列出全量 active 定时任务：优先使用宿主 `ctx.schedule.catalog()`，服务不可用或报错时回退本地 `schedule.json`。
- */
-export async function listAllActiveScheduleTasks(
-  service: ScheduleServiceLike | undefined,
-  dshHome: string,
+export function listAllActiveScheduleTasks(
+  service: ScheduleServiceLike | undefined, dshHome: string,
 ): Promise<NormalizedScheduleTask[]> {
-  if (typeof service?.catalog === 'function') {
-    try {
-      const entries = await service.catalog();
-      if (Array.isArray(entries)) {
-        const out: NormalizedScheduleTask[] = [];
-        for (const entry of entries) {
-          const normalized = normalizeRawTask(undefined, entry);
-          if (normalized !== undefined && normalized.status === 'active') {
-            out.push(normalized);
-          }
-        }
-        return out;
+  return listActive(service, dshHome, normalizeRawTask);
+}
+
+/** 保留旧规则，跳过一次性任务，避免重复触发已过期的提醒。 */
+function migrationFor(sessionId: string) {
+  return ({ raw, record, target, id, prompt }: ActiveTask): ScheduleMigrationTask | undefined => {
+    // 混合存档的 new/new_once 也可用顶层 sessionId 标明来源。session 则严格匹配目标。
+    const kind = target.targetKind;
+    if (target.sessionId !== sessionId && (kind === 'session' || nonEmptyString(raw.sessionId) !== sessionId)) return;
+    const timing = migrationRule(record);
+    if (!timing) return;
+    return {
+      title: nonEmptyString(record.title)?.slice(0, 120) ?? prompt.slice(0, 40),
+      prompt,
+      ...timing,
+      ...(id && { sourceId: id }),
+      target: kind === 'session' ? 'this_session' : kind,
+    };
+  };
+}
+
+function migrationRule(record: RawRecordFields): Pick<ScheduleMigrationTask, 'rrule' | 'daily' | 'weekly' | 'cron' | 'every_seconds'> | undefined {
+  const time_zone = nonEmptyString(record.timeZone) ?? 'Asia/Shanghai';
+  switch (record.kind) {
+    case 'rrule': {
+      const rrule = nonEmptyString(record.rrule);
+      if (rrule) return { rrule };
+      break;
+    }
+    case 'daily':
+    case 'weekly': {
+      const time = nonEmptyString(record.time);
+      if (!time) return;
+      if (record.kind === 'daily') return { daily: { time, time_zone } };
+      if (!Array.isArray(record.weekdays)) return;
+      const days = record.weekdays.filter((day): day is number => typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 7);
+      const weekdays = [...new Set(days)].sort((a, b) => a - b);
+      if (weekdays.length) return { weekly: { time, time_zone, weekdays } };
+      break;
+    }
+    case 'cron': {
+      const expression = nonEmptyString(record.expression);
+      if (expression && expression.split(/\s+/).length === 5) return { cron: { expression, time_zone } };
+      break;
+    }
+    case 'every': {
+      const sec = record.everySeconds;
+      if (typeof sec === 'number' && Number.isSafeInteger(sec) && sec >= MIN_EVERY_INTERVAL_SECONDS) {
+        return { every_seconds: sec };
       }
-    } catch {
-      // catalog() 不可用或出错时回退磁盘读取
     }
   }
-  return readAllActiveScheduleTasks(dshHome);
 }
 
-/**
- * 旧任务原本的投递目标。任务绑在旧会话上（无论 v1 的 sessionId 还是 v2 的 target.sessionId），
- * 重建时一律落回「当前会话」，所以默认就是 this_session；只有显式 new/new_once 才照原样保留。
- */
-function migrationTargetOf(task: RawStoredTask): ScheduleMigrationTarget {
-  if (isRecord(task.target)) {
-    const kind = task.target.kind;
-    if (kind === 'new') return 'new';
-    if (kind === 'new_once') return 'new_once';
-  }
-  return 'this_session';
-}
-
-function taskOf(record: RawRecordFields): ScheduleMigrationTask | undefined {
-  const prompt = nonEmptyString(record.prompt);
-  if (prompt === undefined) return undefined;
-  const title = nonEmptyString(record.title)?.slice(0, 120) ?? prompt.slice(0, 40);
-  const kind = record.kind;
-  if (kind === 'rrule') {
-    const rrule = nonEmptyString(record.rrule);
-    if (rrule === undefined) return undefined;
-    return { title, prompt, rrule };
-  }
-  if (kind === 'daily') {
-    if (typeof record.time !== 'string' || record.time.trim() === '') return undefined;
-    return {
-      title,
-      prompt,
-      daily: {
-        time: record.time.trim(),
-        time_zone: nonEmptyString(record.timeZone) ?? 'Asia/Shanghai',
-      },
-    };
-  }
-  if (kind === 'weekly') {
-    if (typeof record.time !== 'string' || record.time.trim() === '' || !Array.isArray(record.weekdays)) return undefined;
-    const weekdays = [...new Set(
-      record.weekdays.filter((day): day is number => typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 7),
-    )].sort((a, b) => a - b);
-    if (weekdays.length === 0) return undefined;
-    return {
-      title,
-      prompt,
-      weekly: {
-        time: record.time.trim(),
-        time_zone: nonEmptyString(record.timeZone) ?? 'Asia/Shanghai',
-        weekdays,
-      },
-    };
-  }
-  if (kind === 'cron') {
-    if (typeof record.expression !== 'string' || record.expression.trim().split(/\s+/).length !== 5) return undefined;
-    return {
-      title,
-      prompt,
-      cron: {
-        expression: record.expression.trim(),
-        time_zone: nonEmptyString(record.timeZone) ?? 'Asia/Shanghai',
-      },
-    };
-  }
-  if (kind === 'every') {
-    if (typeof record.everySeconds !== 'number' || !Number.isSafeInteger(record.everySeconds) || record.everySeconds < MIN_EVERY_INTERVAL_SECONDS) {
-      return undefined;
-    }
-    return {
-      title,
-      prompt,
-      every_seconds: record.everySeconds,
-    };
-  }
-  // 一次性 after/at 不自动迁移（过期语义不明确），避免把旧的一次性提醒误重建。
-  return undefined;
-}
-
-function matchesSessionForMigration(raw: RawStoredTask, sessionId: string): boolean {
-  const target = extractTarget(raw);
-  if (target === undefined) return false;
-  if (target.targetKind === 'session') return target.sessionId === sessionId;
-  if (target.targetKind === 'new_once') return target.sessionId === sessionId || nonEmptyString(raw.sessionId) === sessionId;
-  // 历史混合测试/v1 迁移行可能在 target.kind==='new' 的同时保留了顶层 sessionId
-  return nonEmptyString(raw.sessionId) === sessionId;
-}
-
-function rawToMigrationTask(rawKey: string | undefined, raw: RawStoredTask, sessionId: string): ScheduleMigrationTask | undefined {
-  if (normalizeStatus(raw.status) !== 'active') return undefined;
-  if (!matchesSessionForMigration(raw, sessionId)) return undefined;
-  const record = extractRecordFields(raw);
-  if (record === undefined) return undefined;
-  const migrated = taskOf(record);
-  if (migrated === undefined) return undefined;
-  const sourceId = nonEmptyString(record.id) ?? nonEmptyString(raw.id) ?? nonEmptyString(rawKey);
-  if (sourceId !== undefined) migrated.sourceId = sourceId;
-  migrated.target = migrationTargetOf(raw);
-  return migrated;
-}
-
-/** 读取旧 session 的 active 周期性定时任务（兼容 v2 target.sessionId / rrule / 缺省 status 与 v1；缺失/损坏返回空数组） */
 export function readScheduleMigrations(dshHome: string, sessionId: string): ScheduleMigrationTask[] {
-  const out: ScheduleMigrationTask[] = [];
-  for (const [key, raw] of readRawStoredTasksFromDisk(dshHome)) {
-    const task = rawToMigrationTask(key, raw, sessionId);
-    if (task !== undefined) out.push(task);
-  }
-  return out;
+  return readActive(dshHome, migrationFor(sessionId));
 }
 
-/** 列出旧 session 的 active 周期性定时任务：优先使用宿主 `catalog()`，失败或缺失时回退本地 `schedule.json` */
-export async function listScheduleMigrations(
-  service: ScheduleServiceLike | undefined,
-  dshHome: string,
-  sessionId: string,
+export function listScheduleMigrations(
+  service: ScheduleServiceLike | undefined, dshHome: string, sessionId: string,
 ): Promise<ScheduleMigrationTask[]> {
-  if (typeof service?.catalog === 'function') {
-    try {
-      const entries = await service.catalog();
-      if (Array.isArray(entries)) {
-        const out: ScheduleMigrationTask[] = [];
-        for (const entry of entries) {
-          if (!isRecord(entry)) continue;
-          const task = rawToMigrationTask(undefined, entry as RawStoredTask, sessionId);
-          if (task !== undefined) out.push(task);
-        }
-        return out;
-      }
-    } catch {
-      // 回退磁盘读取
-    }
-  }
-  return readScheduleMigrations(dshHome, sessionId);
+  return listActive(service, dshHome, migrationFor(sessionId));
 }
 
 function formatDtStart(time: string, timeZone: string): string | undefined {

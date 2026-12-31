@@ -6,28 +6,12 @@
  * 跑团进行中切换为极克制的「旁观 DM」专用提示词，避免打断玩家战术讨论。
  * 打分只要一个数字，推理档位默认取模型支持的最低档：思考内容按输出计费，还会拖慢判断。
  */
-import { createUserMessage, BlockAssembler } from '@deepseek-ai/dsh-llm';
-import type { ContentBlock, GenerateOptions, ImageBlock, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
 import type { ReplyJudgeConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
-import { QQBOT_MESSAGE_SOURCE } from '../shared/message-source.ts';
+import { generateJudgeText, judgeClock, parseJudgment, pickLowestEffort, type JudgeLine, type JudgeLlm } from './judge.ts';
 
-/** llm 服务里打分用到的部分 */
-export interface JudgeLlm {
-  stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
-  resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<{
-    context?: { contextWindow?: number };
-    inputModalities?: readonly string[];
-    reasoning?: { efforts: ReadonlyArray<{ id: string; name: string }>; defaultEffort?: string };
-  } | undefined>;
-}
-
-export interface JudgeLine {
-  /** 发送者昵称；bot 自己说的话为 undefined */
-  sender?: string;
-  text: string;
-  timestamp: number;
-}
+export { pickLowestEffort, type JudgeLine, type JudgeLlm } from './judge.ts';
 
 export interface JudgeImage {
   /** 给模型看的标注，例如「[图片#1（来自阿明，最新消息）]」 */
@@ -73,24 +57,8 @@ interface CachedModelCaps {
   supportsImage: boolean;
 }
 
-/** 推理档位按这个顺序找最低档（id 或名字里含这些词） */
-const LOW_EFFORT_HINTS = ['none', 'off', 'disable', 'minimal', 'min', 'low', 'fast'];
 const PERSONA_MAX_CHARS = 600;
 const LINE_MAX_CHARS = 200;
-
-/** 从模型支持的档位里挑最低的；挑不出来就不传（用 provider 默认） */
-export function pickLowestEffort(efforts: ReadonlyArray<{ id: string; name: string }>): string | undefined {
-  for (const hint of LOW_EFFORT_HINTS) {
-    const hit = efforts.find((e) => e.id.toLowerCase().includes(hint) || e.name.toLowerCase().includes(hint));
-    if (hit !== undefined) return hit.id;
-  }
-  return undefined;
-}
-
-function clock(ts: number): string {
-  const d = new Date(ts);
-  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
-}
 
 /** 群友之间聊天也算可接的场合：bot 靠接住具体的点串人，不等人叫；跑团期切用极克制旁观 DM 规则 */
 export function buildJudgeSystem(
@@ -156,7 +124,7 @@ export function buildJudgeTranscript(lines: readonly JudgeLine[], hints?: JudgeH
   const rows = lines.map((line, i) => {
     const who = line.sender === undefined ? '[bot]' : line.sender;
     const mark = i === lines.length - 1 ? '▶ ' : '';
-    return `${mark}${clock(line.timestamp)} ${who}: ${line.text.replace(/\s+/g, ' ').slice(0, LINE_MAX_CHARS)}`;
+    return `${mark}${judgeClock(line.timestamp)} ${who}: ${line.text.replace(/\s+/g, ' ').slice(0, LINE_MAX_CHARS)}`;
   });
   const base = `最近的群聊（▶ 是最新一条）：\n${rows.join('\n')}`;
   const hintItems = formatJudgeHints(hints, imageCount);
@@ -206,49 +174,14 @@ export class ReplyJudge {
         content.push({ type: 'text', text: image.note !== undefined ? `${image.label} ${image.note}` : image.label });
         content.push(image.block);
       }
-      const options: GenerateOptions = {
-        provider: request.provider,
-        model: request.model,
-        ...(effort !== undefined ? { reasoningEffort: effort as GenerateOptions['reasoningEffort'] } : {}),
+      const result = await generateJudgeText(this.llm, {
+        provider: request.provider, model: request.model, effort, signal, content,
         system: buildJudgeSystem(request.names, request.persona, {
-          dnd: request.hints?.dnd,
-          hasImages: images.length > 0,
+          dnd: request.hints?.dnd, hasImages: images.length > 0,
         }),
-        messages: [createUserMessage({
-          content,
-          source: QQBOT_MESSAGE_SOURCE,
-        })],
-        // 思考会吃掉 completion 额度：档位没关干净时，上下文一长 JSON 就写不出来、正文回空串
         maxTokens: 2048,
-        signal,
-      };
-      const assembler = new BlockAssembler();
-      let finishReason: Extract<StreamChunk, { type: 'finish' }>['reason'] | undefined;
-      for await (const chunk of this.llm.stream(options)) {
-        assembler.push(chunk);
-        if (chunk.type === 'finish') finishReason = chunk.reason;
-      }
-      if (finishReason?.kind === 'error') {
-        this.logger.warn(`reply-judge: 打分失败 (${finishReason.failure.code}): ${finishReason.failure.message}`);
-        return undefined;
-      }
-      if (finishReason?.kind === 'aborted') {
-        this.logger.warn(`reply-judge: 打分超时或中断: ${finishReason.failure.message}`);
-        return undefined;
-      }
-      const text = assembler.blocks()
-        .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
-        .map((block) => block.text)
-        .join(' ');
-      const desire = parseDesire(text);
-      if (desire === undefined) {
-        if (finishReason?.kind === 'max-tokens') {
-          this.logger.warn(`reply-judge: 思考耗尽 maxTokens，未产出完整打分: ${text.slice(0, 120)}`);
-        } else {
-          this.logger.warn(`reply-judge: 解析不出打分: ${text.slice(0, 120)}`);
-        }
-      }
-      return desire;
+      });
+      return parseJudgment('reply-judge', this.logger, result, parseDesire);
     } catch (err) {
       this.logger.warn(`reply-judge: 打分失败: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;

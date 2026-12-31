@@ -3,20 +3,14 @@
  */
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.ts';
-import { isPrivilegedSender } from '../shared/permissions.ts';
+import { authorizeSetting } from '../shared/permissions.ts';
 
 export function modelCommand({ manager, config }: CommandDeps): CategorizedCommand {
   return {
     name: 'model',
     category: 'agent',
     description: '查看或切换模型（用法: /model [provider/model] [effort]｜/model reset 回到默认）',
-    authorized: (ctx) => {
-      // 无参数只是查看/列出模型，不限制；带参数才是修改
-      const raw = (ctx.command?.raw ?? '').trim();
-      if (raw === '') return true;
-      return isPrivilegedSender(ctx.message.senderId, config)
-        || '⚠️ 只有 bot 主人或管理员可以修改模型。';
-    },
+    authorized: authorizeSetting(config, '⚠️ 只有 bot 主人或管理员可以修改模型。'),
     handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
       const args = (cmdCtx.command?.raw ?? '').trim();
@@ -63,8 +57,7 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
           '手动指定: `/model provider/model [effort]`',
         );
 
-        await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
-        return { kind: 'noop' as const };
+        return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
       }
 
       const busy = '正在切换人设，模型未更改，请稍后重试。';

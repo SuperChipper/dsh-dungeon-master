@@ -38,7 +38,8 @@ function fakeInfo(overrides: Partial<BiliVideoInfo> = {}): BiliVideoInfo {
   };
 }
 
-describe.each([prepareBiliVideo, readBiliMetadata])('%s 分 P 校验', (read) => {
+const pageReaders = [prepareBiliVideo, readBiliMetadata].map(read => [read.name, read] as const);
+describe.each(pageReaders)('%s 分 P 校验', (_, read) => {
   it('显式指定的分 P 优先于短链，按分 P 时长校验起点，失败时不拉流', async () => {
     const client = {
       resolveShortUrl: vi.fn(async () => ({ kind: 'bvid', bvid: 'BV1qbn16kEFh', page: 1 })),

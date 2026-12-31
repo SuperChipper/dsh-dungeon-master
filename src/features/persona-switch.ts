@@ -9,7 +9,7 @@ import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-no
 import type { ImQQBotConfig } from '../config.ts';
 import { privilegedOpenids } from '../shared/permissions.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
-import { BUTTONS_PER_ROW, buttonLabel, decodeButtonData, encodeButtonData } from './button-utils.ts';
+import { BUTTONS_PER_ROW, buttonLabel, buttonRows, callbackButton, decodeButtonData } from './button-utils.ts';
 import { DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME, type PersonaStore } from './persona-store.ts';
 
 
@@ -26,8 +26,6 @@ export interface PersonaSender {
   sendMarkdown(target: ReplyTarget, content: string, opts?: { keyboard?: InlineKeyboard }): Promise<unknown>;
 }
 
-type ButtonDef = InlineKeyboard['content']['rows'][number]['buttons'][number];
-
 interface PersonaOption {
   id: string;
   name: string;
@@ -41,35 +39,19 @@ export function canManagePersona(senderId: string | undefined, config: ImQQBotCo
   return senderId !== undefined && privilegedOpenids(config).includes(senderId);
 }
 
-function button(id: string, label: string, style: number, data: string): ButtonDef {
-  return {
-    id,
-    render_data: { label, visited_label: label, style },
-    action: { type: 1, permission: { type: 2 }, data, unsupport_tips: '请升级 QQ 后再点' } as ButtonDef['action'],
-  };
-}
-
 export function buildPersonaKeyboard(options: readonly PersonaOption[], currentId: string, page: number): InlineKeyboard {
   const pages = Math.max(1, Math.ceil(options.length / PAGE_SIZE));
   const shown = Math.min(Math.max(0, page), pages - 1);
-  const rows: InlineKeyboard['content']['rows'] = [];
   const items = options.slice(shown * PAGE_SIZE, (shown + 1) * PAGE_SIZE);
-  for (let i = 0; i < items.length; i += BUTTONS_PER_ROW) {
-    rows.push({
-      buttons: items.slice(i, i + BUTTONS_PER_ROW).map((item) => {
-        const current = item.id === currentId;
-        return button(
-          `persona-${item.id}`,
-          current ? `${buttonLabel(item.name).slice(0, 8)} ✓` : buttonLabel(item.name),
-          current ? 1 : 0,
-          encodeButtonData({ t: 'persona', a: 'use', p: item.id }),
-        );
-      }),
-    });
-  }
-  const nav: ButtonDef[] = [];
-  if (shown > 0) nav.push(button('persona-prev', '上一页', 0, encodeButtonData({ t: 'persona', a: 'page', n: shown - 1 })));
-  if (shown < pages - 1) nav.push(button('persona-next', '下一页', 0, encodeButtonData({ t: 'persona', a: 'page', n: shown + 1 })));
+  const rows = buttonRows(items.map(item => {
+    const current = item.id === currentId;
+    const label = buttonLabel(item.name);
+    return callbackButton(`persona-${item.id}`, current ? `${label.slice(0, 8)} ✓` : label,
+      current ? 1 : 0, { t: 'persona', a: 'use', p: item.id });
+  }));
+  const nav = [];
+  if (shown > 0) nav.push(callbackButton('persona-prev', '上一页', 0, { t: 'persona', a: 'page', n: shown - 1 }));
+  if (shown < pages - 1) nav.push(callbackButton('persona-next', '下一页', 0, { t: 'persona', a: 'page', n: shown + 1 }));
   if (nav.length > 0) rows.push({ buttons: nav });
   return { content: { rows } };
 }

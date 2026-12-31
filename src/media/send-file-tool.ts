@@ -165,6 +165,17 @@ export function parseTarget(input: string): ReplyTarget | undefined {
   return { scope, targetId };
 }
 
+/** 显式目标优先。授权校验和被动回复 msgId 刷新仍由调用工具按各自的规则处理。 */
+export function resolveToolTarget(tool: 'qqbot_send_file' | 'qqbot_speak', target?: string, current?: ReplyTarget): ReplyTarget {
+  if (target !== undefined && target !== '') {
+    const parsed = parseTarget(target);
+    if (!parsed) throw new Error(`${tool}: target 格式错误，需要 c2c:openid 或 group:openid，收到: ${target}`);
+    return parsed;
+  }
+  if (!current) throw new Error(`${tool}: 无法确定发送目标，请显式传 target 参数`);
+  return current;
+}
+
 /** 路径白名单校验：restrictPaths 关闭时放行任意路径，否则限定 media + cwd + extraRoots */
 function isPathAllowed(filePath: string, config: SendFileConfig, cwd: string): boolean {
   if (!config.restrictPaths) return true;
@@ -276,18 +287,7 @@ export function registerSendFileTool(
       const caller = exec.agent === undefined ? undefined : manager.findByAgent(exec.agent as DshAgent);
       const trusted = caller !== undefined
         && manager.toolAccess?.isFullAccess({ scope: caller.scope, peerId: caller.peerId }) === true;
-      let replyTarget: ReplyTarget | undefined;
-      if (target !== undefined && target !== '') {
-        replyTarget = parseTarget(target);
-        if (replyTarget === undefined) {
-          throw new Error(`qqbot_send_file: target 格式错误，需要 c2c:openid 或 group:openid，收到: ${target}`);
-        }
-      } else {
-        replyTarget = caller?.replyTarget;
-      }
-      if (replyTarget === undefined) {
-        throw new Error('qqbot_send_file: 无法确定发送目标，请显式传 target 参数');
-      }
+      let replyTarget = resolveToolTarget('qqbot_send_file', target, caller?.replyTarget);
       const sameChat = caller?.replyTarget.scope === replyTarget.scope && caller.replyTarget.targetId === replyTarget.targetId;
       if (caller && config.toolAccess?.enabled && !trusted && !sameChat) {
         throw new Error('qqbot_send_file: 受限会话仅可发回当前会话，请省略 target。');

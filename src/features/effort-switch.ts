@@ -10,7 +10,7 @@ import type { ImQQBotConfig } from '../config.ts';
 import type { ReasoningEffortChangeOutcome, ReasoningEffortSnapshot } from '../session/types.ts';
 import { isPrivilegedSender } from '../shared/permissions.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
-import { BUTTONS_PER_ROW, buttonLabel, decodeButtonData, encodeButtonData } from './button-utils.ts';
+import { buttonLabel, buttonRows, callbackButton, decodeButtonData } from './button-utils.ts';
 
 
 export interface EffortSwitchManager {
@@ -22,49 +22,21 @@ export interface EffortCardSender {
   sendMarkdown(target: ReplyTarget, content: string, opts?: { keyboard?: InlineKeyboard }): Promise<unknown>;
 }
 
-type ButtonDef = InlineKeyboard['content']['rows'][number]['buttons'][number];
-
-function makeButton(id: string, label: string, style: number, data: string): ButtonDef {
-  return {
-    id,
-    render_data: { label, visited_label: label, style },
-    action: { type: 1, permission: { type: 2 }, data, unsupport_tips: '请升级 QQ 后再点' } as ButtonDef['action'],
-  };
-}
-
 /** 根据当前模型支持的推理档位构建内联键盘（最多 5 行，含「恢复默认」按钮） */
 export function buildEffortKeyboard(snapshot: ReasoningEffortSnapshot): InlineKeyboard | undefined {
   if (snapshot.efforts.length === 0) return undefined;
 
-  const buttons: ButtonDef[] = snapshot.efforts.map((item) => {
+  const buttons = snapshot.efforts.map(item => {
     const selected = snapshot.explicitEffort !== undefined && snapshot.explicitEffort === item.id;
-    const base = buttonLabel(item.name || item.id);
-    const label = selected ? `${base.slice(0, 8)} ✓` : base;
-    return makeButton(
-      `effort-${item.id}`,
-      label,
-      selected ? 1 : 0,
-      encodeButtonData({ t: 'effort', a: 'set', e: item.id }),
-    );
+    const label = buttonLabel(item.name || item.id);
+    return callbackButton(`effort-${item.id}`, selected ? `${label.slice(0, 8)} ✓` : label,
+      selected ? 1 : 0, { t: 'effort', a: 'set', e: item.id });
   });
-
   const isDefault = snapshot.explicitEffort === undefined;
-  buttons.push(
-    makeButton(
-      'effort-reset',
-      isDefault ? '默认 ✓' : '恢复默认',
-      isDefault ? 1 : 0,
-      encodeButtonData({ t: 'effort', a: 'reset' }),
-    ),
-  );
-
-  // QQ 内联键盘最多 5 行 × 2 列 = 10 个按钮
-  const capped = buttons.slice(0, 10);
-  const rows: InlineKeyboard['content']['rows'] = [];
-  for (let i = 0; i < capped.length; i += BUTTONS_PER_ROW) {
-    rows.push({ buttons: capped.slice(i, i + BUTTONS_PER_ROW) });
-  }
-  return { content: { rows } };
+  buttons.push(callbackButton('effort-reset', isDefault ? '默认 ✓' : '恢复默认',
+    isDefault ? 1 : 0, { t: 'effort', a: 'reset' }));
+  // QQ 内联键盘最多 5 行。
+  return { content: { rows: buttonRows(buttons).slice(0, 5) } };
 }
 
 /** 仅当显示名与 id 实质不同（不止大小写差异）时才附带括号标注，避免 `low (Low)` 冗余 */

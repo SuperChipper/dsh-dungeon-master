@@ -1,48 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { EventOptions } from '@deepseek-ai/cordis';
-import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
-import {
-  ApprovalChannel,
-  type ApprovalOutcome,
-  type ApprovalRequest,
-  type ApprovalSessionRecordLike,
-  type ApprovalChannelContext,
-} from './approval-channel.ts';
+import { ApprovalChannel, type ApprovalOutcome, type ApprovalRequest, type ApprovalChannelContext } from './approval-channel.ts';
 import { buildApprovalKeyboard, buildApprovalText } from './approval-renderer.ts';
-import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
-
-function createLogger(): Logger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-}
-
-interface SentMessage {
-  text: string;
-  opts?: { keyboard?: unknown };
-}
-
-function createSender(sent: SentMessage[]) {
-  return {
-    sendMarkdown: vi.fn(async (_target: ReplyTarget, content: string, o?: { keyboard?: unknown }) => {
-      sent.push({ text: content, opts: o });
-    }),
-  };
-}
-
-const sessionKey = (scope: ChatScope, peerId: string): string => `qqbot:app:${scope}:${peerId}`;
-
-function makeRecord(key: string, scope: ChatScope = 'c2c'): ApprovalSessionRecordLike {
-  return { sessionKey: key, scope, replyTarget: { scope, targetId: 'x', msgId: 'm' } };
-}
-
-function createManager(opts?: {
-  findBySessionId?: (id: string) => ApprovalSessionRecordLike | undefined;
-  getSessionRecord?: (scope: ChatScope, peerId: string) => ApprovalSessionRecordLike | undefined;
-}) {
-  return {
-    findBySessionId: opts?.findBySessionId ?? (() => undefined),
-    getSessionRecord: opts?.getSessionRecord ?? ((scope: ChatScope, peerId: string) => makeRecord(sessionKey(scope, peerId), scope)),
-  };
-}
+import { channelFixture, makeRecord, makeEvent, sessionKey, type SentMessage } from '../../tests/interaction-channel.ts';
 
 function makeRequest(opts?: {
   id?: string;
@@ -65,38 +24,20 @@ function makeRequest(opts?: {
   };
 }
 
-function makeEvent(data: string | undefined, peer: { user?: string; group?: string; member?: string }): InteractionEvent {
-  return {
-    id: 'i1',
-    type: 1,
-    version: 1,
-    ...(peer.group ? { group_openid: peer.group } : {}),
-    ...(peer.user ? { user_openid: peer.user } : {}),
-    ...(peer.member ? { group_member_openid: peer.member } : {}),
-    data: { type: 1, resolved: { ...(data !== undefined ? { button_data: data } : {}) } },
-  } as InteractionEvent;
-}
-
-/** 注册 approval/request 监听并捕获 handler，供测试手动触发 */
-function installAndCapture(ch: ApprovalChannel, sent: SentMessage[]): {
-  handler: (req: unknown, next: unknown) => unknown;
-  options?: EventOptions;
-} {
-  const captured: {
-    handler?: (req: unknown, next: unknown) => unknown;
-    options?: EventOptions;
-  } = {};
-  const ctx: ApprovalChannelContext = {
-    on: vi.fn((event: string, handler: (req: unknown, next: unknown) => unknown, options?: EventOptions) => {
-      if (event === 'approval/request') {
-        captured.handler = handler;
-        captured.options = options;
-      }
-      return () => true;
-    }),
-  };
-  ch.install(ctx);
-  return { handler: captured.handler!, ...(captured.options !== undefined ? { options: captured.options } : {}) };
+function approval(
+  record = makeRecord(sessionKey('c2c', 'peer-qq')),
+  isPrivileged?: (id: string | undefined) => boolean,
+  sendMarkdown?: Parameters<typeof channelFixture>[1],
+) {
+  const { manager, sender, sent, logger } = channelFixture({
+    findBySessionId: id => id === 'sess-qq' ? record : undefined,
+    getSessionRecord: (scope, peer) => sessionKey(scope, peer) === record.sessionKey ? record : undefined,
+  }, sendMarkdown);
+  const ch = new ApprovalChannel(manager, sender, logger, isPrivileged);
+  const on = vi.fn<ApprovalChannelContext['on']>(() => () => true);
+  ch.install({ on });
+  const [, handler, options] = on.mock.calls.find(([event]) => event === 'approval/request')!;
+  return { ch, handler, options, sent, logger, sender };
 }
 
 /** 最新一张审批卡片上按钮的 data */
@@ -138,13 +79,7 @@ describe('buildApprovalText', () => {
 
 describe('ApprovalChannel.install', () => {
   it('routes QQ sessions to park and delegates others to next', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     // 非 QQ 会话 → 委托 next
     const delegated = await handler(makeRequest({ id: 'sess-web' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
@@ -153,7 +88,6 @@ describe('ApprovalChannel.install', () => {
 
     // QQ 会话 → park（发消息 + 挂起）
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.opts?.keyboard).toBeDefined();
 
@@ -163,17 +97,10 @@ describe('ApprovalChannel.install', () => {
   });
 
   it('recovers the gated command from the session log', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     const events = [{ type: 'tool/call', data: { callId: 'c1', arguments: JSON.stringify({ command: 'ls -la' }) } }];
     const p = handler(makeRequest({ id: 'sess-qq', callId: 'c1', events }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     expect(sent[0]!.text).toContain('ls -la');
 
     ch.cancelPending(sessionKey('c2c', 'peer-qq'));
@@ -181,27 +108,15 @@ describe('ApprovalChannel.install', () => {
   });
 
   it('registers a global waterfall listener without probing the approval service', () => {
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: () => undefined }),
-      createSender([]),
-      createLogger(),
-    );
-    const { handler, options } = installAndCapture(ch, []);
+    const { handler, options } = approval();
     expect(handler).toBeTypeOf('function');
     expect(options).toEqual({ global: true, prepend: true });
   });
 
   it('still sends the prompt when the session log is unavailable', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     const p = handler(makeRequest({ id: 'sess-qq', noSession: true }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.text).toContain('bash');
 
@@ -217,11 +132,7 @@ describe('ApprovalChannel.handleInteraction', () => {
     { member: 'owner', decision: 'deny', outcome: 'rejected' },
   ])('真实群回调只含 group_member_openid：$member 点击 $decision', async ({ member, decision, outcome }) => {
     const rec = makeRecord(sessionKey('group', 'group-1'), 'group');
-    const sent: SentMessage[] = [];
-    const logger = createLogger();
-    const ch = new ApprovalChannel(createManager({ findBySessionId: () => rec, getSessionRecord: () => rec }),
-      createSender(sent), logger, (id) => id === 'owner' || id === 'admin');
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler, logger } = approval(rec, (id) => id === 'owner' || id === 'admin');
     const pending = handler(makeRequest(), () => Promise.resolve('unavailable'));
     const event = makeEvent(cardData(sent, decision), { group: 'group-1', member });
     expect(event.user_openid).toBeUndefined();
@@ -236,11 +147,7 @@ describe('ApprovalChannel.handleInteraction', () => {
     { member: 'stranger', user: 'owner' },
   ])('普通成员、无身份和字段冲突不放行：%j', async (peer) => {
     const rec = makeRecord(sessionKey('group', 'group-1'), 'group');
-    const sent: SentMessage[] = [];
-    const logger = createLogger();
-    const ch = new ApprovalChannel(createManager({ findBySessionId: () => rec, getSessionRecord: () => rec }),
-      createSender(sent), logger, (id) => id === 'owner');
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler, logger } = approval(rec, (id) => id === 'owner');
     const pending = handler(makeRequest(), () => Promise.resolve('unavailable'));
     const settle = vi.fn();
     void Promise.resolve(pending).then(settle);
@@ -255,16 +162,9 @@ describe('ApprovalChannel.handleInteraction', () => {
   });
 
   it('settles deny as rejected and ignores unknown buttons', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
 
     // 非审批按钮 → false，不消费
     expect(ch.handleInteraction(makeEvent(JSON.stringify({ t: 'question', q: 'x', i: 0 }), { user: 'peer-qq' }))).toBe(false);
@@ -274,8 +174,7 @@ describe('ApprovalChannel.handleInteraction', () => {
   });
 
   it('stale approval card without pending is acknowledged with a notice', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(createManager(), createSender(sent), createLogger());
+    const { ch, sent } = approval();
     expect(ch.handleInteraction(
       makeEvent(JSON.stringify({ t: 'approval', d: 'allow' }), { user: 'peer-qq' }),
     )).toBe(true);
@@ -284,22 +183,14 @@ describe('ApprovalChannel.handleInteraction', () => {
   });
 
   it('旧卡片不能结算当前等待的审批', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     const first = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     const oldCard = cardData(sent, 'allow');
     expect(ch.handleInteraction(makeEvent(cardData(sent, 'deny'), { user: 'peer-qq' }))).toBe(true);
     await expect(first).resolves.toBe('rejected');
 
     const second = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     const settled = vi.fn();
     void Promise.resolve(second).then(settled);
     expect(ch.handleInteraction(makeEvent(oldCard, { user: 'peer-qq' }))).toBe(true);
@@ -312,44 +203,17 @@ describe('ApprovalChannel.handleInteraction', () => {
   });
 
   it('allows the c2c session user to approve their own operation', async () => {
-    const sent: SentMessage[] = [];
-    const rec: ApprovalSessionRecordLike = {
-      sessionKey: sessionKey('c2c', 'peer-qq'),
-      scope: 'c2c',
-      replyTarget: { scope: 'c2c', targetId: 'peer-qq', msgId: 'm' },
-    };
-    const ch = new ApprovalChannel(
-      createManager({
-        findBySessionId: (id) => (id === 'sess-qq' ? rec : undefined),
-        getSessionRecord: () => rec,
-      }),
-      createSender(sent),
-      createLogger(),
-      (senderId) => senderId === 'owner',
-    );
-    const { handler } = installAndCapture(ch, sent);
-
+    const record = makeRecord(sessionKey('c2c', 'peer-qq'), 'c2c', 'peer-qq');
+    const { ch, sent, handler } = approval(record, id => id === 'owner');
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     expect(ch.handleInteraction(makeEvent(cardData(sent, 'allow'), { user: 'peer-qq' }))).toBe(true);
     await expect(p).resolves.toBe('allowed-once');
   });
 
   it('ignores clicks from non-privileged senders and keeps the approval pending', async () => {
-    const sent: SentMessage[] = [];
     const groupKey = sessionKey('group', 'group-1');
-    const ch = new ApprovalChannel(
-      createManager({
-        findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(groupKey, 'group') : undefined),
-      }),
-      createSender(sent),
-      createLogger(),
-      (senderId) => senderId === 'owner',
-    );
-    const { handler } = installAndCapture(ch, sent);
-
+    const { ch, sent, handler } = approval(makeRecord(groupKey, 'group'), id => id === 'owner');
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
 
     // 非主人点击：消费事件但不结算，审批仍等待
     expect(ch.handleInteraction(
@@ -365,42 +229,41 @@ describe('ApprovalChannel.handleInteraction', () => {
 });
 
 describe('ApprovalChannel.cancelPending', () => {
+  it('同一会话换卡时取消旧审批，迟到的发送失败不影响新卡', async () => {
+    const { ch, handler, sender, sent, logger } = approval();
+    let fail!: (err: Error) => void;
+    sender.sendMarkdown.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const old = new AbortController();
+    const first = handler(makeRequest({ signal: old.signal }), vi.fn());
+    const second = handler(makeRequest(), vi.fn());
+
+    fail(new Error('late delivery failure'));
+    await expect(first).resolves.toBe('cancelled');
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('late delivery failure'));
+    old.abort();
+    expect(ch.hasPending(sessionKey('c2c', 'peer-qq'))).toBe(true);
+    ch.handleInteraction(makeEvent(cardData(sent, 'allow'), { user: 'peer-qq' }));
+    await expect(second).resolves.toBe('allowed-once');
+  });
+
   it('cancels a pending approval on session eviction', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, handler } = approval();
 
     const p = handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
 
     ch.cancelPending(sessionKey('c2c', 'peer-qq'));
     await expect(p).resolves.toBe('cancelled');
   });
 
   it('fails closed as unavailable when sending fails', async () => {
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      { sendMarkdown: vi.fn(async () => { throw new Error('network down'); }) },
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, []);
+    const { handler } = approval(undefined, undefined, async () => { throw new Error('network down'); });
 
     await expect(handler(makeRequest({ id: 'sess-qq' }), () => Promise.resolve('unavailable' as ApprovalOutcome)))
       .resolves.toBe('unavailable');
   });
 
   it('extracts command from dsh snapshotEvents() when agent.session.events is absent', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new ApprovalChannel(
-      createManager({ findBySessionId: (id) => (id === 'sess-qq' ? makeRecord(sessionKey('c2c', 'peer-qq')) : undefined) }),
-      createSender(sent),
-      createLogger(),
-    );
-    const { handler } = installAndCapture(ch, sent);
+    const { ch, sent, handler } = approval();
 
     const req: ApprovalRequest = {
       agent: {
@@ -416,7 +279,6 @@ describe('ApprovalChannel.cancelPending', () => {
     };
 
     const p = handler(req, () => Promise.resolve('unavailable' as ApprovalOutcome));
-    await sleep(20);
     expect(sent.at(-1)?.text).toContain('ls -la /tmp');
     ch.cancelPending(sessionKey('c2c', 'peer-qq'));
     await expect(p).resolves.toBe('cancelled');

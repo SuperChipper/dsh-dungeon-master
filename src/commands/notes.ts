@@ -49,8 +49,7 @@ export function notesCommand({ manager, config }: CommandDeps): CategorizedComma
       }
       const text = manager.noteStats(args.view, args.limit);
       if (text === undefined) return '共享笔记库没有启用';
-      await sendMarkdownChunked(cmdCtx, text, config.textChunkLimit);
-      return { kind: 'noop' as const };
+      return sendMarkdownChunked(cmdCtx, text, config.textChunkLimit);
     },
   };
 }

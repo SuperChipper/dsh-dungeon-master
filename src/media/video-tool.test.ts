@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createServer, type AddressInfo } from 'node:net';
+import { closedPortUrl } from '../../tests/media-fixtures.ts';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
@@ -23,15 +23,6 @@ import {
   resolveFfmpegBins,
 } from './video-tool.ts';
 import type { AsrConfig, VideoConfig, VisionConfig } from '../config.ts';
-
-/** 一个刚释放、没人监听的本机端口（连上去必然 ECONNREFUSED） */
-async function closedPortUrl(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>(resolve => server.close(() => resolve()));
-  return `http://127.0.0.1:${port}/v1`;
-}
 
 describe('视频模式与原片时间映射', () => {
   it('B 站纯文本模式只在未请求评论时默认读取字幕，显式开关优先', () => {

@@ -1,49 +1,24 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { InteractionEvent } from '@tencent-connect/qqbot-nodejs';
+import { type SentMessage, channelFixture, makeRecord, makeEvent, sessionKey } from '../../tests/interaction-channel.ts';
 import {
   QuestionChannel,
   type UserQuestion,
   type UserQuestionRequest,
   type UserQuestionResult,
-  type QuestionSessionRecordLike,
+  type QuestionChannelConfigLike,
+  type QuestionChannelSenderLike,
 } from './question-channel.ts';
 import { buildKeyboard, formatQuestion } from './question-renderer.ts';
 import { parseAnswer } from './answer-parser.ts';
-import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
+import type { ChatScope } from '../types.ts';
 
-function createLogger(): Logger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-}
-
-interface SentMessage {
-  text: string;
-  opts?: { keyboard?: unknown };
-}
-
-function createSender(sent: SentMessage[], opts?: { failKeyboard?: boolean }) {
-  return {
-    sendMarkdown: vi.fn(async (_target: ReplyTarget, content: string, o?: { keyboard?: unknown }) => {
-      if (o?.keyboard && opts?.failKeyboard) throw new Error('keyboard not permitted');
-      sent.push({ text: content, opts: o });
-    }),
-  };
-}
-
-const sessionKey = (scope: ChatScope, peerId: string): string => `qqbot:app:${scope}:${peerId}`;
-
-function makeRecord(sessionKeyStr: string, scope: ChatScope = 'c2c'): QuestionSessionRecordLike {
-  return { sessionKey: sessionKeyStr, scope, replyTarget: { scope, targetId: 'x', msgId: 'm' } };
-}
-
-function createManager(opts?: {
-  findBySessionId?: (id: string) => QuestionSessionRecordLike | undefined;
-  getSessionRecord?: (scope: ChatScope, peerId: string) => QuestionSessionRecordLike | undefined;
-}) {
-  return {
-    findBySessionId: opts?.findBySessionId ?? (() => undefined),
-    // 默认按 scope+peerId 派生 sessionKey 反查，与 startAsk 的 key 生成保持一致
-    getSessionRecord: opts?.getSessionRecord ?? ((scope: ChatScope, peerId: string) => makeRecord(sessionKey(scope, peerId), scope)),
-  };
+function questionChannel(config: Partial<QuestionChannelConfigLike> = {},
+  sendMarkdown?: QuestionChannelSenderLike['sendMarkdown']) {
+  const fixture = channelFixture({}, sendMarkdown);
+  const ch = new QuestionChannel(fixture.manager, fixture.sender,
+    { requireMention: false, askTimeoutMs: 60_000, ...config }, fixture.logger);
+  return { ch, sent: fixture.sent };
 }
 
 function startAsk(
@@ -55,7 +30,7 @@ function startAsk(
 ): Promise<UserQuestionResult> {
   const key = sessionKey(scope, peerId);
   const request: UserQuestionRequest = { questions, ...(signal ? { signal } : {}) };
-  return ch.askViaQQ(makeRecord(key, scope), request);
+  return ch['askViaQQ'](makeRecord(key, scope), request);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -163,8 +138,7 @@ describe('parseAnswer', () => {
 
 describe('QuestionChannel.tryAnswer', () => {
   it('resolves single-question and consumes the message', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     await sleep(20);
     expect(ch.tryAnswer('c2c', 'U1', '2')).toBe(true);
@@ -172,8 +146,7 @@ describe('QuestionChannel.tryAnswer', () => {
   });
 
   it('advances multi-question one by one', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch, sent } = questionChannel();
     const q1: UserQuestion = { id: 'a', question: '问题1', options: [{ label: 'A1' }, { label: 'B1' }] };
     const q2b: UserQuestion = { id: 'b', question: '问题2', options: [{ label: 'A2' }, { label: 'B2' }] };
     const p = startAsk(ch, 'c2c', 'U1', [q1, q2b]);
@@ -191,8 +164,7 @@ describe('QuestionChannel.tryAnswer', () => {
   });
 
   it('ignores empty text and returns false when no pending question', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     expect(ch.tryAnswer('c2c', 'nobody', '1')).toBe(false);
 
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
@@ -205,8 +177,7 @@ describe('QuestionChannel.tryAnswer', () => {
 
 describe('QuestionChannel.askViaQQ', () => {
   it('attaches keyboard for single-select', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: true, askTimeoutMs: 60_000 }, createLogger());
+    const { ch, sent } = questionChannel({ requireMention: true });
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     await sleep(20);
     expect(sent[0]?.opts?.keyboard).toBeDefined();
@@ -216,13 +187,7 @@ describe('QuestionChannel.askViaQQ', () => {
   });
 
   it('splits oversized detail (e.g. long /plan output) into separate messages before sending button card', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(
-      createManager(),
-      createSender(sent),
-      { requireMention: false, askTimeoutMs: 60_000, textChunkLimit: 800 },
-      createLogger(),
-    );
+    const { ch, sent } = questionChannel({ textChunkLimit: 800 });
     const longPlan = `# 大型计划\n\n${Array.from({ length: 70 }, (_, i) => `- 步骤 ${i + 1}：执行详细迁移与回归校验任务记录内容说明`).join('\n')}`;
     const p = startAsk(ch, 'c2c', 'U1', [{
       id: 'plan-review',
@@ -245,7 +210,10 @@ describe('QuestionChannel.askViaQQ', () => {
 
   it('falls back to plain text when keyboard send fails', async () => {
     const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent, { failKeyboard: true }), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel({}, async (_target, text, opts) => {
+      if (opts?.keyboard) throw new Error('keyboard not permitted');
+      sent.push({ text, opts });
+    });
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     await sleep(20);
     expect(sent).toHaveLength(1);
@@ -256,19 +224,13 @@ describe('QuestionChannel.askViaQQ', () => {
   });
 
   it('rejects when the question cannot be delivered at all', async () => {
-    const ch = new QuestionChannel(
-      createManager(),
-      { sendMarkdown: vi.fn(async () => { throw new Error('network down'); }) },
-      { requireMention: false, askTimeoutMs: 60_000 },
-      createLogger(),
-    );
-    await expect(ch.askViaQQ(makeRecord('sx'), { questions: [q2()] }))
+    const { ch } = questionChannel({}, async () => { throw new Error('network down'); });
+    await expect(ch['askViaQQ'](makeRecord('sx'), { questions: [q2()] }))
       .rejects.toThrow('failed to deliver question to QQ');
   });
 
   it('rejects on abort signal', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const ac = new AbortController();
     const p = startAsk(ch, 'c2c', 'U1', [q2()], ac.signal);
     await sleep(20);
@@ -277,8 +239,7 @@ describe('QuestionChannel.askViaQQ', () => {
   });
 
   it('supersedes a previous pending question for the same session', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p1 = startAsk(ch, 'c2c', 'U1', [q2()]);
     p1.catch(() => {});
     await sleep(20);
@@ -290,8 +251,7 @@ describe('QuestionChannel.askViaQQ', () => {
   });
 
   it('times out and rejects when the user never answers', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 20 }, createLogger());
+    const { ch, sent } = questionChannel({ askTimeoutMs: 20 });
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     p.catch(() => {}); // 抑制超时 reject 早于断言挂 handler 的 unhandled rejection
     await sleep(80);
@@ -301,20 +261,8 @@ describe('QuestionChannel.askViaQQ', () => {
 });
 
 describe('QuestionChannel.handleInteraction', () => {
-  function makeEvent(data: string | undefined, peer: { user?: string; group?: string }): InteractionEvent {
-    return {
-      id: 'i1',
-      type: 1,
-      version: 1,
-      ...(peer.group ? { group_openid: peer.group } : {}),
-      ...(peer.user ? { user_openid: peer.user } : {}),
-      data: { type: 1, resolved: { ...(data !== undefined ? { button_data: data } : {}) } },
-    } as InteractionEvent;
-  }
-
   it('answers a c2c question by button click', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     await sleep(20);
     expect(ch.handleInteraction(makeEvent(JSON.stringify({ t: 'question', q: 'q', i: 1 }), { user: 'U1' }))).toBe(true);
@@ -322,8 +270,7 @@ describe('QuestionChannel.handleInteraction', () => {
   });
 
   it('routes group clicks by group_openid', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p = startAsk(ch, 'group', 'G1', [q2()]);
     await sleep(20);
     expect(ch.handleInteraction(makeEvent(JSON.stringify({ t: 'question', q: 'q', i: 0 }), { user: 'someone', group: 'G1' }))).toBe(true);
@@ -331,8 +278,7 @@ describe('QuestionChannel.handleInteraction', () => {
   });
 
   it('resolves with the full original label for truncated buttons', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const long = '这是一个非常非常长的选项标签超过十八个字符的限制了吧';
     const p = startAsk(ch, 'c2c', 'U7', [{ id: 'q', question: 't', options: [{ label: long }] }]);
     await sleep(20);
@@ -341,8 +287,7 @@ describe('QuestionChannel.handleInteraction', () => {
   });
 
   it('rejects malformed or stale clicks without consuming the question', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p = startAsk(ch, 'c2c', 'U2', [q2()]);
     await sleep(20);
     expect(ch.handleInteraction(makeEvent('not-json', { user: 'U2' }))).toBe(false);
@@ -356,8 +301,7 @@ describe('QuestionChannel.handleInteraction', () => {
   });
 
   it('ignores a stale click from a previous question after advancing', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch, sent } = questionChannel();
     const q1: UserQuestion = { id: 'a', question: '问题1', options: [{ label: 'A1' }, { label: 'B1' }] };
     const q2b: UserQuestion = { id: 'b', question: '问题2', options: [{ label: 'A2' }, { label: 'B2' }] };
     const p = startAsk(ch, 'c2c', 'U1', [q1, q2b]);
@@ -376,8 +320,7 @@ describe('QuestionChannel.handleInteraction', () => {
 
 describe('QuestionChannel.cancelPending', () => {
   it('rejects pending question when the session is evicted', async () => {
-    const sent: SentMessage[] = [];
-    const ch = new QuestionChannel(createManager(), createSender(sent), { requireMention: false, askTimeoutMs: 60_000 }, createLogger());
+    const { ch } = questionChannel();
     const p = startAsk(ch, 'c2c', 'U1', [q2()]);
     await sleep(20);
     ch.cancelPending(sessionKey('c2c', 'U1'));
@@ -422,16 +365,12 @@ function fakeWaterfall(customFallback?: (req: UserQuestionRequest) => Promise<Us
 describe('QuestionChannel.install routing', () => {
   function qqChannel(opts?: {
     askTimeoutMs?: number;
-    sendMarkdown?: (target: ReplyTarget, content: string, o?: { keyboard?: unknown }) => Promise<unknown>;
+    sendMarkdown?: QuestionChannelSenderLike['sendMarkdown'];
   }) {
-    const sent: SentMessage[] = [];
-    const logger = createLogger();
-    const record = makeRecord(sessionKey('c2c', 'u9'));
-    (record as { sessionId?: string }).sessionId = 'sess-qq';
-    const manager = createManager({ findBySessionId: (id) => (id === 'sess-qq' ? record : undefined) });
-    const sender = opts?.sendMarkdown
-      ? { sendMarkdown: vi.fn(opts.sendMarkdown) }
-      : createSender(sent);
+    const record = { ...makeRecord(sessionKey('c2c', 'u9')), sessionId: 'sess-qq' };
+    const { manager, sender, sent, logger } = channelFixture({
+      findBySessionId: id => id === record.sessionId ? record : undefined,
+    }, opts?.sendMarkdown);
     const ch = new QuestionChannel(
       manager,
       sender,
@@ -550,6 +489,26 @@ describe('QuestionChannel.install routing', () => {
     // 此时 QQ 首题投递才返回，不应重新写入 pending
     releaseSend();
     await sleep(20);
+    expect(ch.hasPending(key)).toBe(false);
+  });
+
+  it.each(['cancel', 'uninstall'])('首题投递中 %s 撤销双端，迟到的投递不恢复等待', async action => {
+    let release!: () => void;
+    const { ch, key } = qqChannel({ sendMarkdown: () => new Promise<void>(resolve => { release = resolve; }) });
+    const wf = fakeWaterfall(() => new Promise<UserQuestionResult>(() => {}));
+    ch.install(wf.ctx);
+    const turn = new AbortController();
+    const request = { questions: [q2()], agent: { id: 'sess-qq' }, signal: turn.signal };
+    const answer = wf.request(request);
+    await Promise.resolve();
+    expect(ch.tryAnswer('c2c', 'u9', '1')).toBe(false);
+    if (action === 'cancel') ch.cancelPending(key);
+    else ch.uninstall();
+    await expect(answer).rejects.toMatchObject({ code: 'ASK_ABORTED' });
+    expect(request.signal.aborted).toBe(true);
+    expect(turn.signal.aborted).toBe(false);
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(ch.hasPending(key)).toBe(false);
   });
 

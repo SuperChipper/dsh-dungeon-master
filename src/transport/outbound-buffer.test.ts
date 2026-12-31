@@ -1,23 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { OutboundBuffer } from './outbound-buffer.ts';
-import type { QQBotSender, StreamSessionLike } from './outbound-buffer.ts';
 import type { SessionRecord } from '../session/index.ts';
-import type { Logger, ReplyTarget } from '../types.ts';
-
-function createLogger(): Logger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-}
-
-function createSession(): StreamSessionLike {
-  return { update: vi.fn().mockResolvedValue(undefined), complete: vi.fn().mockResolvedValue(undefined) };
-}
-
-function createBot(openStreamImpl?: () => StreamSessionLike): QQBotSender {
-  return {
-    sendMarkdown: vi.fn().mockResolvedValue(undefined),
-    openStream: vi.fn(openStreamImpl ?? (() => createSession())),
-  };
-}
+import type { ReplyTarget } from '../types.ts';
+import { createBot, createLogger, createSession, c2cTarget } from '../../tests/outbound-fixtures.ts';
 
 function createRecord(target: ReplyTarget): SessionRecord {
   return {
@@ -29,8 +14,6 @@ function createRecord(target: ReplyTarget): SessionRecord {
     lastActiveAt: 0,
   } as unknown as SessionRecord;
 }
-
-const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
 
 describe('OutboundBuffer', () => {
   beforeEach(() => {

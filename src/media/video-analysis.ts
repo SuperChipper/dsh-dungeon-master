@@ -146,19 +146,6 @@ async function extractAudioMp3(bins: FfmpegBins, path: string, out: string, segm
   );
 }
 
-/** 按时间裁出无音轨的 480p 片段；语音由独立 ASR 读取同一时段。 */
-async function compressVideo(bins: FfmpegBins, path: string, out: string, segment: VideoSegment, signal?: AbortSignal): Promise<void> {
-  await execFileAsync(
-    bins.ffmpeg,
-    ['-v', 'error', '-y', '-ss', String(segment.start), '-i', path, '-t', String(segment.duration),
-      '-vf', `scale=-2:min(${COMPRESS_HEIGHT}\\,ih)`,
-      '-c:v', 'libx264', '-crf', '30', '-preset', 'ultrafast',
-      '-an', '-movflags', '+faststart',
-      out],
-    { timeout: 600_000, signal },
-  );
-}
-
 /** 原生视频快速无损裁段（stream copy，保留原画质与原音轨） */
 async function sliceVideoStreamCopy(
   bins: FfmpegBins,
@@ -183,14 +170,14 @@ async function sliceVideoStreamCopy(
   );
 }
 
-/** 原生视频带音轨压缩：适配代理路由 15 MiB inline 上限，保留语音/音效让主模型原声听懂 */
-async function compressVideoWithAudio(
+/** 分段视觉分析默认输出无声 480p，原生附件可指定画质和 AAC 音轨。 */
+async function compressVideo(
   bins: FfmpegBins,
   path: string,
   out: string,
   segment: VideoSegment,
-  options: { hasAudio: boolean; maxHeight: number; crf: number; audioBitrate: string },
   signal?: AbortSignal,
+  options: { maxHeight: number; crf: number; audioBitrate?: string } = { maxHeight: COMPRESS_HEIGHT, crf: 30 },
 ): Promise<void> {
   await execFileAsync(
     bins.ffmpeg,
@@ -201,7 +188,7 @@ async function compressVideoWithAudio(
       '-t', String(segment.duration),
       '-vf', `scale=-2:min(${options.maxHeight}\\,ih)`,
       '-c:v', 'libx264', '-crf', String(options.crf), '-preset', 'ultrafast',
-      ...(options.hasAudio ? ['-c:a', 'aac', '-b:a', options.audioBitrate, '-ac', '1'] : ['-an']),
+      ...(options.audioBitrate ? ['-c:a', 'aac', '-b:a', options.audioBitrate, '-ac', '1'] : ['-an']),
       '-movflags', '+faststart',
       out,
     ],
@@ -249,15 +236,13 @@ async function prepareNativeVideoFile(
     ? `${prepared.info.bvid}-p${prepared.pageNo}${suffix}.mp4`
     : `${basename(path, extname(path)) || 'video'}${suffix}${coversWholeFile ? ext : '.mp4'}`;
   const segment: VideoSegment = { start: localStart, end: localEnd, duration: Math.max(0.1, localEnd - localStart) };
+  const save = (file: string, name: string) => saveLocalFileAttachment(attachments, file, {
+    maxBytes, displayName: name, verifySignature: true, signal,
+  });
 
   // 1. 整片直接附原文件（Files API 上限 2 GiB，代理上限 15 MiB）
   if (coversWholeFile && hasSupportedExt && fileSize <= maxBytes) {
-    const ref = await saveLocalFileAttachment(attachments, path, {
-      maxBytes,
-      displayName,
-      verifySignature: true,
-      signal,
-    });
+    const ref = await save(path, displayName);
     if (ref !== undefined) return { ref, transcoded: false };
   }
 
@@ -271,12 +256,7 @@ async function prepareNativeVideoFile(
       await sliceVideoStreamCopy(bins, path, sliced, segment, signal);
       const slicedInfo = await stat(sliced).catch(() => null);
       if (slicedInfo?.isFile() && slicedInfo.size > 0 && slicedInfo.size <= maxBytes) {
-        const ref = await saveLocalFileAttachment(attachments, sliced, {
-          maxBytes,
-          displayName: mp4DisplayName,
-          verifySignature: true,
-          signal,
-        });
+        const ref = await save(sliced, mp4DisplayName);
         if (ref !== undefined) return { ref, transcoded: false };
       }
     } catch (err) {
@@ -295,20 +275,14 @@ async function prepareNativeVideoFile(
     signal.throwIfAborted();
     const outPath = join(workDir, preset.name);
     try {
-      await compressVideoWithAudio(bins, path, outPath, segment, {
-        hasAudio,
+      await compressVideo(bins, path, outPath, segment, signal, {
         maxHeight: preset.maxHeight,
         crf: preset.crf,
-        audioBitrate: preset.audioBitrate,
-      }, signal);
+        audioBitrate: hasAudio ? preset.audioBitrate : undefined,
+      });
       const outInfo = await stat(outPath).catch(() => null);
       if (outInfo?.isFile() && outInfo.size > 0 && outInfo.size <= maxBytes) {
-        const ref = await saveLocalFileAttachment(attachments, outPath, {
-          maxBytes,
-          displayName: mp4DisplayName,
-          verifySignature: true,
-          signal,
-        });
+        const ref = await save(outPath, mp4DisplayName);
         if (ref !== undefined) return { ref, transcoded: true };
       }
     } catch (err) {

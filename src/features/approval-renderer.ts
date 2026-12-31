@@ -5,7 +5,7 @@
  */
 import type { InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
 import type { ApprovalRequest } from './approval-channel.ts';
-import { encodeButtonData } from './button-utils.ts';
+import { callbackButton } from './button-utils.ts';
 
 /** 把审批请求渲染成 QQ 文本（含被 gate 的命令回显） */
 export function buildApprovalText(request: ApprovalRequest, command?: string): string {
@@ -34,27 +34,11 @@ export function buildApprovalText(request: ApprovalRequest, command?: string): s
  * button_data 编码 `{"t":"approval","d":"allow"|"deny","n":nonce}`，由分发器解码。
  */
 export function buildApprovalKeyboard(nonce: string): InlineKeyboard {
-  const allow = {
-    id: 'approval-allow',
-    render_data: { label: '✅ 允许一次', visited_label: '✓ 已允许', style: 1 },
-    action: {
-      type: 1,
-      permission: { type: 2 },
-      click_limit: 1,
-      data: encodeButtonData({ t: 'approval', d: 'allow', n: nonce }),
-    },
-    group_id: 'approval',
-  };
-  const deny = {
-    id: 'approval-deny',
-    render_data: { label: '❌ 拒绝', visited_label: '✓ 已拒绝', style: 0 },
-    action: {
-      type: 1,
-      permission: { type: 2 },
-      click_limit: 1,
-      data: encodeButtonData({ t: 'approval', d: 'deny', n: nonce }),
-    },
-    group_id: 'approval',
-  };
-  return { content: { rows: [{ buttons: [allow, deny] }] } };
+  const buttons = [
+    callbackButton('approval-allow', '✅ 允许一次', 1, { t: 'approval', d: 'allow', n: nonce },
+      { group: 'approval', visited: '✓ 已允许' }),
+    callbackButton('approval-deny', '❌ 拒绝', 0, { t: 'approval', d: 'deny', n: nonce },
+      { group: 'approval', visited: '✓ 已拒绝' }),
+  ];
+  return { content: { rows: [{ buttons }] } };
 }

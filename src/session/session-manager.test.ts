@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { sessionSignal } from '../../tests/session-manager-harness.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../features/persona-store.ts';
 import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
@@ -86,6 +87,80 @@ function makeConfig(overrides: Partial<ImQQBotConfig> = {}): ImQQBotConfig {
   } as unknown as ImQQBotConfig;
 }
 
+function makeContext(services: Record<string, unknown> = {}): Context {
+  return {
+    on: vi.fn(() => () => {}),
+    get: vi.fn((name: string) => services[name]),
+    inject: vi.fn(),
+  } as unknown as Context;
+}
+
+function makeHandle(sessionId: string) {
+  return { agent: makeFakeAgent(sessionId), dispose: vi.fn(async () => {}) };
+}
+
+/** 同一用例重启可共享 ID 表，不共享每个实例自己的监听器、计时器或 mock。 */
+function bindSessions(manager: SessionManager, ids = new Map<string, string>()) {
+  const resolver = manager['modelResolver'];
+  vi.spyOn(resolver, 'getSessionId').mockImplementation(key => ids.get(key));
+  vi.spyOn(resolver, 'getEffectiveRoute').mockReturnValue({ provider: 'p', model: 'm' });
+  vi.spyOn(resolver, 'getResumeRoute').mockReturnValue({ provider: 'p', model: 'm' });
+  vi.spyOn(resolver, 'getExplicitRoute').mockReturnValue(undefined);
+  vi.spyOn(resolver, 'getPreset').mockReturnValue(undefined);
+  return vi.spyOn(resolver, 'setSessionId').mockImplementation((key, id) => { ids.set(key, id); });
+}
+
+function pendingGroupResume(peerId: string, dir: string, create: DshAgentRegistry['create']) {
+  const sessionId = derivedIdFor(`qqbot:app-test:group:${peerId}`);
+  const gate = sessionSignal();
+  const agents: DshAgentRegistry = {
+    get: vi.fn(() => undefined),
+    resume: vi.fn(async ({ resumeSessionId }) => {
+      if (resumeSessionId !== sessionId) throw new Error('not found');
+      await gate.promise;
+      return makeHandle(resumeSessionId);
+    }),
+    create,
+  };
+  const config = makeConfig();
+  config.access.groupAllow = [peerId];
+  const manager = new SessionManager(makeContext(), agents, config, makeLogger(), {
+    prefsPath: join(dir, 'empty.json'),
+    memoryDir: join(dir, 'memory'),
+  });
+  bindSessions(manager);
+  const next = vi.fn(async () => makeFakeAgent('fallback'));
+  return { manager, agents, sessionId, next, releaseResume: gate.resolve };
+}
+
+function saveSchedule(dir: string, peerId: string, task: {
+  id: string; title: string; prompt: string; rrule: string; scheduledAt: string;
+}) {
+  const home = join(dir, 'dsh');
+  mkdirSync(join(home, 'storages'), { recursive: true });
+  const target = { kind: 'session', sessionId: derivedIdFor(`qqbot:app-test:c2c:${peerId}`) };
+  const tasks = { [task.id]: { target, record: { ...task, kind: 'rrule' } } };
+  writeFileSync(join(home, 'storages', 'schedule.json'), JSON.stringify({ version: 2, tables: { tasks } }), 'utf8');
+  vi.stubEnv('DSH_HOME', home);
+}
+
+function inbound(senderId: string, content: string, messageId: string): MiddlewareContext {
+  return {
+    signal: new AbortController().signal,
+    message: {
+      rawEventType: 'C2C_MESSAGE_CREATE', kind: 'c2c', senderId, content, messageId, timestamp: new Date().toISOString(),
+    },
+    state: {},
+    bot: { sendMarkdown: vi.fn(async () => {}) },
+  } as unknown as MiddlewareContext;
+}
+
+async function firstFollowup(agents: DshAgentRegistry, creation: number) {
+  const { agent } = await vi.mocked(agents.create).mock.results[creation]!.value;
+  const msg = vi.mocked(agent.followup).mock.calls[0]?.[0] as { content: Array<{ text?: string }> };
+  return msg.content.map(c => c.text ?? '').join('\n');
+}
+
 describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent', () => {
   it('resolveScheduleAgent 接管本 bot 当前活跃 QQ 会话（含 model-prefs / 派生默认 ID），非活跃/旧人设/Web/孤儿会话放行 next()', async () => {
     const dir = makeTempDir('sm-resolve-');
@@ -124,18 +199,10 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
         resumedAgents.set(resumeSessionId, agent);
         return { agent, dispose: vi.fn(async () => {}) };
       }),
-      create: vi.fn(async ({ sessionId }) => {
-        const agent = makeFakeAgent(sessionId);
-        return { agent, dispose: vi.fn(async () => {}) };
-      }),
+      create: vi.fn(async ({ sessionId }) => makeHandle(sessionId)),
     };
 
-    const ctx = {
-      on: vi.fn(() => () => {}),
-      get: vi.fn(() => undefined),
-      inject: vi.fn(),
-    } as unknown as Context;
-
+    const ctx = makeContext();
     const config = makeConfig({ ownerOpenid: 'owner-1' });
     const logger = makeLogger();
     const manager = new SessionManager(ctx, agents, config, logger, { prefsPath, memoryDir: join(dir, 'memory') });
@@ -198,19 +265,17 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
   it('resolveScheduleAgent 对并发同 sessionId 唤醒做去重，只调用一次 agents.resume', async () => {
     const dir = makeTempDir('sm-concurrent-');
     const c2cDerivedSid = derivedIdFor('qqbot:app-test:c2c:owner-concurrent');
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; });
+    const { promise: gate, resolve: release } = sessionSignal();
 
     const agents: DshAgentRegistry = {
       get: vi.fn(() => undefined),
       resume: vi.fn(async ({ resumeSessionId }) => {
         await gate;
-        const agent = makeFakeAgent(resumeSessionId);
-        return { agent, dispose: vi.fn(async () => {}) };
+        return makeHandle(resumeSessionId);
       }),
       create: vi.fn(),
     };
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+    const ctx = makeContext();
     const manager = new SessionManager(ctx, agents, makeConfig({ ownerOpenid: 'owner-concurrent' }), makeLogger(), {
       prefsPath: join(dir, 'empty-prefs.json'),
       memoryDir: join(dir, 'memory'),
@@ -230,29 +295,12 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
 
   it('重启后从轻量持久化文件恢复待迁移队列，且 inbound 先 getOrCreate 再原地改绑', async () => {
     const dir = makeTempDir('sm-persist-');
-    const dshHome = join(dir, 'dsh');
-    mkdirSync(join(dshHome, 'storages'), { recursive: true });
-    const oldSessionId = derivedIdFor('qqbot:app-test:c2c:u1');
     const newSessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-    writeFileSync(join(dshHome, 'storages', 'schedule.json'), JSON.stringify({
-      version: 2,
-      tables: {
-        tasks: {
-          'sched-1': {
-            target: { kind: 'session', sessionId: oldSessionId },
-            record: {
-              id: 'sched-1',
-              kind: 'rrule',
-              title: '每日简报',
-              prompt: '整理新闻',
-              rrule: 'DTSTART;TZID=Asia/Shanghai:20260901T080000\nRRULE:FREQ=DAILY',
-              scheduledAt: '2026-12-05T00:00:00.000Z',
-            },
-          },
-        },
-      },
-    }), 'utf8');
-    vi.stubEnv('DSH_HOME', dshHome);
+    saveSchedule(dir, 'u1', {
+      id: 'sched-1', title: '每日简报', prompt: '整理新闻',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20260901T080000\nRRULE:FREQ=DAILY',
+      scheduledAt: '2026-12-05T00:00:00.000Z',
+    });
 
     const pendingFile = join(dir, 'pending-schedule-migrations.json');
     const prefsPath = join(dir, 'model-prefs.json');
@@ -268,11 +316,7 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
       return { id: req.id, target: req.patch.target };
     });
 
-    const ctx = {
-      on: vi.fn(() => () => {}),
-      get: vi.fn((name: string) => (name === 'schedule' ? { edit } : undefined)),
-      inject: vi.fn(),
-    } as unknown as Context;
+    const ctx = makeContext({ schedule: { edit } });
 
     const makeAgents = (): DshAgentRegistry => ({
       get: vi.fn(() => undefined),
@@ -280,63 +324,35 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
       create: vi.fn(async ({ sessionId }) => {
         order.push(`create:${sessionId}`);
         createdSessions.add(sessionId);
-        const agent = makeFakeAgent(sessionId);
-        return { agent, dispose: vi.fn(async () => {}) };
+        return makeHandle(sessionId);
       }),
     });
 
     const storedIds = new Map<string, string>();
-    const wireStubModelResolver = (mgr: SessionManager) => {
-      (mgr as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-        getSessionId: (k: string) => storedIds.get(k),
-        setSessionId: (k: string, id: string) => { storedIds.set(k, id); },
-        getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-        getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-        getExplicitRoute: () => undefined,
-        getPreset: () => undefined,
-      };
+    const boot = () => {
+      const agents = makeAgents();
+      const manager = new SessionManager(ctx, agents, makeConfig(), makeLogger(), {
+        pendingScheduleMigrationsFile: pendingFile, prefsPath,
+      });
+      bindSessions(manager, storedIds);
+      return { manager, agents };
     };
 
     // 实例 1：执行 /new（目标 newSessionId 尚未落盘，待迁移批次落盘到 pendingFile）
-    const manager1 = new SessionManager(ctx, makeAgents(), makeConfig(), makeLogger(), {
-      pendingScheduleMigrationsFile: pendingFile,
-      prefsPath,
-    });
-    wireStubModelResolver(manager1);
+    const { manager: manager1 } = boot();
     await manager1.remove('c2c', 'u1', newSessionId);
     expect(edit).not.toHaveBeenCalled();
     await manager1.disposeAll();
 
     // 模拟进程重启：新建实例 2 从 pendingFile 恢复队列
-    const agents2 = makeAgents();
-    const manager2 = new SessionManager(ctx, agents2, makeConfig(), makeLogger(), {
-      pendingScheduleMigrationsFile: pendingFile,
-      prefsPath,
-    });
-    wireStubModelResolver(manager2);
-
-    const mwCtx = {
-      signal: new AbortController().signal,
-      message: {
-        rawEventType: 'C2C_MESSAGE_CREATE',
-        kind: 'c2c',
-        senderId: 'u1',
-        content: '你好',
-        messageId: 'msg-1',
-        timestamp: new Date().toISOString(),
-      },
-      state: {},
-      bot: { sendMarkdown: vi.fn() },
-    } as unknown as MiddlewareContext;
-
+    const { manager: manager2, agents: agents2 } = boot();
+    const mwCtx = inbound('u1', '你好', 'msg-1');
     await handleInbound(mwCtx, manager2, makeConfig(), makeLogger());
 
     // 严格先 create 新会话，再 edit 改绑，且一次性成功不注入重建 hint
     expect(order).toEqual([`create:${newSessionId}`, `edit:${newSessionId}`]);
     expect(edit).toHaveBeenCalledTimes(1);
-    const createdAgent = (await vi.mocked(agents2.create).mock.results[0]!.value).agent as DshAgent;
-    const sentMsg = vi.mocked(createdAgent.followup).mock.calls[0]?.[0] as { content: Array<{ text?: string }> };
-    const sentText = sentMsg.content.map((c) => c.text ?? '').join('\n');
+    const sentText = await firstFollowup(agents2, 0);
     expect(sentText).toContain('你好');
     expect(sentText).not.toContain('[SCHEDULE MIGRATION AFTER SESSION SWITCH]');
 
@@ -345,74 +361,33 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
 
   it('inbound 在 getOrCreate 失败时不消费待迁移队列；改绑返回非抛错错误码时把兜底重建 hint 拼进用户消息', async () => {
     const dir = makeTempDir('sm-inbound-fallback-');
-    const dshHome = join(dir, 'dsh');
-    mkdirSync(join(dshHome, 'storages'), { recursive: true });
-    const oldSessionId = derivedIdFor('qqbot:app-test:c2c:u2');
     const newSessionId = 'cccccccc-dddd-4eee-8fff-000000000000';
-    writeFileSync(join(dshHome, 'storages', 'schedule.json'), JSON.stringify({
-      version: 2,
-      tables: {
-        tasks: {
-          'sched-conflict': {
-            target: { kind: 'session', sessionId: oldSessionId },
-            record: {
-              id: 'sched-conflict',
-              kind: 'rrule',
-              title: '每日巡检',
-              prompt: '检查服务状态',
-              rrule: 'DTSTART;TZID=Asia/Shanghai:20260901T090000\nRRULE:FREQ=DAILY',
-              scheduledAt: '2026-12-05T01:00:00.000Z',
-            },
-          },
-        },
-      },
-    }), 'utf8');
-    vi.stubEnv('DSH_HOME', dshHome);
+    saveSchedule(dir, 'u2', {
+      id: 'sched-conflict', title: '每日巡检', prompt: '检查服务状态',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20260901T090000\nRRULE:FREQ=DAILY',
+      scheduledAt: '2026-12-05T01:00:00.000Z',
+    });
 
     let failCreate = true;
     const edit = vi.fn(async ({ id }: { id: string }) => ({ id, code: 'schedule_conflict' }));
-    const ctx = {
-      on: vi.fn(() => () => {}),
-      get: vi.fn((name: string) => (name === 'schedule' ? { edit } : undefined)),
-      inject: vi.fn(),
-    } as unknown as Context;
+    const ctx = makeContext({ schedule: { edit } });
     const agents: DshAgentRegistry = {
       get: vi.fn(() => undefined),
       resume: vi.fn(async () => { throw new Error('not found'); }),
       create: vi.fn(async ({ sessionId }) => {
         if (failCreate) throw new Error('temporary host error');
-        return { agent: makeFakeAgent(sessionId), dispose: vi.fn(async () => {}) };
+        return makeHandle(sessionId);
       }),
     };
     const manager = new SessionManager(ctx, agents, makeConfig(), makeLogger(), {
       pendingScheduleMigrationsFile: join(dir, 'pending.json'),
       prefsPath: join(dir, 'prefs.json'),
     });
-    const storedIds = new Map<string, string>();
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => storedIds.get(k),
-      setSessionId: (k: string, id: string) => { storedIds.set(k, id); },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
+    bindSessions(manager);
 
     await manager.remove('c2c', 'u2', newSessionId);
 
-    const makeMwCtx = () => ({
-      signal: new AbortController().signal,
-      message: {
-        rawEventType: 'C2C_MESSAGE_CREATE',
-        kind: 'c2c',
-        senderId: 'u2',
-        content: '在吗',
-        messageId: 'msg-2',
-        timestamp: new Date().toISOString(),
-      },
-      state: {},
-      bot: { sendMarkdown: vi.fn(async () => {}) },
-    } as unknown as MiddlewareContext);
+    const makeMwCtx = () => inbound('u2', '在吗', 'msg-2');
 
     // 第一次入站 getOrCreate 失败：不能消费待迁移队列，也不调用 schedule.edit
     await handleInbound(makeMwCtx(), manager, makeConfig(), makeLogger());
@@ -422,9 +397,7 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     failCreate = false;
     await handleInbound(makeMwCtx(), manager, makeConfig(), makeLogger());
     expect(edit).toHaveBeenCalledTimes(1);
-    const createdAgent = (await vi.mocked(agents.create).mock.results[1]!.value).agent as DshAgent;
-    const sentMsg = vi.mocked(createdAgent.followup).mock.calls[0]?.[0] as { content: Array<{ text?: string }> };
-    const sentText = sentMsg.content.map((c) => c.text ?? '').join('\n');
+    const sentText = await firstFollowup(agents, 1);
     expect(sentText).toContain('[SCHEDULE MIGRATION AFTER SESSION SWITCH]');
     expect(sentText).toContain('每日巡检');
     expect(sentText).toContain('DTSTART;TZID=Asia/Shanghai:20260901T090000\\nRRULE:FREQ=DAILY');
@@ -468,11 +441,7 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
         };
       }),
     };
-    const ctx = {
-      on: vi.fn(() => () => {}),
-      get: vi.fn((name: string) => (name === 'sessionPersistence' ? persistence : undefined)),
-      inject: vi.fn(),
-    } as unknown as Context;
+    const ctx = makeContext({ sessionPersistence: persistence });
     const manager = new SessionManager(ctx, agents, makeConfig(), makeLogger(), {
       prefsPath: join(dir, 'empty.json'),
     });
@@ -517,7 +486,7 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
       directSessions: {},
     }), 'utf8');
 
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+    const ctx = makeContext();
     const agents: DshAgentRegistry = { get: vi.fn(() => undefined), resume: vi.fn(), create: vi.fn() };
     const manager = new SessionManager(ctx, agents, makeConfig({ ownerOpenid: 'u-owner' }), makeLogger(), {
       prefsPath,
@@ -549,39 +518,10 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
 
   it('并发竞态：schedule/resolve-agent 恢复期间执行 /new 不回滚新会话，也不覆盖并发写入的不同会话', async () => {
     const dir = makeTempDir('sm-race-remove-');
-    const oldSid = derivedIdFor('qqbot:app-test:group:g-race');
     const newSid = '99999999-8888-4777-8666-555555555555';
-    let releaseResume!: () => void;
-    const resumeGate = new Promise<void>((r) => { releaseResume = r; });
-
-    const agents: DshAgentRegistry = {
-      get: vi.fn(() => undefined),
-      resume: vi.fn(async ({ resumeSessionId }) => {
-        if (resumeSessionId === oldSid) await resumeGate;
-        else throw new Error('not found');
-        return { agent: makeFakeAgent(resumeSessionId), dispose: vi.fn(async () => {}) };
-      }),
-      create: vi.fn(async ({ sessionId }) => ({
-        agent: makeFakeAgent(sessionId),
-        dispose: vi.fn(async () => {}),
-      })),
-    };
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
-    const manager = new SessionManager(ctx, agents, makeConfig({ access: { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: ['g-race'] } }), makeLogger(), {
-      prefsPath: join(dir, 'empty.json'),
-      memoryDir: join(dir, 'memory'),
-    });
-    const storedIds = new Map<string, string>();
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => storedIds.get(k),
-      setSessionId: (k: string, id: string) => { storedIds.set(k, id); },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
-
-    const next = vi.fn(async () => makeFakeAgent('fallback'));
+    const { manager, agents, sessionId: oldSid, next, releaseResume } = pendingGroupResume(
+      'g-race', dir, vi.fn(async ({ sessionId }) => makeHandle(sessionId)),
+    );
     const resolving = manager.resolveScheduleAgent(oldSid, next);
     await vi.waitFor(() => expect(agents.resume).toHaveBeenCalledTimes(1));
 
@@ -606,34 +546,9 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
 
   it('并发竞态：schedule/resolve-agent 恢复期间收到同 peer 入站 getOrCreate，等待并复用同一会话不触发重复 resume/换新 UUID', async () => {
     const dir = makeTempDir('sm-race-inbound-');
-    const activeSid = derivedIdFor('qqbot:app-test:group:g-sync');
-    let releaseResume!: () => void;
-    const resumeGate = new Promise<void>((r) => { releaseResume = r; });
-
-    const agents: DshAgentRegistry = {
-      get: vi.fn(() => undefined),
-      resume: vi.fn(async ({ resumeSessionId }) => {
-        await resumeGate;
-        return { agent: makeFakeAgent(resumeSessionId), dispose: vi.fn(async () => {}) };
-      }),
-      create: vi.fn(async () => { throw new Error('should not create'); }),
-    };
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
-    const manager = new SessionManager(ctx, agents, makeConfig({ access: { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: ['g-sync'] } }), makeLogger(), {
-      prefsPath: join(dir, 'empty.json'),
-      memoryDir: join(dir, 'memory'),
-    });
-    const storedIds = new Map<string, string>();
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => storedIds.get(k),
-      setSessionId: (k: string, id: string) => { storedIds.set(k, id); },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
-
-    const next = vi.fn(async () => makeFakeAgent('fallback'));
+    const { manager, agents, sessionId: activeSid, next, releaseResume } = pendingGroupResume(
+      'g-sync', dir, vi.fn(async () => { throw new Error('should not create'); }),
+    );
     const pSchedule = manager.resolveScheduleAgent(activeSid, next);
     await vi.waitFor(() => expect(agents.resume).toHaveBeenCalledTimes(1));
 
@@ -663,31 +578,19 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
       get: vi.fn(() => undefined),
       resume: vi.fn(async ({ resumeSessionId }) => {
         if (resumeSessionId === legacyGroupSid) {
-          return { agent: makeFakeAgent(resumeSessionId), dispose: vi.fn(async () => {}) };
+          return makeHandle(resumeSessionId);
         }
         throw new Error('not found');
       }),
-      create: vi.fn(async ({ sessionId }) => ({
-        agent: makeFakeAgent(sessionId),
-        dispose: vi.fn(async () => {}),
-      })),
+      create: vi.fn(async ({ sessionId }) => makeHandle(sessionId)),
     };
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+    const ctx = makeContext();
     const config = makeConfig({ access: { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] } });
     const manager = new SessionManager(ctx, agents, config, makeLogger(), {
       prefsPath: join(dir, 'prefs.json'),
       memoryDir: memDir,
     });
-    const persisted = new Map<string, string>();
-    const setSessionId = vi.fn((k: string, id: string) => { persisted.set(k, id); });
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => persisted.get(k),
-      setSessionId,
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
+    const setSessionId = bindSessions(manager);
 
     // 1. 开放模式首次打开私聊会话：自动把派生默认 ID 写入 prefs，防止重启后失联
     const rec = await manager.getOrCreate('c2c', 'open_user_1', 'open_user_1', { scope: 'c2c', targetId: 'open_user_1', msgId: 'm1' });
@@ -713,8 +616,7 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
 describe('SessionManager 写句柄保护、归档检测与入站提示去重', () => {
   it('空闲回收释放句柄期间，新消息先等待释放完成再 resume，绝不撞写句柄或回退 create', async () => {
     const dir = makeTempDir('sm-evict-wait-');
-    let finishDispose!: () => void;
-    const disposeGate = new Promise<void>((r) => { finishDispose = r; });
+    const { promise: disposeGate, resolve: finishDispose } = sessionSignal();
     const dispose = vi.fn(() => disposeGate);
     const createdAgent = makeFakeAgent('sess-evict');
     const resumedAgent = makeFakeAgent('sess-evict');
@@ -726,20 +628,12 @@ describe('SessionManager 写句柄保护、归档检测与入站提示去重', (
         .mockResolvedValueOnce({ agent: resumedAgent, dispose: vi.fn(async () => {}) }),
       create: vi.fn(async () => ({ agent: createdAgent, dispose })),
     };
-    const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+    const ctx = makeContext();
     const manager = new SessionManager(ctx, agents, makeConfig({ sessionIdleTimeout: 60_000 }), makeLogger(), {
       prefsPath: join(dir, 'prefs.json'),
       memoryDir: join(dir, 'memory'),
     });
-    const persisted = new Map<string, string>();
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => persisted.get(k),
-      setSessionId: (k: string, id: string) => { persisted.set(k, id); },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => ({ provider: 'p', model: 'm' }),
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
+    bindSessions(manager);
 
     const rec1 = await manager.getOrCreate('c2c', 'u-evict', 'u-evict', { scope: 'c2c', targetId: 'u-evict', msgId: 'm1' });
     rec1.lastActivity = Date.now() - 120_000;
@@ -775,7 +669,7 @@ describe('SessionManager 写句柄保护、归档检测与入站提示去重', (
         .mockRejectedValueOnce(ownedErr)
         .mockResolvedValueOnce({ agent: recoveredAgent, dispose: vi.fn(async () => {}) });
       const createTransient = vi.fn();
-      const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+      const ctx = makeContext();
       const mgr1 = new SessionManager(
         ctx,
         { get: vi.fn(() => undefined), resume: resumeTransient, create: createTransient },
@@ -840,16 +734,12 @@ describe('SessionManager 写句柄保护、归档检测与入站提示去重', (
     const dir = makeTempDir('sm-archived-');
     const archivedIds = new Set<string>(['sess-arch-1']);
     const unarchiveSession = vi.fn(async (sid: string) => { archivedIds.delete(sid); });
-    const ctx = {
-      on: vi.fn(() => () => {}),
-      get: vi.fn((name: string) => (name === 'workspaceRegistry'
-        ? { get archivedSessionIds() { return [...archivedIds]; }, unarchiveSession }
-        : undefined)),
-      inject: vi.fn(),
-    } as unknown as Context;
+    const ctx = makeContext({
+      workspaceRegistry: { get archivedSessionIds() { return [...archivedIds]; }, unarchiveSession },
+    });
     const agents: DshAgentRegistry = {
       get: vi.fn(() => undefined),
-      resume: vi.fn(async ({ resumeSessionId }) => ({ agent: makeFakeAgent(resumeSessionId), dispose: vi.fn(async () => {}) })),
+      resume: vi.fn(async ({ resumeSessionId }) => makeHandle(resumeSessionId)),
       create: vi.fn(),
     };
     const manager = new SessionManager(ctx, agents, makeConfig(), makeLogger(), {
@@ -857,14 +747,8 @@ describe('SessionManager 写句柄保护、归档检测与入站提示去重', (
       memoryDir: join(dir, 'memory'),
     });
     const stored = new Map<string, string>([['qqbot:app-test:c2c:u-arch', 'sess-arch-1']]);
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      getSessionId: (k: string) => stored.get(k),
-      setSessionId: (k: string, id: string) => { stored.set(k, id); },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }),
-      getResumeRoute: () => undefined,
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
+    bindSessions(manager, stored);
+    vi.mocked(manager['modelResolver'].getResumeRoute).mockReturnValue(undefined);
 
     // 1. 归档时 getOrCreate 直接抛 SessionArchivedError，不碰 agents.resume/create
     await expect(
@@ -894,7 +778,7 @@ describe('SessionManager 写句柄保护、归档检测与入站提示去重', (
     vi.useFakeTimers();
     try {
       const dir = makeTempDir('sm-inbound-err-');
-      const ctx = { on: vi.fn(() => () => {}), get: vi.fn(() => undefined), inject: vi.fn() } as unknown as Context;
+      const ctx = makeContext();
       const manager = new SessionManager(
         ctx,
         { get: vi.fn(), resume: vi.fn(), create: vi.fn() },

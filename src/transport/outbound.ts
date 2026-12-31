@@ -111,7 +111,7 @@ class OutboundRouter {
   private readonly publishedTurns = new Set<string>();
 
   public armSilentCapture(sessionId: string): Promise<SilentCaptureResult> {
-    if (this.silentCaptures.has(sessionId) || this.drainingSilentCaptures.has(sessionId)) {
+    if (this.isSilentCapturing(sessionId)) {
       throw new Error('Silent capture already armed for session');
     }
     if (this.mediaReviews.has(sessionId) || this.buffers.has(sessionId) || this.publishedTurns.has(sessionId)) {
@@ -122,14 +122,18 @@ class OutboundRouter {
     });
   }
 
+  /** 静默捕获结束或排空时，同时丢弃尚未落地的流式输出。 */
+  private discardStream(sessionId: string): void {
+    this.streamAttempts.delete(sessionId);
+    this.buffers.get(sessionId)?.cancel();
+    this.buffers.delete(sessionId);
+  }
+
   public clearSilentCapture(sessionId: string): void {
     const capture = this.silentCaptures.get(sessionId);
     if (capture === undefined) return;
     this.silentCaptures.delete(sessionId);
-    this.streamAttempts.delete(sessionId);
-    const pending = this.buffers.get(sessionId);
-    pending?.cancel();
-    this.buffers.delete(sessionId);
+    this.discardStream(sessionId);
     if (this.manager.findBySessionId(sessionId)?.agent?.status === 'running') {
       this.drainingSilentCaptures.add(sessionId);
     }
@@ -181,28 +185,14 @@ class OutboundRouter {
   private readonly turnReplies = new Map<string, string[]>();
   /** 每会话本轮调用过的工具名（按顺序去重），turn/end 汇总给笔记相关性打分 */
   private readonly turnTools = new Map<string, string[]>();
-  private readonly manager: SessionManager;
-  private readonly bot: QQBotSender;
-  private readonly config: ImQQBotConfig;
-  private readonly logger: Logger;
-  private readonly toolsRegistry: ToolsRegistryLike | undefined;
-  private readonly stickerStore: StickerStore | undefined;
-
   public constructor(
-    manager: SessionManager,
-    bot: QQBotSender,
-    config: ImQQBotConfig,
-    logger: Logger,
-    toolsRegistry: ToolsRegistryLike | undefined,
-    stickerStore?: StickerStore,
-  ) {
-    this.manager = manager;
-    this.bot = bot;
-    this.config = config;
-    this.logger = logger;
-    this.toolsRegistry = toolsRegistry;
-    this.stickerStore = stickerStore;
-  }
+    private readonly manager: SessionManager,
+    private readonly bot: QQBotSender,
+    private readonly config: ImQQBotConfig,
+    private readonly logger: Logger,
+    private readonly toolsRegistry: ToolsRegistryLike | undefined,
+    private readonly stickerStore?: StickerStore,
+  ) {}
 
   /** 事件分发入口 */
   public route(session: SessionLike, raw: RawSessionEvent): void {
@@ -285,7 +275,7 @@ class OutboundRouter {
     let buffer = this.buffers.get(sessionId);
     if (buffer === undefined) {
       // 持有本轮 caption 列表的引用：flush 可能晚于 turn/end 清理才执行
-      const captions = this.captionsOf(sessionId);
+      const captions = this.turnList(this.captions, sessionId);
       buffer = new OutboundBuffer(
         record,
         this.bot,
@@ -381,7 +371,7 @@ class OutboundRouter {
     }
     this.recordTurnReply(sessionId, fullText);
 
-    void this.send(record, fullText, 'sendMarkdown', this.captionsOf(sessionId));
+    void this.send(record, fullText, 'sendMarkdown', this.turnList(this.captions, sessionId));
     this.buffers.delete(sessionId);
   }
 
@@ -399,35 +389,29 @@ class OutboundRouter {
   private recordTurnReply(sessionId: string, rawText: string): void {
     const cleaned = stripCaptionEcho(sanitizePseudoToolText(rawText), this.captions.get(sessionId) ?? []).trim();
     if (!cleaned || isBlankReply(cleaned)) return;
-    let list = this.turnReplies.get(sessionId);
-    if (list === undefined) {
-      list = [];
-      this.turnReplies.set(sessionId, list);
-    }
-    list.push(cleaned);
+    this.turnList(this.turnReplies, sessionId).push(cleaned);
   }
 
-  /** 取本轮 caption 列表（不存在则创建；同一轮内始终是同一个数组） */
-  private captionsOf(sessionId: string): string[] {
-    let list = this.captions.get(sessionId);
+  /** 同一轮内保持数组引用，已排队的发送在 turn/end 清理后仍能读取本轮配文。 */
+  private turnList(map: Map<string, string[]>, sessionId: string): string[] {
+    let list = map.get(sessionId);
     if (list === undefined) {
       list = [];
-      this.captions.set(sessionId, list);
+      map.set(sessionId, list);
     }
     return list;
   }
 
   public recordSentCaption(sessionId: string, caption: string): void {
     if (this.isSilentCapturing(sessionId)) return;
-    const captions = this.captionsOf(sessionId);
+    const captions = this.turnList(this.captions, sessionId);
     if (!captions.includes(caption)) captions.push(caption);
     this.recordTool(sessionId, SEND_FILE_TOOL_NAME);
   }
 
   private recordTool(sessionId: string, name: string): void {
-    const tools = this.turnTools.get(sessionId) ?? [];
+    const tools = this.turnList(this.turnTools, sessionId);
     if (!tools.includes(name)) tools.push(name);
-    this.turnTools.set(sessionId, tools);
   }
 
   /** 工具调用：仅记录，不发送（避免刷屏，等待结果） */
@@ -488,10 +472,7 @@ class OutboundRouter {
     }
 
     if (this.drainingSilentCaptures.delete(sessionId)) {
-      this.streamAttempts.delete(sessionId);
-      const pending = this.buffers.get(sessionId);
-      pending?.cancel();
-      this.buffers.delete(sessionId);
+      this.discardStream(sessionId);
       this.logger.debug(`im-qqbot: turn/end (draining silent-capture) sessionId=${sessionId}`);
       return;
     }
@@ -499,10 +480,7 @@ class OutboundRouter {
     const capture = this.silentCaptures.get(sessionId);
     if (capture !== undefined) {
       this.silentCaptures.delete(sessionId);
-      this.streamAttempts.delete(sessionId);
-      const pending = this.buffers.get(sessionId);
-      pending?.cancel();
-      this.buffers.delete(sessionId);
+      this.discardStream(sessionId);
       const text = capture.texts.join('\n').trim();
       const error = extractSilentCaptureError(event.reason);
       if (error !== undefined) {
@@ -525,7 +503,7 @@ class OutboundRouter {
       const deliveryRecord = { ...record, replyTarget: { ...record.replyTarget } };
       for (const text of review.finish()) {
         this.recordTurnReply(sessionId, text);
-        void this.send(deliveryRecord, text, 'sendMarkdown', this.captionsOf(sessionId));
+        void this.send(deliveryRecord, text, 'sendMarkdown', this.turnList(this.captions, sessionId));
       }
     }
     this.publishedTurns.delete(sessionId);

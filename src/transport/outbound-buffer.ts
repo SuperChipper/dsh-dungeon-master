@@ -30,31 +30,19 @@ export class OutboundBuffer {
   private buffer = '';
   private flushing = false;
   private readonly writer: StreamingWriter | null;
-  private readonly record: SessionRecord;
-  private readonly bot: QQBotSender;
-  private readonly limit: number;
-  private readonly logger: Logger;
-  /** 最终文本的兜底处理：剔除伪工具调用并补执行（只在 flush 调用一次） */
-  private readonly salvage: (text: string) => string;
-  /** 静态发送失败时只交出已清洗、未确认的后缀 */
-  private readonly onUndelivered: ((text: string) => void) | undefined;
 
   public constructor(
-    record: SessionRecord,
-    bot: QQBotSender,
-    limit: number,
-    logger: Logger,
+    private readonly record: SessionRecord,
+    private readonly bot: QQBotSender,
+    private readonly limit: number,
+    private readonly logger: Logger,
     streamingEnabled: boolean,
-    salvage: (text: string) => string = (text) => text,
+    /** 剔除伪工具调用并补执行，只在 flush 调用一次。 */
+    private readonly salvage: (text: string) => string = (text) => text,
     sanitize: (text: string) => string = (text) => text,
-    onUndelivered?: (text: string) => void,
+    /** 仅返回已清洗、未确认的后缀。 */
+    private readonly onUndelivered?: (text: string) => void,
   ) {
-    this.record = record;
-    this.bot = bot;
-    this.limit = limit;
-    this.logger = logger;
-    this.salvage = salvage;
-    this.onUndelivered = onUndelivered;
     this.writer = streamingEnabled
       ? new StreamingWriter({ bot, target: record.replyTarget, logger, throttleMs: STREAM_THROTTLE_MS, sanitize })
       : null;

@@ -6,7 +6,7 @@
 import type { CommandDeps, CategorizedCommand } from './types.ts';
 import type { ReplyTarget } from '../types.ts';
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.ts';
-import { isPrivilegedSender } from '../shared/permissions.ts';
+import { authorizeSetting, isPrivilegedSender } from '../shared/permissions.ts';
 import { formatEffortCard, formatEffortChangeOutcome } from '../features/effort-switch.ts';
 
 const RESET_TOKENS = new Set(['reset', 'default', 'clear', 'auto', '默认', '重置']);
@@ -16,12 +16,7 @@ export function effortCommand({ manager, config }: CommandDeps): CategorizedComm
     name: ['effort', 'think', 'reasoning'],
     category: 'agent',
     description: '查看或切换推理强度（用法: /effort [档位|reset]）',
-    authorized: (ctx) => {
-      const raw = (ctx.command?.raw ?? '').trim();
-      if (raw === '') return true;
-      return isPrivilegedSender(ctx.message.senderId, config)
-        || '⚠️ 只有 bot 主人或管理员可以修改推理强度。';
-    },
+    authorized: authorizeSetting(config, '⚠️ 只有 bot 主人或管理员可以修改推理强度。'),
     handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
       const arg = (cmdCtx.command?.raw ?? '').trim();
@@ -39,8 +34,7 @@ export function effortCommand({ manager, config }: CommandDeps): CategorizedComm
         }
         const snapshot = await manager.inspectReasoningEffort(scope, peerId);
         const canManage = isPrivilegedSender(cmdCtx.message.senderId, config);
-        await sendMarkdownChunked(cmdCtx, formatEffortCard(snapshot, canManage, false), config.textChunkLimit);
-        return { kind: 'noop' as const };
+        return sendMarkdownChunked(cmdCtx, formatEffortCard(snapshot, canManage, false), config.textChunkLimit);
       }
 
       const nextEffort = RESET_TOKENS.has(arg.toLowerCase()) || RESET_TOKENS.has(arg) ? undefined : arg;

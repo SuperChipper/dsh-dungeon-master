@@ -116,7 +116,7 @@ interface PendingEntry {
   reject: (err: Error) => void;
   onAbort?: () => void;
   timer?: ReturnType<typeof setTimeout>;
-  /** 当前正在问的问题在 request.questions 的下标 */
+  /** 首题尚在投递时为 -1，允许撤销但不接收答案。 */
   index: number;
   /** 已收集的答案 */
   collected: UserQuestionAnswer[];
@@ -126,22 +126,13 @@ export class QuestionChannel {
   private readonly pending = new Map<string, PendingEntry>();
   private disposeListener?: () => unknown;
   private uninstalled = false;
-  private readonly manager: QuestionChannelManagerLike;
-  private readonly sender: QuestionChannelSenderLike;
-  private readonly config: QuestionChannelConfigLike;
-  private readonly logger: Logger;
 
   public constructor(
-    manager: QuestionChannelManagerLike,
-    sender: QuestionChannelSenderLike,
-    config: QuestionChannelConfigLike,
-    logger: Logger,
-  ) {
-    this.manager = manager;
-    this.sender = sender;
-    this.config = config;
-    this.logger = logger;
-  }
+    private readonly manager: QuestionChannelManagerLike,
+    private readonly sender: QuestionChannelSenderLike,
+    private readonly config: QuestionChannelConfigLike,
+    private readonly logger: Logger,
+  ) {}
 
   /**
    * 注册 user-questions/request waterfall answerer：QQ 会话与宿主（桌面/Web）race，其余 next()。
@@ -169,7 +160,7 @@ export class QuestionChannel {
   }
 
   public hasPending(sessionKey: string): boolean {
-    return this.pending.has(sessionKey);
+    return (this.pending.get(sessionKey)?.index ?? -1) >= 0;
   }
 
   /** 会话回收时清理其待答问题，避免 pending 悬挂导致 Promise 与闭包泄漏 */
@@ -224,11 +215,10 @@ export class QuestionChannel {
   private async askViaQQ(
     record: QuestionSessionRecordLike,
     request: UserQuestionRequest,
-    isCancelled?: () => boolean,
   ): Promise<UserQuestionResult> {
     const key = record.sessionKey;
     // 会话回收/取消可能在发送前发生：signal 已 abort 则直接失败，避免悬挂
-    if (request.signal?.aborted || this.uninstalled || isCancelled?.()) {
+    if (request.signal?.aborted || this.uninstalled) {
       throw new QuestionChannelError('ask_user_question was aborted before delivery', ASK_ABORTED);
     }
     // 同会话已有待答问题（理论上不会发生：回合阻塞在第一个问题上）→ 拒绝旧的
@@ -237,32 +227,29 @@ export class QuestionChannel {
     const first = request.questions[0];
     if (!first) throw new Error('ask_user_question with empty questions');
 
-    await this.sendQuestion(record, first);
-
-    if (request.signal?.aborted || this.uninstalled || isCancelled?.()) {
-      throw new QuestionChannelError(
-        this.uninstalled
-          ? 'QQ question channel was unloaded before the user answered'
-          : 'ask_user_question was aborted before delivery',
-        ASK_ABORTED,
-      );
-    }
-
     return new Promise<UserQuestionResult>((resolve, reject) => {
-      const entry: PendingEntry = { record, request, resolve, reject, index: 0, collected: [] };
-      if (request.signal) {
-        const onAbort = (): void => {
-          if (this.pending.get(key) !== entry) return;
-          this.dismissPending(key, 'ask_user_question was aborted before the user answered');
-        };
-        entry.onAbort = onAbort;
-        request.signal.addEventListener('abort', onAbort, { once: true });
-      }
-      this.dismissPending(key, 'superseded by a new question');
-      entry.timer = setTimeout(() => this.onTimeout(key), this.config.askTimeoutMs);
+      const entry: PendingEntry = { record, request, resolve, reject, index: -1, collected: [] };
       this.pending.set(key, entry);
-      this.logger.info(`im-qqbot: question sent to QQ, waiting for answer key=${key}`);
+      if (request.signal) {
+        entry.onAbort = () => this.dismissPending(key, 'ask_user_question was aborted before the user answered', request);
+        request.signal.addEventListener('abort', entry.onAbort, { once: true });
+      }
+      void this.deliver(entry, key, first);
     });
+  }
+
+  private async deliver(entry: PendingEntry, key: string, question: UserQuestion): Promise<void> {
+    try {
+      await this.sendQuestion(entry.record, question);
+      if (this.pending.get(key) !== entry || entry.index !== -1) return;
+      entry.index = 0;
+      this.resetTimer(entry, key);
+      this.logger.info(`im-qqbot: question sent to QQ, waiting for answer key=${key}`);
+    } catch (err) {
+      if (this.pending.get(key) !== entry) return;
+      this.release(key, entry);
+      entry.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /** 推进状态机：收集答案 → 有下一题则发送，否则 resolve 全部答案 */
@@ -273,19 +260,11 @@ export class QuestionChannel {
     if (entry.index < entry.request.questions.length) {
       const next = entry.request.questions[entry.index]!;
       this.resetTimer(entry, key);
-      void this.sendQuestion(entry.record, next).catch((err) => {
-        if (this.pending.get(key) !== entry) return;
-        this.pending.delete(key);
-        this.clearTimer(entry);
-        this.removeAbort(entry);
-        entry.reject(err instanceof Error ? err : new Error(String(err)));
-      });
+      void this.deliver(entry, key, next);
       return;
     }
 
-    this.pending.delete(key);
-    this.clearTimer(entry);
-    this.removeAbort(entry);
+    this.release(key, entry);
     this.logger.info(`im-qqbot: question answered via QQ key=${key}`);
     entry.resolve({ answers: entry.collected });
   }
@@ -367,40 +346,35 @@ export class QuestionChannel {
     request.signal = question.signal;
 
     const key = record.sessionKey;
-    let imAvailable = true;
-    let hasNativeError = false;
-    let nativeError: unknown;
-    let raceSettled = false;
-    const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
-    const imPromise = this.askViaQQ(record, request, () => raceSettled).then(
-      (value) => value,
+    // 普通投递失败时改等原始宿主请求。宿主也失败则沿用宿主的错误。
+    const delivery = this.askViaQQ(record, request);
+    const native = Promise.resolve().then(() => next());
+    let answeredByIm = false;
+    let deliveryFailed = false;
+    const im = delivery.then(
+      answer => { answeredByIm = true; return answer; },
       (err: unknown) => {
         if (err instanceof QuestionChannelError) throw err;
-        imAvailable = false;
-        if (hasNativeError) throw nativeError;
-        return new Promise<UserQuestionResult>(() => {});
+        deliveryFailed = true;
+        return native;
       },
     );
-    const native = Promise.resolve().then(() => next()).catch((err: unknown) => {
-      hasNativeError = true;
-      nativeError = err;
-      if (!imAvailable) throw err;
-      const code = (err as { code?: string } | null | undefined)?.code;
-      if (code !== 'NO_PROVIDER' && code !== 'ASK_ABORTED') {
-        this.logger.warn(`im-qqbot: host question answerer failed, waiting for QQ answer: ${errorText(err)}`);
+    const host = native.catch((err: unknown) => {
+      const code = (err as { code?: string } | null)?.code;
+      if (!deliveryFailed && code !== 'NO_PROVIDER' && code !== 'ASK_ABORTED') {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`im-qqbot: host question answerer failed, waiting for QQ answer: ${message}`);
       }
-      return new Promise<UserQuestionResult>(() => {});
+      return im;
     });
 
-    let answeredByIm = false;
     try {
-      return await Promise.race([
-        native,
-        imPromise.then((value) => { answeredByIm = true; return value; }),
-      ]);
+      return await Promise.race([host, im]);
+    } catch (err) {
+      // 超时、回收、换题及卸载也须撤销宿主卡片，不能中止外层回合。
+      if (err instanceof QuestionChannelError) question.abort(err);
+      throw err;
     } finally {
-      raceSettled = true;
       this.dismissPending(key, 'another client answered this question', request);
       turnSignal?.removeEventListener('abort', forwardAbort);
       if (answeredByIm) {
@@ -414,9 +388,7 @@ export class QuestionChannel {
     const entry = this.pending.get(key);
     if (!entry) return;
     if (expectedRequest !== undefined && entry.request !== expectedRequest) return;
-    this.pending.delete(key);
-    this.clearTimer(entry);
-    this.removeAbort(entry);
+    this.release(key, entry);
     entry.reject(new QuestionChannelError(reason, ASK_ABORTED));
   }
 
@@ -425,15 +397,9 @@ export class QuestionChannel {
     entry.timer = setTimeout(() => this.onTimeout(key), this.config.askTimeoutMs);
   }
 
-  private clearTimer(entry: PendingEntry): void {
+  private release(key: string, entry: PendingEntry): void {
+    this.pending.delete(key);
     if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = undefined;
-  }
-
-  private removeAbort(entry: PendingEntry): void {
-    if (entry.onAbort && entry.request.signal) {
-      entry.request.signal.removeEventListener('abort', entry.onAbort);
-    }
-    entry.onAbort = undefined;
+    if (entry.onAbort) entry.request.signal?.removeEventListener('abort', entry.onAbort);
   }
 }

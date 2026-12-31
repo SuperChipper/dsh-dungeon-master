@@ -53,6 +53,13 @@ function fakeBot() {
   };
 }
 
+function attachedBot() {
+  const sdk = fakeBot();
+  const status = createConnectionStatus();
+  status.attach(sdk.bot);
+  return { sdk, status };
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(1_000_000);
@@ -78,9 +85,7 @@ describe('connection status', () => {
   });
 
   it('a recoverable drop counts the attempt, records the reason and hides the stale ping', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.setPing(30);
     sdk.transition('connected');
@@ -105,9 +110,7 @@ describe('connection status', () => {
   });
 
   it('recovering opens a fresh segment: counters and reason reset, the stale ping stays hidden', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connected');
     sdk.setPing(30);
     expect(status.get()).toEqual({ state: 'connected', since: 1_000_000, ping: 30 });
@@ -126,9 +129,7 @@ describe('connection status', () => {
   });
 
   it('giving up keeps the outage origin and says why', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
 
@@ -164,17 +165,13 @@ describe('connection status', () => {
   });
 
   it('reads the SDK value even when a transition was not observed through the event', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.silentTransition('connected');
     expect(status.get().state).toBe('connected');
   });
 
   it('a disconnected event arriving after recovery does not pollute the online state', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.silentTransition('connected');
     expect(status.get().state).toBe('connected');
     sdk.lateDisconnect({ code: 1000, reason: '', willReconnect: true });
@@ -182,9 +179,7 @@ describe('connection status', () => {
   });
 
   it('a network outage keeps counting: attempts that fail before a socket exists only emit error', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
 
@@ -208,9 +203,7 @@ describe('connection status', () => {
   });
 
   it('an error immediately followed by a close is one failed attempt, not two', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
     sdk.disconnect({ code: 1000, reason: '', willReconnect: true });
@@ -232,9 +225,7 @@ describe('connection status', () => {
   });
 
   it('an error that arrives long before the close is not merged into it', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
     sdk.disconnect({ code: 1000, reason: '', willReconnect: true });
@@ -248,9 +239,7 @@ describe('connection status', () => {
   });
 
   it('errors outside an outage do not count', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
 
@@ -268,9 +257,7 @@ describe('connection status', () => {
   });
 
   it('a rejected start() lands on disconnected with the failure reason, clipped to one line', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     // SDK：启动失败时置为 disconnected 并抛错，不发 disconnected 事件
     sdk.transition('disconnected');
@@ -284,9 +271,7 @@ describe('connection status', () => {
   });
 
   it('credentials rejected while running (secret reset) offer to unbind and bind again', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('connected');
 
@@ -319,9 +304,7 @@ describe('connection status', () => {
   });
 
   it('a rejected start() caused by invalid credentials asks the user to unbind and bind again', () => {
-    const sdk = fakeBot();
-    const status = createConnectionStatus();
-    status.attach(sdk.bot);
+    const { sdk, status } = attachedBot();
     sdk.transition('connecting');
     sdk.transition('disconnected');
     // SDK 把平台响应体原样拼进消息，没有结构化的错误码

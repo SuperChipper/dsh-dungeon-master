@@ -75,7 +75,7 @@ export interface ApprovalChannelContext {
 // ── 每会话 pending 状态 ──
 
 interface PendingApproval {
-  record: ApprovalSessionRecordLike;
+  key: string;
   request: ApprovalRequest;
   resolve: (outcome: ApprovalOutcome) => void;
   /** 只有这张卡片的按钮能结算：所有卡片按钮一样的话，点旧卡片会批准当前等待的另一项操作 */
@@ -118,22 +118,13 @@ function commandOf(req: ApprovalRequest): string | undefined {
 
 export class ApprovalChannel {
   private readonly pending = new Map<string, PendingApproval>();
-  private readonly manager: ApprovalChannelManagerLike;
-  private readonly sender: ApprovalChannelSenderLike;
-  private readonly logger: Logger;
-  private readonly isPrivileged: (senderId: string | undefined) => boolean;
 
   public constructor(
-    manager: ApprovalChannelManagerLike,
-    sender: ApprovalChannelSenderLike,
-    logger: Logger,
-    isPrivileged: (senderId: string | undefined) => boolean = () => true,
-  ) {
-    this.manager = manager;
-    this.sender = sender;
-    this.logger = logger;
-    this.isPrivileged = isPrivileged;
-  }
+    private readonly manager: ApprovalChannelManagerLike,
+    private readonly sender: ApprovalChannelSenderLike,
+    private readonly logger: Logger,
+    private readonly isPrivileged: (senderId: string | undefined) => boolean = () => true,
+  ) {}
 
   /**
    * 注册 approval/request waterfall answerer。
@@ -146,12 +137,11 @@ export class ApprovalChannel {
    * 监听器不带 global 会被作用域过滤掉。
    */
   public install(ctx: Context | ApprovalChannelContext): void {
-    const self = this;
     onHostApprovalRequest(ctx, (req: unknown, next: unknown) => {
       const request = req as ApprovalRequest;
       const nextFn = next as () => Promise<ApprovalOutcome>;
-      const record = self.manager.findBySessionId(request.agent.id);
-      if (record) return self.park(record, request);
+      const record = this.manager.findBySessionId(request.agent.id);
+      if (record) return this.park(record, request);
       return nextFn();
     });
     this.logger.info('im-qqbot: QQ approval channel installed');
@@ -164,10 +154,22 @@ export class ApprovalChannel {
   /** 会话回收时清理其 pending 审批，避免 Promise 悬挂 */
   public cancelPending(sessionKey: string): void {
     const entry = this.pending.get(sessionKey);
-    if (!entry) return;
-    this.pending.delete(sessionKey);
-    this.removeAbort(entry);
-    entry.resolve('cancelled');
+    if (entry) this.settle(entry, 'cancelled');
+  }
+
+  private settle(entry: PendingApproval, outcome: ApprovalOutcome): void {
+    const { key } = entry;
+    // 旧卡片的发送失败或取消回调不能结算后来登记的请求。
+    if (this.pending.get(key) !== entry) return;
+    this.pending.delete(key);
+    if (entry.onAbort) entry.request.signal?.removeEventListener('abort', entry.onAbort);
+    entry.resolve(outcome);
+  }
+
+  private notify(target: ReplyTarget, text: string, reason: 'stale' | 'denied'): void {
+    void this.sender.sendMarkdown(target, text).catch(err => {
+      this.logger.warn(`im-qqbot: approval ${reason} notice failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
   /** 按钮点击决策：解码 button_data，settle pending 审批 */
@@ -197,11 +199,7 @@ export class ApprovalChannel {
       this.logger.warn(
         `im-qqbot: approval click ignored, no pending key=${record.sessionKey} sender=${senderId ?? 'unknown'}`,
       );
-      void this.sender
-        .sendMarkdown(record.replyTarget, '这条审批已失效或已被处理了。请让发起人重新发起请求，我再弹一次审批。')
-        .catch((err) => {
-          this.logger.warn(`im-qqbot: approval stale notice failed: ${err instanceof Error ? err.message : String(err)}`);
-        });
+      this.notify(record.replyTarget, '这条审批已失效或已被处理了。请让发起人重新发起请求，我再弹一次审批。', 'stale');
       return true;
     }
 
@@ -216,27 +214,17 @@ export class ApprovalChannel {
       this.logger.warn(
         `im-qqbot: approval click denied sender=${senderId ?? 'unknown'} key=${record.sessionKey}`,
       );
-      void this.sender
-        .sendMarkdown(record.replyTarget, '只有 bot 主人或管理员可以审批这条操作。')
-        .catch((err) => {
-          this.logger.warn(`im-qqbot: approval denied notice failed: ${err instanceof Error ? err.message : String(err)}`);
-        });
+      this.notify(record.replyTarget, '只有 bot 主人或管理员可以审批这条操作。', 'denied');
       return true;
     }
 
     if (button.n !== entry.nonce) {
       this.logger.warn(`im-qqbot: approval click ignored, stale card key=${record.sessionKey} sender=${senderId ?? 'unknown'}`);
-      void this.sender
-        .sendMarkdown(record.replyTarget, '这张审批卡片已过期，当前操作还在等待，请点最新那张。')
-        .catch((err) => {
-          this.logger.warn(`im-qqbot: approval stale notice failed: ${err instanceof Error ? err.message : String(err)}`);
-        });
+      this.notify(record.replyTarget, '这张审批卡片已过期，当前操作还在等待，请点最新那张。', 'stale');
       return true;
     }
 
-    this.pending.delete(record.sessionKey);
-    this.removeAbort(entry);
-    entry.resolve(button.d === 'allow' ? 'allowed-once' : 'rejected');
+    this.settle(entry, button.d === 'allow' ? 'allowed-once' : 'rejected');
     return true;
   }
 
@@ -250,17 +238,14 @@ export class ApprovalChannel {
     return new Promise<ApprovalOutcome>((resolve) => {
       // 先登记 pending 再发卡片：用户可能在 sendMarkdown 返回前就点了按钮。
       const nonce = randomUUID().slice(0, 8);
-      const entry: PendingApproval = { record, request, resolve, nonce };
+      const entry: PendingApproval = { key, request, resolve, nonce };
+      // 每个会话只保留一张可操作的卡片，旧请求也必须收到终态。
+      this.cancelPending(key);
       this.pending.set(key, entry);
 
       if (request.signal) {
-        const onAbort = (): void => {
-          if (this.pending.get(key) !== entry) return;
-          this.pending.delete(key);
-          resolve('cancelled');
-        };
-        entry.onAbort = onAbort;
-        request.signal.addEventListener('abort', onAbort, { once: true });
+        entry.onAbort = () => this.settle(entry, 'cancelled');
+        request.signal.addEventListener('abort', entry.onAbort, { once: true });
       }
 
       void this.sender
@@ -271,18 +256,8 @@ export class ApprovalChannel {
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.error(`im-qqbot: approval send failed key=${key}: ${msg}`);
-          if (this.pending.get(key) === entry) {
-            this.pending.delete(key);
-            this.removeAbort(entry);
-            resolve('unavailable');
-          }
+          this.settle(entry, 'unavailable');
         });
     });
-  }
-
-  private removeAbort(entry: PendingApproval): void {
-    if (entry.onAbort && entry.request.signal) {
-      entry.request.signal.removeEventListener('abort', entry.onAbort);
-    }
   }
 }

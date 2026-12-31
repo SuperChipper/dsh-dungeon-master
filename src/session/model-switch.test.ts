@@ -8,6 +8,7 @@ import type { SessionModelSelection } from './session-model-selection.ts';
 import type { SessionManager } from './session-manager.ts';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { statusCommand } from '../commands/status.ts';
+import type { ModelRoute } from '../model/types.ts';
 import type { SessionRecord } from './types.ts';
 
 /**
@@ -72,6 +73,44 @@ function harness() {
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   }) as unknown as Record<string, unknown> & Pick<SessionManager, keyof SessionManager> & { modelSelection: SessionModelSelection; ctx: Context };
   return { self, record, sessions, agent, installedEvents, appended, setHeader: (h: typeof header) => { header = h; } };
+}
+
+function legacyWaterfall() {
+  type WaterfallHandler = (...args: unknown[]) => Promise<unknown>;
+  const handlers = new Map<string, WaterfallHandler[]>();
+  const runWaterfall = async (event: string, args: unknown[], base: () => Promise<unknown>): Promise<unknown> => {
+    const list = [...(handlers.get(event) ?? [])];
+    let idx = 0;
+    const dispatch = async (): Promise<unknown> => {
+      const fn = list[idx++];
+      if (fn === undefined) return base();
+      return fn(...args, dispatch);
+    };
+    return dispatch();
+  };
+  const makeCtx = () => ({
+    on: (event: string, fn: WaterfallHandler) => {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {
+        const cur = handlers.get(event);
+        if (!cur) return;
+        const i = cur.indexOf(fn);
+        if (i >= 0) cur.splice(i, 1);
+      };
+    },
+  });
+  return { handlers, runWaterfall, makeCtx };
+}
+
+/** Web UI 可在 await 期间直接改变 current，不经过 QQ 的 select。 */
+function nativeModel(agent: SessionRecord['agent'], initial?: ModelRoute) {
+  let selection = initial;
+  const current = () => selection;
+  const set = (route: ModelRoute) => { selection = route; };
+  const select = vi.fn(set);
+  return { agent: { ...agent, model: { current, select } }, select, current, set };
 }
 
 describe('SessionManager 换模型', () => {
@@ -208,18 +247,8 @@ describe('SessionManager 换模型', () => {
 
   it('0.2.x 宿主暴露原生 agent.model 时直接调用 agent.model.select（含 reasoningEffort），不重复写事件也不装旧监听', () => {
     const { self, record, installedEvents, appended } = harness();
-    const select = vi.fn();
-    let currentSel: { provider: string; model: string; reasoningEffort?: string } | undefined;
-    record.agent = {
-      ...record.agent,
-      model: {
-        current: () => currentSel,
-        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-          currentSel = sel;
-          select(sel);
-        },
-      },
-    } as SessionRecord['agent'];
+    const { agent, select } = nativeModel(record.agent);
+    record.agent = agent;
 
     self.modelSelection.apply(self.ctx, record.agent, { provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
 
@@ -241,21 +270,11 @@ describe('SessionManager 换模型', () => {
 
   it('setReasoningEffort 校验档位、落盘偏好并就地应用到活跃会话，reset 仅清 effort 保留模型', async () => {
     const { self, record, sessions } = harness();
-    const select = vi.fn();
-    let currentSel: { provider: string; model: string; reasoningEffort?: string } | undefined = {
+    const { agent, select } = nativeModel(record.agent, {
       provider: 'deepseek-official',
       model: 'deepseek-v4',
-    };
-    record.agent = {
-      ...record.agent,
-      model: {
-        current: () => currentSel,
-        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-          currentSel = sel;
-          select(sel);
-        },
-      },
-    } as SessionRecord['agent'];
+    });
+    record.agent = agent;
     sessions.set(record.sessionKey, record);
 
     const setOverride = vi.fn();
@@ -301,22 +320,11 @@ describe('SessionManager 换模型', () => {
 
   it('插件重载后 sessions 为空但宿主 agent 仍存活时，/model 与 /effort 立即命中活 agent 生效', async () => {
     const { self, record } = harness();
-    const select = vi.fn();
-    let currentSel: { provider: string; model: string; reasoningEffort?: string } = {
+    const { agent: liveAgent, select } = nativeModel(record.agent, {
       provider: 'agy-agent',
       model: 'gemini-4-carbon',
       reasoningEffort: 'high',
-    };
-    const liveAgent = {
-      ...record.agent,
-      model: {
-        current: () => currentSel,
-        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-          currentSel = sel;
-          select(sel);
-        },
-      },
-    } as SessionRecord['agent'];
+    });
     // sessions Map 为空（模拟插件重载后还没发过消息），仅宿主 agents 注册表存活
     self.agents = { get: vi.fn((id: string) => (id === 's' ? liveAgent : undefined)) };
     self.currentSessionId = () => 's';
@@ -426,32 +434,7 @@ describe('SessionManager 换模型', () => {
   });
 
   it('0.1.x 热重载后替换旧 fallback 选择器，最终 agent/request 路由走新模型而非被旧监听覆盖', async () => {
-    type WaterfallHandler = (...args: unknown[]) => Promise<unknown>;
-    const handlers = new Map<string, WaterfallHandler[]>();
-    const runWaterfall = async (event: string, args: unknown[], base: () => Promise<unknown>): Promise<unknown> => {
-      const list = [...(handlers.get(event) ?? [])];
-      let idx = 0;
-      const dispatch = async (): Promise<unknown> => {
-        const fn = list[idx++];
-        if (fn === undefined) return base();
-        return fn(...args, dispatch);
-      };
-      return dispatch();
-    };
-    const makeCtx = () => ({
-      on: (event: string, fn: WaterfallHandler) => {
-        const list = handlers.get(event) ?? [];
-        list.push(fn);
-        handlers.set(event, list);
-        return () => {
-          const cur = handlers.get(event);
-          if (!cur) return;
-          const i = cur.indexOf(fn);
-          if (i >= 0) cur.splice(i, 1);
-        };
-      },
-    });
-
+    const { handlers, runWaterfall, makeCtx } = legacyWaterfall();
     const sharedAgent = {
       status: 'idle',
       ctx: makeCtx(),
@@ -504,23 +487,12 @@ describe('SessionManager 换模型', () => {
 
   it('/effort 等待元数据期间若 Web UI 切走模型，拒绝提交旧快照，不把活会话和 override 倒灌回旧模型', async () => {
     const { self, record } = harness();
-    const select = vi.fn();
     const setOverride = (self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
-    let currentSel: { provider: string; model: string; reasoningEffort?: string } = {
+    const { agent: liveAgent, select, set, current } = nativeModel(record.agent, {
       provider: 'p-a',
       model: 'model-a',
       reasoningEffort: 'high',
-    };
-    const liveAgent = {
-      ...record.agent,
-      model: {
-        current: () => currentSel,
-        select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-          currentSel = sel;
-          select(sel);
-        },
-      },
-    } as SessionRecord['agent'];
+    });
     self.agents = { get: vi.fn((id: string) => (id === 's' ? liveAgent : undefined)) };
     self.currentSessionId = () => 's';
     let releaseInfo!: () => void;
@@ -532,30 +504,19 @@ describe('SessionManager 换模型', () => {
     });
 
     const pendingReset = self.setReasoningEffort('c2c', 'p', undefined);
-    currentSel = { provider: 'p-b', model: 'model-b' };
+    set({ provider: 'p-b', model: 'model-b' });
     releaseInfo();
 
     const outcome = await pendingReset;
     expect(outcome).toMatchObject({ ok: false, reason: 'rejected' });
     expect(select).not.toHaveBeenCalled();
     expect(setOverride).not.toHaveBeenCalled();
-    expect(currentSel).toEqual({ provider: 'p-b', model: 'model-b' });
+    expect(current()).toEqual({ provider: 'p-b', model: 'model-b' });
   });
 
   it('人设交接缓存路由后若 Web UI 显式切模型，getOrCreate 不再把活会话覆写回交接旧模型', async () => {
     const { self, record } = harness();
-    const select = vi.fn();
-    let currentSel = { provider: 'p-b', model: 'model-b' };
-    const liveAgent = {
-      ...record.agent,
-      model: {
-        current: () => currentSel,
-        select: (sel: { provider: string; model: string }) => {
-          currentSel = sel;
-          select(sel);
-        },
-      },
-    } as unknown as SessionRecord['agent'];
+    const { agent: liveAgent, select, current } = nativeModel(record.agent, { provider: 'p-b', model: 'model-b' });
     self.agents = { get: vi.fn(() => liveAgent) };
     self.config = { appId: '1' };
     self.currentSessionId = () => 's';
@@ -567,7 +528,7 @@ describe('SessionManager 换模型', () => {
 
     await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(select).not.toHaveBeenCalled();
-    expect(currentSel).toEqual({ provider: 'p-b', model: 'model-b' });
+    expect(current()).toEqual({ provider: 'p-b', model: 'model-b' });
   });
 
   it('插件重载后 /bot-status 能读到宿主存活会话与锁定 preset，不拿下一会话偏好填充', () => {
@@ -730,34 +691,11 @@ describe('SessionManager 换模型', () => {
   });
 
   it('0.1.x 插件卸载后存活 agent 保留 fallback 路由：新实例挂回且不再执行 /model，请求仍走 B 而非回退 D', async () => {
-    type WaterfallHandler = (...args: unknown[]) => Promise<unknown>;
-    const handlers = new Map<string, WaterfallHandler[]>();
-    const runWaterfall = async (event: string, args: unknown[], base: () => Promise<unknown>): Promise<unknown> => {
-      const list = [...(handlers.get(event) ?? [])];
-      let idx = 0;
-      const dispatch = async (): Promise<unknown> => {
-        const fn = list[idx++];
-        if (fn === undefined) return base();
-        return fn(...args, dispatch);
-      };
-      return dispatch();
-    };
+    const { handlers, runWaterfall, makeCtx } = legacyWaterfall();
     const events: Array<{ type: string; seq: number; data: unknown }> = [];
     const sharedAgent = {
       status: 'idle',
-      ctx: {
-        on: (event: string, fn: WaterfallHandler) => {
-          const list = handlers.get(event) ?? [];
-          list.push(fn);
-          handlers.set(event, list);
-          return () => {
-            const cur = handlers.get(event);
-            if (!cur) return;
-            const i = cur.indexOf(fn);
-            if (i >= 0) cur.splice(i, 1);
-          };
-        },
-      },
+      ctx: makeCtx(),
       session: {
         id: 's-01x-reload',
         append: (type: string, payload: unknown) => {

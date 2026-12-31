@@ -25,7 +25,7 @@ import type { Logger, ReplyTarget } from '../types.ts';
 import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import { resolveOptionalKey } from './chat-gateway.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
-import { parseTarget, withFreshReplyTarget } from './send-file-tool.ts';
+import { resolveToolTarget, withFreshReplyTarget } from './send-file-tool.ts';
 import { VOICE_REPLY_REMINDER, VOICE_REPLY_TOOL_HINT } from './voice-reply.ts';
 
 /** 工具名（qqbot 前缀避免与其他通道的同名工具冲突） */
@@ -492,19 +492,7 @@ export function registerSpeakTool(
       }
 
       // 1. 解析发送目标：显式 target > 当前会话
-      let replyTarget: ReplyTarget | undefined;
-      if (target !== undefined && target !== '') {
-        replyTarget = parseTarget(target);
-        if (replyTarget === undefined) {
-          throw new Error(`qqbot_speak: target 格式错误，需要 c2c:openid 或 group:openid，收到: ${target}`);
-        }
-      } else {
-        replyTarget = caller?.replyTarget;
-      }
-      if (replyTarget === undefined) {
-        throw new Error('qqbot_speak: 无法确定发送目标，请显式传 target 参数');
-      }
-      replyTarget = withFreshReplyTarget(replyTarget);
+      const replyTarget = withFreshReplyTarget(resolveToolTarget('qqbot_speak', target, caller?.replyTarget));
 
       // 2. 组装统一的 QQBotTtsRequest，按优先级遍历：外部 Cordis Provider → openai/webhook → edge-tts
       exec.signal.throwIfAborted();

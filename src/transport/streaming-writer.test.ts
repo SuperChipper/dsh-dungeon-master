@@ -1,24 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StreamingWriter } from './streaming-writer.ts';
-import type { QQBotSender, StreamSessionLike } from './outbound-buffer.ts';
-import type { Logger, ReplyTarget } from '../types.ts';
+import { createBot, createLogger, createSession, c2cTarget } from '../../tests/outbound-fixtures.ts';
 
-function createLogger(): Logger {
-  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+function setup(session = createSession()) {
+  const bot = createBot(() => session);
+  const writer = new StreamingWriter({ bot, target: c2cTarget, logger: createLogger(), throttleMs: 200 });
+  return { bot, session, writer };
 }
-
-function createSession(): StreamSessionLike {
-  return { update: vi.fn().mockResolvedValue(undefined), complete: vi.fn().mockResolvedValue(undefined) };
-}
-
-function createBot(openStreamImpl?: () => StreamSessionLike): QQBotSender {
-  return {
-    sendMarkdown: vi.fn().mockResolvedValue(undefined),
-    openStream: vi.fn(openStreamImpl ?? (() => createSession())),
-  };
-}
-
-const target: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
 
 describe('StreamingWriter', () => {
   beforeEach(() => {
@@ -30,9 +18,7 @@ describe('StreamingWriter', () => {
   });
 
   it('首次 append 后节流触发 openStream + update', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session, bot } = setup();
 
     writer.append('hello');
     await vi.advanceTimersByTimeAsync(200);
@@ -42,9 +28,7 @@ describe('StreamingWriter', () => {
   });
 
   it('同 tick 内多次 append 只触发一次 update', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session } = setup();
 
     writer.append('Hello');
     writer.append(' ');
@@ -57,9 +41,7 @@ describe('StreamingWriter', () => {
   });
 
   it('throttle：跨节流间隔的 append 分多次 update', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session } = setup();
 
     writer.append('a');
     await vi.advanceTimersByTimeAsync(200); // 第一次 flush → update('a')
@@ -73,9 +55,7 @@ describe('StreamingWriter', () => {
   });
 
   it('finish 触发最终 update + complete', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session } = setup();
 
     writer.append('hello');
     await writer.finish();
@@ -85,10 +65,8 @@ describe('StreamingWriter', () => {
   });
 
   it('openStream 失败 → shouldFallback = true（从未发送分片）', async () => {
-    const bot = createBot(() => {
-      throw new Error('open failed');
-    });
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, bot } = setup();
+    vi.mocked(bot.openStream).mockImplementation(() => { throw new Error('open failed'); });
 
     writer.append('hello');
     await vi.advanceTimersByTimeAsync(200);
@@ -98,12 +76,11 @@ describe('StreamingWriter', () => {
   });
 
   it('首次 update 失败 → shouldFallback = true', async () => {
-    const session: StreamSessionLike = {
+    const session = {
       update: vi.fn().mockRejectedValueOnce(new Error('update failed')),
       complete: vi.fn().mockResolvedValue(undefined),
     };
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer } = setup(session);
 
     writer.append('hello');
     await vi.advanceTimersByTimeAsync(200);
@@ -112,14 +89,13 @@ describe('StreamingWriter', () => {
   });
 
   it('后续 update 失败 → shouldFallback = false（已发送过分片，不降级避免重复）', async () => {
-    const session: StreamSessionLike = {
+    const session = {
       update: vi.fn()
         .mockResolvedValueOnce(undefined)
         .mockRejectedValueOnce(new Error('later update failed')),
       complete: vi.fn().mockResolvedValue(undefined),
     };
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer } = setup(session);
 
     writer.append('a');
     await vi.advanceTimersByTimeAsync(200);
@@ -132,9 +108,7 @@ describe('StreamingWriter', () => {
   });
 
   it('finish 幂等：重复 finish 只 complete 一次', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session } = setup();
 
     writer.append('hello');
     await writer.finish();
@@ -144,9 +118,7 @@ describe('StreamingWriter', () => {
   });
 
   it('finish 后 append 被忽略', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer } = setup();
 
     writer.append('hello');
     await writer.finish();
@@ -156,9 +128,7 @@ describe('StreamingWriter', () => {
   });
 
   it('abort 关闭已打开的会话', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session, bot } = setup();
 
     writer.append('hello');
     await vi.advanceTimersByTimeAsync(200);
@@ -171,9 +141,7 @@ describe('StreamingWriter', () => {
   });
 
   it('reset 清空累积文本，复用已打开会话，新内容全量重写', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer, session, bot } = setup();
 
     writer.append('attempt-a');
     await vi.advanceTimersByTimeAsync(200);
@@ -190,9 +158,7 @@ describe('StreamingWriter', () => {
   });
 
   it('finish 后 reset 不复活 writer', async () => {
-    const session = createSession();
-    const bot = createBot(() => session);
-    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+    const { writer } = setup();
 
     writer.append('hello');
     await writer.finish();

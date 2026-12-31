@@ -174,6 +174,17 @@ function classifyStreamFailure(
   };
 }
 
+function firstTokenHealth(model: string, started: number, firstDelta: number | undefined, threshold: number): Health {
+  const elapsed = Math.round(firstDelta ?? performance.now() - started);
+  if (firstDelta === undefined) {
+    return { state: 'degraded', reason: 'no-output', ttftMs: elapsed, detail: `${model} 连上了但 ${elapsed}ms 内没有任何输出` };
+  }
+  if (elapsed > threshold) {
+    return { state: 'degraded', reason: 'ttft', ttftMs: elapsed, detail: `${model} 首 token ${elapsed}ms，超过阈值 ${threshold}ms` };
+  }
+  return { state: 'operational', reason: 'ok', ttftMs: elapsed, detail: `${model} 正常（首 token ${elapsed}ms）` };
+}
+
 async function resolveLowestReasoningEffort(
   llm: ProbeLlmStreamLike,
   provider: string,
@@ -206,7 +217,6 @@ export async function probeLlmStream(
 
   const controller = new AbortController();
   let timedOut = false;
-  let gotFirstToken = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -233,7 +243,6 @@ export async function probeLlmStream(
     for await (const chunk of options.llm.stream(request)) {
       if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text.length > 0) {
         firstDelta = performance.now() - started;
-        gotFirstToken = true;
         controller.abort();
         break;
       }
@@ -242,49 +251,19 @@ export async function probeLlmStream(
       }
     }
   } catch (err) {
-    if (!gotFirstToken) {
-      const elapsed = Math.round(performance.now() - started);
-      if (timedOut) {
-        return {
-          state: 'degraded',
-          reason: 'timeout',
-          ttftMs: elapsed,
-          detail: `${spec.model} 探测超时（${elapsed}ms）`,
-        };
-      }
+    // 中止流后上游可能再抛 AbortError，已拿到首个 token 时仍按首包时延判断。
+    if (firstDelta === undefined && !timedOut) {
       const message = err instanceof Error ? err.message : String(err);
-      return classifyStreamFailure(spec.model, { message }, elapsed);
+      return classifyStreamFailure(spec.model, { message }, Math.round(performance.now() - started));
     }
   } finally {
     clearTimeout(timer);
   }
 
-  if (firstDelta !== undefined) {
-    const elapsed = Math.round(firstDelta);
-    if (elapsed > threshold) {
-      return {
-        state: 'degraded',
-        reason: 'ttft',
-        ttftMs: elapsed,
-        detail: `${spec.model} 首 token ${elapsed}ms，超过阈值 ${threshold}ms`,
-      };
-    }
-    return {
-      state: 'operational',
-      reason: 'ok',
-      ttftMs: elapsed,
-      detail: `${spec.model} 正常（首 token ${elapsed}ms）`,
-    };
-  }
-
+  if (firstDelta !== undefined) return firstTokenHealth(spec.model, started, firstDelta, threshold);
   const elapsed = Math.round(performance.now() - started);
   if (timedOut) {
-    return {
-      state: 'degraded',
-      reason: 'timeout',
-      ttftMs: elapsed,
-      detail: `${spec.model} 探测超时（${elapsed}ms）`,
-    };
+    return { state: 'degraded', reason: 'timeout', ttftMs: elapsed, detail: `${spec.model} 探测超时（${elapsed}ms）` };
   }
   if (finishReason?.kind === 'error') {
     return classifyStreamFailure(spec.model, finishReason.failure, elapsed);
@@ -297,12 +276,7 @@ export async function probeLlmStream(
       detail: `${spec.model} 探测被中断：${finishReason.failure.message}`,
     };
   }
-  return {
-    state: 'degraded',
-    reason: 'no-output',
-    ttftMs: elapsed,
-    detail: `${spec.model} 连上了但 ${elapsed}ms 内没有任何输出`,
-  };
+  return firstTokenHealth(spec.model, started, firstDelta, threshold);
 }
 
 /**
@@ -390,14 +364,7 @@ export async function probeRequest(
     /* 读流失败按下面统一处理 */
   }
 
-  const elapsed = Math.round(firstDelta ?? performance.now() - started);
-  if (firstDelta === undefined) {
-    return { state: 'degraded', reason: 'no-output', ttftMs: elapsed, detail: `${spec.model} 连上了但 ${elapsed}ms 内没有任何输出` };
-  }
-  if (elapsed > threshold) {
-    return { state: 'degraded', reason: 'ttft', ttftMs: elapsed, detail: `${spec.model} 首 token ${elapsed}ms，超过阈值 ${threshold}ms` };
-  }
-  return { state: 'operational', reason: 'ok', ttftMs: elapsed, detail: `${spec.model} 正常（首 token ${elapsed}ms）` };
+  return firstTokenHealth(spec.model, started, firstDelta, threshold);
 }
 
 export async function probe(

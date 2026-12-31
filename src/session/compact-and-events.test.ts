@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
 import type { DshAgent, SessionRecord } from './types.ts';
 
 function makeLogger() {
@@ -206,8 +206,7 @@ describe('SessionManager.compact', () => {
   });
 
   it('compact 释放临时句柄登记到 releasingHandles，并发后续 compact 会先等待释放完成', async () => {
-    let finishDispose!: () => void;
-    const disposeGate = new Promise<void>((r) => { finishDispose = r; });
+    const { promise: disposeGate, resolve: finishDispose } = sessionSignal();
     const dispose = vi.fn(() => disposeGate);
     const resumedAgent = makeAgent();
     const compactNow = vi.fn(async () => ({ shadowedSeqs: [1], shadowedTokenCount: 100 }));

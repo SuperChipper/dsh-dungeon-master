@@ -455,61 +455,38 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
   const [result, setResult] = useState<ManualResult | null>(null);
   const [confirmOpenPrivateChat, setConfirmOpenPrivateChat] = useState(false);
 
-  const readValidatedCredentials = useCallback((): { appId: string; appSecret: string } | null => {
-    const trimmedId = appId.trim();
-    const trimmedSecret = appSecret.trim();
-    if (trimmedId.length === 0 || trimmedSecret.length === 0) {
-      setResult({ ok: false, error: 'appId 与 appSecret 均为必填' });
-      return null;
-    }
-    return { appId: trimmedId, appSecret: trimmedSecret };
-  }, [appId, appSecret]);
-
-  const save = useCallback((): void => {
-    const creds = readValidatedCredentials();
-    if (creds === null) {
+  // 首次提交检查私聊模式；手动确认后直接写入。两次都读取最新输入并校验。
+  async function save(confirmed: boolean): Promise<void> {
+    if (busy || (!confirmed && confirmOpenPrivateChat)) return;
+    const id = appId.trim();
+    const secret = appSecret.trim();
+    if (!id || !secret) {
       setConfirmOpenPrivateChat(false);
+      setResult({ ok: false, error: 'appId 与 appSecret 均为必填' });
       return;
     }
     setBusy(true);
     setResult(null);
-    void submitManualCredentials(creds.appId, creds.appSecret)
-      .then((outcome) => {
-        setResult(outcome);
-      })
-      .catch((err: unknown) => {
-        setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
-      })
-      .finally(() => {
-        setConfirmOpenPrivateChat(false);
-        setBusy(false);
-      });
-  }, [readValidatedCredentials]);
+    try {
+      if (confirmed) {
+        setResult(await submitManualCredentials(id, secret));
+      } else {
+        const step = await requestManualCredentialsSave(id, secret);
+        if (step.status === 'confirm') setConfirmOpenPrivateChat(true);
+        else setResult(step.result);
+      }
+    } catch (err) {
+      setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      if (confirmed) setConfirmOpenPrivateChat(false);
+      setBusy(false);
+    }
+  }
 
-  const submit = useCallback((event: FormEvent): void => {
+  function submit(event: FormEvent): void {
     event.preventDefault();
-    if (busy || confirmOpenPrivateChat) return;
-    const creds = readValidatedCredentials();
-    if (creds === null) return;
-    setBusy(true);
-    setResult(null);
-    // 手动填写不改动私聊白名单，私聊为开放模式时先二次提醒。
-    // 读取失败按开放处理（访问模式的默认值就是开放），宁可多提醒一次。
-    void requestManualCredentialsSave(creds.appId, creds.appSecret)
-      .then((step) => {
-        if (step.status === 'confirm') {
-          setConfirmOpenPrivateChat(true);
-          setBusy(false);
-          return;
-        }
-        setResult(step.result);
-        setBusy(false);
-      })
-      .catch((err: unknown) => {
-        setResult({ ok: false, error: err instanceof Error ? err.message : String(err) });
-        setBusy(false);
-      });
-  }, [busy, confirmOpenPrivateChat, readValidatedCredentials]);
+    void save(false);
+  }
 
   if (result !== null && result.ok) {
     return createElement('div', { className: 'imqb-status' },
@@ -552,10 +529,7 @@ export function ManualForm({ initialAppId }: { initialAppId?: string }): ReactNo
       open: confirmOpenPrivateChat,
       busy,
       onCancel: () => { if (!busy) setConfirmOpenPrivateChat(false); },
-      onConfirm: () => {
-        if (busy) return;
-        save();
-      },
+      onConfirm: () => { void save(true); },
     }),
   );
 }

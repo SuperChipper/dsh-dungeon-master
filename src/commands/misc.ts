@@ -63,8 +63,7 @@ export function meCommand({ config }: CommandDeps): CategorizedCommand {
       const lines = [`你的 OpenID：${cmdCtx.message.senderId ?? 'unknown'}`];
       const groupId = (cmdCtx.message as { groupOpenid?: string }).groupOpenid;
       if (groupId) lines.push(`本群 OpenID：${groupId}`);
-      await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
-      return { kind: 'noop' as const };
+      return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
     },
   };
 }

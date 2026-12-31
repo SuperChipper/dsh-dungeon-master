@@ -276,6 +276,24 @@ function splitLong(text: string): string[] {
   return parts;
 }
 
+/** 索引、归档和修订共用标题路径与行边界。跳级标题用文件名补齐父级。 */
+function headingSections(lines: string[], fallbackTitle: string, bodyStart = 0) {
+  const stack: string[] = [];
+  const sections: Array<{ path: string; level: number; start: number; end: number }> = [];
+  for (let index = bodyStart; index < lines.length; index++) {
+    const match = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(lines[index]!);
+    if (match === null) continue;
+    const level = match[1]!.length;
+    stack.length = Math.min(stack.length, level - 1);
+    stack[level - 1] = match[2]!;
+    for (let i = 0; i < level - 1; i++) stack[i] ??= fallbackTitle;
+    const last = sections[sections.length - 1];
+    if (last !== undefined) last.end = index;
+    sections.push({ path: stack.join(' › '), level, start: index, end: lines.length });
+  }
+  return sections;
+}
+
 /**
  * 按标题把一篇 Markdown 切成段。# / ## / ### 开新段，更深的标题并入当前段。
  * 标题路径作为段的上下文，同时参与检索，并逐级解析/继承元数据。
@@ -286,17 +304,24 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
   const { patch: fmPatch, body: markdownBody } = extractFrontmatter(markdown);
   const fileMeta = fmPatch === undefined ? dirMeta : mergeNoteMeta(dirMeta, fmPatch);
 
-  const stack: string[] = [];
   const metaStack: NoteMeta[] = [fileMeta];
   const indexHeadingStack: Array<string | undefined> = [];
   const chunks: MarkdownChunk[] = [];
-  let body: string[] = [];
-  let currentLevel = 0;
-
-  const flush = (): void => {
-    const rawLines = body;
-    body = [];
-    const heading = stack.length > 0 ? stack.join(' › ') : fallbackTitle;
+  const lines = markdownBody.split(/\r?\n/);
+  const sections = headingSections(lines, fallbackTitle);
+  // 首个标题之前的正文使用文件级元数据。
+  sections.unshift({ path: fallbackTitle, level: 0, start: -1, end: sections[0]?.start ?? lines.length });
+  for (const { path: heading, level: currentLevel, start, end } of sections) {
+    if (currentLevel > 0) {
+      metaStack.length = Math.min(metaStack.length, currentLevel);
+      indexHeadingStack.length = metaStack.length;
+      for (let i = 1; i < currentLevel; i++) {
+        if (metaStack[i] !== undefined) continue;
+        metaStack[i] = metaStack[i - 1] ?? fileMeta;
+        indexHeadingStack[i] = indexHeadingStack[i - 1];
+      }
+    }
+    const rawLines = lines.slice(start + 1, end);
     const parentMeta = currentLevel === 0 ? fileMeta : (metaStack[currentLevel - 1] ?? fileMeta);
     const { meta, bodyLines, sectionPatch } = parseSectionMeta(rawLines, parentMeta, file, heading);
     // Directory ownership cannot be rewritten by frontmatter or section metadata.
@@ -314,7 +339,7 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
       indexHeadingStack[currentLevel] = indexHeading;
     }
     const text = bodyLines.join('\n').trim();
-    if (text.length === 0) return;
+    if (text.length === 0) continue;
     const diary = meta.inject === 'index' ? undefined : diaryReminder(file, heading, text);
     const section = diary === undefined ? readRecallSection(text) ?? tableConclusion(text)
       : { text, recall: diary?.recall ?? '', diary: true as const };
@@ -322,31 +347,7 @@ export function chunkMarkdown(file: string, markdown: string): MarkdownChunk[] {
       chunks.push({ file, heading, text: part.trim(), meta, ...(section && { section }),
         ...(diary && { diaryCue: diary.cue }), ...(indexHeading === undefined ? {} : { indexHeading }) });
     }
-  };
-
-  for (const line of markdownBody.split(/\r?\n/)) {
-    const match = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (match === null) {
-      body.push(line);
-      continue;
-    }
-    flush();
-    const level = match[1]!.length;
-    stack.length = Math.min(stack.length, level - 1);
-    stack[level - 1] = match[2]!;
-    // 标题跳级（# 后直接 ###）时补齐中间层，避免 join 出 undefined
-    for (let i = 0; i < level - 1; i++) stack[i] ??= fallbackTitle;
-
-    metaStack.length = Math.min(metaStack.length, level);
-    indexHeadingStack.length = metaStack.length;
-    for (let i = 1; i < level; i++) {
-      if (metaStack[i] !== undefined) continue;
-      metaStack[i] = metaStack[i - 1] ?? fileMeta;
-      indexHeadingStack[i] = indexHeadingStack[i - 1];
-    }
-    currentLevel = level;
   }
-  flush();
   return chunks;
 }
 
@@ -392,21 +393,8 @@ export function cutSection(
   heading: string,
   occurrence?: number,
 ): { matches: number; removed?: string; rest?: string } {
-  const fallbackTitle = basename(file, extname(file));
   const lines = markdown.split(/\r?\n/);
-  const stack: string[] = [];
-  const sections: Array<{ path: string; level: number; start: number; end: number }> = [];
-  lines.forEach((line, index) => {
-    const match = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (match === null) return;
-    const level = match[1]!.length;
-    stack.length = Math.min(stack.length, level - 1);
-    stack[level - 1] = match[2]!;
-    for (let i = 0; i < level - 1; i++) stack[i] ??= fallbackTitle;
-    const last = sections[sections.length - 1];
-    if (last !== undefined) last.end = index;
-    sections.push({ path: stack.join(' › '), level, start: index, end: lines.length });
-  });
+  const sections = headingSections(lines, basename(file, extname(file)));
   const found = sections.filter((section) => section.path === heading);
   if (found.length === 0 || (found.length > 1 && occurrence === undefined)) return { matches: found.length };
   const target = found[(occurrence ?? 1) - 1];
@@ -1111,23 +1099,11 @@ export class NotesStore {
     }
 
     const fallbackTitle = basename(file, extname(file));
-    const stack: string[] = [];
-    const sections: Array<{ path: string; level: number; start: number; end: number }> = [];
-    for (let index = bodyStart; index < lines.length; index++) {
-      const match = /^(#{1,3})\s+(.+?)\s*#*\s*$/.exec(lines[index]!);
-      if (match === null) continue;
-      const level = match[1]!.length;
-      stack.length = Math.min(stack.length, level - 1);
-      stack[level - 1] = match[2]!;
-      for (let i = 0; i < level - 1; i++) stack[i] ??= fallbackTitle;
-      const last = sections[sections.length - 1];
-      if (last !== undefined) last.end = index;
-      sections.push({ path: stack.join(' › '), level, start: index, end: lines.length });
-    }
+    const sections = headingSections(lines, fallbackTitle, bodyStart);
 
     const requestedHeading = input.heading?.trim() ?? '';
     if (!sections.length) sections.push({ path: fallbackTitle, level: 0, start: bodyStart, end: lines.length });
-    let target: { path: string; level: number; start: number; end: number };
+    let target: typeof sections[number];
     if (requestedHeading !== '') {
       const found = sections.filter((section) => section.path === requestedHeading);
       if (found.length === 0) {

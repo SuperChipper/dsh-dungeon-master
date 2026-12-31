@@ -108,15 +108,37 @@ export function decodeButtonData(raw: string): ButtonData | undefined {
   return undefined;
 }
 
-export function accessKeyboard(t: AccessButtonData['t'], p: string): InlineKeyboard {
-  return { content: { rows: [{ buttons: (['allow', 'deny'] as const).map((d) => {
-    const label = d === 'allow' ? '同意' : '拒绝';
-    return {
-      id: `${t}-${d}`, render_data: { label, visited_label: label, style: d === 'allow' ? 1 : 0 },
-      action: { type: 1, permission: { type: 2 }, data: encodeButtonData({ t, p, d }), unsupport_tips: '请升级 QQ 后再点' },
-    };
-  }) }] } };
+export type KeyboardRows = InlineKeyboard['content']['rows'];
+type Button = KeyboardRows[number]['buttons'][number];
+
+/** 有互斥组的卡片只能点一次，其余按钮允许反复操作。 */
+export function callbackButton(
+  id: string, label: string, style: number, data: ButtonData,
+  choice?: { group: string; visited: string },
+): Button {
+  return {
+    id,
+    render_data: { label, visited_label: choice?.visited ?? label, style },
+    action: {
+      type: 1,
+      permission: { type: 2 },
+      data: encodeButtonData(data),
+      ...(choice ? { click_limit: 1 } : { unsupport_tips: '请升级 QQ 后再点' }),
+    },
+    ...(choice && { group_id: choice.group }),
+  };
 }
 
-/** 构建内联键盘的行数组（供 buildKeyboard/buildApprovalKeyboard 复用类型） */
-export type KeyboardRows = InlineKeyboard['content']['rows'];
+export function buttonRows(buttons: Button[]): KeyboardRows {
+  const rows: KeyboardRows = [];
+  for (let i = 0; i < buttons.length; i += BUTTONS_PER_ROW) {
+    rows.push({ buttons: buttons.slice(i, i + BUTTONS_PER_ROW) });
+  }
+  return rows;
+}
+
+export function accessKeyboard(t: AccessButtonData['t'], p: string): InlineKeyboard {
+  const buttons = (['allow', 'deny'] as const).map(d =>
+    callbackButton(`${t}-${d}`, d === 'allow' ? '同意' : '拒绝', d === 'allow' ? 1 : 0, { t, p, d }));
+  return { content: { rows: [{ buttons }] } };
+}

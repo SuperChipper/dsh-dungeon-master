@@ -158,7 +158,7 @@ describe('BiliClient credential store and login-state routing', () => {
     await expect(client.resolveShortUrl('https://b23.tv/evil')).rejects.toThrow('不被允许');
   });
 
-  it('subtitle 支持按时间窗截取带时间戳字幕，不传区间时保持纯文本兼容', async () => {
+  function subtitleClient(body?: { from: number; to: number; content: string }[]) {
     const client = new BiliClient(join(tempDir(), 'credential.json'));
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const url = String(input);
@@ -177,22 +177,23 @@ describe('BiliClient credential store and login-state routing', () => {
         }));
       }
       if (url.includes('/x/player/wbi/v2')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { subtitle: { subtitles: [{ lan: 'ai-zh', subtitle_url: '//aisub.hdslb.com/sub.json' }] } },
-        }));
+        const data = body
+          ? { subtitle: { subtitles: [{ lan: 'ai-zh', subtitle_url: '//aisub.hdslb.com/sub.json' }] } }
+          : { need_login_subtitle: true, subtitle: { subtitles: [] } };
+        return new Response(JSON.stringify({ code: 0, data }));
       }
-      if (url.includes('aisub.hdslb.com/sub.json')) {
-        return new Response(JSON.stringify({
-          body: [
-            { from: 5, to: 10, content: '开场白' },
-            { from: 3605, to: 3612, content: '一小时处的重点观点' },
-            { from: 7200, to: 7210, content: '结尾总结' },
-          ],
-        }));
-      }
+      if (body && url.includes('aisub.hdslb.com/sub.json')) return new Response(JSON.stringify({ body }));
       throw new Error(`unexpected url ${url}`);
     }));
+    return client;
+  }
+
+  it('subtitle 支持按时间窗截取带时间戳字幕，不传区间时保持纯文本兼容', async () => {
+    const client = subtitleClient([
+      { from: 5, to: 10, content: '开场白' },
+      { from: 3605, to: 3612, content: '一小时处的重点观点' },
+      { from: 7200, to: 7210, content: '结尾总结' },
+    ]);
 
     const full = await client.subtitle('BV1UPyEztEnH', 100);
     expect(full).toEqual({
@@ -212,32 +213,7 @@ describe('BiliClient credential store and login-state routing', () => {
   });
 
   it('subtitle 在未登录且 B 站返回 need_login_subtitle 时给出明确扫码登录提示', async () => {
-    const client = new BiliClient(join(tempDir(), 'credential.json'));
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
-      const url = String(input);
-      if (url.includes('/finger/spi')) {
-        return new Response(JSON.stringify({ code: 0, data: { b_3: 'B3', b_4: 'B4' } }));
-      }
-      if (url.includes('/web-interface/nav')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: {
-            wbi_img: {
-              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
-              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
-            },
-          },
-        }));
-      }
-      if (url.includes('/x/player/wbi/v2')) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { need_login_subtitle: true, subtitle: { subtitles: [] } },
-        }));
-      }
-      throw new Error(`unexpected url ${url}`);
-    }));
-
+    const client = subtitleClient();
     await expect(client.subtitle('BV1NeedLogin1', 100)).rejects.toThrow('qqbot_bili_auth');
   });
 

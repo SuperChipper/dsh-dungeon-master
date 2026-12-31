@@ -9,7 +9,7 @@ import { modelCommand } from '../commands/model.ts';
 import { PersonaHandoffStore } from '../features/persona-handoff.ts';
 import { readHistoryCursor, writeHistoryCursor } from '../features/group-memory.ts';
 import { PersonaStore } from '../features/persona-store.ts';
-import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
+import { createSessionManagerHarness, sessionSignal } from '../../tests/session-manager-harness.ts';
 import type { SessionEventLike, SessionRecord } from './types.ts';
 import type { ChatScope } from '../types.ts';
 
@@ -186,8 +186,7 @@ describe('人格交接生命周期', () => {
   });
 
   it('生成期间新消息等待，同聊天重复点切换返回 busy，落盘前仍保持旧人格', async () => {
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const { promise: gate, resolve: finish } = sessionSignal();
     const h = harness({ gate });
     const switching = h.manager.switchPersona('peer', 'dragon');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
@@ -219,8 +218,7 @@ describe('人格交接生命周期', () => {
   });
 
   it('/new 也等待按钮发起的交接完成，避免同时清空来源会话', async () => {
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const { promise: gate, resolve: finish } = sessionSignal();
     const h = harness({ gate });
     const switching = h.manager.switchPersona('peer', 'dragon');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
@@ -236,7 +234,7 @@ describe('人格交接生命周期', () => {
   });
 
   it('交接期间修改或重置模型直接提示重试，不写偏好', async () => {
-    const gate = Promise.withResolvers<void>();
+    const gate = sessionSignal();
     const h = harness({ gate: gate.promise });
     const switching = h.manager.switchPersona('peer', 'dragon');
     const cmd = modelCommand({ manager: h.manager } as never);
@@ -253,7 +251,7 @@ describe('人格交接生命周期', () => {
   });
 
   it('Web 选模写入新事件时中止切换，不覆盖新模型', async () => {
-    const gate = Promise.withResolvers<void>();
+    const gate = sessionSignal();
     const h = harness({ gate: gate.promise, scope: 'c2c' });
     const switching = h.manager.switchPersona('peer', 'dragon', 'c2c');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));
@@ -292,8 +290,7 @@ describe('人格交接生命周期', () => {
   });
 
   it.each([false, true])('选模夹着真实消息时始终拒绝提交（生成失败=%s）', async fail => {
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const { promise: gate, resolve: finish } = sessionSignal();
     const h = harness({ gate, fail });
     const switching = h.manager.switchPersona('peer', 'dragon');
     await vi.waitFor(() => expect(h.calls).toHaveLength(1));

@@ -1,9 +1,7 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { fakeDownloader } from '../../tests/media-fixtures.ts';
 import { describe, it, expect, vi } from 'vitest';
 import type { MediaConfig } from '../config.ts';
-import type { Logger, RawAttachment } from '../types.ts';
+import type { Logger } from '../types.ts';
 import {
   downloadRecentHistoryImages,
   historyImageTag,
@@ -23,18 +21,6 @@ const history = [
   { messageId: 'm2', senderId: 'u2', senderName: '乙', content: '', timestamp: 2, images: [{ url: 'https://q/b.jpg' }, { url: 'https://q/c.jpg' }] },
   { messageId: 'm3', senderId: 'u1', senderName: '甲', content: '笑死', timestamp: 3 },
 ];
-
-/** 假下载器：每个 URL 写一个临时文件，返回本地路径 */
-function fakeDownloader(fail: Set<string> = new Set()) {
-  const dir = mkdtempSync(join(tmpdir(), 'hist-img-'));
-  return vi.fn(async (atts: RawAttachment[]) => atts
-    .filter((a) => !fail.has(a.url))
-    .map((a) => {
-      const localPath = join(dir, a.filename);
-      writeFileSync(localPath, 'x');
-      return { filename: a.filename, contentType: 'image' as const, localPath };
-    }));
-}
 
 describe('numberHistoryImages', () => {
   it('按时间正序编号，旧记录没有 images 字段也不报错', () => {

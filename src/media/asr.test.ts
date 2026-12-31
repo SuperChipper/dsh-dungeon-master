@@ -1,4 +1,4 @@
-import { createServer, type AddressInfo } from 'node:net';
+import { closedPortUrl } from '../../tests/media-fixtures.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encode } from 'silk-wasm';
 import { AsrOfflineError, pcmToWav, requestTranscription, toUploadableAudio } from './asr.ts';
@@ -21,15 +21,6 @@ const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
 function voice(extra: Partial<RawAttachment> = {}): RawAttachment {
   return { content_type: 'voice', filename: 'a.amr', size: 100, url: 'https://x/a.amr', ...extra };
-}
-
-/** 一个刚释放、没人监听的本机端口（连上去必然 ECONNREFUSED） */
-async function closedPortUrl(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>(resolve => server.close(() => resolve()));
-  return `http://127.0.0.1:${port}/v1`;
 }
 
 afterEach(() => {
