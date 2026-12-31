@@ -226,9 +226,12 @@ export class PersonaConsult {
         // maintenance 对外也显示 idle；让宿主同步认领真正空闲的边界，不向忙会话排队。
         let admitted: Promise<void>;
         try {
-          admitted = to.runMaintenance(async () => {
+          admitted = to.runMaintenance(async maintenance => {
             check();
+            maintenance.throwIfAborted();
+            if (to.inbox?.hasPending) throw new Error(BUSY);
             call.target = to;
+            this.manager.syncPersonaModel(from.sessionKey, to, target.id);
             this.used.set(agent, turn);
             if (rootCallId) this.privateResults.set(agent, rootCallId);
             to.followup(msg);

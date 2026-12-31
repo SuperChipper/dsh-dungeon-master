@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sessionSignal } from '../../tests/session-manager-harness.ts';
+import type { ModelRoute } from '../model/types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../features/persona-store.ts';
 import { ARCHIVED_SESSION_NOTICE, SESSION_BUSY_NOTICE } from '../shared/session-notice.ts';
@@ -170,10 +171,12 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     const otherAppSid = '33333333-3333-4333-8333-333333333333';
     const c2cDerivedSid = derivedIdFor('qqbot:app-test:c2c:owner-1');
 
+    const groupKey = 'qqbot:app-test:group:g1';
+    const chosen = { provider: 'chosen', model: 'group-persona', reasoningEffort: 'high' };
     writeFileSync(prefsPath, JSON.stringify({
-      overrides: {},
+      overrides: { [groupKey]: chosen },
       sessionIds: {
-        'qqbot:app-test:group:g1': groupActiveSid,
+        [groupKey]: groupActiveSid,
         'qqbot:other-app:group:g9': otherAppSid,
       },
       presets: {},
@@ -195,7 +198,11 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     const agents: DshAgentRegistry = {
       get: vi.fn((sid: string) => resumedAgents.get(sid)),
       resume: vi.fn(async ({ resumeSessionId }) => {
-        const agent = makeFakeAgent(resumeSessionId);
+        let selection: ModelRoute = { provider: 'old', model: 'history' };
+        const agent: DshAgent = {
+          ...makeFakeAgent(resumeSessionId),
+          model: { current: () => selection, select: value => { selection = value; } },
+        };
         resumedAgents.set(resumeSessionId, agent);
         return { agent, dispose: vi.fn(async () => {}) };
       }),
@@ -203,19 +210,10 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     };
 
     const ctx = makeContext();
-    const config = makeConfig({ ownerOpenid: 'owner-1' });
+    const config = makeConfig({ ownerOpenid: 'owner-1', groupProvider: 'g', groupModel: 'group-default' });
     const logger = makeLogger();
     const manager = new SessionManager(ctx, agents, config, logger, { prefsPath, memoryDir: join(dir, 'memory') });
     manager.personaStore = personaStore;
-    // 同步 modelResolver 内存态（模拟重启前/后已有 groupActiveSid）
-    (manager as unknown as { modelResolver: Record<string, unknown> }).modelResolver = {
-      setSessionId: vi.fn(),
-      getSessionId: (key: string) => (key === 'qqbot:app-test:group:g1' ? groupActiveSid : undefined),
-      getResumeRoute: () => undefined,
-      getExplicitRoute: () => undefined,
-      getPreset: () => undefined,
-    };
-
     // 1. 本 bot 活跃群绑定（来自 model-prefs + persona-state）：恢复并注册进 sessions，不调用 next()
     const nextGroup = vi.fn(async () => makeFakeAgent('web-fallback'));
     const resolvedGroup = await manager.resolveScheduleAgent(groupActiveSid, nextGroup);
@@ -224,6 +222,9 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     const groupRec = manager.getSessionRecord('group', 'g1');
     expect(groupRec?.replyTarget).toEqual({ scope: 'group', targetId: 'g1' });
     expect(groupRec?.agent).toBe(resolvedGroup);
+    expect(resolvedGroup.model?.current()).toEqual(chosen);
+    expect(manager['modelResolver'].getOverride(groupKey, 'maid')).toEqual(chosen);
+    expect(manager['modelResolver'].getOverride(groupKey, 'default')).toBeUndefined();
 
     // 1b. 再次唤醒已在线会话：直接复用并保留已有 replyTarget.msgId
     groupRec!.replyTarget = { scope: 'group', targetId: 'g1', msgId: 'recent-msg-1' };
@@ -244,6 +245,18 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     const nextOld = vi.fn(async () => webAgentOld);
     expect(await manager.resolveScheduleAgent(groupOldPersonaSid, nextOld)).toBe(webAgentOld);
     expect(nextOld).toHaveBeenCalledOnce();
+
+    expect(manager.syncHostModelSelection(groupOldPersonaSid, { provider: 'other', model: 'inactive' })).toBe(false);
+    // 手动绑定只保护这一个人设。重置时先回到 failover，恢复主线路后再回到群默认。
+    const fallbackRoute = { provider: 'backup', model: 'backup' };
+    expect(await manager.switchAllSessions(fallbackRoute)).toBe(1);
+    expect(resolvedGroup.model?.current()).toEqual(chosen);
+    expect(resolvedC2c.model?.current()).toEqual(fallbackRoute);
+    await manager.clearModelOverride('group', 'g1');
+    expect(resolvedGroup.model?.current()).toEqual(fallbackRoute);
+    await manager.clearFailoverRoute();
+    expect(resolvedGroup.model?.current()).toEqual({ provider: 'g', model: 'group-default' });
+    expect(resolvedC2c.model?.current()).toEqual({ provider: 'p', model: 'm' });
 
     // 4. Web 会话 / 未绑定孤儿 / 其他 appId 会话：全部放行 next()
     for (const nonOwned of ['web-session-001', 'orphan-session-999', otherAppSid]) {

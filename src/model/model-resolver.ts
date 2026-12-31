@@ -22,23 +22,24 @@ export class ModelResolver {
     private readonly ctx: Context,
     private readonly config: ImQQBotConfig,
     private readonly logger?: Logger,
+    currentPersona?: (key: string) => string,
+    prefsPath?: string,
   ) {
-    this.prefs = new PrefsStore(config.debug ? (msg) => this.logger?.debug(msg) : undefined);
+    this.prefs = new PrefsStore(config.debug ? (msg) => this.logger?.debug(msg) : undefined, currentPersona, prefsPath);
     this.settings = new SettingsReader();
   }
 
-  getEffectiveRoute(sessionKey: string): ModelRoute | undefined {
-    return this.getExplicitRoute(sessionKey) ?? this.resolveDefault(scopeFromSessionKey(sessionKey));
+  getEffectiveRoute(sessionKey: string, personaId?: string): ModelRoute | undefined {
+    return this.getExplicitRoute(sessionKey, personaId) ?? this.resolveDefault(scopeFromSessionKey(sessionKey));
   }
 
-  /** 已有宿主会话只同步显式偏好，避免用默认路由覆盖 Web 端的选择。 */
-  getExplicitRoute(sessionKey: string): ModelRoute | undefined {
-    return this.prefs.getOverride(sessionKey) ?? this.prefs.getFailover();
+  /** 手动绑定优先于全局故障转移；未命中时由调用方选择聊天默认。 */
+  getExplicitRoute(sessionKey: string, personaId?: string): ModelRoute | undefined {
+    return this.prefs.getOverride(sessionKey, personaId) ?? this.prefs.getFailover();
   }
 
-  /** 恢复会话沿用通用默认路由，群聊专用默认值只在新建会话时参与选择。 */
-  getResumeRoute(sessionKey: string): ModelRoute | undefined {
-    return this.getExplicitRoute(sessionKey) ?? this.resolveDefault();
+  getResumeRoute(sessionKey: string, personaId?: string): ModelRoute | undefined {
+    return this.getEffectiveRoute(sessionKey, personaId);
   }
 
   /** 故障转移单独持久化，清除后保留各会话的手动选择。 */
@@ -54,20 +55,20 @@ export class ModelResolver {
     return this.prefs.clearFailover();
   }
 
-  setOverride(sessionKey: string, route: ModelRoute): void {
-    this.prefs.setOverride(sessionKey, route);
+  setOverride(sessionKey: string, route: ModelRoute, personaId?: string): void {
+    this.prefs.setOverride(sessionKey, route, personaId);
   }
 
-  clearOverride(sessionKey: string): boolean {
-    return this.prefs.clearOverride(sessionKey);
+  clearOverride(sessionKey: string, personaId?: string): boolean {
+    return this.prefs.clearOverride(sessionKey, personaId);
   }
 
-  hasOverride(sessionKey: string): boolean {
-    return this.prefs.hasOverride(sessionKey);
+  hasOverride(sessionKey: string, personaId?: string): boolean {
+    return this.prefs.hasOverride(sessionKey, personaId);
   }
 
-  getOverride(sessionKey: string): ModelRoute | undefined {
-    return this.prefs.getOverride(sessionKey);
+  getOverride(sessionKey: string, personaId?: string): ModelRoute | undefined {
+    return this.prefs.getOverride(sessionKey, personaId);
   }
 
   getSessionId(sessionKey: string): string | undefined {

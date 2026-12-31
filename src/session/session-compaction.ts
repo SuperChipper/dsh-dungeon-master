@@ -144,7 +144,7 @@ export async function compactAgent(
 
 type Bot = Pick<SessionManager,
   'sessionKey' | 'sessionIdFor' | 'isSessionArchived' | 'combatAgents' | 'contextLocks'
-  | 'getPersonaSwitchState' | 'questionChannel' | 'approvalChannel' | 'compact'>;
+  | 'getPersonaSwitchState' | 'questionChannel' | 'approvalChannel' | 'compact' | 'syncPersonaModel'>;
 type State = Pick<SessionRuntime,
   'isTransitioning' | 'transitions' | 'logger' | 'sessions' | 'agents' | 'sessionPreset'
   | 'modelResolver' | 'resumeWithOwnershipRetry' | 'ctx' | 'resolveRoute' | 'config' | 'routeOf'
@@ -164,7 +164,9 @@ export class SessionCompaction {
    */
   async compact(scope: ChatScope, peerId: string): Promise<CompactOutcome> {
     const key = this.bot.sessionKey(scope, peerId);
-    if (this.state.isTransitioning(key)) return { ok: false, reason: 'busy' };
+    if (this.state.isTransitioning(key) || this.bot.getPersonaSwitchState(scope, peerId) !== 'idle') {
+      return { ok: false, reason: 'busy' };
+    }
 
     const id = this.bot.sessionIdFor(scope, peerId);
     if (!id) return { ok: false, reason: 'no-session' };
@@ -195,6 +197,7 @@ export class SessionCompaction {
 
     try {
       if (stale()) return { ok: false, reason: 'busy' };
+      this.bot.syncPersonaModel(key, tempHandle.agent);
       return await this.compactRecord(key, tempHandle.agent);
     } finally {
       if (this.state.sessions.get(key)?.agent !== tempHandle.agent && tempHandle.agent.status === 'idle') {

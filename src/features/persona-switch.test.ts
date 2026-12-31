@@ -204,6 +204,7 @@ describe('SessionManager.switchPersona', () => {
     const remove = vi.fn(async () => {});
     const self = createSessionManagerHarness({
       personaStore: store,
+      modelResolver: { getOverride: vi.fn() },
       dndService: { active: () => (options.dnd === true ? {} : undefined) },
       sessions: new Map(record === undefined ? [] : [[`qqbot:app:${options.scope ?? 'group'}:g1`, record]]),
       sessionKey: (scope: ChatScope, peerId: string) => `qqbot:app:${scope}:${peerId}`,

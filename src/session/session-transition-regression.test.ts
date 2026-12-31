@@ -22,7 +22,7 @@ function setup(services: Record<string, unknown> = {}) {
     modelResolver: {
       getSessionId: (key: string) => ids.get(key),
       setSessionId: (key: string, id: string) => ids.set(key, id),
-      getPreset: vi.fn(), getResumeRoute: vi.fn(),
+      getPreset: vi.fn(), getResumeRoute: vi.fn(), getEffectiveRoute: vi.fn(), getOverride: vi.fn(),
     },
     schedules: { capture: vi.fn(), excludeTarget: vi.fn(), immediate: vi.fn() },
     ...services,

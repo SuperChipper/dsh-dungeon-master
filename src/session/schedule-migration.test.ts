@@ -375,6 +375,7 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
         sessionFor: (_group: string, persona: string) => personaSessions.get(persona),
       },
       modelResolver: {
+        getOverride: vi.fn(),
         getSessionId: (sessionKey: string) => ids.get(sessionKey),
         setSessionId: (sessionKey: string, id: string) => { ids.set(sessionKey, id); },
       },

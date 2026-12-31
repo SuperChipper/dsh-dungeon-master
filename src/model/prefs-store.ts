@@ -1,5 +1,5 @@
 /**
- * PrefsStore — per-peer 会话偏好持久化（模型 + preset）
+ * 模型按聊天和人设保存；会话绑定和 preset 仍按聊天保存。
  *
  * 隔离文件 I/O 操作，便于单元测试时 mock。
  * 存储路径：~/.dsh-qqbot/model-prefs.json
@@ -14,7 +14,9 @@ type DebugFn = (msg: string) => void;
 
 /** 隔离偏好文件结构 */
 interface PrefsFile {
-  overrides: Record<string, ModelRoute>;
+  /** 尚未访问的旧偏好，等知道当前人设时再逐个迁移。 */
+  overrides?: Record<string, ModelRoute>;
+  personaOverrides: Record<string, Record<string, ModelRoute>>;
   /** 全局故障转移路由：不按会话，所有会话共享一份 */
   failover?: ModelRoute;
   /** sessionKey → 最新 sessionId（fork 后更新，用于重启后恢复到 fork 后的会话） */
@@ -29,54 +31,61 @@ export interface StoredPrefsSnapshot {
   readonly knownKeys: string[];
 }
 
+function readPrefs(path: string, debugLog?: DebugFn): Partial<PrefsFile> {
+  try {
+    return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) ?? {} : {};
+  } catch (err) {
+    debugLog?.(`loadPrefs failed: ${err instanceof Error ? err.message : String(err)}`);
+    return {};
+  }
+}
+
+function bindings(values?: Record<string, string>) {
+  if (!values || typeof values !== 'object') return [];
+  return Object.entries(values).filter(([, value]) => typeof value === 'string' && value);
+}
+
+function readRoutes(values?: Record<string, ModelRoute>) {
+  const routes = new Map<string, ModelRoute>();
+  for (const [key, route] of Object.entries(values ?? {})) {
+    if (route?.provider && route.model) routes.set(key, normalizeModelRoute(route));
+  }
+  return routes;
+}
+
 /** 只读加载磁盘上的 `model-prefs.json` 会话绑定快照；缺失或损坏时返回空快照 */
 export function readStoredPrefsSnapshot(prefsPath: string = qqbotModelPrefsPath()): StoredPrefsSnapshot {
-  const sessionIds: Record<string, string> = {};
-  const keys = new Set<string>();
-  try {
-    if (!existsSync(prefsPath)) return { sessionIds, knownKeys: [] };
-    const data = JSON.parse(readFileSync(prefsPath, 'utf8')) as Partial<PrefsFile>;
-    if (data.sessionIds && typeof data.sessionIds === 'object') {
-      for (const [key, sessionId] of Object.entries(data.sessionIds)) {
-        if (typeof sessionId === 'string' && sessionId) {
-          sessionIds[key] = sessionId;
-          keys.add(key);
-        }
-      }
-    }
-    if (data.overrides && typeof data.overrides === 'object') {
-      for (const key of Object.keys(data.overrides)) {
-        if (key) keys.add(key);
-      }
-    }
-    if (data.presets && typeof data.presets === 'object') {
-      for (const key of Object.keys(data.presets)) {
-        if (key) keys.add(key);
-      }
-    }
-  } catch {
-    // 读取失败时安全退回空快照
+  const data = readPrefs(prefsPath);
+  const sessionIds = Object.fromEntries(bindings(data.sessionIds));
+  const keys = new Set(Object.keys(sessionIds));
+  for (const table of [data.overrides, data.personaOverrides, data.presets]) {
+    if (!table || typeof table !== 'object') continue;
+    for (const key of Object.keys(table)) if (key) keys.add(key);
   }
   return { sessionIds, knownKeys: [...keys] };
 }
 
 export class PrefsStore {
-  /** per-peer 模型偏好（内存态） */
-  private overrides = new Map<string, ModelRoute>();
-  /** per-peer 最新 sessionId（fork 后更新，内存态） */
-  private sessionIds = new Map<string, string>();
-  /** 全局故障转移路由（运行期写入，落盘后重启仍生效） */
+  private readonly overrides: Map<string, ModelRoute>;
+  private readonly personaOverrides = new Map<string, Map<string, ModelRoute>>();
+  private readonly sessionIds: Map<string, string>;
+  private readonly presets: Map<string, string>;
   private failover: ModelRoute | undefined;
-  /** per-peer preset 偏好（内存态） */
-  private presets = new Map<string, string>();
-  /** 隔离偏好文件路径 */
-  private readonly prefsPath: string;
-  private readonly debugLog?: DebugFn;
 
-  constructor(debugLog?: DebugFn) {
-    this.prefsPath = qqbotModelPrefsPath();
-    this.debugLog = debugLog;
-    this.load();
+  constructor(
+    private readonly debugLog?: DebugFn,
+    private readonly currentPersona: (key: string) => string = () => 'default',
+    private readonly prefsPath = qqbotModelPrefsPath(),
+  ) {
+    const data = readPrefs(prefsPath, debugLog);
+    this.sessionIds = new Map(bindings(data.sessionIds));
+    this.presets = new Map(bindings(data.presets));
+    this.overrides = readRoutes(data.overrides);
+    for (const [key, values] of Object.entries(data.personaOverrides ?? {})) {
+      const routes = readRoutes(values);
+      if (routes.size) this.personaOverrides.set(key, routes);
+    }
+    if (data.failover?.provider && data.failover.model) this.failover = normalizeModelRoute(data.failover);
   }
 
   // ── Failover 操作 ──
@@ -100,23 +109,44 @@ export class PrefsStore {
 
   // ── Override 操作 ──
 
-  getOverride(sessionKey: string): ModelRoute | undefined {
-    return this.overrides.get(sessionKey);
+  /** 即便首次访问是咨询其他人设，旧偏好也只属于当前人设。写操作与迁移合并落盘。 */
+  private personaSlot(key: string, personaId?: string) {
+    const routes = this.personaOverrides.get(key) ?? new Map<string, ModelRoute>();
+    const legacy = this.overrides.get(key);
+    if (legacy) {
+      const active = this.currentPersona(key);
+      if (!routes.has(active)) routes.set(active, legacy);
+      this.personaOverrides.set(key, routes);
+      this.overrides.delete(key);
+      personaId ??= active;
+    }
+    return { routes, id: personaId ?? this.currentPersona(key), migrated: !!legacy };
   }
 
-  setOverride(sessionKey: string, route: ModelRoute): void {
-    this.overrides.set(sessionKey, normalizeModelRoute(route));
+  getOverride(sessionKey: string, personaId?: string): ModelRoute | undefined {
+    if (!this.personaOverrides.has(sessionKey) && !this.overrides.has(sessionKey)) return;
+    const { routes, id, migrated } = this.personaSlot(sessionKey, personaId);
+    if (migrated) this.write();
+    return routes.get(id);
+  }
+
+  setOverride(sessionKey: string, route: ModelRoute, personaId?: string): void {
+    const { routes, id } = this.personaSlot(sessionKey, personaId);
+    routes.set(id, normalizeModelRoute(route));
+    this.personaOverrides.set(sessionKey, routes);
     this.write();
   }
 
-  clearOverride(sessionKey: string): boolean {
-    const deleted = this.overrides.delete(sessionKey);
-    if (deleted) this.write();
+  clearOverride(sessionKey: string, personaId?: string): boolean {
+    const { routes, id, migrated } = this.personaSlot(sessionKey, personaId);
+    const deleted = routes.delete(id);
+    if (!routes.size) this.personaOverrides.delete(sessionKey);
+    if (deleted || migrated) this.write();
     return deleted;
   }
 
-  hasOverride(sessionKey: string): boolean {
-    return this.overrides.has(sessionKey);
+  hasOverride(sessionKey: string, personaId?: string): boolean {
+    return this.getOverride(sessionKey, personaId) !== undefined;
   }
 
   // ── SessionId 操作 ──
@@ -150,7 +180,7 @@ export class PrefsStore {
   /** 列出当前偏好账本中所有已知的 sessionKey（含仅存有 override/preset、尚未落盘 sessionIds 的派生 ID 会话） */
   listKnownSessionKeys(keyPrefix?: string): string[] {
     const keys = new Set<string>();
-    for (const map of [this.sessionIds, this.overrides, this.presets] as const) {
+    for (const map of [this.sessionIds, this.overrides, this.personaOverrides, this.presets]) {
       for (const key of map.keys()) {
         if (!key) continue;
         if (keyPrefix && !key.startsWith(keyPrefix)) continue;
@@ -179,47 +209,16 @@ export class PrefsStore {
 
   // ── 私有方法 ──
 
-  private load(): void {
-    try {
-      if (!existsSync(this.prefsPath)) return;
-      const content = readFileSync(this.prefsPath, 'utf8');
-      const data = JSON.parse(content) as PrefsFile;
-      if (data.overrides && typeof data.overrides === 'object') {
-        for (const [key, route] of Object.entries(data.overrides)) {
-          if (route.provider && route.model) {
-            this.overrides.set(key, normalizeModelRoute(route));
-          }
-        }
-      }
-      if (data.sessionIds && typeof data.sessionIds === 'object') {
-        for (const [key, sessionId] of Object.entries(data.sessionIds)) {
-          if (typeof sessionId === 'string' && sessionId) {
-            this.sessionIds.set(key, sessionId);
-          }
-        }
-      }
-      if (data.failover && data.failover.provider && data.failover.model) {
-        this.failover = normalizeModelRoute(data.failover);
-      }
-      if (data.presets && typeof data.presets === 'object') {
-        for (const [key, presetId] of Object.entries(data.presets)) {
-          if (typeof presetId === 'string' && presetId) {
-            this.presets.set(key, presetId);
-          }
-        }
-      }
-    } catch (err) {
-      this.debugLog?.(`loadPrefs failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
   private write(): void {
     try {
       const data: PrefsFile = {
-        overrides: Object.fromEntries(this.overrides.entries()),
+        ...(this.overrides.size && { overrides: Object.fromEntries(this.overrides) }),
+        personaOverrides: Object.fromEntries(
+          Array.from(this.personaOverrides, ([key, routes]) => [key, Object.fromEntries(routes)]),
+        ),
         ...(this.failover === undefined ? {} : { failover: this.failover }),
-        sessionIds: Object.fromEntries(this.sessionIds.entries()),
-        presets: Object.fromEntries(this.presets.entries()),
+        sessionIds: Object.fromEntries(this.sessionIds),
+        presets: Object.fromEntries(this.presets),
       };
       writeJsonAtomic(this.prefsPath, data, { indent: 2 });
     } catch (err) {

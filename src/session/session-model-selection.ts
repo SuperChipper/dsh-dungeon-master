@@ -33,25 +33,32 @@ function sharedAgentMap<T>(name: string): WeakMap<object, T> {
 }
 
 const legacy = sharedAgentMap<LegacyModelSelectionEntry>('dsh-qqbot.legacy-model-selections');
-const watermarks = sharedAgentMap<number>('dsh-qqbot.live-selection-watermarks');
+// 旧实例的水位是数字；切入已驻留人设时附带一次性的首挂标记，热重载仍能辨认。
+const watermarks = sharedAgentMap<number | { beforeMount: number }>('dsh-qqbot.live-selection-watermarks');
 
-export function markLiveSelectionWatermark(agent: DshAgent | undefined): void {
+export function markLiveSelectionWatermark(agent: DshAgent | undefined, beforeMount = false): void {
   if (!agent) return;
   const events = readSessionEvents(agent.session);
-  if (!events.length) watermarks.set(agent, -1);
+  let seq = -1;
   for (let i = events.length - 1; i >= 0; i--) {
-    const seq = events[i]?.seq;
-    if (typeof seq === 'number' && Number.isFinite(seq)) {
-      watermarks.set(agent, seq);
-      return;
+    const n = events[i]?.seq;
+    if (typeof n === 'number' && Number.isFinite(n)) {
+      seq = n;
+      break;
     }
   }
+  watermarks.set(agent, beforeMount ? { beforeMount: seq } : seq);
+}
+
+export function needsPersonaSync(agent: DshAgent): boolean {
+  return typeof watermarks.get(agent) === 'object';
 }
 
 /** 只对账插件离线期间、严格晚于上次 QQ 决策的选择，避免复活历史 /model reset。 */
 export function newerHostSelection(agent: DshAgent): ModelRoute | undefined {
-  const seen = watermarks.get(agent);
-  if (seen === undefined) return;
+  const mark = watermarks.get(agent);
+  if (mark === undefined) return;
+  const seen = typeof mark === 'number' ? mark : mark.beforeMount;
   const events = readSessionEvents(agent.session);
   for (let i = events.length - 1; i >= 0; i--) {
     const { type, seq, data } = events[i]!;

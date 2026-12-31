@@ -5,6 +5,7 @@ import type { ReasoningEffortSnapshot } from '../session/types.ts';
 import {
   buildEffortKeyboard,
   EffortSwitch,
+  type EffortCardSender,
   formatEffortCard,
   formatEffortChangeOutcome,
 } from './effort-switch.ts';
@@ -16,6 +17,8 @@ const config = {
   adminOpenids: ['admin-1'],
   textChunkLimit: 1500,
 } as unknown as ImQQBotConfig;
+const binding = 'session-a';
+const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
 const SNAPSHOT: ReasoningEffortSnapshot = {
   route: { provider: 'deepseek-official', model: 'deepseek-v4' },
@@ -43,26 +46,26 @@ function makeInteraction(buttonData: unknown, clicker = 'owner-1'): InteractionE
 
 describe('EffortSwitch 按钮与卡片', () => {
   it('buildEffortKeyboard 高亮当前已选档位并附带恢复默认按钮', () => {
-    const kb = buildEffortKeyboard(SNAPSHOT);
+    const kb = buildEffortKeyboard(SNAPSHOT, binding);
     const buttons = kb!.content.rows.flatMap((r) => r.buttons);
     expect(buttons.map((b) => b.id)).toEqual(['effort-low', 'effort-medium', 'effort-high', 'effort-reset']);
     const highBtn = buttons.find((b) => b.id === 'effort-high')!;
     expect(highBtn.render_data.style).toBe(1);
     expect(highBtn.render_data.label).toContain('✓');
-    expect(JSON.parse(highBtn.action.data)).toEqual({ t: 'effort', a: 'set', e: 'high' });
+    expect(JSON.parse(highBtn.action.data)).toEqual({ t: 'effort', a: 'set', e: 'high', b: binding });
 
     const resetBtn = buttons.find((b) => b.id === 'effort-reset')!;
     expect(resetBtn.render_data.style).toBe(0);
-    expect(JSON.parse(resetBtn.action.data)).toEqual({ t: 'effort', a: 'reset' });
+    expect(JSON.parse(resetBtn.action.data)).toEqual({ t: 'effort', a: 'reset', b: binding });
   });
 
   it('sendCard 对管理员发送按钮，按钮发送失败时自动降级为可点击指令卡片，普通用户只发只读文案', async () => {
     const sent: Array<{ text: string; keyboard?: unknown }> = [];
     const manager = {
+      modelBinding: () => binding,
       inspectReasoningEffort: vi.fn(async () => SNAPSHOT),
       setReasoningEffort: vi.fn(),
     };
-    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
     // 1. 管理员正常带按钮：不重复罗列档位列表与手动命令说明
     const sw1 = new EffortSwitch(
@@ -121,23 +124,47 @@ describe('EffortSwitch 按钮与卡片', () => {
       busy: false,
     }));
     const sw = new EffortSwitch(
-      { inspectReasoningEffort: vi.fn(async () => SNAPSHOT), setReasoningEffort },
+      { modelBinding: () => binding, inspectReasoningEffort: vi.fn(async () => SNAPSHOT), setReasoningEffort },
       { sendMarkdown: vi.fn(async (_t, text) => { sent.push(text); }) },
       config,
-      { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      logger,
     );
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low' }, 'stranger'))).toBe(4);
+    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low', b: binding }, 'stranger'))).toBe(4);
+    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'other', b: binding }))).toBe(1);
+    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 1, b: binding }))).toBe(1);
     expect(setReasoningEffort).not.toHaveBeenCalled();
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low' }, 'admin-1'))).toBe(0);
-    await new Promise((r) => setTimeout(r, 10));
+    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low', b: binding }, 'admin-1'))).toBe(0);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(setReasoningEffort).toHaveBeenCalledWith('group', 'G1', 'low');
     expect(sent[0]).toContain('推理强度已切换为 `low`');
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'reset' }, 'owner-1'))).toBe(0);
-    await new Promise((r) => setTimeout(r, 10));
+    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'reset', b: binding }, 'owner-1'))).toBe(0);
     expect(setReasoningEffort).toHaveBeenLastCalledWith('group', 'G1', undefined);
+  });
+
+  it('查档期间换绑后，旧卡的切换、重置和无绑定标记的历史按钮都只提示重新发卡', async () => {
+    let current = binding;
+    const manager = {
+      modelBinding: vi.fn(() => current),
+      inspectReasoningEffort: async () => { current = 'session-b'; return SNAPSHOT; },
+      setReasoningEffort: vi.fn(),
+    };
+    const sendMarkdown = vi.fn<EffortCardSender['sendMarkdown']>().mockResolvedValue(undefined);
+    const sw = new EffortSwitch(manager, { sendMarkdown }, config, logger);
+    await sw.sendCard({ scope: 'group', targetId: 'G1' }, 'owner-1');
+    const rows = sendMarkdown.mock.calls[0]![2]!.keyboard!.content.rows;
+    const buttons = rows.flatMap(row => row.buttons.map(button => JSON.parse(button.action.data)));
+    expect(buttons.every(data => data.b === binding)).toBe(true);
+    for (const data of [buttons[0], buttons.at(-1), { t: 'effort', a: 'reset' }]) {
+      expect(sw.handleInteraction(makeInteraction(data))).toBe(0);
+    }
+    await Promise.resolve();
+    expect(manager.modelBinding).toHaveBeenCalledWith('group', 'G1');
+    expect(manager.setReasoningEffort).not.toHaveBeenCalled();
+    expect(sendMarkdown).toHaveBeenCalledTimes(4);
+    for (const [, text] of sendMarkdown.mock.calls.slice(1)) expect(text).toContain('/effort');
   });
 
   it('formatEffortCard 与 formatEffortChangeOutcome 覆盖不支持推理、大小写去重与错误可选档位提示', () => {
@@ -215,6 +242,7 @@ describe('/effort 与 /model 联动命令', () => {
         : { ok: false as const, reason: 'invalid' as const, message: '不支持该档位', available: ['low', 'high'] },
     );
     const manager = {
+      modelBinding: () => binding,
       getPersonaSwitchState: () => 'idle',
       getEffectiveModel: () => ({ provider: 'deepseek-official', model: 'deepseek-v4' }),
       listProviders: () => ['deepseek-official', 'hapi'],
@@ -224,6 +252,7 @@ describe('/effort 与 /model 联动命令', () => {
       ],
       validateModelEffort,
       setModelOverride,
+      clearModelOverride: vi.fn(async () => undefined),
     };
     const cmd = modelCommand({ manager: manager as never, config });
 
@@ -248,5 +277,39 @@ describe('/effort 与 /model 联动命令', () => {
     expect(badRes).toContain('❌ 不支持该档位');
     expect(badRes).toContain('`low` · `high`');
     expect(setModelOverride).toHaveBeenCalledTimes(1);
+
+    const reset = { command: { raw: 'reset' }, message: { kind: 'c2c', senderId: 'owner-1' } };
+    await expect(cmd.handler(reset as never)).resolves.toContain('回到默认');
+    expect(manager.clearModelOverride).toHaveBeenCalledWith('c2c', 'owner-1');
+  });
+
+  it.each(['目录查询时换绑', '档位校验时换绑', '切换中', '恢复中'])('/model %s 不能改动新绑定', async scenario => {
+    let current = binding;
+    let state = 'idle';
+    const manager = {
+      modelBinding: () => current,
+      getPersonaSwitchState: () => state,
+      listProviders: () => ['p'],
+      listAvailableModels: async () => {
+        if (scenario === '目录查询时换绑') current = 'session-b';
+        return [{ provider: 'p', id: 'm' }];
+      },
+      validateModelEffort: async () => {
+        if (scenario === '档位校验时换绑') current = 'session-b';
+        if (scenario === '切换中') state = 'transitioning';
+        if (scenario === '恢复中') state = 'recovering';
+        return { ok: true, effort: 'high' };
+      },
+      setModelOverride: vi.fn(),
+      clearModelOverride: vi.fn(),
+    };
+    const cmd = modelCommand({ manager: manager as never, config });
+    const run = (raw: string) => cmd.handler({ command: { raw }, message: { kind: 'c2c', senderId: 'owner-1' } } as never);
+    await expect(run('p/m high')).resolves.toContain('稍后重试');
+    expect(manager.setModelOverride).not.toHaveBeenCalled();
+    if (state !== 'idle') {
+      await expect(run('reset')).resolves.toContain('稍后重试');
+      expect(manager.clearModelOverride).not.toHaveBeenCalled();
+    }
   });
 });

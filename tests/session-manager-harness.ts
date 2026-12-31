@@ -23,7 +23,6 @@ export function createSessionManagerHarness(fields: Record<string, unknown>): Se
     agents: { get: () => undefined },
     schedules: new ScheduleCoordinator((fields.logger as Logger | undefined) ?? console),
     retiredSessionIds: new Map(),
-    personaRoutes: new Map(),
     modelSelection: new SessionModelSelection(),
     contextLocks: new ContextLockManager(),
     restarts: new RestartQueue(),

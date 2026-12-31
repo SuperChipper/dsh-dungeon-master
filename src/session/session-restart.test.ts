@@ -83,7 +83,7 @@ function fixture(scope: 'group' | 'c2c' = 'group') {
     modelResolver: {
       getSessionId: () => active, setSessionId: (_key: string, id: string) => { active = id; },
       getPreset: () => preset, setPreset: (_key: string, id: string) => { preset = id; },
-      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }), getExplicitRoute: vi.fn(), getResumeRoute: vi.fn(), setOverride: vi.fn(),
+      getEffectiveRoute: () => ({ provider: 'p', model: 'm' }), getOverride: vi.fn(), getResumeRoute: vi.fn(), setOverride: vi.fn(),
     },
   });
   const manager = make();

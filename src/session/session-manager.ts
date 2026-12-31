@@ -42,7 +42,7 @@ import {
   type HostCommandResult,
 } from '../host-adapter/index.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
-import { ModelResolver } from '../model/model-resolver.ts';
+import { ModelResolver, scopeFromSessionKey } from '../model/model-resolver.ts';
 import type { ModelRoute } from '../model/types.ts';
 import type { NoteMetricsStore } from '../notes/note-metrics.ts';
 import type { NotesStore } from '../notes/notes-store.ts';
@@ -60,6 +60,7 @@ import { SessionMedia } from './session-media.ts';
 import {
   markLiveSelectionWatermark,
   newerHostSelection,
+  needsPersonaSync,
   normalizeOptionalEffort,
   sameModelRoute,
   SessionModelSelection,
@@ -135,7 +136,6 @@ export class SessionManager {
   /** 笔记相关性打分（llm 服务不可用时缺省，只记账不打分） */
   public noteJudge?: NoteJudge;
   private readonly restarts = new RestartQueue();
-  private readonly personaRoutes = new Map<string, ModelRoute>();
   /** 多步关键事务/切换/待决交互期间阻止后台自动压缩与空闲压缩的锁表 */
   public contextLocks = new ContextLockManager();
   private disposing = false;
@@ -199,7 +199,11 @@ export class SessionManager {
     this.schedules = new ScheduleCoordinator(logger, options?.pendingScheduleMigrationsFile);
     this.prefsPath = options?.prefsPath;
     this.memoryDir = options?.memoryDir;
-    this.modelResolver = new ModelResolver(ctx, config, logger);
+    this.modelResolver = new ModelResolver(ctx, config, logger, key => {
+      const scope = scopeFromSessionKey(key);
+      const peer = key.slice(this.sessionKey(scope, '').length);
+      return this.personaStore?.currentId(peer, scope) ?? 'default';
+    }, options?.prefsPath);
     this.services = this.createServices();
 
     this.evictor = new IdleEvictor(
@@ -480,6 +484,14 @@ export class SessionManager {
     return this.sessions.get(key)?.sessionId ?? this.currentSessionId(key);
   }
 
+  /** 短标记用于识别旧卡片和异步校验期间的换绑，不在群按钮中暴露会话 ID。 */
+  modelBinding(scope: ChatScope, peerId: string): string {
+    const persona = this.personaStore?.currentId(peerId, scope) ?? 'default';
+    const route = this.getEffectiveModel(scope, peerId);
+    const binding = [this.sessionIdFor(scope, peerId), persona, route?.provider, route?.model, route?.reasoningEffort];
+    return createHash('sha256').update(JSON.stringify(binding)).digest('base64url').slice(0, 16);
+  }
+
   /** 记一个发过消息的人（合并消息里除触发者以外的发送者） */
   noteSender(record: SessionRecord, senderId: string): void {
     if (senderId) noteSender(record, senderId);
@@ -641,15 +653,15 @@ export class SessionManager {
     this.dndToolScope?.sync(record);
 
     if (handle) {
-      this.syncExplicitRoute(record);
+      this.syncPersonaModel(key, agent);
     } else {
-      // 已存活的 agent 保留 Web 选择，避免重载时用旧偏好覆盖。
+      // QQ 或定时唤醒先接管都要先对账 Web 的新选择，再区分切入人设与普通热重载。
       this.modelSelection.adopt(this.ctx, agent);
-      if (origin === 'inbound' && !this.personaRoutes.has(key)) {
-        const recorded = newerHostSelection(agent);
-        if (recorded && (!sameModelRoute(recorded, this.modelResolver.getFailover()) || this.modelResolver.hasOverride(key))) {
-          this.syncHostModelSelection(record.sessionId, recorded);
-        }
+      const recorded = newerHostSelection(agent);
+      if (recorded && (!sameModelRoute(recorded, this.modelResolver.getFailover()) || this.modelResolver.hasOverride(key))) {
+        this.syncHostModelSelection(record.sessionId, recorded);
+      } else if (needsPersonaSync(agent)) {
+        this.syncPersonaModel(key, agent);
       }
     }
     markLiveSelectionWatermark(agent);
@@ -783,7 +795,6 @@ export class SessionManager {
       get agents() { return owner.agents; },
       modelSelection: this.modelSelection,
       get modelResolver() { return owner.modelResolver; },
-      personaRoutes: this.personaRoutes,
       schedules: this.schedules,
       prefsPath: this.prefsPath,
       memoryDir: this.memoryDir,
@@ -848,7 +859,9 @@ export class SessionManager {
   syncHostModelSelection(sessionId: string, rawData: unknown) {
     return this.services.models.syncHostModelSelection(sessionId, rawData);
   }
-  private syncExplicitRoute(record: SessionRecord) { return this.services.models.syncExplicitRoute(record); }
+  syncPersonaModel(key: string, agent: DshAgent, personaId?: string): void {
+    this.services.models.syncPersonaModel(key, agent, personaId);
+  }
   clearModelOverride(scope: ChatScope, peerId: string) {
     return this.services.models.clearModelOverride(scope, peerId);
   }

@@ -1,11 +1,11 @@
 /** 会话模型选择、推理档位、预设和主备切换。 */
 import { SessionId } from '@deepseek-ai/dsh-session';
-import { getHostService, readAgentModelService, type HostResolvedModelInfo } from '../host-adapter/index.ts';
+import { getHostService, type HostResolvedModelInfo } from '../host-adapter/index.ts';
 import { scopeFromSessionKey } from '../model/model-resolver.ts';
 import { normalizeModelRoute, type ModelEntry, type ModelRoute } from '../model/types.ts';
 import type { ChatScope } from '../types.ts';
 import type { SessionManager, SessionRuntime } from './session-manager.ts';
-import { markLiveSelectionWatermark, normalizeOptionalEffort, sameModelRoute } from './session-model-selection.ts';
+import { markLiveSelectionWatermark, needsPersonaSync, normalizeOptionalEffort, sameModelRoute } from './session-model-selection.ts';
 import type {
   AgentPresetsLike,
   DshAgent,
@@ -17,10 +17,10 @@ import type {
   SessionRecord,
 } from './types.ts';
 
-type Bot = Pick<SessionManager, 'sessionKey' | 'getEffectiveModel' | 'sessionIdFor' | 'combatAgents'>;
+type Bot = Pick<SessionManager, 'sessionKey' | 'getEffectiveModel' | 'sessionIdFor' | 'combatAgents' | 'modelBinding' | 'getPersonaSwitchState'>;
 type State = Pick<SessionRuntime,
   | 'ctx' | 'config' | 'logger' | 'sessions' | 'agents' | 'currentSessionId'
-  | 'modelSelection' | 'modelResolver' | 'personaRoutes' | 'transitions'
+  | 'modelSelection' | 'modelResolver'
 >;
 
 export type EffortValidation =
@@ -141,7 +141,7 @@ export class SessionModels {
   }
 
   resolveRoute(key: string, agent?: DshAgent): ModelRoute | undefined {
-    const live = agent && this.state.modelSelection.read(this.state.ctx, agent);
+    const live = agent && !needsPersonaSync(agent) ? this.state.modelSelection.read(this.state.ctx, agent) : undefined;
     return live ?? this.state.modelResolver.getEffectiveRoute(key);
   }
 
@@ -152,19 +152,11 @@ export class SessionModels {
     return this.state.modelSelection.read(this.state.ctx, agent) ?? this.bot.getEffectiveModel(record.scope, record.peerId);
   }
 
-  /** 只在请求头与当前模型一致时借用其档位，避免子代理回退到不兼容的档位。 */
-  public getEffectiveSessionRoute(
-    record: SessionRecord,
-  ): (Omit<ModelRoute, 'reasoningEffort'> & { reasoningEffort?: string | null }) | undefined {
+  /** read 已在无选模时回退请求头。显式重置后不能再从历史头补回旧档位。 */
+  getEffectiveSessionRoute(record: SessionRecord) {
     const route = this.routeOf(record);
     if (!route?.provider || !route.model) return undefined;
-    const explicitEffort = normalizeOptionalEffort(route.reasoningEffort);
-    const headerCfg = record.agent.session.requestHeader?.()?.config;
-    const headerEffort = headerCfg?.provider === route.provider
-      && headerCfg?.model === route.model
-      ? normalizeOptionalEffort(headerCfg.reasoningEffort)
-      : undefined;
-    return { provider: route.provider, model: route.model, reasoningEffort: explicitEffort ?? headerEffort ?? null };
+    return { provider: route.provider, model: route.model, reasoningEffort: normalizeOptionalEffort(route.reasoningEffort) ?? null };
   }
 
   /** 就地换路由，下一步生效，不重建会话或迁移定时任务。 */
@@ -172,7 +164,6 @@ export class SessionModels {
     const key = this.bot.sessionKey(scope, peerId);
     const normalized = normalizeModelRoute(route);
     this.state.modelResolver.setOverride(key, normalized);
-    this.state.personaRoutes.delete(key);
 
     const agent = this.findLiveMainAgent(key);
     if (!agent) {
@@ -192,24 +183,9 @@ export class SessionModels {
 
   async clearModelOverride(scope: ChatScope, peerId: string): Promise<ModelRoute | undefined> {
     const key = this.bot.sessionKey(scope, peerId);
-    const had = this.state.modelResolver.clearOverride(key);
-    const route = this.state.modelResolver.getEffectiveRoute(key);
-    this.state.personaRoutes.delete(key);
-    const targetAgent = this.findLiveMainAgent(key);
-    if (!had) {
-      const currentLive = targetAgent ? this.state.modelSelection.read(this.state.ctx, targetAgent) : undefined;
-      if (targetAgent && route !== undefined && !sameModelRoute(currentLive, route)) {
-        this.state.modelSelection.apply(this.state.ctx, targetAgent, route);
-        this.state.logger.info(`model override 本来就没有，已将活跃会话重置到默认: key=${key} -> ${route.provider}/${route.model}`);
-        return route;
-      }
-      markLiveSelectionWatermark(targetAgent);
-      this.state.logger.info(`model override 本来就没有: key=${key}`);
-      return route;
-    }
-    if (targetAgent) this.state.modelSelection.apply(this.state.ctx, targetAgent, route);
-    const label = route === undefined ? '宿主默认' : `${route.provider}/${route.model}`;
-    this.state.logger.info(`model override 已清除: key=${key} -> ${label}`);
+    this.state.modelResolver.clearOverride(key);
+    const route = this.syncPersonaModel(key, this.findLiveMainAgent(key));
+    this.state.logger.info(`model override 已清除: key=${key} -> ${route ? routeLabel(route) : '宿主默认'}`);
     return route;
   }
 
@@ -275,7 +251,9 @@ export class SessionModels {
     rawEffort: string | undefined,
   ): Promise<ReasoningEffortChangeOutcome> {
     const key = this.bot.sessionKey(scope, peerId);
-    const initialSessionId = this.bot.sessionIdFor(scope, peerId);
+    const changed = { ok: false, reason: 'rejected', message: '操作期间当前会话的模型或人设已变化，请重新执行 /effort。' } as const;
+    if (this.bot.getPersonaSwitchState(scope, peerId) !== 'idle') return changed;
+    const binding = this.bot.modelBinding(scope, peerId);
     const current = this.bot.getEffectiveModel(scope, peerId);
     if (current === undefined) {
       return {
@@ -295,24 +273,10 @@ export class SessionModels {
     }
 
     // 异步校验/查元数据期间若 Web UI 切了模型或切了人设，拒绝以旧快照覆写，防止倒灌回旧模型
-    const latestSessionId = this.bot.sessionIdFor(scope, peerId);
-    const latestRoute = this.bot.getEffectiveModel(scope, peerId);
-    if (
-      this.state.transitions.personas.has(key) || latestSessionId !== initialSessionId
-      || latestRoute?.provider !== provider || latestRoute?.model !== model
-    ) {
-      this.state.logger.info(
-        `reasoning effort aborted (route changed mid-flight): key=${key} expected=${provider}/${model} actual=${latestRoute ? `${latestRoute.provider}/${latestRoute.model}` : 'none'}`,
-      );
-      return {
-        ok: false,
-        reason: 'rejected',
-        message: '操作期间当前会话的模型或人设已变化，请重新执行 /effort。',
-      };
-    }
+    if (this.bot.getPersonaSwitchState(scope, peerId) !== 'idle'
+      || this.bot.modelBinding(scope, peerId) !== binding) return changed;
 
     const nextRoute = normalizeModelRoute({ provider, model, reasoningEffort: resolvedEffort });
-    this.state.personaRoutes.delete(key);
     if (resolvedEffort !== undefined || this.state.modelResolver.hasOverride(key)) {
       this.state.modelResolver.setOverride(key, nextRoute);
     }
@@ -367,14 +331,15 @@ export class SessionModels {
     const matchedKey = this.keyForModelSelection(sessionId);
     if (matchedKey === undefined) return false;
 
-    // Web UI 已显式选择新模型，立即作废待应用的人设交接路由，避免下一条 QQ 消息把活会话覆写回旧模型
-    this.state.personaRoutes.delete(matchedKey);
+    // 首挂前的新 Web 选择优先于早先的人设偏好。
+    const scope = scopeFromSessionKey(matchedKey);
+    const peer = matchedKey.slice(this.bot.sessionKey(scope, '').length);
+    if (this.bot.getPersonaSwitchState(scope, peer) === 'recovering') return false;
     const matchedAgent = this.state.sessions.get(matchedKey)?.agent
       ?? this.state.agents.get(SessionId(sessionId));
     markLiveSelectionWatermark(matchedAgent);
 
     if (!this.state.modelResolver.getFailover()) {
-      const scope = scopeFromSessionKey(matchedKey);
       // 宿主先广播选择，再保存全局默认。跟随模式下不能把新选择固化成会话覆盖。
       const following = this.state.modelResolver.isFollowingHostDefault(scope);
       if (following || sameModelRoute(nextRoute, this.state.modelResolver.resolveDefault(scope))) {
@@ -397,17 +362,16 @@ export class SessionModels {
     return true;
   }
 
-  /** 恢复会话时只补齐显式路由。选择相同就不重复写入事件。 */
-  syncExplicitRoute(record: SessionRecord): void {
-    const explicit = this.state.modelResolver.getExplicitRoute(record.sessionKey);
-    if (!explicit) return;
-    const route = normalizeModelRoute(explicit);
-    const current = readAgentModelService(record.agent)?.current() ?? record.agent.session.requestHeader?.()?.config;
-    if (current?.provider === route.provider && current.model === route.model
-      && normalizeOptionalEffort(current.reasoningEffort) === route.reasoningEffort) return;
-
-    this.state.modelSelection.apply(this.state.ctx, record.agent, route);
-    this.state.logger.info(`model route synced from prefs: key=${record.sessionKey} → ${routeLabel(route)}`);
+  /** 宿主恢复时历史选模优先于 agentOptions，未绑定的人设也要对齐到当前默认。 */
+  syncPersonaModel(key: string, agent: DshAgent | undefined, personaId?: string): ModelRoute | undefined {
+    const { modelResolver, modelSelection, ctx } = this.state;
+    const route = modelResolver.getEffectiveRoute(key, personaId);
+    if (agent && route && !sameModelRoute(modelSelection.read(ctx, agent), route)) {
+      modelSelection.apply(ctx, agent, route);
+    } else {
+      markLiveSelectionWatermark(agent);
+    }
+    return route;
   }
 
   /** 故障转移和恢复都跳过手动选模及忙碌的会话。恢复时按群聊、私聊分别取默认路由。 */

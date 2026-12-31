@@ -32,10 +32,10 @@ import type { DshAgentHandle, SessionRecord } from './types.ts';
 type Bot = Pick<SessionManager,
   'personaStore' | 'sessionKey' | 'contextLocks' | 'dndService' | 'getPersonaSwitchState'
   | 'personaConsult' | 'sessionIdFor' | 'waitForDndTransition' | 'recoverPersonaTransition'
-  | 'remove' | 'isSessionArchived'>;
+  | 'remove' | 'isSessionArchived' | 'syncPersonaModel'>;
 type State = Pick<SessionRuntime,
-  'logger' | 'schedules' | 'retiredSessionIds' | 'modelResolver' | 'personaRoutes' | 'routeOf'
-  | 'modelSelection' | 'ctx' | 'restarts' | 'sessions' | 'transitions' | 'disposing'
+  'logger' | 'schedules' | 'retiredSessionIds' | 'modelResolver' | 'routeOf'
+  | 'ctx' | 'restarts' | 'sessions' | 'transitions' | 'disposing'
   | 'recoverDndDiskState' | 'currentSessionId' | 'agents' | 'openSession' | 'getScheduleService'
   | 'config' | 'isTransitioning' | 'findLiveMainAgent' | 'sessionPreset'
   | 'resumeWithOwnershipRetry' | 'resolveRoute' | 'unsent' | 'skippedCalls'>;
@@ -60,6 +60,7 @@ export class SessionPersonas {
           this.state.retiredSessionIds.set(tr.sourceSessionId, key);
         }
         this.state.modelResolver.setSessionId(key, tr.targetSessionId);
+        markLiveSelectionWatermark(this.state.agents.get(SessionId(tr.targetSessionId)), true);
         this.bot.personaStore?.finishTransition?.(peerId, scope);
       }
     } finally {
@@ -81,12 +82,6 @@ export class SessionPersonas {
   }
 
   async applyPersonaHandoff(record: SessionRecord): Promise<void> {
-    const route = this.state.personaRoutes.get(record.sessionKey);
-    if (route) {
-      const current = this.state.routeOf(record);
-      if (!sameModelRoute(current, route)) this.state.modelSelection.apply(this.state.ctx, record.agent, route);
-      this.state.personaRoutes.delete(record.sessionKey);
-    }
     const persona = this.bot.personaStore?.currentId(record.peerId, record.scope) ?? 'default';
     if (this.bot.dndService?.active(record.sessionKey)) {
       this.state.restarts.retire(record.sessionKey, persona, record.sessionId, this.bot.personaStore?.handoffs);
@@ -251,8 +246,8 @@ export class SessionPersonas {
         return 'busy';
       }
       try {
-        // 人格只改变设定和历史，不应把 Web 实际选用的模型悄悄换回聊天默认。
-        if (sourceRoute) this.state.modelResolver.setOverride(key, sourceRoute);
+        // 旧版每个聊天只有一条偏好，必须在切换前让来源人设认领。
+        this.state.modelResolver.getOverride(key);
         if (typeof store.commitTransition === 'function') {
           store.commitTransition(peerId, scope);
         } else {
@@ -264,11 +259,7 @@ export class SessionPersonas {
         this.state.logger.warn(`persona selection persistence failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
         return 'failed';
       }
-      if (sourceRoute) {
-        this.state.personaRoutes.set(key, sourceRoute);
-      }
-      const targetLive = this.state.agents.get(SessionId(targetSessionId));
-      markLiveSelectionWatermark(targetLive);
+      markLiveSelectionWatermark(this.state.agents.get(SessionId(targetSessionId)), true);
       this.state.restarts.retire(key, currentId!, sourceSessionId, store.handoffs);
       if (scope === 'group' && store.handoffs) {
         advanceRestartCursor(this.state.config.appId, peerId, sourceSessionId, targetSessionId, false);
@@ -369,7 +360,8 @@ export class SessionPersonas {
           state = store?.read(key);
         }
         if (agent) {
-          if (agent.status !== 'idle' || busy()) return 'busy';
+          if (agent.status !== 'idle' || busy() || this.bot.sessionIdFor(scope, peerId) !== oldId) return 'busy';
+          if (temp) this.bot.syncPersonaModel(key, agent, persona);
           const prior = state && previousWindow(state, oldId);
           const unfinished = this.state.restarts.unfinished(key, oldId);
           route = this.state.resolveRoute(key, agent);

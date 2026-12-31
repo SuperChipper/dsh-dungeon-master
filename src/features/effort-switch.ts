@@ -14,6 +14,7 @@ import { buttonLabel, buttonRows, callbackButton, decodeButtonData } from './but
 
 
 export interface EffortSwitchManager {
+  modelBinding(scope: ChatScope, peerId: string): string;
   inspectReasoningEffort(scope: ChatScope, peerId: string): Promise<ReasoningEffortSnapshot>;
   setReasoningEffort(scope: ChatScope, peerId: string, effort: string | undefined): Promise<ReasoningEffortChangeOutcome>;
 }
@@ -23,18 +24,18 @@ export interface EffortCardSender {
 }
 
 /** 根据当前模型支持的推理档位构建内联键盘（最多 5 行，含「恢复默认」按钮） */
-export function buildEffortKeyboard(snapshot: ReasoningEffortSnapshot): InlineKeyboard | undefined {
+export function buildEffortKeyboard(snapshot: ReasoningEffortSnapshot, binding: string): InlineKeyboard | undefined {
   if (snapshot.efforts.length === 0) return undefined;
 
   const buttons = snapshot.efforts.map(item => {
     const selected = snapshot.explicitEffort !== undefined && snapshot.explicitEffort === item.id;
     const label = buttonLabel(item.name || item.id);
     return callbackButton(`effort-${item.id}`, selected ? `${label.slice(0, 8)} ✓` : label,
-      selected ? 1 : 0, { t: 'effort', a: 'set', e: item.id });
+      selected ? 1 : 0, { t: 'effort', a: 'set', b: binding, e: item.id });
   });
   const isDefault = snapshot.explicitEffort === undefined;
   buttons.push(callbackButton('effort-reset', isDefault ? '默认 ✓' : '恢复默认',
-    isDefault ? 1 : 0, { t: 'effort', a: 'reset' }));
+    isDefault ? 1 : 0, { t: 'effort', a: 'reset', b: binding }));
   // QQ 内联键盘最多 5 行。
   return { content: { rows: buttonRows(buttons).slice(0, 5) } };
 }
@@ -121,9 +122,10 @@ export class EffortSwitch {
 
   /** 发送推理强度卡片：管理员附带按钮，按钮发送失败时自动降级纯 Markdown 指令卡片 */
   public async sendCard(target: ReplyTarget, senderId: string | undefined): Promise<void> {
+    const binding = this.manager.modelBinding(target.scope, target.targetId);
     const snapshot = await this.manager.inspectReasoningEffort(target.scope, target.targetId);
     const canManage = isPrivilegedSender(senderId, this.config);
-    const keyboard = canManage ? buildEffortKeyboard(snapshot) : undefined;
+    const keyboard = canManage ? buildEffortKeyboard(snapshot, binding) : undefined;
 
     if (keyboard !== undefined) {
       try {
@@ -151,11 +153,11 @@ export class EffortSwitch {
     if (!isPrivilegedSender(clicker, this.config)) return ACK.denied;
 
     const target: ReplyTarget = { scope, targetId: peerId, eventId: event.id };
-    const nextEffort = data.a === 'reset' ? undefined : data.e;
-    if (data.a === 'set' && (!nextEffort || nextEffort.trim() === '')) return ACK.failed;
-
-    void this.manager.setReasoningEffort(scope, peerId, nextEffort)
-      .then((outcome) => this.sender.sendMarkdown(target, formatEffortChangeOutcome(outcome)))
+    if (data.a !== 'reset' && (data.a !== 'set' || typeof data.e !== 'string' || !data.e.trim())) return ACK.failed;
+    const reply = !data.b || data.b !== this.manager.modelBinding(scope, peerId)
+      ? Promise.resolve('这张推理强度卡片已失效，请重新发送 /effort。')
+      : this.manager.setReasoningEffort(scope, peerId, data.a === 'reset' ? undefined : data.e).then(formatEffortChangeOutcome);
+    void reply.then(text => this.sender.sendMarkdown(target, text))
       .catch((err) => {
         this.logger.warn(`im-qqbot: 推理强度切换回调发送失败: ${err instanceof Error ? err.message : String(err)}`);
       });

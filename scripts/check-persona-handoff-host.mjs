@@ -14,7 +14,7 @@ const { createPersonaHandoffMessage, MEDIA_REVIEW_SOURCE } = await import(pathTo
 const { collectRestartInput } = await import(pathToFileURL(join(root, 'dist/features/session-handoff.js')).href);
 const { generatePersonaHandoff } = await import(pathToFileURL(join(root, 'dist/features/persona-handoff.js')).href);
 const { releasedV4SessionFormatCodec: codec, restoreReleasedV4Artifact } = await import(host('dsh-session-format-v3-to-v4'));
-const { KNOWN_SESSION_EVENT_TYPES, Session, SessionId } = await import(host('dsh-session'));
+const { KNOWN_SESSION_EVENT_TYPES, Session } = await import(host('dsh-session'));
 const { createUserMessage } = await import(host('dsh-llm'));
 const { Context } = await import(host('cordis'));
 const old = createUserMessage({ content: [{ type: 'text', text: 'old format' }], source: { kind: 'plugin', plugin: 'qqbot-persona-handoff' } });
@@ -39,6 +39,7 @@ let modelRequests = 0;
 let compactionRequest;
 ctx.provide('llm', {
   imageRequestPricing: () => undefined,
+  resolveModelInfo: async (provider, id) => ({ provider, id, context: { contextWindow: 128_000 } }),
   async *stream(options) {
     assert.equal(options.purpose, 'compaction');
     assert.equal(compactionRequest, undefined);
@@ -55,7 +56,11 @@ ctx.provide('llm', {
 });
 let handles = [];
 try {
-  for (const name of ['dsh-session', 'dsh-agent', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent-loop']) {
+  // 0.4 将会话实现拆到 store/data，并用注册器提供工具。
+  const split = !Session;
+  const sessions = split ? ['dsh-session-store', 'dsh-session-data-persisted'] : ['dsh-session'];
+  const tools = split ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native';
+  for (const name of [...sessions, 'dsh-agent', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', tools, 'dsh-agent-loop']) {
     if (name === 'dsh-tool-executor-native' && !existsSync(new URL(host(name)))) continue;
     const plugin = await import(host(name));
     const fiber = ctx.plugin(plugin.default ?? plugin, { agents: [], includeRuntimeContext: false, personaPrefix: 'Isolated regression system.', maxParallelToolCalls: 1 });

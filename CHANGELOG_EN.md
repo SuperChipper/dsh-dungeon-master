@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] Based on 0.15.0
 
+- Model and reasoning preferences now follow each persona within each chat. Consultations use the recipient's model, tolerate schedule migration notices and host context, and reject replies mixed with other input.
+
 - The bundled `qqbot-dnd` plugin reuses existing settings, saves and commands. Disabling D&D skips the engine. Unloading removes only this plugin's tool restrictions. The standalone engine is available at `dsh-dungeon-master/dnd/engine`.
 - Fixed protected file checks for transcription and reverse image search, relative sensitive paths and private profile writes. Image downloads check redirects and enforce streaming limits. Sticker matching and saving use the same file content checks. Note embeddings can use host credentials when both the configured key and environment variable are empty.
 - Fixed binding retries, form resets during binding updates, consultation during steering and cancellation of concurrent file sends. Corrected access request and voice labels.

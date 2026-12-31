@@ -4,7 +4,7 @@ import { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { wireHostSessionEvents } from '../gateway/bootstrap.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
-import type { SessionModelSelection } from './session-model-selection.ts';
+import { markLiveSelectionWatermark, needsPersonaSync, type SessionModelSelection } from './session-model-selection.ts';
 import type { SessionManager } from './session-manager.ts';
 import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { statusCommand } from '../commands/status.ts';
@@ -20,7 +20,7 @@ import type { SessionRecord } from './types.ts';
 function harness() {
   const installedEvents: string[] = [];
   const appended: Array<{ type: string; payload: unknown }> = [];
-  let header: { config?: { provider?: string; model?: string } } | undefined;
+  let header: { config?: Partial<ModelRoute> } | undefined;
   const agent = {
     status: 'idle',
     ctx: {
@@ -147,7 +147,7 @@ describe('SessionManager 换模型', () => {
     self.agents = { get: vi.fn(() => agent) };
     self.currentSessionId = () => 's';
     const sync = vi.fn();
-    self.syncExplicitRoute = sync;
+    self.syncPersonaModel = sync;
     const result = await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(result.agent).toBe(agent);
     expect(sync).not.toHaveBeenCalled();
@@ -160,7 +160,7 @@ describe('SessionManager 换模型', () => {
     const created = { agent: fresh, dispose: vi.fn(async () => {}) };
     self.config = { cwd: 'C:/workspace' };
     self.currentSessionId = () => 'broken-session';
-    self.syncExplicitRoute = vi.fn();
+    self.syncPersonaModel = vi.fn();
     let storedId = 'broken-session';
     const setSessionId = vi.fn((_key: string, id: string) => { storedId = id; });
     Object.assign(self.modelResolver as object, { getResumeRoute: () => undefined, getSessionId: () => storedId, setSessionId });
@@ -216,31 +216,31 @@ describe('SessionManager 换模型', () => {
    */
   it('复用活 agent 时把显式偏好盖到会话上', () => {
     const { self, record, appended, setHeader } = harness();
-    const resolve = (self.modelResolver as { getExplicitRoute: { mockReturnValue: (v: unknown) => void } }).getExplicitRoute;
+    const resolve = vi.mocked((self.modelResolver as ModelResolver).getEffectiveRoute);
     resolve.mockReturnValue({ provider: 'hapi', model: 'gpt-6.1-sol' });
     setHeader({ config: { provider: 'deepseek-max', model: 'deepseek-flash' } });
 
-    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    self.syncPersonaModel(record.sessionKey, record.agent);
 
     expect(appended).toEqual([{ type: 'model/selection', payload: { provider: 'hapi', model: 'gpt-6.1-sol' } }]);
   });
 
-  it('没有显式偏好时不动会话自己的路由（GUI 里手选的模型要留住）', () => {
+  it('冷恢复未绑定的人设时用默认路由覆盖历史模型', () => {
     const { self, record, appended, setHeader } = harness();
     setHeader({ config: { provider: 'commandcode-claude', model: 'claude-sonnet-5-5' } });
 
-    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    self.syncPersonaModel(record.sessionKey, record.agent);
 
-    expect(appended).toEqual([]);
+    expect(appended).toEqual([{ type: 'model/selection', payload: { provider: 'd', model: 'm' } }]);
   });
 
   it('头部已经是这条路由时不重复写事件', () => {
     const { self, record, appended, setHeader } = harness();
-    const resolve = (self.modelResolver as { getExplicitRoute: { mockReturnValue: (v: unknown) => void } }).getExplicitRoute;
+    const resolve = vi.mocked((self.modelResolver as ModelResolver).getEffectiveRoute);
     resolve.mockReturnValue({ provider: 'hapi', model: 'gpt-6.1-sol' });
     setHeader({ config: { provider: 'hapi', model: 'gpt-6.1-sol' } });
 
-    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    self.syncPersonaModel(record.sessionKey, record.agent);
 
     expect(appended).toEqual([]);
   });
@@ -256,20 +256,20 @@ describe('SessionManager 换模型', () => {
     expect(installedEvents).toEqual([]);
     expect(appended).toEqual([]);
 
-    // syncExplicitRoute 比对 reasoningEffort：相同时不重复 select，变化时同步更新
-    const resolve = (self.modelResolver as { getExplicitRoute: { mockReturnValue: (v: unknown) => void } }).getExplicitRoute;
+    // syncPersonaModel 比对 reasoningEffort：相同时不重复 select，变化时同步更新
+    const resolve = vi.mocked((self.modelResolver as ModelResolver).getEffectiveRoute);
     resolve.mockReturnValue({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' });
-    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    self.syncPersonaModel(record.sessionKey, record.agent);
     expect(select).toHaveBeenCalledTimes(1);
 
     resolve.mockReturnValue({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'low' });
-    (self.syncExplicitRoute as (r: SessionRecord) => void).call(self, record);
+    self.syncPersonaModel(record.sessionKey, record.agent);
     expect(select).toHaveBeenCalledTimes(2);
     expect(select).toHaveBeenLastCalledWith({ provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'low' });
   });
 
   it('setReasoningEffort 校验档位、落盘偏好并就地应用到活跃会话，reset 仅清 effort 保留模型', async () => {
-    const { self, record, sessions } = harness();
+    const { self, record, sessions, setHeader } = harness();
     const { agent, select } = nativeModel(record.agent, {
       provider: 'deepseek-official',
       model: 'deepseek-v4',
@@ -309,13 +309,26 @@ describe('SessionManager 换模型', () => {
     const resInvalid = await self.setReasoningEffort('c2c', 'p', 'extreme');
     expect(resInvalid).toMatchObject({ ok: false, reason: 'invalid' });
 
+    setHeader({ config: { provider: 'deepseek-official', model: 'deepseek-v4', reasoningEffort: 'high' } });
     const resReset = await self.setReasoningEffort('c2c', 'p', undefined);
+    expect(self.getEffectiveSessionRoute(record)?.reasoningEffort).toBeNull();
     assert.isTrue(resReset.ok);
     expect(resReset.effort).toBeUndefined();
     expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', {
       provider: 'deepseek-official',
       model: 'deepseek-v4',
     });
+  });
+
+  it('只换人设而会话 ID 和模型不变时，仍拒绝上一人设未完成的 /effort', async () => {
+    const { self, record, sessions } = harness();
+    sessions.set(record.sessionKey, record);
+    let active = 'first';
+    self.personaStore = { currentId: () => active } as never;
+    const resolver = self.modelResolver as ModelResolver;
+    Object.assign(resolver, { resolveModelInfo: async () => { active = 'second'; } });
+    expect(await self.setReasoningEffort('c2c', 'p', undefined)).toMatchObject({ ok: false, reason: 'rejected' });
+    expect(resolver.setOverride).not.toHaveBeenCalled();
   });
 
   it('插件重载后 sessions 为空但宿主 agent 仍存活时，/model 与 /effort 立即命中活 agent 生效', async () => {
@@ -514,17 +527,17 @@ describe('SessionManager 换模型', () => {
     expect(current()).toEqual({ provider: 'p-b', model: 'model-b' });
   });
 
-  it('人设交接缓存路由后若 Web UI 显式切模型，getOrCreate 不再把活会话覆写回交接旧模型', async () => {
+  it('人设首挂前 Web UI 的显式切模优先，不回写旧偏好', async () => {
     const { self, record } = harness();
     const { agent: liveAgent, select, current } = nativeModel(record.agent, { provider: 'p-b', model: 'model-b' });
     self.agents = { get: vi.fn(() => liveAgent) };
     self.config = { appId: '1' };
     self.currentSessionId = () => 's';
-    (self.personaRoutes as Map<string, unknown>).set('qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' });
+    markLiveSelectionWatermark(liveAgent, true);
     (self.modelResolver as { findSessionKeyBySessionId: ReturnType<typeof vi.fn> }).findSessionKeyBySessionId.mockReturnValue('qqbot:1:c2c:p');
 
     expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
-    expect((self.personaRoutes as Map<string, unknown>).has('qqbot:1:c2c:p')).toBe(false);
+    expect(needsPersonaSync(liveAgent)).toBe(false);
 
     await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(select).not.toHaveBeenCalled();
@@ -665,7 +678,16 @@ describe('SessionManager 换模型', () => {
     await inst3.self.getOrCreate('c2c', 'p', 'p', inst3.record.replyTarget);
     expect(setOverride3).toHaveBeenCalledWith('qqbot:1:c2c:p', { provider: 'p-web', model: 'model-web' });
 
-    // 3. 人设交接已决定携带 A，目标存活会话有交接前历史选择 B：首次挂回不得反写 B 或取消交接，而是应用 A
+    // 定时唤醒也可能在新插件的第一条入站之前先接管该会话。
+    await inst3.self.disposeAll();
+    liveAgent.model!.select({ provider: 'p-web', model: 'newer' });
+    const scheduled = makeInstance({ provider: 'p-c', model: 'model-c' });
+    scheduled.self.listPeerScheduleBindings = () => [{ scope: 'c2c', peerId: 'p', activeSessionId: 's-reset', activePersonaId: 'default', otherPersonaSessions: [] }];
+    await scheduled.self.resolveScheduleAgent('s-reset', vi.fn());
+    expect((scheduled.self.modelResolver as ModelResolver).setOverride).toHaveBeenCalledWith(
+      'qqbot:1:c2c:p', { provider: 'p-web', model: 'newer' });
+
+    // 3. 目标人设绑定了 A，目标存活会话有交接前历史选择 B：首次挂回不得反写 B 或取消交接，而是应用 A
     const handoffEvents = [{ type: 'model/selection', seq: 0, data: { provider: 'p-b', model: 'model-b' } }];
     let handoffSel = { provider: 'p-b', model: 'model-b' };
     const handoffSelect = vi.fn((sel: { provider: string; model: string }) => {
@@ -681,7 +703,14 @@ describe('SessionManager 换模型', () => {
     const h = harness();
     h.self.agents = { get: vi.fn((id: string) => (id === 's-handoff' ? targetLiveAgent : undefined)) };
     h.self.currentSessionId = () => 's-handoff';
-    (h.self.personaRoutes as Map<string, unknown>).set('qqbot:1:c2c:p', { provider: 'p-a', model: 'model-a' });
+    markLiveSelectionWatermark(targetLiveAgent, true);
+    // 目标已存活、尚未首挂时重载插件，标记仍随 agent 保留。
+    const previous = harness();
+    previous.self.agents = h.self.agents;
+    previous.self.currentSessionId = () => 's-handoff';
+    previous.self.evictor = { dispose: vi.fn() };
+    await previous.self.disposeAll();
+    vi.mocked((h.self.modelResolver as ModelResolver).getEffectiveRoute).mockReturnValue({ provider: 'p-a', model: 'model-a' });
     const setOverrideHandoff = (h.self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
 
     await h.self.getOrCreate('c2c', 'p', 'p', h.record.replyTarget);

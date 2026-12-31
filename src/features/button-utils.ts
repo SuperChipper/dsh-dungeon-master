@@ -63,10 +63,11 @@ export interface PersonaButtonData {
   n?: number;
 }
 
-/** 推理强度按钮：a=动作（set 切换档位 / reset 恢复模型默认），e=档位 id */
+/** 推理强度按钮：b=出卡时的会话与人设绑定，e=档位 id */
 export interface EffortButtonData {
   t: 'effort';
   a: 'set' | 'reset';
+  b: string;
   e?: string;
 }
 

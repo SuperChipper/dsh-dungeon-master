@@ -16,7 +16,7 @@ import type { ChatScope } from '../types.ts';
 const dirs: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolean; gate?: Promise<void>; selected?: { provider: string; model: string } } = {}) {
+function harness(options: { scope?: ChatScope; liveTarget?: boolean; unloaded?: boolean; fail?: boolean; gate?: Promise<void>; selected?: { provider: string; model: string } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'persona-handoff-integration-'));
   dirs.push(dir);
   vi.stubEnv('DSH_HOME', dir);
@@ -73,8 +73,8 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
   });
   const resolver = {
     getSessionId: () => currentSession, setSessionId: (_key: string, id: string) => { currentSession = id; },
-    getEffectiveRoute: vi.fn((): { provider: string; model: string } | undefined => ({ provider: 'p', model: 'm' })),
-    setOverride: modelPin, clearOverride: vi.fn(() => true), getFailover: () => undefined, isFollowingHostDefault: () => true,
+    getEffectiveRoute: vi.fn(() => ({ provider: 'actual-provider', model: 'actual-model' })),
+    getOverride: vi.fn(), setOverride: modelPin, clearOverride: vi.fn(() => true), getFailover: () => undefined, isFollowingHostDefault: () => true,
   };
   const manager = createSessionManagerHarness({
     sessions,
@@ -85,7 +85,8 @@ function harness(options: { scope?: ChatScope; unloaded?: boolean; fail?: boolea
     },
     modelResolver: resolver,
     retiredSessionIds: new Map(),
-    captureScheduleMigrations: vi.fn(), openSession,
+    captureScheduleMigrations: vi.fn(),
+    ...(options.liveTarget ? { agents: { get: (id: string) => id === target.sessionId ? target.agent : undefined } } : { openSession }),
     config: { appId: 'app' },
     ctx: { get: (name: string) => name === 'llm' ? llm : name === 'sessionController' && options.selected ? { agents: { selectionFor: (agent: unknown) => agent === source.agent ? { current: options.selected } : undefined } } : undefined },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -135,15 +136,18 @@ describe('人格交接生命周期', () => {
     expect(JSON.stringify(h.calls[0]?.messages)).toContain('最后纠正');
   });
 
-  it('人格切换保留 Web 实际选中的模型，即使聊天默认和目标旧会话是不同的请求格式', async () => {
+  it('交接摘要使用来源 Web 实际选模，目标首次接管只应用自身偏好', async () => {
     const route = { provider: 'hapi', model: 'gpt-responses' };
-    const h = harness({ selected: route });
+    const h = harness({ selected: route, liveTarget: true });
     await h.manager.switchPersona('peer', 'dragon');
     expect(h.calls[0]?.provider).toBe(route.provider);
     expect(h.calls[0]?.model).toBe(route.model);
-    expect(h.modelPin).toHaveBeenCalledWith(h.key, route);
+    expect(h.modelPin).not.toHaveBeenCalled();
+    // 这个用例走真正的 attachSession，验证目标已由宿主持有时的首挂。
+    const targetRoute = { provider: 'other', model: 'own-model', reasoningEffort: 'low' };
+    h.resolver.getEffectiveRoute.mockReturnValue(targetRoute);
     await h.manager.getOrCreate('group', 'peer', 'owner', { scope: 'group', targetId: 'peer' });
-    expect(h.target.agent.session.append).toHaveBeenCalledWith('model/selection', route);
+    expect(h.target.agent.session.append).toHaveBeenCalledWith('model/selection', targetRoute);
   });
 
   it('旧版账本说已接收但交接没真正写入会话时，修复后重新补送', async () => {

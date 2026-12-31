@@ -61,6 +61,7 @@ npx @deepseek-ai/dsh --profile web
 - **从 0.15.0 升到未发布源码版**　首次保存设置会清除 `replyDesire.names`。请先把要保留的别名补到[默认群人设](./docs/AGENT_GUIDE.md#persona-migration) `default.group.md` 的 `names` 里。生图和发送已拆成两个步骤，旧脚本请按[媒体工具迁移表](./docs/AGENT_GUIDE.md#image-delivery)更新参数和返回值。
 - **跑团子插件（未发布源码版）**　继续使用原来的 `dnd.enabled`、模组和团档。只需安装主包，无需另加 profile 条目。更新源码时先清理旧构建产物。[升级核对](./docs/AGENT_GUIDE.md#dnd-plugin)
 - **图像子插件（未发布源码版）**　搜图、反搜和生图仍由原来的三个开关控制。无需另装插件或修改 profile。[升级核对](./docs/AGENT_GUIDE.md#image-plugin)
+- **分人设选模（未发布源码版）**　`/model` 和 `/effort` 按聊天和人设记忆。升级前的聊天偏好归给当时活跃的人设。[迁移与重置](./docs/AGENT_GUIDE.md#persona-model)
 - **跨人格咨询（未发布源码版）**　`personaConsult` 默认关闭。主人在私聊中可请当前人设向另一位已用人设提一个问题，不切换会话。问题和回答会保留在对方历史中。[启用条件与验收](./docs/AGENT_GUIDE.md#persona-consult)
 
 升级或重新构建后，在[插件管理器中重载并验证](./docs/AGENT_GUIDE.md#让新版插件生效)。仅刷新网页不会更新后端。宿主提示 `restart-required` 或不支持热替换时才需重启 `dsh`。

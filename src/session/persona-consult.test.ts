@@ -42,11 +42,12 @@ function harness() {
   const to = {
     id: target, session: { id: target, events: replies }, status: 'idle', inbox: { hasPending: false },
     ctx: { get: () => tools }, followup: sent, cancel: vi.fn(() => done.resolve()), whenIdle: () => done.promise,
-    runMaintenance: vi.fn((f: () => Promise<void>) => f())
+    runMaintenance: vi.fn((f: (signal: AbortSignal) => Promise<void>) => f(new AbortController().signal))
   };
   const sessions = new Map([[key, record]]);
   const manager = createSessionManagerHarness({
     config: { appId: 'app' }, sessions, personaStore, logger,
+    modelResolver: { getEffectiveRoute: vi.fn(), getOverride: vi.fn() },
     retiredSessionIds: new Map([[target, key]]), agents: { get: (id: string) => id === target ? to : undefined },
     remove: vi.fn(async () => { }), isSessionArchived: vi.fn(() => false)
   });
@@ -218,14 +219,26 @@ describe('主人私聊跨人格咨询', () => {
   });
   it.each(['running', 'maintenance', 'inbox'])('收件方 %s 时不插话、不排队、不 cancel', async reason => {
     const h = harness();
+    const sync = vi.spyOn(h.manager, 'syncPersonaModel');
     if (reason === 'running') h.to.status = 'running';
     if (reason === 'inbox') h.to.inbox.hasPending = true;
     if (reason === 'maintenance') h.to.runMaintenance.mockImplementation(() => { throw new Error('active work'); });
     await expect(h.ask()).rejects.toThrow('busy');
+    expect(sync).not.toHaveBeenCalled();
     expect(h.sent).not.toHaveBeenCalled();
     expect(h.to.cancel).not.toHaveBeenCalled();
     expect(h.consult.busy(key)).toBe(false);
   });
+  it('维护窗口已取消时，不切换目标模型也不投递', async () => {
+    const h = harness();
+    const sync = vi.spyOn(h.manager, 'syncPersonaModel');
+    h.to.runMaintenance.mockImplementation(task => task(AbortSignal.abort()));
+    await expect(h.ask()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sync).not.toHaveBeenCalled();
+    expect(h.sent).not.toHaveBeenCalled();
+    expect(h.lift).toHaveBeenCalledOnce();
+  });
+
   it('目标已被宿主单独唤醒，不允许切到它；关闭功能不改变旧行为', async () => {
     const h = harness();
     Object.assign(h.from, { status: 'idle' });

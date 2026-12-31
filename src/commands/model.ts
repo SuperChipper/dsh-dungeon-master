@@ -60,16 +60,17 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
         return sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
       }
 
-      const busy = '正在切换人设，模型未更改，请稍后重试。';
-      if (manager.getPersonaSwitchState(scope, peerId) === 'transitioning') return busy;
-      // /model reset：清掉这个会话的覆盖，回到配置默认路由。
-      // 没有这一步，/model 写进去的 per-chat 覆盖就是单向的，永远回不去。
+      const busy = '会话、人设或模型已变化，模型未更改，请稍后重试。';
+      if (manager.getPersonaSwitchState(scope, peerId) !== 'idle') return busy;
+      // 只清除当前聊天中当前人设的偏好。
       if (args === 'reset' || args === 'clear' || args === '默认') {
         const route = await manager.clearModelOverride(scope, peerId);
         const label = route === undefined ? '宿主默认配置' : `${route.provider}/${route.model}`;
-        return `✅ 已清掉本会话的模型覆盖，回到默认：${label}
+        return `✅ 已清掉当前聊天中这个人设的模型绑定，回到默认：${label}
 下一条消息起生效，会话和上下文都不动。`;
       }
+      // 目录查询和档位校验期间可能已经完成切换，仅检查当前是否空闲无法识别。
+      const binding = manager.modelBinding(scope, peerId);
       // 解析 provider/model [effort]（同时兼容空格写法 `/model hapi gpt-6.1-sol [effort]`）
       const tokens = args.split(/\s+/).filter(Boolean);
       const knownProviders = manager.listProviders();
@@ -149,14 +150,14 @@ ${sameProvider.length > 0 ? `${provider} 下可选` : '全部可选'}: ${near ||
         }
       }
 
-      if (manager.getPersonaSwitchState(scope, peerId) === 'transitioning') return busy;
+      if (manager.getPersonaSwitchState(scope, peerId) !== 'idle' || manager.modelBinding(scope, peerId) !== binding) return busy;
       await manager.setModelOverride(scope, peerId, {
         provider,
         model,
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       });
       const effortNote = reasoningEffort !== undefined ? `（推理强度: ${reasoningEffort}）` : '';
-      return `✅ 模型已切换: ${provider}/${model}${effortNote}
+      return `✅ 当前聊天中这个人设的模型已切换: ${provider}/${model}${effortNote}
 下一条消息起生效，会话和上下文都不动。`;
     },
   };
