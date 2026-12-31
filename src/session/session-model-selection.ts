@@ -35,9 +35,18 @@ function sharedAgentMap<T>(name: string): WeakMap<object, T> {
 const legacy = sharedAgentMap<LegacyModelSelectionEntry>('dsh-qqbot.legacy-model-selections');
 // 旧实例的水位是数字；切入已驻留人设时附带一次性的首挂标记，热重载仍能辨认。
 const watermarks = sharedAgentMap<number | { beforeMount: number }>('dsh-qqbot.live-selection-watermarks');
+// 切入或修改偏好时，冷会话还没有可标记的 agent。Web 浏览历史可能先于 QQ 恢复它。
+export const coldPersonaSessions = (globalThis as Record<symbol, Set<string>>)[Symbol.for('dsh-qqbot.cold-persona-sessions')] ??= new Set<string>();
+
+export function markPersonaMount(agents: DshAgentRegistry, sessionId: string): void {
+  const agent = agents.get(SessionId(sessionId));
+  if (agent) markLiveSelectionWatermark(agent, true);
+  else coldPersonaSessions.add(sessionId);
+}
 
 export function markLiveSelectionWatermark(agent: DshAgent | undefined, beforeMount = false): void {
   if (!agent) return;
+  if (!beforeMount) coldPersonaSessions.delete(agent.session.id);
   const events = readSessionEvents(agent.session);
   let seq = -1;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -51,7 +60,7 @@ export function markLiveSelectionWatermark(agent: DshAgent | undefined, beforeMo
 }
 
 export function needsPersonaSync(agent: DshAgent): boolean {
-  return typeof watermarks.get(agent) === 'object';
+  return coldPersonaSessions.has(agent.session.id) || typeof watermarks.get(agent) === 'object';
 }
 
 /** 只对账插件离线期间、严格晚于上次 QQ 决策的选择，避免复活历史 /model reset。 */

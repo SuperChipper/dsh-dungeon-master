@@ -144,11 +144,11 @@ export async function compactAgent(
 
 type Bot = Pick<SessionManager,
   'sessionKey' | 'sessionIdFor' | 'isSessionArchived' | 'combatAgents' | 'contextLocks'
-  | 'getPersonaSwitchState' | 'questionChannel' | 'approvalChannel' | 'compact' | 'syncPersonaModel'>;
+  | 'getPersonaSwitchState' | 'questionChannel' | 'approvalChannel' | 'compact'>;
 type State = Pick<SessionRuntime,
   'isTransitioning' | 'transitions' | 'logger' | 'sessions' | 'agents' | 'sessionPreset'
   | 'modelResolver' | 'resumeWithOwnershipRetry' | 'ctx' | 'resolveRoute' | 'config' | 'routeOf'
-  | 'contextWindowOf'>;
+  | 'contextWindowOf' | 'prepareSessionModel'>;
 
 export class SessionCompaction {
   private readonly contextWindows = new Map<string, number | undefined>();
@@ -197,8 +197,7 @@ export class SessionCompaction {
 
     try {
       if (stale()) return { ok: false, reason: 'busy' };
-      this.bot.syncPersonaModel(key, tempHandle.agent);
-      return await this.compactRecord(key, tempHandle.agent);
+      return await this.compactRecord(key, tempHandle.agent, true);
     } finally {
       if (this.state.sessions.get(key)?.agent !== tempHandle.agent && tempHandle.agent.status === 'idle') {
         await this.state.transitions.release(key, tempHandle);
@@ -207,10 +206,11 @@ export class SessionCompaction {
   }
 
   /** 仅压缩调用方指定的 agent。 */
-  private async compactRecord(key: string, agent: DshAgent): Promise<CompactOutcome> {
+  private async compactRecord(key: string, agent: DshAgent, restored = false): Promise<CompactOutcome> {
     if (this.state.transitions.compacting.has(key) || agent.status !== 'idle') return { ok: false, reason: 'busy' };
     this.state.transitions.compacting.add(key);
     try {
+      if (this.state.sessions.get(key)?.agent !== agent) this.state.prepareSessionModel(key, agent, restored);
       return await compactAgent(this.state.ctx, this.state.logger, key, agent, () => this.state.resolveRoute(key, agent));
     } finally {
       this.state.transitions.compacting.delete(key);

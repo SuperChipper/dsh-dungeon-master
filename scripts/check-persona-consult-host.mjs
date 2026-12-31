@@ -119,6 +119,7 @@ try {
     await mount(name);
   }
   await mount('dsh-time-context', { timeZone: 'UTC', refreshIntervalMs: 0 });
+  await mount('dsh-latest-reminder', { timeZone: 'UTC' });
   // The Web controller is replaced only for routing. DSH owns the actual create, dispose and resume.
   ctx.provide('workspaceRegistry', { archivedSessionIds: [] });
   ctx.provide('sessionController', { async resolveAgent(id) {
@@ -142,7 +143,7 @@ try {
   manager.personaStore = store;
   const chat = manager.sessionKey('c2c', owner);
   const models = manager.modelResolver;
-  models.setOverride(chat, targetRoute, 'peer');
+  if (cold) models.setOverride(chat, targetRoute, 'peer');
   models.setOverride(chat, sourceRoute, 'default');
   from = await create(manager.sessionIdFor('c2c', owner), sourceRoute);
   to = await create(randomUUID(), historyRoute);
@@ -161,6 +162,11 @@ try {
   wireHostSessionEvents(ctx, manager, { isSilentCapturing: () => false, routeSessionEvent: s => routed.push(s.header.id) });
   assert(ctx.tools.getRegistration(PERSONA_QUERY, from));
   assert(ctx.tools.getRegistration(PERSONA_ASK, from));
+  if (!cold) {
+    assert.equal(models.getOverride(chat, 'peer'), undefined);
+    to.model.select(targetRoute);
+    assert.deepEqual(models.getOverride(chat, 'peer'), targetRoute);
+  }
   // DSH emits the runtime, clock and model-change messages. Supply the remaining
   // 0.4 pre-step messages without discovering local skills or workspace instructions.
   ctx.systemPrompt.context({ name: 'offline', order: 1, required: true, text: 'offline runtime' });
@@ -171,6 +177,9 @@ try {
       agentInput('offline instructions', { kind: 'agent-instructions', form: 'instructions', changes: [] }),
       agentInput('offline catalog', { kind: 'skill-catalog', form: 'catalog', entries: [] }),
       agentInput('offline program reset', { kind: 'ptc-mode' }),
+      agentInput('offline plan', { kind: 'plan-mode', form: 'notice', summary: 'Plan mode is inactive.' }),
+      agentInput('offline cards', { kind: 'action-cards', form: 'notice', through: 0, summary: 'Status' }),
+      agentInput('offline activity', { kind: 'cua-activity', form: 'notice', summary: 'Activity' }),
     ] };
   });
   // dsh-schedule.notify injects a non-waking notice ahead of the next QQ turn.
@@ -182,6 +191,8 @@ try {
     'schedule_id_json: "offline"',
     'schedule_title_json: "offline task"',
   ].join('\n'), { kind: 'schedule' }));
+  // Only check routing during the consultation. The earlier Web selection is an ordinary session event.
+  routed.length = 0;
   const request = agentInput('ASK-ORIGIN');
   const pending = runInboundTurn(from, request, new AbortController().signal, () => consult.noteInbound(ownerRecord, request.id));
   // Pause before asking. Neither a live lookup nor a cold resume is needed to list personas.
@@ -195,7 +206,7 @@ try {
   assert.deepEqual(available, [{ id: 'peer', name: 'Recipient', aliases: ['Reader'], status: 'bound', canAsk: true }]);
   assert.equal(resolutions, 0);
   assert.equal(ctx.agents.get(to.session.id), cold ? undefined : to);
-  if (!cold) assert.deepEqual(to.model.current(), historyRoute);
+  if (!cold) assert.deepEqual(to.model.current(), targetRoute);
   assert.deepEqual(from.model.current(), sourceRoute);
   assert.equal(consult.consumePrivateResult(from, 'query1'), true);
   assert.equal(consult.consumePrivateResult(from, 'query1'), false);
@@ -203,12 +214,14 @@ try {
   await entered.promise;
   const kinds = agent => agent.session.snapshotEvents().filter(e => e.type === 'user/message').map(e => e.data.source.kind);
   assert.deepEqual(kinds(from).slice(0, 2), ['schedule', 'user']);
+  assert(kinds(from).includes('latest-reminder'));
   assert.deepEqual(calls, [historyRoute, sourceRoute, sourceRoute, targetRoute]);
   const targetKinds = kinds(to);
   const relay = targetKinds.indexOf('agent-message');
   assert(relay >= 0);
   assert.deepEqual(targetKinds.slice(relay + 1).sort(), [
-    'agent-instructions', 'model-selection', 'ptc-mode', 'runtime-context', 'skill-catalog', 'time-context',
+    'action-cards', 'agent-instructions', 'cua-activity', 'model-selection', 'plan-mode', 'ptc-mode',
+    'runtime-context', 'skill-catalog', 'time-context',
   ]);
   assert.equal(ctx.tools.getRegistration(PERSONA_QUERY, to), undefined);
   assert.equal(ctx.tools.getRegistration(PERSONA_ASK, to), undefined);
@@ -234,16 +247,22 @@ try {
   assert(!routed.includes(to.session.id) && routed.includes(from.session.id));
   assert.equal(ctx.tools.checkGuards({ agent: to, name: 'session_send_message' }), undefined);
   assert.equal(manager.getSessionRecord('c2c', owner), ownerRecord);
+  // The same AgentModel.select() used by Web emits one new event for the inactive persona.
+  const selectedByWeb = { ...targetRoute, model: 'web-choice', reasoningEffort: 'low' };
+  to.model.select(selectedByWeb);
+  assert.deepEqual(models.getOverride(chat, 'peer'), selectedByWeb);
+  assert.deepEqual(models.getOverride(chat, 'default'), sourceRoute);
+  assert.equal(manager.sessionIdFor('c2c', owner), from.session.id);
   assert.equal(await manager.switchPersona(owner, 'peer', 'c2c'), 'ok');
   assert.equal(manager.sessionIdFor('c2c', owner), to.session.id);
   assert.equal(store.sessionFor(owner, 'default', 'c2c'), from.session.id);
   const next = await manager.getOrCreate('c2c', owner, owner, { scope: 'c2c', targetId: owner });
   assert.equal(next.agent, to);
-  assert.deepEqual(next.agent.model.current(), targetRoute);
+  assert.deepEqual(next.agent.model.current(), selectedByWeb);
   assert.deepEqual(from.model.current(), sourceRoute);
   assert.deepEqual(webWrites, []);
   assert(!consult.receiving(to.session.id));
-  console.log('PASS:', registry, cold ? 'resume' : 'live', 'query then ask; schedule notice; six contexts; persona models; reply isolated; busy switch/new; post-turn rebind');
+  console.log('PASS:', registry, cold ? 'resume' : 'live', 'query then ask; latest reminder and host contexts; reply isolation; inactive Web selection; post-turn rebind');
 } finally {
   selected.resolve();
   resume.resolve();

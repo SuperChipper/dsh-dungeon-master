@@ -70,7 +70,7 @@ export function modelCommand({ manager, config }: CommandDeps): CategorizedComma
 下一条消息起生效，会话和上下文都不动。`;
       }
       // 目录查询和档位校验期间可能已经完成切换，仅检查当前是否空闲无法识别。
-      const binding = manager.modelBinding(scope, peerId);
+      const binding = manager.modelBinding(scope, peerId, true);
       // 解析 provider/model [effort]（同时兼容空格写法 `/model hapi gpt-6.1-sol [effort]`）
       const tokens = args.split(/\s+/).filter(Boolean);
       const knownProviders = manager.listProviders();
@@ -150,7 +150,7 @@ ${sameProvider.length > 0 ? `${provider} 下可选` : '全部可选'}: ${near ||
         }
       }
 
-      if (manager.getPersonaSwitchState(scope, peerId) !== 'idle' || manager.modelBinding(scope, peerId) !== binding) return busy;
+      if (manager.getPersonaSwitchState(scope, peerId) !== 'idle' || manager.modelBinding(scope, peerId, true) !== binding) return busy;
       await manager.setModelOverride(scope, peerId, {
         provider,
         model,

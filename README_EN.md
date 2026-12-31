@@ -14,7 +14,7 @@ Current version `0.15.0` (requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`
 
 **Bundled image plugin (unreleased source build)**　Image search, reverse search and generation keep their existing switches. No extra installation or profile changes are needed. See the [upgrade checks](./docs/AGENT_GUIDE.md#image-plugin).
 
-**Per-persona models (unreleased source build)**　`/model` and `/effort` remember your choice for each persona in each chat. An existing chat preference goes to the active persona on first use. See [migration and reset](./docs/AGENT_GUIDE.md#persona-model).
+**Per-persona models (unreleased source build)**　`/model` and `/effort` remember your choice for each persona in each chat. Changing an inactive persona’s model in Web updates its binding. Opening its history leaves the binding intact. An existing chat preference goes to the active persona on first use. See [migration and reset](./docs/AGENT_GUIDE.md#persona-model).
 
 **Persona consultation (0.15.0 → unreleased source build)**　`personaConsult` stays off by default. In an owner DM, ask “Who can I consult?” The model uses `qqbot_persona_query` without waking another persona. On explicit request it can ask a previously used persona one question without switching sessions. The recipient retains the exchange in its history. Only the initiating persona replies to QQ. See [requirements and checks](./docs/AGENT_GUIDE.md#persona-consult).
 

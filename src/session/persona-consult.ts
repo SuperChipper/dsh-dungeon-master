@@ -104,13 +104,15 @@ function directTurn(agent: DshAgent, inboundIds: readonly string[] | undefined):
   }
 }
 
-// 只在咨询回信中忽略宿主自动注入的上下文，不改变会话导出或消息计数。
+// 仅跨人格咨询跳过这些宿主上下文。用户指令、调度投递和其他代理的消息仍须逐条核验。
 const REPLY_CONTEXT = new Set([
   'runtime-context', 'model-selection', 'ptc-mode', 'skill-catalog', 'time-context', 'agent-instructions',
+  'plan-mode', 'action-cards', 'cua-activity', 'tmux-context',
 ]);
-// 发起方还可能携带本插件的交接与笔记召回。回信侧不接受这些额外输入。
+// 直接用户输入还可能附带提醒、引用展开和 QQ 交接，不能用它们代替已验证的 QQ 入站。
 const INBOUND_CONTEXT = new Set([
-  ...REPLY_CONTEXT, 'qqbot-persona-handoff', 'qqbot-session-handoff', 'qqbot-notes-recall', 'qqbot-media-review', 'im-qqbot',
+  ...REPLY_CONTEXT, 'latest-reminder', 'todo-reminder', 'working-directory', 'session-reference', 'plugin-reference',
+  'qqbot-persona-handoff', 'qqbot-session-handoff', 'qqbot-notes-recall', 'qqbot-media-review', 'im-qqbot',
 ]);
 
 /** whenIdle 只表示不再运行。投递后的首轮必须只有本次转发和宿主上下文。 */

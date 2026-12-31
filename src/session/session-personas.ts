@@ -25,14 +25,14 @@ import { classifySessionError, isSessionNotFoundError } from './errors.ts';
 import { personaSession } from './persona-consult.ts';
 import { listScheduleMigrations, scheduleStorageHome } from './schedule-migration.ts';
 import type { SessionManager, SessionRuntime } from './session-manager.ts';
-import { markLiveSelectionWatermark, sameModelRoute } from './session-model-selection.ts';
+import { markPersonaMount, sameModelRoute } from './session-model-selection.ts';
 import { track } from './session-transitions.ts';
 import type { DshAgentHandle, SessionRecord } from './types.ts';
 
 type Bot = Pick<SessionManager,
   'personaStore' | 'sessionKey' | 'contextLocks' | 'dndService' | 'getPersonaSwitchState'
   | 'personaConsult' | 'sessionIdFor' | 'waitForDndTransition' | 'recoverPersonaTransition'
-  | 'remove' | 'isSessionArchived' | 'syncPersonaModel'>;
+  | 'remove' | 'isSessionArchived'>;
 type State = Pick<SessionRuntime,
   'logger' | 'schedules' | 'retiredSessionIds' | 'modelResolver' | 'routeOf'
   | 'ctx' | 'restarts' | 'sessions' | 'transitions' | 'disposing'
@@ -60,7 +60,7 @@ export class SessionPersonas {
           this.state.retiredSessionIds.set(tr.sourceSessionId, key);
         }
         this.state.modelResolver.setSessionId(key, tr.targetSessionId);
-        markLiveSelectionWatermark(this.state.agents.get(SessionId(tr.targetSessionId)), true);
+        markPersonaMount(this.state.agents, tr.targetSessionId);
         this.bot.personaStore?.finishTransition?.(peerId, scope);
       }
     } finally {
@@ -259,7 +259,7 @@ export class SessionPersonas {
         this.state.logger.warn(`persona selection persistence failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
         return 'failed';
       }
-      markLiveSelectionWatermark(this.state.agents.get(SessionId(targetSessionId)), true);
+      markPersonaMount(this.state.agents, targetSessionId);
       this.state.restarts.retire(key, currentId!, sourceSessionId, store.handoffs);
       if (scope === 'group' && store.handoffs) {
         advanceRestartCursor(this.state.config.appId, peerId, sourceSessionId, targetSessionId, false);
@@ -361,10 +361,10 @@ export class SessionPersonas {
         }
         if (agent) {
           if (agent.status !== 'idle' || busy() || this.bot.sessionIdFor(scope, peerId) !== oldId) return 'busy';
-          if (temp) this.bot.syncPersonaModel(key, agent, persona);
           const prior = state && previousWindow(state, oldId);
           const unfinished = this.state.restarts.unfinished(key, oldId);
-          route = this.state.resolveRoute(key, agent);
+          // 临时恢复只为读取旧历史，不能向即将退休的会话追加选模。
+          route = temp ? this.state.modelResolver.getEffectiveRoute(key, persona) : this.state.resolveRoute(key, agent);
           input = collectRestartInput(oldId, readSessionEvents(agent.session), agent.session.surface?.nodes,
             prior, state && handoffSince(state, persona, oldId), unfinished) ?? input;
         }

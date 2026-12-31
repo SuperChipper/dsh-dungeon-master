@@ -118,6 +118,52 @@ function addLongHistory(h: ReturnType<typeof fixture>) {
 }
 
 describe('私聊交接和重开', () => {
+  it.each(['inbound', 'compact'])('切到冷态人设后重载，Web 先打开历史，%s 首用前同步目标模型', async first => {
+    const h = fixture('c2c');
+    await h.open();
+    expect(await h.swap('q')).toBe('ok');
+    const manager = h.make();
+    const route = { provider: 'own', model: 'target' };
+    vi.spyOn(manager['modelResolver'], 'getEffectiveRoute').mockReturnValue(route);
+    const { agent } = await h.resume({ resumeSessionId: h.current() });
+    vi.mocked(manager['agents'].get).mockReturnValue(agent as never);
+    const history = h.logs.get(h.current())!;
+    expect(history.some(e => e.type === 'model/selection')).toBe(false);
+    if (first === 'compact') {
+      h.compactNow.mockImplementationOnce(() => {
+        expect(history.at(-1)).toMatchObject({ type: 'model/selection', data: route });
+        return null;
+      });
+      expect(await manager.compact('c2c', 'peer')).toMatchObject({ ok: true });
+      expect(h.compactNow).toHaveBeenCalledOnce();
+    }
+    await h.open(manager);
+    expect(history.filter(e => e.type === 'model/selection').map(e => e.data)).toEqual([route]);
+  });
+
+  it('临时恢复后压缩锁已被占用，不修改选模历史', async () => {
+    const h = fixture('c2c');
+    vi.spyOn(h.manager['modelResolver'], 'getEffectiveRoute').mockReturnValue({ provider: 'new', model: 'new' });
+    const resume = h.resume.getMockImplementation()!;
+    h.resume.mockImplementationOnce(async args => {
+      h.manager['transitions'].compacting.add(h.key);
+      return resume(args);
+    });
+    expect(await h.manager.compact('c2c', 'peer')).toEqual({ ok: false, reason: 'busy' });
+    expect(h.source.some(e => e.type === 'model/selection')).toBe(false);
+    expect(h.compactNow).not.toHaveBeenCalled();
+  });
+
+  it('/new 冷恢复只提取内容，摘要使用当前人设路由，旧历史不追加选模', async () => {
+    const h = fixture('c2c');
+    const route = { provider: 'current', model: 'summary' };
+    vi.spyOn(h.manager['modelResolver'], 'getEffectiveRoute').mockReturnValue(route);
+    h.source.push({ type: 'tool/result', seq: 8, data: { message: { content: '补充材料' } } });
+    await h.run();
+    await vi.waitFor(() => expect(h.stream.mock.calls[0]?.[0]).toMatchObject(route));
+    expect(h.source.some(e => e.type === 'model/selection')).toBe(false);
+  });
+
   it('只把接收边界之后的聊天交给中文五节摘要，保留来源，忽略旧人格历史', async () => {
     const h = fixture('c2c');
     const summarize = vi.fn();

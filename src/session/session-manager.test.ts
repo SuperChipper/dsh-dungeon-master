@@ -246,7 +246,15 @@ describe('SessionManager 定时任务全链路与宿主 schedule/resolve-agent',
     expect(await manager.resolveScheduleAgent(groupOldPersonaSid, nextOld)).toBe(webAgentOld);
     expect(nextOld).toHaveBeenCalledOnce();
 
-    expect(manager.syncHostModelSelection(groupOldPersonaSid, { provider: 'other', model: 'inactive' })).toBe(false);
+    const inactive = { provider: 'other', model: 'inactive', reasoningEffort: 'high' };
+    expect(manager.syncHostModelSelection(groupOldPersonaSid, inactive)).toBe(true);
+    expect(manager['modelResolver'].getOverride(groupKey, 'default')).toEqual(inactive);
+    expect(manager['modelResolver'].getOverride(groupKey, 'maid')).toEqual(chosen);
+    expect(resolvedGroup.model?.current()).toEqual(chosen);
+    expect(manager.sessionIdFor('group', 'g1')).toBe(groupActiveSid);
+    personaStore.handoffs.stageRestart(groupKey, 'maid', groupActiveSid, undefined, true);
+    expect(manager.syncHostModelSelection(groupOldPersonaSid, chosen)).toBe(false);
+    expect(manager['modelResolver'].getOverride(groupKey, 'default')).toEqual(inactive);
     // 手动绑定只保护这一个人设。重置时先回到 failover，恢复主线路后再回到群默认。
     const fallbackRoute = { provider: 'backup', model: 'backup' };
     expect(await manager.switchAllSessions(fallbackRoute)).toBe(1);

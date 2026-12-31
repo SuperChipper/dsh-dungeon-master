@@ -336,27 +336,38 @@ describe('主人私聊跨人格咨询', () => {
     expect(h.unguard).toHaveBeenCalledOnce();
   });
 
-  it('宿主把 runtime-context 插在实际用户消息后，不会误丢本次回信', async () => {
+  it('chat 预设、待办和引用快照不影响同轮查询及提问，仍须有真实 QQ 入站', async () => {
     const h = harness();
+    const extra = ['latest-reminder', 'todo-reminder', 'session-reference', 'plugin-reference', 'working-directory'];
+    h.events.push(...extra.map(kind => ({ type: 'user/message', data: { id: kind, source: { kind } } })));
+    expect(h.consult.query(h.from).personas[0]?.canAsk).toBe(true);
     const pending = h.ask();
     await vi.waitFor(() => expect(h.sent).toHaveBeenCalledOnce());
     h.reply();
-    h.replies.splice(-2, 0, { type: 'user/message', data: { source: { kind: 'runtime-context' } } });
     await expect(pending).resolves.toBe('一封回信');
+    h.events.splice(1, 1);
+    expect(() => h.consult.query(h.from)).toThrow('主人');
   });
 
-  it('咨询接受宿主自动注入的六类上下文，只取本次完整回信', async () => {
+  it('发起和回信允许宿主在消息前后注入被动上下文，只取本次完整回信', async () => {
     const h = harness();
+    const kinds = ['runtime-context', 'model-selection', 'ptc-mode', 'skill-catalog', 'time-context', 'agent-instructions',
+      'plan-mode', 'action-cards', 'cua-activity'];
+    const context = (kind: string) => ({ type: 'user/message', data: { id: kind, source: { kind } } });
+    h.events.splice(1, 0, context('tmux-context'));
+    h.events.push(...kinds.map(context));
+    expect(h.consult.query(h.from).personas[0]?.canAsk).toBe(true);
     const pending = h.ask();
     await vi.waitFor(() => expect(h.sent).toHaveBeenCalledOnce());
     h.reply();
-    const kinds = ['runtime-context', 'model-selection', 'ptc-mode', 'skill-catalog', 'time-context', 'agent-instructions'];
-    h.replies.splice(-2, 0, ...kinds.map(kind => ({ type: 'user/message', data: { id: kind, source: { kind } } })));
+    h.replies.splice(-3, 0, context('tmux-context'));
+    h.replies.splice(-2, 0, ...kinds.map(context));
     h.replies.push({ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user' } } });
     await expect(pending).resolves.toBe('一封回信');
   });
 
-  it.each(['user', 'schedule', 'agent-message', 'skill-invocation', 'unknown'])('拒绝同轮咨询前后混入 %s', async kind => {
+  it.each(['user', 'schedule', 'agent-message', 'skill-invocation', 'unknown', 'team-message', 'subagent-settled',
+    'tool-jobs', 'session-auto-resume', 'session-reference'])('拒绝同轮咨询前后混入 %s', async kind => {
     for (const at of [-3, -2]) {
       const h = harness();
       const pending = h.ask();

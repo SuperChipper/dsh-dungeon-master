@@ -58,11 +58,9 @@ import { SessionDnd } from './session-dnd.ts';
 import { countMessages, sessionMarkdown, tokenUsage } from './session-inspection.ts';
 import { SessionMedia } from './session-media.ts';
 import {
+  coldPersonaSessions,
   markLiveSelectionWatermark,
-  newerHostSelection,
-  needsPersonaSync,
   normalizeOptionalEffort,
-  sameModelRoute,
   SessionModelSelection,
 } from './session-model-selection.ts';
 import { SessionModels } from './session-models.ts';
@@ -484,11 +482,12 @@ export class SessionManager {
     return this.sessions.get(key)?.sessionId ?? this.currentSessionId(key);
   }
 
-  /** 短标记用于识别旧卡片和异步校验期间的换绑，不在群按钮中暴露会话 ID。 */
-  modelBinding(scope: ChatScope, peerId: string): string {
+  /** 卡片只绑定会话、人设和模型。异步写入还要防止覆盖校验期间的新档位。 */
+  modelBinding(scope: ChatScope, peerId: string, includeEffort = false): string {
     const persona = this.personaStore?.currentId(peerId, scope) ?? 'default';
     const route = this.getEffectiveModel(scope, peerId);
-    const binding = [this.sessionIdFor(scope, peerId), persona, route?.provider, route?.model, route?.reasoningEffort];
+    const binding = [this.sessionIdFor(scope, peerId), persona, route?.provider, route?.model];
+    if (includeEffort) binding.push(route?.reasoningEffort);
     return createHash('sha256').update(JSON.stringify(binding)).digest('base64url').slice(0, 16);
   }
 
@@ -621,6 +620,7 @@ export class SessionManager {
     }
     if (replacement) {
       this.modelResolver.setSessionId(key, replacement);
+      coldPersonaSessions.delete(sessionId);
       this.services.personas.syncPersonaSessionBinding(scope, peerId, replacement);
       this.logger.warn(`session id 冲突且重挂失败，换新会话: key=${key} ${sessionId} -> ${replacement}`);
     }
@@ -652,19 +652,7 @@ export class SessionManager {
     this.sessionToolScope?.sync(record);
     this.dndToolScope?.sync(record);
 
-    if (handle) {
-      this.syncPersonaModel(key, agent);
-    } else {
-      // QQ 或定时唤醒先接管都要先对账 Web 的新选择，再区分切入人设与普通热重载。
-      this.modelSelection.adopt(this.ctx, agent);
-      const recorded = newerHostSelection(agent);
-      if (recorded && (!sameModelRoute(recorded, this.modelResolver.getFailover()) || this.modelResolver.hasOverride(key))) {
-        this.syncHostModelSelection(record.sessionId, recorded);
-      } else if (needsPersonaSync(agent)) {
-        this.syncPersonaModel(key, agent);
-      }
-    }
-    markLiveSelectionWatermark(agent);
+    this.services.models.prepareSessionModel(key, agent, !!handle);
     return record;
   }
 
@@ -716,6 +704,7 @@ export class SessionManager {
     this.schedules.excludeTarget(key, nextSessionId);
     this.retiredSessionIds.delete(nextSessionId);
     this.modelResolver.setSessionId(key, nextSessionId);
+    if (oldSessionId !== nextSessionId) coldPersonaSessions.delete(oldSessionId);
     this.services.personas.syncPersonaSessionBinding(scope, peerId, nextSessionId);
     this.clearDndEndPreparing(key);
     this.contextLocks.clear(key);
@@ -816,6 +805,7 @@ export class SessionManager {
       getScheduleService: () => owner.services.schedules.getScheduleService(),
       isTransitioning: (key: string) => owner.isTransitioning(key),
       resolveRoute: (key: string, agent?: DshAgent) => owner.services.models.resolveRoute(key, agent),
+      prepareSessionModel: (key: string, agent: DshAgent, restored: boolean) => owner.services.models.prepareSessionModel(key, agent, restored),
       contextWindowOf: (record: SessionRecord) => owner.contextWindowOf(record),
     };
   }

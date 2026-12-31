@@ -11,6 +11,7 @@ import {
 } from './effort-switch.ts';
 import { effortCommand } from '../commands/effort.ts';
 import { modelCommand } from '../commands/model.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 
 const config = {
   ownerOpenid: 'owner-1',
@@ -112,36 +113,46 @@ describe('EffortSwitch 按钮与卡片', () => {
     expect(readonlySent[0]!.text).not.toContain('<qqbot-cmd-input');
   });
 
-  it('handleInteraction 仅允许主人/管理员点击切换，普通用户返回 ACK.denied (4)', async () => {
+  it('同卡可连续换档和重置，模型变更才失效，非管理员不能操作', async () => {
     const sent: string[] = [];
-    const setReasoningEffort = vi.fn(async () => ({
-      ok: true as const,
-      provider: 'deepseek-official',
-      model: 'deepseek-v4',
-      effort: 'low',
-      defaultEffort: 'medium',
-      activeSession: true,
-      busy: false,
-    }));
+    let route = { ...SNAPSHOT.route!, reasoningEffort: SNAPSHOT.explicitEffort };
+    const manager = createSessionManagerHarness({
+      logger, currentSessionId: () => 'card-session',
+      modelResolver: {
+        getEffectiveRoute: () => route, hasOverride: () => true,
+        setOverride: (_key: string, next: typeof route) => { route = next; },
+        resolveModelInfo: async () => ({ reasoning: SNAPSHOT }), validateCallConfig: async () => ({ ok: true }),
+      },
+    });
+    const setReasoningEffort = vi.spyOn(manager, 'setReasoningEffort');
+    const sendMarkdown = vi.fn<EffortCardSender['sendMarkdown']>(async (_t, text) => { sent.push(text); });
     const sw = new EffortSwitch(
-      { modelBinding: () => binding, inspectReasoningEffort: vi.fn(async () => SNAPSHOT), setReasoningEffort },
-      { sendMarkdown: vi.fn(async (_t, text) => { sent.push(text); }) },
-      config,
-      logger,
+      manager, { sendMarkdown }, config, logger,
     );
+    await sw.sendCard({ scope: 'group', targetId: 'G1' }, 'owner-1');
+    const buttons = sendMarkdown.mock.calls[0]![2]!.keyboard!.content.rows.flatMap(r => r.buttons);
+    const click = (id: string, who?: string) => sw.handleInteraction(makeInteraction(
+      JSON.parse(buttons.find(b => b.id === 'effort-' + id)!.action.data), who));
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low', b: binding }, 'stranger'))).toBe(4);
+    expect(click('low', 'stranger')).toBe(4);
     expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'other', b: binding }))).toBe(1);
     expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 1, b: binding }))).toBe(1);
     expect(setReasoningEffort).not.toHaveBeenCalled();
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'set', e: 'low', b: binding }, 'admin-1'))).toBe(0);
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(click('low', 'admin-1')).toBe(0);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
     expect(setReasoningEffort).toHaveBeenCalledWith('group', 'G1', 'low');
-    expect(sent[0]).toContain('推理强度已切换为 `low`');
+    expect(sent[1]).toContain('推理强度已切换为 `low`');
 
-    expect(sw.handleInteraction(makeInteraction({ t: 'effort', a: 'reset', b: binding }, 'owner-1'))).toBe(0);
+    expect(click('reset')).toBe(0);
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
     expect(setReasoningEffort).toHaveBeenLastCalledWith('group', 'G1', undefined);
+    expect(route.reasoningEffort).toBeUndefined();
+    route.model = 'different';
+    expect(click('high')).toBe(0);
+    await Promise.resolve();
+    expect(sent[3]).toContain('已失效');
+    expect(setReasoningEffort).toHaveBeenCalledTimes(2);
   });
 
   it('查档期间换绑后，旧卡的切换、重置和无绑定标记的历史按钮都只提示重新发卡', async () => {

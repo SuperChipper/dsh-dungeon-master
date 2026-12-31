@@ -5,7 +5,10 @@ import { scopeFromSessionKey } from '../model/model-resolver.ts';
 import { normalizeModelRoute, type ModelEntry, type ModelRoute } from '../model/types.ts';
 import type { ChatScope } from '../types.ts';
 import type { SessionManager, SessionRuntime } from './session-manager.ts';
-import { markLiveSelectionWatermark, needsPersonaSync, normalizeOptionalEffort, sameModelRoute } from './session-model-selection.ts';
+import { personaSession } from './persona-consult.ts';
+import {
+  coldPersonaSessions, markLiveSelectionWatermark, needsPersonaSync, newerHostSelection, normalizeOptionalEffort, sameModelRoute,
+} from './session-model-selection.ts';
 import type {
   AgentPresetsLike,
   DshAgent,
@@ -17,7 +20,7 @@ import type {
   SessionRecord,
 } from './types.ts';
 
-type Bot = Pick<SessionManager, 'sessionKey' | 'getEffectiveModel' | 'sessionIdFor' | 'combatAgents' | 'modelBinding' | 'getPersonaSwitchState'>;
+type Bot = Pick<SessionManager, 'sessionKey' | 'getEffectiveModel' | 'sessionIdFor' | 'combatAgents' | 'modelBinding' | 'getPersonaSwitchState' | 'personaStore'>;
 type State = Pick<SessionRuntime,
   | 'ctx' | 'config' | 'logger' | 'sessions' | 'agents' | 'currentSessionId'
   | 'modelSelection' | 'modelResolver'
@@ -167,6 +170,7 @@ export class SessionModels {
 
     const agent = this.findLiveMainAgent(key);
     if (!agent) {
+      coldPersonaSessions.add(this.state.currentSessionId(key));
       this.state.logger.info(`model pref saved (no active session): key=${key} → ${routeLabel(normalized)}`);
       return true;
     }
@@ -253,7 +257,7 @@ export class SessionModels {
     const key = this.bot.sessionKey(scope, peerId);
     const changed = { ok: false, reason: 'rejected', message: '操作期间当前会话的模型或人设已变化，请重新执行 /effort。' } as const;
     if (this.bot.getPersonaSwitchState(scope, peerId) !== 'idle') return changed;
-    const binding = this.bot.modelBinding(scope, peerId);
+    const binding = this.bot.modelBinding(scope, peerId, true);
     const current = this.bot.getEffectiveModel(scope, peerId);
     if (current === undefined) {
       return {
@@ -274,7 +278,7 @@ export class SessionModels {
 
     // 异步校验/查元数据期间若 Web UI 切了模型或切了人设，拒绝以旧快照覆写，防止倒灌回旧模型
     if (this.bot.getPersonaSwitchState(scope, peerId) !== 'idle'
-      || this.bot.modelBinding(scope, peerId) !== binding) return changed;
+      || this.bot.modelBinding(scope, peerId, true) !== binding) return changed;
 
     const nextRoute = normalizeModelRoute({ provider, model, reasoningEffort: resolvedEffort });
     if (resolvedEffort !== undefined || this.state.modelResolver.hasOverride(key)) {
@@ -284,7 +288,7 @@ export class SessionModels {
     const targetAgent = this.findLiveMainAgent(key);
     if (targetAgent !== undefined) {
       this.state.modelSelection.apply(this.state.ctx, targetAgent, nextRoute);
-    }
+    } else coldPersonaSessions.add(this.state.currentSessionId(key));
 
     this.state.logger.info(
       `reasoning effort updated: key=${key} route=${provider}/${model} effort=${resolvedEffort ?? 'default'}`
@@ -314,7 +318,29 @@ export class SessionModels {
     return this.state.modelResolver.listKnownSessionKeys(prefix).find(k => this.state.currentSessionId(k) === sessionId);
   }
 
-  /** 将宿主 model/selection 写回会话偏好，跳过自身写入和战斗子代理。 */
+  /** 只按当前代的真实绑定反查，不使用退休会话、派生候选 ID 或 Web 历史里的旧选模。 */
+  private syncInactiveSelection(sessionId: string, route: ModelRoute): boolean {
+    const store = this.bot.personaStore;
+    if (!store) return false;
+    const { modelResolver } = this.state;
+    let match: { key: string; id: string } | undefined;
+    for (const { scope, peerId, activePersonaId, sessions } of store.listPeerSessions(sessionId)) {
+      const key = this.bot.sessionKey(scope, peerId);
+      const active = modelResolver.getSessionId(key);
+      if (!active || active === sessionId || (sessions[activePersonaId] && sessions[activePersonaId] !== active)
+        || this.bot.getPersonaSwitchState(scope, peerId) !== 'idle') continue;
+      for (const [id, sid] of Object.entries(sessions)) {
+        if (sid !== sessionId || id === activePersonaId || personaSession(store, key, peerId, id, scope) !== sid) continue;
+        if (match) return false;
+        match = { key, id };
+      }
+    }
+    if (!match || sameModelRoute(modelResolver.getOverride(match.key, match.id), route)) return false;
+    modelResolver.setOverride(match.key, route, match.id);
+    return true;
+  }
+
+  /** 将宿主新增的 model/selection 写回会话偏好，跳过自身写入和战斗子代理。 */
   syncHostModelSelection(sessionId: string, rawData: unknown): boolean {
     if (!sessionId) return false;
     if (this.state.modelSelection.isApplying(sessionId)) return false;
@@ -329,7 +355,7 @@ export class SessionModels {
     const nextRoute = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model };
 
     const matchedKey = this.keyForModelSelection(sessionId);
-    if (matchedKey === undefined) return false;
+    if (matchedKey === undefined) return this.syncInactiveSelection(sessionId, nextRoute);
 
     // 首挂前的新 Web 选择优先于早先的人设偏好。
     const scope = scopeFromSessionKey(matchedKey);
@@ -337,7 +363,8 @@ export class SessionModels {
     if (this.bot.getPersonaSwitchState(scope, peer) === 'recovering') return false;
     const matchedAgent = this.state.sessions.get(matchedKey)?.agent
       ?? this.state.agents.get(SessionId(sessionId));
-    markLiveSelectionWatermark(matchedAgent);
+    if (matchedAgent) markLiveSelectionWatermark(matchedAgent);
+    else coldPersonaSessions.delete(sessionId);
 
     if (!this.state.modelResolver.getFailover()) {
       // 宿主先广播选择，再保存全局默认。跟随模式下不能把新选择固化成会话覆盖。
@@ -362,11 +389,31 @@ export class SessionModels {
     return true;
   }
 
+  /** 入站、定时唤醒和手动压缩在首次使用前共用同一套对账顺序。 */
+  prepareSessionModel(key: string, agent: DshAgent, restored: boolean): void {
+    if (restored) {
+      this.syncPersonaModel(key, agent);
+      return;
+    }
+    const { modelSelection, modelResolver, ctx } = this.state;
+    modelSelection.adopt(ctx, agent);
+    const recorded = newerHostSelection(agent);
+    if (recorded && (!sameModelRoute(recorded, modelResolver.getFailover()) || modelResolver.hasOverride(key))) {
+      this.syncHostModelSelection(agent.session.id, recorded);
+    } else if (needsPersonaSync(agent)) {
+      this.syncPersonaModel(key, agent);
+    } else {
+      markLiveSelectionWatermark(agent);
+    }
+  }
+
   /** 宿主恢复时历史选模优先于 agentOptions，未绑定的人设也要对齐到当前默认。 */
   syncPersonaModel(key: string, agent: DshAgent | undefined, personaId?: string): ModelRoute | undefined {
     const { modelResolver, modelSelection, ctx } = this.state;
     const route = modelResolver.getEffectiveRoute(key, personaId);
-    if (agent && route && !sameModelRoute(modelSelection.read(ctx, agent), route)) {
+    if (!agent) {
+      coldPersonaSessions.add(this.state.currentSessionId(key));
+    } else if (route && !sameModelRoute(modelSelection.read(ctx, agent), route)) {
       modelSelection.apply(ctx, agent, route);
     } else {
       markLiveSelectionWatermark(agent);

@@ -77,11 +77,12 @@ export function wireHostSessionEvents(
     Parameters<typeof outbound.routeSessionEvent>[0],
     Parameters<typeof outbound.routeSessionEvent>[1]
   >(ctx, (session, event) => {
-    // 旧人设 ID 也可能被旧会话路由表识别；内部回合不经过 QQ 出站。
-    if (manager.personaConsult?.receiving(session.header.id)) return;
+    // 咨询期间 Web 仍可主动选模；插件自身的同步由 isApplying 排除。
     if (event.type === 'model/selection') {
       manager.syncHostModelSelection(session.header.id, event.data);
     }
+    // 旧人设 ID 也可能被旧会话路由表识别；内部回合不经过 QQ 出站。
+    if (manager.personaConsult?.receiving(session.header.id)) return;
     const silentCapturing = outbound.isSilentCapturing(session.header.id);
     outbound.routeSessionEvent(session, event);
     if (!silentCapturing && event.type === 'turn/end' && !isAutoSteerTurnEnd((event as unknown as { data?: { reason?: unknown }; reason?: unknown }).data?.reason

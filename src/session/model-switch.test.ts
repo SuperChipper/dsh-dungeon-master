@@ -498,7 +498,8 @@ describe('SessionManager 换模型', () => {
     expect(setOverride).toHaveBeenLastCalledWith('qqbot:1:c2c:p', { provider: 'd', model: 'm' });
   });
 
-  it('/effort 等待元数据期间若 Web UI 切走模型，拒绝提交旧快照，不把活会话和 override 倒灌回旧模型', async () => {
+  it.each([{ provider: 'p-b', model: 'model-b' }, { provider: 'p-a', model: 'model-a', reasoningEffort: 'low' }])(
+    '/effort 校验期间 Web 改模型或仅换档时保留较新选择 %j', async updated => {
     const { self, record } = harness();
     const setOverride = (self.modelResolver as { setOverride: ReturnType<typeof vi.fn> }).setOverride;
     const { agent: liveAgent, select, set, current } = nativeModel(record.agent, {
@@ -517,31 +518,76 @@ describe('SessionManager 换模型', () => {
     });
 
     const pendingReset = self.setReasoningEffort('c2c', 'p', undefined);
-    set({ provider: 'p-b', model: 'model-b' });
+    set(updated);
     releaseInfo();
 
     const outcome = await pendingReset;
     expect(outcome).toMatchObject({ ok: false, reason: 'rejected' });
     expect(select).not.toHaveBeenCalled();
     expect(setOverride).not.toHaveBeenCalled();
-    expect(current()).toEqual({ provider: 'p-b', model: 'model-b' });
+    expect(current()).toEqual(updated);
   });
 
-  it('人设首挂前 Web UI 的显式切模优先，不回写旧偏好', async () => {
+  it.each(['set', 'reset', 'effort'])('冷态 %s 后 Web 只浏览历史，首挂仍对齐当前选择', async action => {
+    const { self, record } = harness();
+    const id = 'cold-' + action;
+    self.currentSessionId = () => id;
+    const desired = { provider: 'a', model: 'chosen', ...(action === 'effort' ? { reasoningEffort: 'high' } : {}) };
+    Object.assign(self.modelResolver as object, {
+      getEffectiveRoute: () => desired, resolveModelInfo: vi.fn(), validateCallConfig: async () => ({ ok: true }),
+    });
+    if (action === 'set') await self.setModelOverride('c2c', 'p', desired);
+    else if (action === 'reset') await self.clearModelOverride('c2c', 'p');
+    else await self.setReasoningEffort('c2c', 'p', 'high');
+    const { agent, current, select } = nativeModel(record.agent, { provider: 'b', model: 'history' });
+    Object.assign(agent.session, { id });
+    self.agents = { get: () => agent };
+    expect(self.getEffectiveModel('c2c', 'p')).toEqual(desired);
+    await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
+    expect(current()).toEqual(desired);
+    expect(select).toHaveBeenCalledOnce();
+    expect(needsPersonaSync(agent)).toBe(false);
+  });
+
+  it.each(['cold', 'live'])('%s 人设首挂前 Web UI 的显式切模优先，不回写旧偏好', async state => {
     const { self, record } = harness();
     const { agent: liveAgent, select, current } = nativeModel(record.agent, { provider: 'p-b', model: 'model-b' });
-    self.agents = { get: vi.fn(() => liveAgent) };
     self.config = { appId: '1' };
     self.currentSessionId = () => 's';
-    markLiveSelectionWatermark(liveAgent, true);
+    if (state === 'cold') await self.clearModelOverride('c2c', 'p');
+    else markLiveSelectionWatermark(liveAgent, true);
+    self.agents = { get: vi.fn(() => liveAgent) };
     (self.modelResolver as { findSessionKeyBySessionId: ReturnType<typeof vi.fn> }).findSessionKeyBySessionId.mockReturnValue('qqbot:1:c2c:p');
 
+    expect(needsPersonaSync(liveAgent)).toBe(true);
     expect(self.syncHostModelSelection('s', { provider: 'p-b', model: 'model-b' })).toBe(true);
     expect(needsPersonaSync(liveAgent)).toBe(false);
 
     await self.getOrCreate('c2c', 'p', 'p', record.replyTarget);
     expect(select).not.toHaveBeenCalled();
     expect(current()).toEqual({ provider: 'p-b', model: 'model-b' });
+  });
+
+  it('/compact 在首次入站前接管在线会话，先对账离线期间的新 Web 选模', async () => {
+    const { self, record } = harness();
+    const latest = { provider: 'web', model: 'newer' };
+    const { agent, select } = nativeModel(record.agent, latest);
+    const events: unknown[] = [];
+    Object.assign(agent.session, { snapshotEvents: () => events });
+    markLiveSelectionWatermark(agent, true);
+    events.push({ type: 'model/selection', seq: 1, data: latest });
+    const compactNow = vi.fn(async () => null);
+    Object.assign(agent, { options: latest });
+    self.ctx = { get: (name: string) => name === 'compaction' ? { compactNow } : undefined } as unknown as Context;
+    self.agents = { get: () => agent };
+    self.currentSessionId = () => agent.session.id;
+    const resolver = self.modelResolver as ModelResolver;
+    vi.mocked(resolver.findSessionKeyBySessionId).mockReturnValue(record.sessionKey);
+    expect(await self.compact('c2c', 'p')).toMatchObject({ ok: true });
+    expect(resolver.setOverride).toHaveBeenCalledWith(record.sessionKey, latest);
+    expect(select).not.toHaveBeenCalled();
+    expect(needsPersonaSync(agent)).toBe(false);
+    expect(compactNow).toHaveBeenCalledOnce();
   });
 
   it('插件重载后 /bot-status 能读到宿主存活会话与锁定 preset，不拿下一会话偏好填充', () => {

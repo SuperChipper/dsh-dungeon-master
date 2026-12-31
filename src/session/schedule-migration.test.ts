@@ -363,7 +363,7 @@ describe('人设切换复用真实会话重建与定时任务迁移', () => {
     const editTask = vi.fn(async () => ({ id: 'ok' }));
     const cancel = vi.fn();
     const dispose = vi.fn(async () => {});
-    const record = { sessionId: oldSession, agent: { status: 'idle', cancel }, handle: { dispose } };
+    const record = { sessionId: oldSession, agent: { session: { id: oldSession }, status: 'idle', cancel }, handle: { dispose } };
     const manager = createSessionManagerHarness({
       config: { appId: 'app' },
       sessions: new Map(options.live ? [[key, record]] : []),

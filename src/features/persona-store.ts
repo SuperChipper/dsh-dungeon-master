@@ -285,8 +285,8 @@ export class PersonaStore {
     this.save();
   }
 
-  /** 枚举所有已记录人设选择或历史人设会话的 QQ peer 快照 */
-  public listPeerSessions(): PersonaPeerSessionSnapshot[] {
+  /** 反查指定会话时，只为匹配的聊天读取人设文件。 */
+  public listPeerSessions(sessionId?: string): PersonaPeerSessionSnapshot[] {
     const out: PersonaPeerSessionSnapshot[] = [];
     const collect = (
       scope: ChatScope,
@@ -297,6 +297,7 @@ export class PersonaStore {
       for (const peerId of peers) {
         if (!peerId) continue;
         const rawSessions = sessionsMap[peerId];
+        if (sessionId && (!rawSessions || !Object.values(rawSessions).includes(sessionId))) continue;
         const sessions: Record<string, string> = {};
         if (rawSessions && typeof rawSessions === 'object') {
           for (const [personaId, sid] of Object.entries(rawSessions)) {
