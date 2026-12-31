@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
 import type { Middleware, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { createSerialMerge, serialMerge } from './serial-merge.ts';
 import { runInboundTurn } from '../transport/agent-turn.ts';
@@ -197,12 +198,12 @@ describe('serialMerge', () => {
       expect(getTurnSlot(next)?.role).toBe(interrupts ? 'steer' : 'owner');
     });
 
-    it('整轮插话时准备阶段超时仅投递到下一步，保留已认领、尚未写入会话的消息', async () => {
+    it.each(['准备阶段超时', '适配器在流内执行工具'])('%s 时仅投递到下一步，不取消原回合', async scenario => {
       vi.useFakeTimers();
       const tracker = new TurnSteerTracker();
       const idle = deferred();
       const agent = {
-        session: { id: 'preparing' }, followup: vi.fn(), steer: vi.fn(), cancel: vi.fn(), whenIdle: () => idle.promise,
+        ctx: new Context(), session: { id: 'preparing' }, followup: vi.fn(), steer: vi.fn(), cancel: vi.fn(), whenIdle: () => idle.promise,
       };
       const middleware = serialMerge({
         maxQueue: 20, maxProcessingMs: 0, turnMessageMode: 'steer', canSteer: () => true, onMerge: cs => cs[0]!,
@@ -210,6 +211,10 @@ describe('serialMerge', () => {
       const run = (c: MiddlewareContext) =>
         middleware(c, () => runInboundTurn(agent, c.message.content, c.signal, () => {}, { slot: getTurnSlot(c), tracker }));
       const first = run(context('未落表'));
+      if (scenario === '适配器在流内执行工具') {
+        agent.ctx.on('qqbot/steer-next-step', target => target === agent || undefined);
+        tracker.onStreamStart(agent.session.id);
+      }
       const second = run(context('补充'));
       await vi.advanceTimersByTimeAsync(5_001);
       await second;

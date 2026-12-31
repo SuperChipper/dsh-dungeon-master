@@ -8,7 +8,7 @@
  *
  * 本模块按会话跟踪实时阶段（preparing / streaming / tools / closing）：
  * - `preparing`：等待首帧 `agent/assistant-stream` `start`（此时前序 `user/message` 必定已写入 session）；
- * - `streaming`：模型正在思考或流式输出，用 `cancel(hook: qqbot:auto-steer, { keepInbox: true }) + followup` 立即打断重想；
+ * - `streaming`：通常取消生成并保留队列，流内执行工具的适配器可要求自行处理下一步插话；
  * - `tools`：工具正在执行，不中止信号，改走 `agent.steer`（`next-step`）在工具结束后紧接注入；
  * - `closing` / `idle`：本轮正文已生成完毕或已空闲，直接 `followup` 紧接下一轮。
  */
@@ -24,7 +24,14 @@ const PREPARING_WAIT_TIMEOUT_MS = 5000;
 
 export type TurnLivePhase = 'idle' | 'preparing' | 'streaming' | 'tools' | 'closing';
 
-export type SteerableAgent = Pick<DshAgent, 'followup' | 'whenIdle' | 'cancel'> & Partial<Pick<DshAgent, 'status' | 'steer' | 'send' | 'session'>>;
+export type SteerableAgent = Pick<DshAgent, 'followup' | 'whenIdle' | 'cancel'> & Partial<Pick<DshAgent, 'ctx' | 'status' | 'steer' | 'send' | 'session'>>;
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /** 自行管理工具执行的流式适配器可要求通过宿主收件箱插话。 */
+    'qqbot/steer-next-step'(agent: object): boolean | undefined;
+  }
+}
 
 export interface SteerableTurn {
   /** 当前回合所属的底层 agent 实例 */
@@ -243,7 +250,7 @@ export class TurnSteerTracker {
       return;
     }
     // 准备超时或阶段未知时也走下一步边界，避免取消尚未落表的输入或正在执行的工具。
-    if (phase !== 'streaming') {
+    if (phase !== 'streaming' || agent.ctx?.bail?.('qqbot/steer-next-step', agent) === true) {
       submitNextStep(agent, message);
       return;
     }
