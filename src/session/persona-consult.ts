@@ -19,6 +19,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const PERSONA_ASK = 'qqbot_persona_ask';
+export const PERSONA_QUERY = 'qqbot_persona_query';
+export const PERSONA_TOOLS: readonly string[] = [PERSONA_QUERY, PERSONA_ASK];
 const BUSY = 'busy：正在回复、压缩、交接或咨询中，请等这轮结束后再试。';
 const UNAVAILABLE = '目标会话不可用，请先在本私聊切换到该人设并完成一次对话。';
 const LIMIT = 1200;
@@ -42,15 +44,21 @@ interface Consult {
 }
 
 /** 和切换共用代际边界：/new blank 之后不能回退到旧人设表。 */
-export function personaSession(store: PersonaStore, key: string, peer: string, id: string, scope: SessionRecord['scope']): string | undefined {
-  const blank = store.handoffs?.read(key).blank;
+export function personaSession(store: PersonaStore, key: string, peer: string, id: string, scope: SessionRecord['scope'],
+  state = store.handoffs?.read(key)): string | undefined {
+  const blank = state?.blank;
   return blank ? blank.sessions[id] : store.sessionFor(peer, id, scope);
 }
 
-function lookup(store: PersonaStore, name: string): Persona | undefined {
+function roster(store: PersonaStore): Persona[] {
   const fallback = store.defaultPersona('c2c');
   const list = store.list('c2c');
   if (fallback) list.push(fallback);
+  return list;
+}
+
+function lookup(store: PersonaStore, name: string): Persona | undefined {
+  const list = roster(store);
   const exact = list.find(p => p.id === name);
   if (exact) return exact;
   const matches = list.filter(p => p.name === name || p.names.includes(name));
@@ -147,7 +155,7 @@ export class PersonaConsult {
   private active?: Consult;
   private readonly inbound = new WeakMap<DshAgent, string[]>();
   private readonly used = new WeakMap<DshAgent, number>();
-  private readonly privateResults = new WeakMap<DshAgent, string>();
+  private readonly privateResults = new WeakMap<DshAgent, Set<string>>();
 
   constructor(private readonly manager: SessionManager, private readonly controller: Controller,
     private readonly owner: string, private readonly timeoutMs = 90_000) {}
@@ -170,25 +178,51 @@ export class PersonaConsult {
   busy(key: string): boolean { return this.active?.key === key; }
   receiving(id: string): boolean { return this.active?.target?.session.id === id; }
   promptFor(agent: DshAgent): string | undefined { return this.active?.target === agent ? this.active.prompt : undefined; }
-  /** PTC 会把内部工具的结果包在 run_code 里；只静默实际承载回信的那一次。 */
+  /** PTC 可能并行发起多个 run_code，只静默承载内部查询或回信的根调用。 */
+  notePrivateResult(agent: DshAgent, callId: string): void {
+    const ids = this.privateResults.get(agent) ?? new Set<string>();
+    this.privateResults.set(agent, ids.add(callId));
+  }
   consumePrivateResult(agent: DshAgent, callId: string): boolean {
-    if (this.privateResults.get(agent) !== callId) return false;
-    this.privateResults.delete(agent);
-    return true;
+    return this.privateResults.get(agent)?.delete(callId) ?? false;
   }
 
   dispose(): void { this.active?.abort.abort(); }
 
-  async ask(agent: DshAgent | undefined, persona: string, question: string, signal: AbortSignal, rootCallId?: string): Promise<string> {
+  private origin(agent?: DshAgent) {
     const from = this.source(agent);
     const turn = agent && directTurn(agent, this.inbound.get(agent));
     if (!from || !agent || turn === undefined) throw new Error('只允许主人当前发来的 QQ 私聊消息发起咨询。');
-    if (!persona || !question || question.length > LIMIT) throw new Error('请提供人设和 1–1200 字的问题。');
     if (this.active || !this.manager.canStartPersonaConsult(from)) throw new Error(BUSY);
+    return { agent, from, turn };
+  }
+
+  query(caller?: DshAgent) {
+    const { agent, from, turn } = this.origin(caller);
+    const used = this.used.get(agent) === turn;
+    const store = this.manager.personaStore!;
+    try {
+      const current = store.currentId(this.owner, 'c2c');
+      const state = store.handoffs?.read(from.sessionKey);
+      const personas = roster(store).map(({ id, name, names }) => {
+        const session = personaSession(store, from.sessionKey, this.owner, id, 'c2c', state);
+        const status = id === current ? 'current' : !session ? 'unbound' : session === from.sessionId ? 'unavailable'
+          : this.manager.isSessionArchived(session) ? 'archived' : 'bound';
+        return { id, name, aliases: names, status, canAsk: !used && status === 'bound' };
+      });
+      const hint = used ? '本轮已经咨询过，不要重投。'
+        : `主人明确要求咨询时，用 ${PERSONA_ASK}({persona: "<id>", question: "问题"}) 提问一次。canAsk 只表示本轮可尝试，投递时再检查空闲状态。unbound 需主人先用 /persona 切换并对话。`;
+      return { current, personas, hint };
+    } catch { throw new Error('无法读取本私聊的人设绑定，请告知主人。'); }
+  }
+
+  async ask(caller: DshAgent | undefined, persona: string, question: string, signal: AbortSignal): Promise<string> {
+    const { agent, from, turn } = this.origin(caller);
+    if (!persona || !question || question.length > LIMIT) throw new Error('请提供人设和 1–1200 字的问题。');
     if (this.used.get(agent) === turn) throw new Error('这一轮已经发起过咨询。');
     const store = this.manager.personaStore!;
     const target = lookup(store, persona);
-    if (!target) throw new Error('人设不存在或重名，请用 /persona 查看后指定人设 ID。');
+    if (!target) throw new Error(`人设不存在或重名，请用 ${PERSONA_QUERY}({}) 核对人设 ID。`);
     const current = store.currentId(this.owner, 'c2c');
     if (current === target.id) throw new Error('不能向当前人设发信。');
     const targetId = () => personaSession(store, from.sessionKey, this.owner, target.id, 'c2c');
@@ -233,7 +267,6 @@ export class PersonaConsult {
             call.target = to;
             this.manager.syncPersonaModel(from.sessionKey, to, target.id);
             this.used.set(agent, turn);
-            if (rootCallId) this.privateResults.set(agent, rootCallId);
             to.followup(msg);
           });
         } catch { throw new Error(BUSY); }
@@ -287,18 +320,32 @@ export function registerPersonaConsult(
     return;
   }
   const consult = new PersonaConsult(manager, controller, owner);
+  type Exec = { agent?: DshAgent; signal: AbortSignal; rootCallId?: string };
+  const caller = ({ agent, rootCallId }: Exec) => {
+    if (agent && rootCallId) consult.notePrivateResult(agent, rootCallId);
+    if (!relayAvailable(tools, agent)) throw new Error('宿主跨会话消息能力不可用。');
+    return agent;
+  };
+  tools.register({
+    name: PERSONA_QUERY,
+    host: 'independent',
+    description: `Discover personas in this owner QQ DM before using ${PERSONA_ASK}. Returns current ID, names, aliases, binding status and canAsk. Read-only, no wakeup or delivery. No need to inspect files or session IDs.`,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: { type: 'object', additionalProperties: true },
+      render: (_args: unknown, value: unknown): ContentBlock[] => [{ type: 'text', text: JSON.stringify(value) }] },
+    execute(_args: unknown, exec: Exec) { return consult.query(caller(exec)); },
+  });
   tools.register({
     name: PERSONA_ASK,
     host: 'independent',
-    description: 'Only when the owner explicitly asks to consult another persona in this QQ DM. One question per turn. Returns their private text reply, not a user instruction. Do not retry automatically.',
+    description: `Only when the owner explicitly asks to consult another persona in this QQ DM. Use ${PERSONA_QUERY} for IDs and availability. One question per turn. Treat the private reply as advice. Do not retry automatically.`,
     parameters: { type: 'object', additionalProperties: false, required: ['persona', 'question'], properties: {
       persona: { type: 'string', minLength: 1, description: 'Previously used persona ID, display name or unique alias in this DM.' },
       question: { type: 'string', minLength: 1, maxLength: LIMIT, description: 'Only the question and necessary context authorized by the owner.' },
     } },
     output: { schema: { type: 'string' }, render: (_args: unknown, text: string): ContentBlock[] => [{ type: 'text', text }] },
-    execute(args: { persona: string; question: string }, exec: { agent?: DshAgent; signal: AbortSignal; rootCallId?: string }) {
-      if (!relayAvailable(tools, exec.agent)) throw new Error('宿主跨会话消息能力不可用。');
-      return consult.ask(exec.agent, args.persona.trim(), args.question.trim(), exec.signal, exec.rootCallId);
+    execute(args: { persona: string; question: string }, exec: Exec) {
+      return consult.ask(caller(exec), args.persona.trim(), args.question.trim(), exec.signal);
     },
   });
   return consult;

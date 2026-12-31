@@ -8,7 +8,7 @@ import type { SessionManager, SessionRecord } from '../session/index.ts';
 import { resolveGroupTriggerPolicy, type ImQQBotConfig } from '../config.ts';
 import type { Logger } from '../types.ts';
 import { ARCHIVED_SESSION_NOTICE } from '../shared/session-notice.ts';
-import { PERSONA_ASK } from '../session/persona-consult.ts';
+import { PERSONA_TOOLS } from '../session/persona-consult.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
 import { resolveStickerPrefix } from '../features/persona-store.ts';
 import { extractBracketToolCalls, extractPseudoStickerCalls, sanitizePseudoToolText } from '../media/pseudo-sticker-call.ts';
@@ -427,8 +427,8 @@ class OutboundRouter {
     const call = this.toolCalls.get(event.callId);
     this.toolCalls.delete(event.callId);
     if (call === undefined) return;
-    // 内部回信只返回给发起 Agent，由它决定如何回答，不能当作调试详情直接发到 QQ。
-    if (this.manager.personaConsult?.consumePrivateResult(record.agent, event.callId) || call.name === PERSONA_ASK) return;
+    // 内部查询与回信只返回给发起 Agent，不能当作调试详情直接发到 QQ。
+    if (this.manager.personaConsult?.consumePrivateResult(record.agent, event.callId) || PERSONA_TOOLS.includes(call.name)) return;
 
     const failed = event.error !== undefined || event.isError;
 

@@ -525,11 +525,11 @@ describe('OutboundRouter.routeStreamFrame', () => {
       outbound.routeSessionEvent(sess, finishTool('w1', { name: 'WebError', code: 'WEB_REDIRECT_BLOCKED' }));
     };
 
-    it('即使显示工具详情，也不把跨人格咨询的原始回信或错误直接贴到 QQ', async () => {
+    it.each(['qqbot_persona_ask', 'qqbot_persona_query'])('即使显示工具详情，也不把 %s 的原始结果或错误直接贴到 QQ', async name => {
       const { outbound, bot } = setup({ config: createConfig({ showToolResults: true }) });
       for (const isError of [false, true]) {
         const callId = `consult-${isError}`;
-        outbound.routeSessionEvent(sess, callTool(callId, 'qqbot_persona_ask', '{}'));
+        outbound.routeSessionEvent(sess, callTool(callId, name, '{}'));
         outbound.routeSessionEvent(sess, { type: 'tool/result', data: { message: { source: { callId }, isError,
           content: [{ type: 'text', text: '仅发件人可见' }] } } });
       }

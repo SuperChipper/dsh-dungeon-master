@@ -13,6 +13,7 @@ import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { isVoiceFile, VOICE_REPLY_REMINDER } from '../media/voice-reply.ts';
 import { chatKeyOf } from '../notes/notes-store.ts';
 import type { Logger } from '../types.ts';
+import { PERSONA_ASK, PERSONA_QUERY } from './persona-consult.ts';
 import { isRuntimeContextEvent } from './session-inspection.ts';
 import type { SessionManager, SessionRuntime } from './session-manager.ts';
 import type { DshAgent, SessionEventLike, SessionRecord } from './types.ts';
@@ -325,7 +326,7 @@ export class SessionPrompts {
       const consult = this.bot.personaConsult?.promptFor(context.agent);
       if (consult !== undefined) return { ...assembled, sections: [
         ...(assembled.sections ?? []), { name: 'qqbot:scope-prompt', order: 90, text: consult },
-        { name: 'qqbot:internal-consult', order: 91, text: '正在回复同一私聊的另一人设。仅回答问题，禁止调用工具。回信由插件送回发起方，不要主动对外发送。' },
+        { name: 'qqbot:internal-consult', order: 91, text: '正在回复同一私聊的另一人设。仅回答问题，禁止调用工具。插件会自动送回你的文字回复，无需查源码或寻找回信渠道，不要主动对外发送。' },
       ] };
       const record = this.bot.findByAgent(context.agent);
       if (!record) return assembled;
@@ -339,6 +340,10 @@ export class SessionPrompts {
         ?? this.bot.personaStore?.defaultPersona?.(record.scope)?.prompt
         ?? (record.scope === 'group' ? this.state.config.groupPrompt : this.state.config.directPrompt);
       if (prompt) add('qqbot:scope-prompt', 90, prompt);
+      if (this.bot.personaConsult?.accepts(context.agent)) {
+        add('qqbot:persona-consult', 91, `跨人格咨询先用 ${PERSONA_QUERY}({}) 查人设和可咨询状态（PTC 用 inspect(await tools.${PERSONA_QUERY}({}))），无需翻源码或查会话。`
+          + `仅在主人明确要求时，用 ${PERSONA_ASK} 向 canAsk 为 true 的人设 ID 提问一次。重名时请主人确认，不可用时说明原因，不自动重投。`);
+      }
       if (record.scope === 'group') {
         add('qqbot:message-format', 91, GROUP_MESSAGE_FORMAT_PROMPT);
         add('qqbot:group-focus', 91, GROUP_FOCUS_PROMPT);

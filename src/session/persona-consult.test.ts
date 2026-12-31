@@ -161,17 +161,43 @@ describe('主人私聊跨人格咨询', () => {
     const getRegistration = vi.fn((_name: string, agent?: DshAgent) => agent ? undefined : {});
     const ctx = { get: (k: string) => k === 'tools' ? { register, get, getRegistration } : controller };
     const config = { personaConsult: true, ownerOpenid: owner };
-    expect(registerPersonaConsult(ctx as unknown as Context, manager, config, logger)).toBeDefined();
-    expect(register).toHaveBeenCalledOnce();
-    const tool = register.mock.calls[0]![0];
-    expect(() => tool.execute({ persona: 'other', question: '请问' }, { agent: from })).toThrow('不可用');
+    const consult = registerPersonaConsult(ctx as unknown as Context, manager, config, logger)!;
+    expect(register.mock.calls.map(([tool]) => tool.name).sort()).toEqual(['qqbot_persona_ask', 'qqbot_persona_query']);
+    for (const [tool] of register.mock.calls) {
+      expect(() => tool.execute({}, { agent: from, rootCallId: tool.name })).toThrow('不可用');
+    }
+    expect(consult.consumePrivateResult(from, 'regular')).toBe(false);
+    for (const [tool] of register.mock.calls) {
+      expect(consult.consumePrivateResult(from, tool.name)).toBe(true);
+      expect(consult.consumePrivateResult(from, tool.name)).toBe(false);
+    }
     expect(getRegistration).toHaveBeenLastCalledWith('session_send_message', from);
     expect(get).not.toHaveBeenCalled();
     expect(controller.resolveAgent).not.toHaveBeenCalled();
   });
 
-  it('按同聊天别名找到目标：只回本次正文，不转发历史和思考，不换绑', async () => {
+  it('查询仅列出本代绑定，不泄露历史或人设正文，重名时可用 ID 区分', async () => {
     const h = harness();
+    const read = vi.fn(() => ({ blank: { sessions: { default: target } } }));
+    Object.assign(h.personaStore, { handoffs: { read } });
+    h.personaStore.select(owner, 'other');
+    h.personaStore.defaultPersona = () => ({ id: 'default', name: '同桌', names: [], prompt: '默认正文' });
+    const catalog = h.consult.query(h.from);
+    expect(catalog).toEqual({ current: 'other', personas: [
+      { id: 'other', name: '同桌', aliases: ['搭档'], status: 'current', canAsk: false },
+      { id: 'default', name: '同桌', aliases: [], status: 'bound', canAsk: true },
+    ], hint: expect.stringContaining('qqbot_persona_ask') });
+    expect(read).toHaveBeenCalledOnce();
+    expect(h.consult.busy(key)).toBe(false);
+    expect(h.personaStore.rememberSession).not.toHaveBeenCalled();
+    await expect(h.ask('同桌')).rejects.toThrow('qqbot_persona_query');
+    expect(h.controller.resolveAgent).not.toHaveBeenCalled();
+  });
+
+  it('查询后仍可按同聊天别名咨询一次，只回本次正文，不转发历史和思考，不换绑', async () => {
+    const h = harness();
+    expect(h.consult.query(h.from).personas.map(p => p.canAsk)).toEqual([true, false]);
+    expect(h.controller.resolveAgent).not.toHaveBeenCalled();
     const answer = h.ask();
     await vi.waitFor(() => expect(h.sent).toHaveBeenCalledTimes(1));
     expect(h.controller.resolveAgent).toHaveBeenCalledWith(target);
@@ -187,6 +213,7 @@ describe('主人私聊跨人格咨询', () => {
     expect(h.unguard).toHaveBeenCalledOnce();
     expect(h.manager.getSessionRecord('c2c', owner)).toBe(h.record);
     expect(h.manager.remove).not.toHaveBeenCalled();
+    expect(h.consult.query(h.from).personas.some(p => p.canAsk)).toBe(false);
     await expect(h.ask()).rejects.toThrow('已经');
     expect(h.sent).toHaveBeenCalledOnce();
   });
@@ -196,6 +223,7 @@ describe('主人私聊跨人格咨询', () => {
     h.controller.resolveAgent.mockImplementationOnce(async () => { await gate.promise; return { agent: h.to as unknown as DshAgent }; });
     const result = h.ask();
     expect(h.consult.busy(key)).toBe(true);
+    expect(() => h.consult.query(h.from)).toThrow('busy');
     await expect(h.ask()).rejects.toThrow('busy');
     Object.assign(h.from, { status: 'idle' });
     expect(await h.manager.switchPersona(owner, 'other', 'c2c')).toBe('busy');
@@ -258,6 +286,13 @@ describe('主人私聊跨人格咨询', () => {
     if (reason === 'archived') vi.mocked(h.manager.isSessionArchived).mockReturnValue(true);
     if (reason === 'blank') Object.assign(h.personaStore, { handoffs: { read: () => ({ blank: { sessions: {} } }) } });
     if (reason === 'self') h.bound.set('other', h.from.session.id);
+    if (['group', 'foreign', 'relay', 'nonQQ', 'old-turn'].includes(reason)) {
+      expect(() => h.consult.query(h.from)).toThrow('主人');
+    } else {
+      expect(h.consult.query(h.from).personas[0]).toMatchObject({
+        canAsk: false, status: reason === 'archived' ? 'archived' : reason === 'self' ? 'unavailable' : 'unbound',
+      });
+    }
     await expect(h.ask()).rejects.toThrow();
     expect(h.controller.resolveAgent).not.toHaveBeenCalled();
     expect(h.sent).not.toHaveBeenCalled();

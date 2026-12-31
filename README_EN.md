@@ -16,7 +16,7 @@ Current version `0.15.0` (requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`
 
 **Per-persona models (unreleased source build)**　`/model` and `/effort` remember your choice for each persona in each chat. An existing chat preference goes to the active persona on first use. See [migration and reset](./docs/AGENT_GUIDE.md#persona-model).
 
-**Persona consultation (unreleased source build)**　`personaConsult` is off by default. In an owner DM, ask a previously used persona one question without switching sessions. The recipient retains the question and answer in its history. Only the initiating persona replies to QQ. See [requirements and checks](./docs/AGENT_GUIDE.md#persona-consult).
+**Persona consultation (0.15.0 → unreleased source build)**　`personaConsult` stays off by default. In an owner DM, ask “Who can I consult?” The model uses `qqbot_persona_query` without waking another persona. On explicit request it can ask a previously used persona one question without switching sessions. The recipient retains the exchange in its history. Only the initiating persona replies to QQ. See [requirements and checks](./docs/AGENT_GUIDE.md#persona-consult).
 
 **DSH compatibility**　Tested with `0.1.0-rc.8`, `0.2.0-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.5` and `0.4.0-rc.1`. The 0.4 Web checks covered plugin loading, QQ sign-in and heartbeat, restored sessions and the model catalog. Use a separate `DSH_HOME` when switching host versions and retain the original directory as a backup.
 

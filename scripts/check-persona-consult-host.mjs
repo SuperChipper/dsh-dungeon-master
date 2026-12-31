@@ -19,7 +19,7 @@ const { Context } = await import(host('cordis'));
 const { installModelSelection } = await import(host('dsh-agent'));
 const { createUserMessage } = await import(host('dsh-llm'));
 const { SessionManager } = await app('session/session-manager');
-const { registerPersonaConsult, PERSONA_ASK } = await app('session/persona-consult');
+const { registerPersonaConsult, PERSONA_QUERY, PERSONA_ASK } = await app('session/persona-consult');
 const { PersonaStore } = await app('features/persona-store');
 const { wireHostSessionEvents } = await app('gateway/bootstrap');
 const { runInboundTurn } = await app('transport/agent-turn');
@@ -39,9 +39,10 @@ ctx.provide('agentDefaultModel', {
   currentSelection: () => ({ ...webDefault }),
   saveSelection: async route => { webWrites.push(route); },
 });
+const queried = Promise.withResolvers(), selected = Promise.withResolvers();
 const entered = Promise.withResolvers(), resume = Promise.withResolvers();
 let manager, to, from, received, result;
-let sent = false;
+let resolutions = 0;
 const owner = 'owner';
 ctx.provide('llm', {
   imageRequestPricing: () => undefined,
@@ -55,16 +56,18 @@ ctx.provide('llm', {
     const body = JSON.stringify(options.messages);
     let text = 'recipient history';
     if (body.includes('ASK-ORIGIN')) {
-      if (!sent) {
-        sent = true;
-        const args = ptc ? { code: '/* offline binding fixture */', description: 'Offline persona consultation' }
-          : { persona: 'peer', question: 'ASK-QUESTION' };
-        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'ask1',
-          name: ptc ? 'run_code' : PERSONA_ASK, arguments: JSON.stringify(args) } };
+      const tool = options.messages.findLast(m => m.role === 'tool');
+      if (tool?.toolCallId !== 'ask1') {
+        if (tool) queried.resolve(tool);
+        const name = tool ? PERSONA_ASK : PERSONA_QUERY;
+        const params = tool ? { persona: await selected.promise, question: 'ASK-QUESTION' } : {};
+        const args = ptc ? { code: JSON.stringify({ name, params }), description: name } : params;
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: tool ? 'ask1' : 'query1',
+          name: ptc ? 'run_code' : name, arguments: JSON.stringify(args) } };
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
-      result = JSON.stringify(options.messages.findLast(m => m.role === 'tool')?.content);
+      result = JSON.stringify(tool.content);
       if (!received) entered.reject(new Error('Target did not receive request: ' + result));
       text = 'owner answer';
     } else if (body.includes('ASK-QUESTION')) {
@@ -102,7 +105,11 @@ try {
       language: 'typescript', retainsState: false,
       resolve: input => ({ ...input, timeoutMs: 10000 }),
       async run(spec) {
-        const text = await spec.bindings[0].functions[PERSONA_ASK]({ persona: 'peer', question: 'ASK-QUESTION' });
+        const { name, params } = JSON.parse(spec.program);
+        const output = await spec.bindings[0].functions[name](params);
+        // DSH 0.4 wraps object results in PtcInspectableValue. Simulate inspect(await tools.…()).
+        const text = name === PERSONA_QUERY ? output.text : output;
+        if (name === PERSONA_QUERY) assert.deepEqual(JSON.parse(text), output.value);
         return { output: [{ type: 'text', text }], outputTruncated: false };
       },
     });
@@ -115,6 +122,7 @@ try {
   // The Web controller is replaced only for routing. DSH owns the actual create, dispose and resume.
   ctx.provide('workspaceRegistry', { archivedSessionIds: [] });
   ctx.provide('sessionController', { async resolveAgent(id) {
+    resolutions++;
     if (ctx.agents.get(id)) return { agent: ctx.agents.get(id) };
     assert(cold && id === to.session.id);
     const h = await ctx.agents.resume({ resumeSessionId: id, agentOptions: webDefault, setup })
@@ -128,7 +136,7 @@ try {
   await mount('dsh-tool-session-control');
   const store = new PersonaStore({ dir: temp, statePath: join(temp, 'state.json') });
   writeFileSync(join(temp, 'default.direct.md'), 'OWNER-PERSONA');
-  writeFileSync(join(temp, 'peer.direct.md'), 'RECIPIENT-PERSONA');
+  writeFileSync(join(temp, 'peer.direct.md'), '---\nname: Recipient\nnames: [Reader]\n---\nRECIPIENT-PERSONA');
   const config = ConfigSchema({ appId: 'local', ownerOpenid: owner, cwd: temp, personaConsult: true });
   manager = new SessionManager(ctx, ctx.agents, config, log, { prefsPath: join(temp, 'prefs.json'), memoryDir: temp });
   manager.personaStore = store;
@@ -151,6 +159,7 @@ try {
   const consult = registerPersonaConsult(ctx, manager, config, log);
   assert(consult); manager.personaConsult = consult;
   wireHostSessionEvents(ctx, manager, { isSilentCapturing: () => false, routeSessionEvent: s => routed.push(s.header.id) });
+  assert(ctx.tools.getRegistration(PERSONA_QUERY, from));
   assert(ctx.tools.getRegistration(PERSONA_ASK, from));
   // DSH emits the runtime, clock and model-change messages. Supply the remaining
   // 0.4 pre-step messages without discovering local skills or workspace instructions.
@@ -175,16 +184,33 @@ try {
   ].join('\n'), { kind: 'schedule' }));
   const request = agentInput('ASK-ORIGIN');
   const pending = runInboundTurn(from, request, new AbortController().signal, () => consult.noteInbound(ownerRecord, request.id));
+  // Pause before asking. Neither a live lookup nor a cold resume is needed to list personas.
+  const lookup = await queried.promise;
+  assert.equal(lookup.toolCallId, 'query1');
+  assert(!lookup.isError, JSON.stringify(lookup.content));
+  const catalog = JSON.parse(lookup.content[0].text);
+  assert.equal(catalog.current, 'default');
+  assert.equal(typeof catalog.hint, 'string');
+  const available = catalog.personas.filter(p => p.canAsk);
+  assert.deepEqual(available, [{ id: 'peer', name: 'Recipient', aliases: ['Reader'], status: 'bound', canAsk: true }]);
+  assert.equal(resolutions, 0);
+  assert.equal(ctx.agents.get(to.session.id), cold ? undefined : to);
+  if (!cold) assert.deepEqual(to.model.current(), historyRoute);
+  assert.deepEqual(from.model.current(), sourceRoute);
+  assert.equal(consult.consumePrivateResult(from, 'query1'), true);
+  assert.equal(consult.consumePrivateResult(from, 'query1'), false);
+  selected.resolve(available[0].id);
   await entered.promise;
   const kinds = agent => agent.session.snapshotEvents().filter(e => e.type === 'user/message').map(e => e.data.source.kind);
   assert.deepEqual(kinds(from).slice(0, 2), ['schedule', 'user']);
-  assert.deepEqual(calls, [historyRoute, sourceRoute, targetRoute]);
+  assert.deepEqual(calls, [historyRoute, sourceRoute, sourceRoute, targetRoute]);
   const targetKinds = kinds(to);
   const relay = targetKinds.indexOf('agent-message');
   assert(relay >= 0);
   assert.deepEqual(targetKinds.slice(relay + 1).sort(), [
     'agent-instructions', 'model-selection', 'ptc-mode', 'runtime-context', 'skill-catalog', 'time-context',
   ]);
+  assert.equal(ctx.tools.getRegistration(PERSONA_QUERY, to), undefined);
   assert.equal(ctx.tools.getRegistration(PERSONA_ASK, to), undefined);
   assert(ctx.tools.checkGuards({ agent: to, name: 'session_send_message' }));
   assert.equal(ctx.tools.checkGuards({ agent: from, name: PERSONA_ASK }), undefined);
@@ -192,7 +218,8 @@ try {
   assert.equal(await manager.startNewSession('c2c', owner, { handoff: false }), 'busy');
   resume.resolve();
   await pending;
-  assert.deepEqual(calls, [historyRoute, sourceRoute, targetRoute, sourceRoute]);
+  assert.deepEqual(calls, [historyRoute, sourceRoute, sourceRoute, targetRoute, sourceRoute]);
+  assert.equal(from.session.snapshotEvents().filter(e => e.type === 'turn/start').length, 1);
   assert.deepEqual(from.model.current(), sourceRoute);
   assert.deepEqual(models.getOverride(chat, 'default'), sourceRoute);
   assert.deepEqual(models.getOverride(chat, 'peer'), targetRoute);
@@ -216,8 +243,9 @@ try {
   assert.deepEqual(from.model.current(), sourceRoute);
   assert.deepEqual(webWrites, []);
   assert(!consult.receiving(to.session.id));
-  console.log('PASS:', registry, cold ? 'resume' : 'live', 'schedule notice; six contexts; persona models; reply isolated; busy switch/new; post-turn rebind');
+  console.log('PASS:', registry, cold ? 'resume' : 'live', 'query then ask; schedule notice; six contexts; persona models; reply isolated; busy switch/new; post-turn rebind');
 } finally {
+  selected.resolve();
   resume.resolve();
   if (manager) await manager.disposeAll();
   for (const handle of handles.reverse()) await handle.dispose();

@@ -58,7 +58,7 @@ import { registerGatewayTools } from './media-tools.ts';
 import type { MountTools } from './tool-host.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
-import { PERSONA_ASK, registerPersonaConsult } from '../session/persona-consult.ts';
+import { PERSONA_TOOLS, registerPersonaConsult } from '../session/persona-consult.ts';
 import type { ConnectionStatus } from './connection-status.ts';
 
 /**
@@ -226,7 +226,7 @@ export async function bootstrapGateway(
   const consult = registerPersonaConsult(ctx, manager, config, logger);
   if (consult) {
     manager.personaConsult = consult;
-    extensionBridge.registerToolGate(PERSONA_ASK, (agent) => consult.accepts(agent as DshAgent));
+    for (const name of PERSONA_TOOLS) extensionBridge.registerToolGate(name, (agent) => consult.accepts(agent as DshAgent));
   }
 
   const effortSwitch = new EffortSwitch(manager, sender, config, logger);

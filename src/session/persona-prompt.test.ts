@@ -11,6 +11,25 @@ type Prompt = { sections: Array<{ name: string; text: string }> };
 type Assemble = (assembly: unknown, context: { agent: unknown }, next: () => Promise<Prompt>) => Promise<Prompt>;
 
 describe('人设提示词注入', () => {
+  it('只向可发起咨询的私聊提示查人设和提问的方法，收件方仍仅回信', async () => {
+    const owner = {}, recipient = {};
+    let assemble!: Assemble;
+    const manager = createSessionManagerHarness({
+      ctx: { on: (_event: string, callback: Assemble) => { assemble = callback; } },
+      findByAgent: (agent: unknown) => ({ scope: 'c2c', peerId: 'peer', agent }),
+      personaConsult: {
+        accepts: (agent: unknown) => agent === owner,
+        promptFor: (agent: unknown) => agent === recipient ? '收件人设' : undefined,
+      },
+    });
+    manager['services'].prompts.registerScopePromptInjection();
+    const sections = async (agent: unknown) => (await assemble(undefined, { agent }, async () => ({ sections: [] }))).sections;
+    expect((await sections(owner)).find(s => s.name === 'qqbot:persona-consult')?.text)
+      .toMatch(/qqbot_persona_query.*qqbot_persona_ask/);
+    expect((await sections({})).some(s => s.name === 'qqbot:persona-consult')).toBe(false);
+    expect((await sections(recipient)).map(s => s.name)).toEqual(['qqbot:scope-prompt', 'qqbot:internal-consult']);
+  });
+
   it.each(['group', 'c2c'] as const)('%s 每轮读取当前人设，切回默认或文件删除时使用对应默认提示词', async (scope) => {
     const agent = { session: { id: 's1' } };
     const current = vi.fn((_peer: string, _scope: ChatScope): { prompt: string } | undefined => ({ prompt: '女仆正文' }));
