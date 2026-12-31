@@ -59,6 +59,7 @@ npx @deepseek-ai/dsh --profile web
 - **从上游迁入**　本项目基于 [`@tencent-connect/dsh-qqbot`](https://github.com/tencent-connect/dsh-qqbot#readme)。两者共用插件 ID `im-qqbot`，不能在同一 profile 同时启用。先卸载上游包，再安装本插件，已有凭据和权限名单可以沿用。
 - **从 0.14.1 升到 0.15.0**　核对[语音、归档和回复期间的新消息](./docs/AGENT_GUIDE.md#voice-and-turns)。不希望模型收到 QQ 语音原声时，请设置 `asr.native: false`。
 - **从 0.15.0 升到未发布源码版**　首次保存设置会清除 `replyDesire.names`。请先把要保留的别名补到[默认群人设](./docs/AGENT_GUIDE.md#persona-migration) `default.group.md` 的 `names` 里。生图和发送已拆成两个步骤，旧脚本请按[媒体工具迁移表](./docs/AGENT_GUIDE.md#image-delivery)更新参数和返回值。
+- **图像子插件（未发布源码版）**　搜图、反搜和生图仍由原来的三个开关控制。无需另装插件或修改 profile。[升级核对](./docs/AGENT_GUIDE.md#image-plugin)
 - **跨人格咨询（未发布源码版）**　`personaConsult` 默认关闭。主人在私聊中可请当前人设向另一位已用人设提一个问题，不切换会话。问题和回答会保留在对方历史中。[启用条件与验收](./docs/AGENT_GUIDE.md#persona-consult)
 
 升级或重新构建后，在[插件管理器中重载并验证](./docs/AGENT_GUIDE.md#让新版插件生效)。仅刷新网页不会更新后端。宿主提示 `restart-required` 或不支持热替换时才需重启 `dsh`。

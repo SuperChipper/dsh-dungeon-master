@@ -10,6 +10,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { PLUGIN_ROOT } from '../shared/index.ts';
+import type { ToolRegistrar } from '../shared/tool-registrar.ts';
 import { BiliClient } from './client.ts';
 
 const require = createRequire(import.meta.url);
@@ -18,10 +19,6 @@ const QRCode = require('qrcode') as {
 };
 
 export const BILI_AUTH_TOOL_NAME = 'qqbot_bili_auth';
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 interface ToolLogger {
   info(message: string): void;
@@ -58,7 +55,7 @@ const TEXT_OUTPUT = {
   render: (_args: unknown, value: unknown): ContentBlock[] => [{ type: 'text', text: String(value) }],
 };
 
-export function registerBiliAuthTool(tools: ToolsRegistryLike, deps: BiliAuthToolDeps): void {
+export function registerBiliAuthTool(tools: ToolRegistrar, deps: BiliAuthToolDeps): void {
   const client = deps.client ?? new BiliClient();
 
   const ensurePermission = (agent: unknown): void => {

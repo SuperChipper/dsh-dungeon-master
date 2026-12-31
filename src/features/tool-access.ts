@@ -16,6 +16,7 @@ import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-no
 import type { ImQQBotConfig } from '../config.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import { hasFullToolAccess, type ToolAccessGrants, type ToolGuardSession } from '../shared/tool-guard.ts';
 import { writeJsonAtomic } from '../shared/atomic-fs.ts';
 import { qqbotToolAccessPath } from '../shared/paths.ts';
@@ -97,10 +98,6 @@ interface Pending {
   expiresAt: number;
 }
 
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
-
 export interface AccessArgs {
   action: 'status' | 'grant' | 'revoke';
   group?: string;
@@ -152,11 +149,8 @@ export class ToolAccess {
   }
 
   public register(ctx: Context): void {
-    const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-    if (!tools?.register) {
-      this.logger.warn('im-qqbot: tools 服务不可用，qqbot_tool_access 未注册');
-      return;
-    }
+    const tools = getToolRegistrar(ctx, this.logger, TOOL_ACCESS_TOOL_NAME);
+    if (!tools) return;
     tools.register({
       name: TOOL_ACCESS_TOOL_NAME,
       description: DESCRIPTION,

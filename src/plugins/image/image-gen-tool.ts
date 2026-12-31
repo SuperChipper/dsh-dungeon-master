@@ -1,5 +1,5 @@
 /**
- * 内置 qqbot_image_gen 工具 — 对接 OpenAI GPT Image 2.6（Sunburst / 标准版）生图与多参考图编辑。
+ * qqbot_image_gen 工具 — 对接 OpenAI GPT Image 2.6（Sunburst / 标准版）生图与多参考图编辑。
  *
  *   - 无参考图走 POST {baseUrl}/images/generations（JSON）；
  *   - 传 1~16 张本地参考图走 POST {baseUrl}/images/edits（multipart/form-data，支持可选 mask）；
@@ -17,17 +17,15 @@ import {
   type ImageGenComplexity,
   type ImageGenQuality,
   type ImQQBotConfig,
-} from '../config.ts';
-import { canUseImageGen } from '../features/group-access-policy.ts';
-import type { DshAgent, SessionManager, SessionRecord } from '../session/index.ts';
-import { isSensitivePath } from '../shared/file-access.ts';
-import { canonical, sensitivePathsApply } from '../shared/tool-guard.ts';
-import { fetchSafe } from '../transport/attachment.ts';
-import type { ChatScope, Logger } from '../types.ts';
-import { resolveOptionalKey } from './chat-gateway.ts';
-import { countGifFrames } from './gif-sheet.ts';
-import { resolveTmpDir } from './tmp-dir.ts';
-import { sniffImageMediaType } from './vision-tool.ts';
+} from '../../config.ts';
+import { canUseImageGen } from '../../features/group-access-policy.ts';
+import type { ToolHost } from '../../gateway/tool-host.ts';
+import { fetchSafe } from '../../transport/attachment.ts';
+import type { Logger } from '../../types.ts';
+import { getToolRegistrar } from '../../shared/tool-registrar.ts';
+import { resolveOptionalKey } from '../../media/chat-gateway.ts';
+import { countGifFrames } from '../../media/gif-sheet.ts';
+import { sniffImageMediaType } from '../../media/vision-tool.ts';
 
 export const IMAGE_GEN_TOOL_NAME = 'qqbot_image_gen';
 
@@ -43,10 +41,6 @@ const BACKGROUNDS = ['auto', 'transparent', 'opaque'] as const;
 type ImageBackground = (typeof BACKGROUNDS)[number];
 
 let fileSeq = 0;
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 interface CredentialsLike {
   resolve(ref: string): Promise<{ value: string } | undefined>;
@@ -182,18 +176,15 @@ async function fetchImageUrl(
 /** 注册 qqbot_image_gen 生图工具 */
 export function registerImageGenTool(
   ctx: Context,
-  manager: SessionManager,
-  config: ImQQBotConfig,
+  host: ToolHost,
+  config: Pick<ImQQBotConfig, 'imageGen'>,
   logger: Logger,
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_image_gen 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, IMAGE_GEN_TOOL_NAME);
+  if (!tools) return;
 
   const ig = config.imageGen;
-  const cwd = config.cwd || process.cwd();
+  const { cwd } = host;
 
   tools.register({
     name: IMAGE_GEN_TOOL_NAME,
@@ -295,14 +286,10 @@ export function registerImageGenTool(
     async execute(args: unknown, exec: { signal: AbortSignal; agent?: unknown }): Promise<ImageGenOutput> {
       exec.signal?.throwIfAborted();
       const input = (args && typeof args === 'object' ? args : {}) as ImageGenArgs;
-      const caller: SessionRecord | undefined = exec.agent === undefined
-        ? undefined
-        : manager.findByAgent(exec.agent as DshAgent);
-      const isFullAccess = (s: { scope: ChatScope; peerId: string }): boolean =>
-        manager.toolAccess?.isFullAccess(s) === true;
+      const caller = host.peer(exec.agent);
 
-      if (!canUseImageGen(caller, config, isFullAccess)) {
-        const hint = caller?.scope === 'group' && config.ownerOpenid?.trim()
+      if (!canUseImageGen(caller, config, host.isFullAccess)) {
+        const hint = caller?.scope === 'group' && host.hasOwner
           ? '；用户要求开通时，调用 qqbot_access(capability="image_gen", action="grant") 申请本群生图权限，等主人审批。不要申请终端或浏览权限。'
           : '。';
         throw new Error(`qqbot_image_gen: 当前会话未开通生图权限${hint}`);
@@ -380,12 +367,11 @@ export function registerImageGenTool(
       const absMask = rawMask === undefined ? undefined : resolve(cwd, rawMask);
       const absOutDir = input.out_dir?.trim()
         ? resolve(cwd, input.out_dir.trim())
-        : join(resolveTmpDir(config), 'imagegen');
+        : join(host.tmpDir, 'imagegen');
 
-      const fullAccess = caller === undefined ? true : isFullAccess(caller);
-      if (caller !== undefined && sensitivePathsApply(config, fullAccess)) {
+      if (caller !== undefined) {
         for (const p of [...absImages, ...(absMask === undefined ? [] : [absMask]), absOutDir]) {
-          if (isSensitivePath(p, config) || isSensitivePath(canonical(p), config)) {
+          if (host.isSensitive(caller, p)) {
             throw new Error(`qqbot_image_gen: 路径位于敏感目录，禁止访问: ${p}`);
           }
         }

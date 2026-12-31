@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { DshAgent } from '../session/index.ts';
 import type { Logger } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import type { GroupAccess } from './group-access.ts';
 import type { ToolAccess } from './tool-access.ts';
 
@@ -28,10 +29,6 @@ export interface AccessToolDeps {
   imageGen?: GroupAccess;
 }
 
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
-
 const DESCRIPTION =
   'Manage QQ chat capability whitelists (`terminal`, `image_gen`), each strictly isolated so granting one '
   + 'never grants another. Owner approval is required for all changes. '
@@ -44,11 +41,8 @@ const DESCRIPTION =
 export function registerAccessTool(ctx: Context, deps: AccessToolDeps, logger: Logger): void {
   deps.imageGen?.bindLifecycle(ctx);
 
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn(`im-qqbot: tools 服务不可用，${ACCESS_TOOL_NAME} 未注册`);
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, ACCESS_TOOL_NAME);
+  if (!tools) return;
 
   const capabilities: AccessCapability[] = [
     'terminal',

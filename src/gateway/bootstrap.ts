@@ -56,6 +56,7 @@ import { createDndService, createNotesStore, createStickerStore } from './stores
 import { createGatewaySenders } from './senders.ts';
 import { createQQBotExtensionBridge, QQBotService } from './public-service.ts';
 import { registerGatewayTools } from './media-tools.ts';
+import type { MountTools } from './tool-host.ts';
 import { startModelWatch } from './model-watch.ts';
 import { wireDndTools } from './dnd-wiring.ts';
 import { wireLearnInbox } from './learn-wiring.ts';
@@ -98,6 +99,7 @@ export async function bootstrapGateway(
   config: ImQQBotConfig,
   logger: Logger,
   connection?: ConnectionStatus,
+  mountTools?: MountTools,
 ): Promise<void> {
   const manager = new SessionManager(ctx, agents, config, logger, {
     promptLatchFile: qqbotPromptLatchPath(),
@@ -337,7 +339,7 @@ export async function bootstrapGateway(
   manager.qqbotService = qqbotService;
   logger.info('im-qqbot: 对外 Cordis 服务 ctx.qqbot 已就绪（支持外部 TTS Provider 与受控媒体投递）');
   await registerGatewayTools({
-    ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger,
+    ctx, config, manager, senders, qqbotService, stickerStore, notesStore, logger, mountTools,
     recordSentCaption: outbound.recordSentCaption,
   });
   const modelWatch = startModelWatch({

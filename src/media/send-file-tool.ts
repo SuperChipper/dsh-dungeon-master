@@ -15,6 +15,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { ImQQBotConfig, SendFileConfig } from '../config.ts';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import { execFileAsync } from '../shared/exec-file.ts';
 import { MEDIA_ROOT } from './media-cleaner.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
@@ -61,11 +62,6 @@ export interface MediaSenderLike {
     opts?: { fileName?: string; content?: string },
     signal?: AbortSignal,
   ): Promise<MediaSendResult>;
-}
-
-/** tools 服务最小接口 */
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
 }
 
 /** qqbot_send_file 的合法参数 */
@@ -187,11 +183,8 @@ export function registerSendFileTool(
   /** 发送成功后的回调（搜图工具用它把发出去的候选记为已发） */
   onSent?: (absPath: string, delivered?: { sessionId: string; caption: string }) => void,
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_send_file 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, SEND_FILE_TOOL_NAME);
+  if (!tools) return;
 
   const cwd = config.cwd || process.cwd();
 

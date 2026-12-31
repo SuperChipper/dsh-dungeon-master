@@ -1,23 +1,18 @@
 /**
- * 网关内置媒体与扩展工具注册（视觉、视频、转写、文件发送、语音、生图、B 站登录、搜图、表情、笔记、历史）
+ * 网关内置媒体工具与随包插件装配
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute } from 'node:path';
 import type { ImQQBotConfig } from '../config.ts';
 import type { SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
-import { PLUGIN_ROOT } from '../shared/index.ts';
 import { BiliClient } from '../bili/client.ts';
 import { registerBiliAuthTool } from '../bili/tools.ts';
 import { biliPermission } from '../bili/permissions.ts';
-import { registerFanartTool } from '../fanart/fanart-tool.ts';
-import { createHttpGet } from '../fanart/http.ts';
-import { FanartSeenStore, markSentCandidate } from '../fanart/seen.ts';
 import { registerHistorySearchTool } from '../features/history-tool.ts';
 import { resolveStickerPrefix } from '../features/persona-store.ts';
 import { ownerPrivateFilesAllowed } from '../shared/tool-guard.ts';
 import { registerFetchFileTool } from '../media/history-files.ts';
-import { MEDIA_ROOT } from '../media/media-cleaner.ts';
 import { resolveTmpDir } from '../media/tmp-dir.ts';
 import { ensureVisionInputModal, registerDescribeImageTool } from '../media/vision-tool.ts';
 import { locateFfmpeg } from '../media/ffmpeg.ts';
@@ -25,14 +20,13 @@ import { registerDescribeVideoTool } from '../media/video-tool.ts';
 import { registerTranscribeTool } from '../media/transcribe-tool.ts';
 import { registerSendFileTool } from '../media/send-file-tool.ts';
 import { registerSpeakTool } from '../media/speak-tool.ts';
-import { registerImageGenTool } from '../media/image-gen-tool.ts';
 import { registerStickerTool } from '../media/sticker-tool.ts';
-import { registerReverseImageTool } from '../media/reverse-image-tool.ts';
 import type { StickerStore } from '../media/sticker-store.ts';
 import type { NotesStore } from '../notes/notes-store.ts';
 import { registerNotesTools } from '../notes/notes-tools.ts';
 import type { QQBotService } from './public-service.ts';
 import type { GatewaySenders } from './senders.ts';
+import { createToolHost, type MountTools } from './tool-host.ts';
 
 export interface RegisterGatewayToolsDeps {
   ctx: Context;
@@ -44,6 +38,7 @@ export interface RegisterGatewayToolsDeps {
   stickerStore?: StickerStore;
   notesStore?: NotesStore;
   logger: Logger;
+  mountTools?: MountTools;
 }
 
 /** 统一注册 qqbot 网关工具并探测/注入 ffmpeg 路径 */
@@ -104,24 +99,11 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
   // ── 听音频（qqbot_transcribe）：跟随 config.asr 协议/网关与 ffmpeg 路径 ──
   registerTranscribeTool(ctx, logger, config.asr, ffmpegBins);
 
-  // ── 搜图工具（qqbot_fanart）：pick 候选落在 tmp/fanart，booru 单抽与发送去重共用 FanartSeenStore ──
-  const fanartCandidatesDir = join(resolveTmpDir(config), 'fanart');
-  const fanartSeen = new FanartSeenStore(join(MEDIA_ROOT, 'fanart'));
-  if (config.fanart.enabled) {
-    const poolDir = config.fanart.poolDir.trim();
-    const fanartGet = createHttpGet(config.fanart.proxy);
-    registerFanartTool(ctx, config, {
-      get: fanartGet,
-      seen: fanartSeen,
-      poolDir: poolDir === '' ? resolve(PLUGIN_ROOT, 'scripts') : (isAbsolute(poolDir) ? poolDir : resolve(PLUGIN_ROOT, poolDir)),
-      candidatesDir: fanartCandidatesDir,
-    }, logger);
-  }
+  const { host, fileDelivered } = createToolHost(config, manager);
+  await deps.mountTools?.(host);
   registerSendFileTool(ctx, mediaSender, manager, config, logger, (absPath, delivered) => {
     if (delivered) deps.recordSentCaption(delivered.sessionId, delivered.caption);
-    if (config.fanart.enabled && markSentCandidate(fanartSeen, fanartCandidatesDir, absPath)) {
-      logger.info(`im-qqbot: 搜图候选已发，记为已发: ${absPath}`);
-    }
+    fileDelivered(absPath);
   });
 
   // ── 语音合成工具注册（qqbot_speak：支持 ctx.qqbot 外部插件 + openai/webhook + edge-tts 兜底） ──
@@ -133,11 +115,6 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
     });
   }
 
-  // ── 生图与参考图编辑工具（qqbot_image_gen） ──
-  if (config.imageGen?.enabled === true) {
-    registerImageGenTool(ctx, manager, config, logger);
-  }
-
   // ── 表情收藏工具注册（qqbot_sticker：收藏/匹配） ──
   if (stickerStore !== undefined) {
     registerStickerTool(ctx, stickerStore, logger, (agent) => {
@@ -146,11 +123,6 @@ export async function registerGatewayTools(deps: RegisterGatewayToolsDeps): Prom
       const persona = caller && (store?.current(caller.peerId, caller.scope) ?? store?.defaultPersona(caller.scope));
       return { privateOwner: ownerPrivateFilesAllowed(caller, config), stickerPrefix: resolveStickerPrefix(persona) };
     });
-  }
-
-  // ── 以图搜图（trace.moe + SauceNAO，按 config.reverseImage.enabled 显式开启） ──
-  if (config.reverseImage?.enabled === true) {
-    registerReverseImageTool(ctx, logger);
   }
 
   // ── 共享笔记工具注册（qqbot_notes_search / qqbot_notes_save） ──

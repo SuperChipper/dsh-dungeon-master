@@ -7,24 +7,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.ts';
-import { StickerStore, type SaveStickerResult } from './sticker-store.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
+import type { SaveStickerResult, StickerMatchResult, StickerStore } from './sticker-store.ts';
 
 export const STICKER_TOOL_NAME = 'qqbot_sticker';
 
 export type StickerIdentityFor = (agent: unknown) => { privateOwner: boolean; stickerPrefix: string };
 
-/** 只认宿主传入的 agent。无绑定时按普通来源、默认人设处理。 */
-export function stickerIdentity(agent: unknown, identityFor?: StickerIdentityFor) {
-  const identity = agent == null ? undefined : identityFor?.(agent);
-  return { privateOwner: identity?.privateOwner === true, stickerPrefix: identity?.stickerPrefix };
-}
-
 const DESCRIPTION =
   'Sticker collection: "save" stores a reusable mood image (SHA-256 dedup; never output XML sticker tags in text; call with empty text first if also replying); "match" checks earlier/quoted images against the library.';
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 interface StickerArgs {
   action: 'save' | 'match';
@@ -35,15 +26,9 @@ interface StickerArgs {
   file?: string;
 }
 
-interface MatchStickerOutput {
-  matched: boolean;
-  file?: string;
-  emotion?: string;
-  note?: string;
-  bytes?: number;
-  total?: number;
-  message: string;
-}
+type MatchStickerOutput =
+  | { matched: false; message: string }
+  | (Pick<StickerMatchResult, 'matched' | 'file' | 'emotion' | 'note' | 'bytes' | 'total'> & { message: string });
 
 export function registerStickerTool(
   ctx: Context,
@@ -51,11 +36,8 @@ export function registerStickerTool(
   logger: Logger,
   identityFor?: StickerIdentityFor,
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn(`im-qqbot: tools 服务不可用，${STICKER_TOOL_NAME} 工具未注册`);
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, STICKER_TOOL_NAME);
+  if (!tools) return;
 
   tools.register({
     name: STICKER_TOOL_NAME,
@@ -106,7 +88,9 @@ export function registerStickerTool(
         throw new Error('qqbot_sticker: `image` 必须是图片绝对路径');
       }
 
-      const { privateOwner, stickerPrefix } = stickerIdentity(exec?.agent, identityFor);
+      // 身份和人设只认宿主传入的 agent，不接受模型提供的字段。
+      const identity = exec?.agent == null ? undefined : identityFor?.(exec.agent);
+      const privateOwner = identity?.privateOwner === true;
       if (action === 'match') {
         const match = store.match(image.trim(), privateOwner);
         if (match === undefined) {
@@ -137,7 +121,7 @@ export function registerStickerTool(
         source: image.trim(),
         emotion,
         look,
-        stickerPrefix,
+        stickerPrefix: identity?.stickerPrefix,
         ...(typeof note === 'string' ? { note } : {}),
         ...(typeof file === 'string' ? { file } : {}),
       }, privateOwner);

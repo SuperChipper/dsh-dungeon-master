@@ -10,6 +10,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { Logger } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import {
   chatKeyOf,
   chatNotesDir,
@@ -70,10 +71,6 @@ function checkCampaignContent(manager: SessionManager, sessionKey: string | unde
   if (secret !== undefined) {
     throw new Error(`qqbot_notes: 跑团进行中，笔记${secret}。DM 机密（DC、怪物数值、DM 笔记）不写进笔记，去掉后再记；跑团进度用 dnd_progress 写进团档。`);
   }
-}
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
 }
 
 interface NotesArgs extends ExperienceInput {
@@ -146,11 +143,8 @@ export function registerNotesTools(
   logger: Logger,
   options: NotesToolsOptions = {},
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，笔记工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, '笔记工具');
+  if (!tools) return;
 
   tools.register({
     name: NOTES_TOOL_NAME,

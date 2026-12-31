@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased] Based on 0.15.0
 
+- Moved image search, reverse search and generation into the bundled `qqbot-image` plugin. The same tool names, permissions and three opt-in switches apply. Removed unused registrations superseded by the combined sticker and fan art tools.
+
 - Added opt-in owner DM consultations (`personaConsult` / `qqbot_persona_ask`, off by default). Ask a previously used persona once without switching the current session. Busy requests are not queued.
 - On first QR binding, confirm the scanning account to set it as owner and add it to the private chat allowlist. Rebinding preserves the existing owner and allowlist. If the scanner ID is unavailable, the page explains how to use `/bot-me`.
 

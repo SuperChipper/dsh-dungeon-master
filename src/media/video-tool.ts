@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import type { AsrConfig, VideoConfig, VisionConfig } from '../config.ts';
+import type { ToolRegistrar } from '../shared/tool-registrar.ts';
 import type { Logger } from '../types.ts';
 import { BiliClient } from '../bili/client.ts';
 import { checkFfmpegBins, resolveFfmpegBins } from './ffmpeg.ts';
@@ -38,11 +39,6 @@ export {
   type VideoSegment, type VideoRangePlan, type FramePlan,
 } from './video-analysis.ts';
 export { findWingetFfmpeg, locateFfmpeg, probeVideo, resolveFfmpegBins, type FfmpegBins } from './ffmpeg.ts';
-
-/** tools 服务最小接口 */
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 export interface DescribeVideoToolOptions {
   biliClient?: BiliClient;
@@ -150,7 +146,7 @@ export async function registerDescribeVideoTool(
     && configuredEndpoint.baseUrl.trim() !== ''
     && configuredEndpoint.model.trim() !== '';
 
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
+  const tools = ctx.get('tools') as ToolRegistrar | undefined;
   const llm = ctx.get('llm') as (Partial<LlmRuntimeLike> & NativeMediaLlmLike) | undefined;
   const attachments = ctx.get('attachments') as (AttachmentStoreLike & FileAttachmentStoreLike) | undefined;
   const hasNativeVideoSupport = typeof llm?.resolveModelInfo === 'function' && canStoreNativeFiles(attachments);

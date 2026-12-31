@@ -3,18 +3,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { IMAGE_GEN_DEFAULTS, type ImQQBotConfig } from '../config.ts';
-import type { DshAgent, SessionManager, SessionRecord } from '../session/index.ts';
+import { IMAGE_GEN_DEFAULTS, type ImQQBotConfig } from '../../config.ts';
+import type { DshAgent, SessionRecord } from '../../session/index.ts';
+import { createSessionManagerHarness } from '../../../tests/session-manager-harness.ts';
+import { createToolHost } from '../../gateway/tool-host.ts';
 import {
   canUseImageGen,
   IMAGE_GEN_TOOL_NAME,
   registerImageGenTool,
   validateImageGenSize,
 } from './image-gen-tool.ts';
-import { registerSendFileTool } from './send-file-tool.ts';
-import { createToolGuard, hasFullToolAccess } from '../shared/tool-guard.ts';
-import { computeSessionDeniedTools } from '../features/session-tool-scope.ts';
-import { resolveTmpDir } from './tmp-dir.ts';
+import { registerSendFileTool } from '../../media/send-file-tool.ts';
+import { createToolGuard, hasFullToolAccess } from '../../shared/tool-guard.ts';
+import { computeSessionDeniedTools } from '../../features/session-tool-scope.ts';
+import { resolveTmpDir } from '../../media/tmp-dir.ts';
 
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
 const JPEG_BYTES = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16, 2)]);
@@ -79,13 +81,14 @@ function setup(options: {
   } as unknown as Context;
 
   const agent = {} as DshAgent;
-  const manager = {
+  const manager = createSessionManagerHarness({
+    config,
     toolAccess: { isFullAccess: () => options.fullAccess ?? true },
     findByAgent: (a: unknown) => (a === agent ? options.caller : undefined),
-  } as unknown as SessionManager;
+  });
 
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-  registerImageGenTool(ctx, manager, config, logger);
+  registerImageGenTool(ctx, createToolHost(config, manager).host, config, logger);
   return { workDir, config, tool: registered!, agent, manager, logger };
 }
 
@@ -122,7 +125,7 @@ describe('canUseImageGen', () => {
 
 describe('qqbot_image_gen', () => {
   it('生成 GIF：不指定帧参数时交给上游决定，原样存盘', async () => {
-    const gif = readFileSync(new URL('./fixtures/animated-two-frames.gif', import.meta.url));
+    const gif = readFileSync(new URL('../../media/fixtures/animated-two-frames.gif', import.meta.url));
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
     vi.stubGlobal('fetch', fetchMock);
@@ -139,7 +142,7 @@ describe('qqbot_image_gen', () => {
   });
 
   it.each([false, true])('GIF 帧数和时长透传（参考图=%s）', async (edit) => {
-    const gif = readFileSync(new URL('./fixtures/animated-two-frames.gif', import.meta.url));
+    const gif = readFileSync(new URL('../../media/fixtures/animated-two-frames.gif', import.meta.url));
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
       Response.json({ data: [{ b64_json: gif.toString('base64') }] }));
     vi.stubGlobal('fetch', fetchMock);
@@ -305,21 +308,21 @@ describe('qqbot_image_gen', () => {
     const allowedRecord = { scope: 'group', peerId: 'G_ALLOW', replyTarget: { scope: 'group', targetId: 'G_ALLOW', msgId: '2', receivedAt: Date.now() } } as unknown as SessionRecord;
     const allowedSetup = setup({ fullAccess: false, caller: allowedRecord, imageGen: { allowedGroups: ['G_ALLOW'] } });
 
-    const { tool, config, manager, logger, agent } = allowedSetup;
+    const { tool, config, manager, logger, agent, workDir } = allowedSetup;
     const exec = { agent, signal: new AbortController().signal };
     const isFullAccess = (s: SessionRecord) => hasFullToolAccess(s, config);
     const denied = computeSessionDeniedTools(allowedRecord, config, s => hasFullToolAccess(s, config));
     expect(denied).toContain('pwsh');
     expect(denied).not.toContain('qqbot_send_file');
     expect(denied).not.toContain('qqbot_image_gen');
-    const guard = createToolGuard({ config, cwd: config.cwd, roots: [resolveTmpDir(config)],
+    const guard = createToolGuard({ config, cwd: workDir, roots: [resolveTmpDir(config)],
       findSession: () => allowedRecord, isFullAccess: s => hasFullToolAccess(s, config) });
     expect(isFullAccess(allowedRecord)).toBe(false);
     expect(guard({ agent, name: 'pwsh', arguments: {} })).toBeTruthy();
     const generated = await tool.execute({ prompt: 'hi', send: false }, exec);
     const args = { file_path: (generated.files as string[])[0] };
     expect(guard({ agent, name: 'qqbot_send_file', arguments: args })).toBeUndefined();
-    expect(guard({ agent, name: 'qqbot_send_file', arguments: { file_path: join(config.cwd, 'other.png') } })).toBeTruthy();
+    expect(guard({ agent, name: 'qqbot_send_file', arguments: { file_path: join(workDir, 'other.png') } })).toBeTruthy();
     let send!: RegisteredTool;
     const ctx = { get: () => ({ register: (d: RegisteredTool) => { send = d; } }) } as unknown as Context;
     const sendImage = vi.fn(async () => ({ upload: { file_uuid: 'u' }, message: { id: 'm' } }));

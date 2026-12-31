@@ -3,8 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import type { ImQQBotConfig } from '../config.ts';
-import type { Logger } from '../types.ts';
+import type { Logger } from '../../../types.ts';
 import type { HttpGet } from './http.ts';
 import { FanartSeenStore } from './seen.ts';
 import { FANART_TOOL_NAME, registerFanartTool } from './fanart-tool.ts';
@@ -25,7 +24,7 @@ function setup(get: HttpGet) {
     execute(args: unknown): Promise<Record<string, unknown>>;
   } | undefined;
   const ctx = { get: (name: string) => (name === 'tools' ? { register: (d: typeof def) => { def = d; } } : undefined) } as unknown as Context;
-  const config = { vision: { native: false } } as unknown as ImQQBotConfig;
+  const config = { vision: { native: false } };
   const logger = { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } as unknown as Logger;
   registerFanartTool(ctx, config, {
     get,
@@ -73,5 +72,20 @@ describe('qqbot_fanart', () => {
     expect(tool.output.render({}, picked)[0]!.text).toContain('没抽到');
 
     await expect(tool.execute({ action: 'invalid' })).rejects.toThrow(/action/);
+  });
+
+  it('按 action 渲染单图与对比图，保持正文在前、原生图片在后', () => {
+    const { tool } = setup(vi.fn());
+    const image = { type: 'image', attachment: { mediaType: 'image/jpeg' } };
+    const booru = {
+      action: 'booru', ok: true, id: '123', path: '123.jpg', tags: ['tag'], pageUrl: 'post',
+      width: 1000, height: 1200, bytes: 60000, image,
+    };
+    const pick = {
+      action: 'pick', candidates: [{ ...booru, index: 1, source: 'booru' }],
+      failures: [], sheetPath: 'sheet.jpg', sheetImage: image,
+    };
+    expect(tool.output.render({}, booru)).toEqual([{ type: 'text', text: expect.stringContaining('图见下方') }, image]);
+    expect(tool.output.render({}, pick)).toEqual([{ type: 'text', text: expect.stringContaining('已附在下面') }, image]);
   });
 });

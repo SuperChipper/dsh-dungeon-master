@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./image": {
+      "types": "./dist/plugins/image/index.d.ts",
+      "import": "./dist/plugins/image/index.js"
+    },
     "./client": {
       "default": "./lib/client.js"
     },

@@ -1,4 +1,7 @@
 // Run from the repository root. Physical lines include comments and blank lines.
+// Production boundary: only the package composition root may statically import
+// ./plugins/image/index.ts. Image code may only use types from gateway/tool-host.ts
+// across the gateway/ and session/ boundary. Tests are counted separately and exempt.
 import { readFileSync } from 'node:fs';
 import { dirname, join, normalize, sep } from 'node:path';
 import ts from 'typescript';
@@ -10,6 +13,19 @@ const sizes = new Map();
 const modules = new Map();
 const graph = new Map();
 const longFunctions = [];
+const imageDir = join('src', 'plugins', 'image') + sep;
+const imageExport = JSON.parse(readFileSync('package.json', 'utf8')).name + '/image';
+const toolHost = join('src', 'gateway', 'tool-host.ts');
+const serviceDirs = ['gateway', 'session'].map(name => join('src', name) + sep);
+const violations = [];
+
+function resolveSource(file, specifier) {
+  if (specifier !== imageExport && !specifier?.startsWith('.')) return;
+  const path = specifier === imageExport
+    ? join(imageDir, 'index.ts')
+    : join(dirname(file), specifier).replace(/\.js$/, '.ts');
+  return [path, path + '.ts', join(path, 'index.ts')].find(candidate => sources.has(candidate));
+}
 
 for (const file of files) {
   const text = readFileSync(file, 'utf8');
@@ -23,18 +39,30 @@ for (const file of files) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const dependencies = new Set();
   graph.set(file, dependencies);
-  // Only static local imports and re-exports with a runtime binding count.
-  for (const node of source.statements) {
-    if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
-    const specifier = node.moduleSpecifier?.text;
-    if (!specifier?.startsWith('.') || node.isTypeOnly || node.importClause?.isTypeOnly) continue;
-    const bindings = node.importClause?.namedBindings ?? node.exportClause;
-    if (!node.importClause?.name && bindings?.elements?.length && bindings.elements.every(e => e.isTypeOnly)) continue;
-    const target = join(dirname(file), specifier);
-    if (sources.has(target)) dependencies.add(target);
-  }
   const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
+  const fromImage = file.startsWith(imageDir);
+  function check(node, specifier, typeOnly) {
+    const target = resolveSource(file, specifier);
+    if (!target) return;
+    const composition = file === join('src', 'index.ts') && ts.isImportDeclaration(node) && specifier === './plugins/image/index.ts';
+    if ((!fromImage && target.startsWith(imageDir) && !composition)
+      || (fromImage && serviceDirs.some(dir => target.startsWith(dir)) && !(typeOnly && target === toolHost))) {
+      violations.push(`${file}:${line(node.getStart())} -> ${target}`);
+    }
+    // The cycle report still counts only static runtime edges.
+    if (!typeOnly && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))) dependencies.add(target);
+  }
   function visit(node) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      const bindings = node.importClause?.namedBindings ?? node.exportClause;
+      const typeOnly = node.isTypeOnly || node.importClause?.isTypeOnly
+        || (!node.importClause?.name && bindings?.elements?.length && bindings.elements.every(e => e.isTypeOnly));
+      check(node, node.moduleSpecifier?.text, typeOnly);
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      check(node, node.arguments[0]?.text, false);
+    } else if (ts.isImportTypeNode(node)) {
+      check(node, node.argument.literal?.text, true);
+    }
     if (ts.isFunctionLike(node) && node.body) {
       const start = line(node.getStart());
       const size = line(node.end) - start + 1;
@@ -61,9 +89,13 @@ for (const file of remaining) {
   if (group.length > 1 || graph.get(file).has(file)) cycles.push(group);
 }
 
-for (const [label, group] of [['Source', sources], ['Tests', tests]]) {
-  console.log(label, group.size, 'files,', [...group].reduce((sum, file) => sum + sizes.get(file), 0), 'lines');
+function report(label, group) {
+  console.log(label, group.length, 'files,', group.reduce((sum, file) => sum + sizes.get(file), 0), 'lines');
 }
+report('Source', [...sources]);
+report('Tests', [...tests]);
+report('QQ core source', [...sources].filter(file => !file.startsWith(imageDir)));
+report('Image plugin source', [...sources].filter(file => file.startsWith(imageDir)));
 console.table([...modules.values()].sort((a, b) => b.source - a.source));
 console.log('Source files over 1000 lines');
 console.table([...sources].map(file => ({ file, lines: sizes.get(file) })).filter(row => row.lines > 1000).sort((a, b) => b.lines - a.lines));
@@ -71,3 +103,8 @@ console.log('Functions over 200 lines', longFunctions.length, '(top 15 shown)');
 console.table(longFunctions.sort((a, b) => b.size - a.size).slice(0, 15));
 console.log('Static runtime dependency cycles', cycles.length);
 for (const group of cycles) console.log(group.join(', '));
+console.log('Image plugin boundary violations', violations.length);
+if (violations.length) {
+  for (const violation of violations) console.error(violation);
+  process.exitCode = 1;
+}

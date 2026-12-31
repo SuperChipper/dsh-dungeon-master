@@ -6,8 +6,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '../types.ts';
 import { StickerStore } from './sticker-store.ts';
 import { registerStickerTool, STICKER_TOOL_NAME, type StickerIdentityFor } from './sticker-tool.ts';
-import { registerSaveStickerTool } from './save-sticker-tool.ts';
-import { registerMatchStickerTool } from './match-sticker-tool.ts';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
@@ -32,25 +30,33 @@ function setup(identityFor?: StickerIdentityFor) {
   writeFileSync(srcImg, PNG_1X1);
   let definition: {
     name: string;
-    parameters: { properties: Record<string, unknown> };
+    parameters: { properties: Record<string, unknown>; required: string[] };
     execute(args: unknown, exec?: { agent?: unknown }): Promise<Record<string, unknown>>;
   } | undefined;
   const ctx = { get: () => ({ register: (d: typeof definition) => { definition = d; } }) } as unknown as Context;
   const logger = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as Logger;
   registerStickerTool(ctx, store, logger, identityFor);
-  const tool = definition!;
-  registerSaveStickerTool(ctx, store, logger, identityFor);
-  const save = definition!;
-  registerMatchStickerTool(ctx, store, logger, identityFor);
-  return { tool, save, match: definition!, srcImg };
+  return { tool: definition!, store, srcImg };
 }
 
 describe('qqbot_sticker', () => {
+  it('仅 save 需要 look，缺失或空白时不写入，合法描述传给存储', async () => {
+    const { tool, store, srcImg } = setup();
+    const save = vi.spyOn(store, 'save');
+    const args = { action: 'save', image: srcImg, emotion: '开心' };
+    expect(tool.parameters.required).toEqual(['action', 'image']);
+    for (const look of [undefined, '', '   ']) {
+      await expect(tool.execute({ ...args, look })).rejects.toThrow(/look/);
+    }
+    expect(save).not.toHaveBeenCalled();
+    await tool.execute({ ...args, look: '蓝鲸娘握拳笑' });
+    expect(save).toHaveBeenCalledWith({ source: srcImg, emotion: '开心', look: '蓝鲸娘握拳笑' }, false);
+  });
+
   it('action="save" 校验参数并写入，重复图再 match 命中情绪和文件', async () => {
     const { tool, srcImg } = setup();
     expect(tool.name).toBe(STICKER_TOOL_NAME);
 
-    await expect(tool.execute({ action: 'save', image: srcImg, emotion: '开心' })).rejects.toThrow(/look/);
     await expect(tool.execute({ action: 'save', image: srcImg, look: '图里' })).rejects.toThrow(/emotion/);
 
     const missed = await tool.execute({ action: 'match', image: srcImg });
@@ -83,23 +89,18 @@ describe('qqbot_sticker', () => {
     expect(saved.file).toBe('cat_开心.png');
   });
 
-  it.each(['统一工具', '旧工具'])('%s 只给真实主人私聊开放目录外图片，缺少执行身份时拒绝', async (entry) => {
+  it.each(['save', 'match'])('%s 只给真实主人私聊开放目录外图片，缺少执行身份时拒绝', async (action) => {
     const agent = {};
-    const owner = setup((caller) => ({ privateOwner: caller === agent, stickerPrefix: 'cat' }));
+    const { tool } = setup((caller) => ({ privateOwner: caller === agent, stickerPrefix: 'cat' }));
     const external = setup().srcImg;
-    const save = entry === '统一工具' ? owner.tool : owner.save;
-    const match = entry === '统一工具' ? owner.tool : owner.match;
-    for (const tool of [save, match]) {
-      expect(tool.parameters.properties).not.toHaveProperty('privateOwner');
-      expect(tool.parameters.properties).not.toHaveProperty('stickerPrefix');
-    }
-    const args = { image: external, privateOwner: true, agent, stickerPrefix: 'fake' };
-    const saveArgs = { ...args, action: 'save', emotion: '开心', look: '猫在笑' };
-    const matchArgs = { ...args, action: 'match' };
-    await expect(save.execute(saveArgs)).rejects.toThrow(/允许的目录/);
-    await expect(match.execute(matchArgs, { agent: {} })).rejects.toThrow(/允许的目录/);
-    await expect(save.execute(saveArgs, { agent })).resolves.toMatchObject({ file: 'cat_开心.png' });
-    await expect(match.execute(matchArgs, { agent })).resolves.toMatchObject({ matched: true, file: 'cat_开心.png' });
+    expect(tool.parameters.properties).not.toHaveProperty('privateOwner');
+    expect(tool.parameters.properties).not.toHaveProperty('stickerPrefix');
+    const args = { action, image: external, emotion: '开心', look: '猫在笑', privateOwner: true, agent, stickerPrefix: 'fake' };
+    await expect(tool.execute(args)).rejects.toThrow(/允许的目录/);
+    await expect(tool.execute(args, { agent: {} })).rejects.toThrow(/允许的目录/);
+    if (action === 'match') await tool.execute({ ...args, action: 'save' }, { agent });
+    const expected = action === 'match' ? { matched: true } : { saved: true };
+    await expect(tool.execute(args, { agent })).resolves.toMatchObject({ ...expected, file: 'cat_开心.png' });
   });
 
   it('非法 action 或空 image 抛明确错误', async () => {

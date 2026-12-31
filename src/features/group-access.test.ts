@@ -5,13 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import yaml from 'js-yaml';
 import type { Context } from '@deepseek-ai/cordis';
 import type { InteractionEvent, InlineKeyboard } from '@tencent-connect/qqbot-nodejs';
-import { ImageGenSchema, type ImQQBotConfig } from '../config.ts';
-import type { SessionManager } from '../session/index.ts';
+import { IMAGE_GEN_DEFAULTS, ImageGenSchema, type ImQQBotConfig } from '../config.ts';
+import { createSessionManagerHarness } from '../../tests/session-manager-harness.ts';
 import { updateProfileAllowedGroups } from '../setup/persist.ts';
 import { GroupAccess, type GroupAccessFeature } from './group-access.ts';
 import { decodeButtonData } from './button-utils.ts';
 import type { ReplyTarget } from '../types.ts';
-import { registerImageGenTool } from '../media/image-gen-tool.ts';
+import { registerImageGenTool } from '../plugins/image/image-gen-tool.ts';
+import { createToolHost } from '../gateway/tool-host.ts';
 import { dispatchInteraction } from '../gateway/bootstrap.ts';
 import type { ToolAccess } from './tool-access.ts';
 
@@ -21,7 +22,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const dir of directories.splice(0))
 
 function harness(feature: GroupAccessFeature, allowedGroups: string[] = [], ownerOpenid = 'owner', enabled = true) {
   const config = { ownerOpenid, adminOpenids: ['admin'],
-    imageGen: ImageGenSchema({ enabled, allowedGroups }),
+    imageGen: ImageGenSchema({ ...IMAGE_GEN_DEFAULTS, enabled, allowedGroups }),
   } as ImQQBotConfig;
   const group = { followup: vi.fn() }, owner = {}, other = {};
   const records = new Map<unknown, unknown>([
@@ -30,7 +31,7 @@ function harness(feature: GroupAccessFeature, allowedGroups: string[] = [], owne
     [other, { scope: 'c2c', peerId: 'other', senderId: 'other' }],
   ]);
   const isFullAccess = vi.fn(() => false);
-  const manager = { findByAgent: (a: unknown) => records.get(a), toolAccess: { isFullAccess } } as unknown as SessionManager;
+  const manager = createSessionManagerHarness({ config, findByAgent: (a: unknown) => records.get(a), toolAccess: { isFullAccess } });
   const sender = { sendMarkdown: vi.fn(async (_target: ReplyTarget, _content: string, _opts?: { keyboard?: InlineKeyboard }) => {}) };
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const persist = vi.fn((_groups: string[]) => true);
@@ -216,7 +217,7 @@ describe('生图专用授权', () => {
     const s = harness('imageGen');
     const register = vi.fn();
     const ctx = { get: () => ({ register }) } as unknown as Context;
-    registerImageGenTool(ctx, s.manager, s.config, s.logger);
+    registerImageGenTool(ctx, createToolHost(s.config, s.manager).host, s.config, s.logger);
     const [gen] = register.mock.calls[0]!;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected network request'));
     // 空提示词在通过授权后才执行校验，又一定早于凭证、网络与写文件。

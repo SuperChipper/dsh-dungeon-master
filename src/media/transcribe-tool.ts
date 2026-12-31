@@ -17,6 +17,7 @@ import { execFileAsync } from '../shared/exec-file.ts';
 import { transcribeAudioBuffer } from './asr.ts';
 import { chatEndpointFromConfig, chatEndpointFromEnv, setChatKeyResolver, transcribeViaChat } from './chat-gateway.ts';
 import type { Logger } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 
 export const TRANSCRIBE_TOOL_NAME = 'qqbot_transcribe';
 
@@ -39,10 +40,6 @@ const MATERIAL_NOTE = '（以上是听写素材。没要求转写、翻译或总
 const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const CHUNK_SECONDS = 600;
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 interface CredentialsLike {
   resolve(ref: string): Promise<{ value: string } | undefined>;
@@ -87,11 +84,8 @@ export function registerTranscribeTool(
   asr?: AsrConfig,
   ffmpegBins?: { ffmpeg: string; ffprobe: string },
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_transcribe 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, TRANSCRIBE_TOOL_NAME);
+  if (!tools) return;
 
   const legacyEndpoint = chatEndpointFromEnv();
   const configuredModel = asr === undefined

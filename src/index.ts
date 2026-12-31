@@ -7,7 +7,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { ConfigSchema, type ImQQBotConfig } from './config.ts';
-import { bootstrapGateway, createConnectionStatus } from './gateway/index.ts';
+import { bootstrapGateway, createConnectionStatus, type ConnectionStatus } from './gateway/index.ts';
+import { createImagePlugin } from './plugins/image/index.ts';
 import type { DshAgentRegistry } from './session/index.ts';
 import { resolveProfileDir, resolveEnv } from './shared/index.ts';
 import { readHostContextProp } from './host-adapter/index.ts';
@@ -60,6 +61,15 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   // 插件源码路径更可靠，扫码/配置写入据此落到正确 profile。
   const profileDir = resolveProfileDir(ctx.baseUrl);
 
+  // 保留原有安装入口与设置页。子插件各用自己的 Cordis 作用域，在会话可见性初始化前装完。
+  function startGateway(resolved: ImQQBotConfig, connection?: ConnectionStatus) {
+    return bootstrapGateway(ctx, agents, resolved, logger, connection, async host => {
+      const { fanart, imageGen, reverseImage, vision } = resolved;
+      const image = createImagePlugin(host, { fanart, imageGen, reverseImage, vision: { native: vision.native } }, logger);
+      if (image) await ctx.plugin(image).await();
+    });
+  }
+
   let appId = resolveEnv(config.appId, 'QQBOT_APPID');
   let appSecret = resolveEnv(config.appSecret, 'QQBOT_SECRET');
 
@@ -77,12 +87,12 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         if (!credentials || profileDir) return;
         logger.warn('未定位到 profile，本次进程将使用临时绑定（重启后需重新绑定）');
         // 本 fiber 已激活（ctx 有效），直接以凭据启动网关
-        void bootstrapGateway(ctx, agents, {
+        void startGateway({
           ...config,
           ...confirmedOwnerPatch(credentials.confirmedOwnerOpenid, { ...config }),
           appId: credentials.appId,
           appSecret: credentials.appSecret,
-        }, logger).catch((err: unknown) => {
+        }).catch((err: unknown) => {
           logger.error(`网关启动失败: ${err instanceof Error ? err.message : String(err)}`);
         });
       })
@@ -102,5 +112,5 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
 
   const resolvedConfig: ImQQBotConfig = { ...config, appId, appSecret };
 
-  await bootstrapGateway(ctx, agents, resolvedConfig, logger, connection);
+  await startGateway(resolvedConfig, connection);
 }

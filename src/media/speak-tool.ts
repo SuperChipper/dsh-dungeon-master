@@ -21,6 +21,7 @@ import { SPEAK_DEFAULTS, type ImQQBotConfig, type SpeakConfig } from '../config.
 import type { DshAgent, SessionManager } from '../session/index.ts';
 import type { QQBotSessionInfo, QQBotTtsProvider, QQBotTtsRequest, QQBotTtsResult } from '../gateway/public-service.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import { resolveOptionalKey } from './chat-gateway.ts';
 import { resolveTmpDir } from './tmp-dir.ts';
 import { parseTarget, withFreshReplyTarget } from './send-file-tool.ts';
@@ -38,10 +39,6 @@ const VOICE_HINTS = 'zh-CN-XiaoyiNeural/XiaoxiaoNeural/XiaomoNeural/XiaoshuangNe
 
 interface VoiceSenderLike {
   sendVoice(target: ReplyTarget, source: { localPath?: string }): Promise<{ upload: { file_uuid: string }; message?: { id?: string } }>;
-}
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
 }
 
 interface CredentialsLike {
@@ -397,11 +394,8 @@ export function registerSpeakTool(
   logger: Logger,
   options?: RegisterSpeakToolOptions,
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_speak 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, SPEAK_TOOL_NAME);
+  if (!tools) return;
 
   const speak: SpeakConfig = { ...SPEAK_DEFAULTS, ...config.speak };
   const envFiles = options?.envFiles ?? (process.env.VITEST ? [] : defaultEnvFiles());

@@ -10,6 +10,8 @@ Current version `0.15.0` (requires Node `>=20.3.0` and DSH `>=0.1.0-rc.6 <1.0.0`
 
 **Upgrading from 0.15.0 to the unreleased source build**　Before saving settings, move the aliases you still use from `replyDesire.names` to the [default group persona](./docs/AGENT_GUIDE.md#persona-migration). Image generation and delivery now use separate tools. Update existing scripts using the [media migration checklist](./docs/AGENT_GUIDE.md#image-delivery).
 
+**Bundled image plugin (unreleased source build)**　Image search, reverse search and generation keep their existing switches. No extra installation or profile changes are needed. See the [upgrade checks](./docs/AGENT_GUIDE.md#image-plugin).
+
 **Persona consultation (unreleased source build)**　`personaConsult` is off by default. In an owner DM, ask a previously used persona one question without switching sessions. The recipient retains the question and answer in its history. Only the initiating persona replies to QQ. See [requirements and checks](./docs/AGENT_GUIDE.md#persona-consult).
 
 **DSH compatibility**　Tested with `0.1.0-rc.8`, `0.2.0-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.5` and `0.4.0-rc.1`. The 0.4 Web checks covered plugin loading, QQ sign-in and heartbeat, restored sessions and the model catalog. Use a separate `DSH_HOME` when switching host versions and retain the original directory as a backup.

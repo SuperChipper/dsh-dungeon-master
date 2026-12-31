@@ -1,5 +1,5 @@
 /**
- * qqbot_fanart_pick — 一次抽几张百合同人图候选，拼成带编号的对比图交给模型挑。
+ * qqbot_fanart — 候选挑图（pick）与按 tag 单抽（booru）。
  *
  * 模型看对比图挑一张，再用 qqbot_send_file 发出；发送成功后由 send-file 的回调
  * 把那张记为已发（markSentCandidate），没选中的候选下次还能抽到。
@@ -7,17 +7,16 @@
 import { join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, ImageBlock } from '@deepseek-ai/dsh-llm';
-import type { ImQQBotConfig } from '../config.ts';
-import { loadNativeImageBlock, type AttachmentStoreLike } from '../media/native-image.ts';
-import type { Logger } from '../types.ts';
+import type { VisionConfig } from '../../../config.ts';
+import { loadNativeImageBlock, type AttachmentStoreLike } from '../../../media/native-image.ts';
+import type { Logger } from '../../../types.ts';
+import { getToolRegistrar } from '../../../shared/tool-registrar.ts';
 import type { HttpGet } from './http.ts';
 import { fetchBooruImage, sanitizeTags, type BooruFetchMode, type BooruFetchResult } from './booru-post.ts';
-import { renderBooruFetchText } from './booru-tool.ts';
 import { loadPool, pickFanart, type PickedCandidate, type PickResult, type PickSourceMode } from './pick.ts';
 import type { FanartSeenStore } from './seen.ts';
 import type { BooruPoolEntry, PixivPoolEntry } from './types.ts';
 
-export const FANART_PICK_TOOL_NAME = 'qqbot_fanart_pick';
 export const FANART_TOOL_NAME = 'qqbot_fanart';
 
 const MAX_COUNT = 6;
@@ -26,23 +25,20 @@ const DEFAULT_COUNT = 3;
 const SHEET_MAX_BYTES = 5 * 1024 * 1024;
 const MIN_EDGE_DEFAULT = 800;
 
-const DESCRIPTION =
-  'Fetch several yuri fan-art candidates at once (pixiv + safebooru, all-ages, both characters of the couple '
-  + 'tag-matched, popularity-weighted, one image per artist) and return them with a numbered contact sheet. '
-  + 'Look at the sheet, pick the best-drawn image whose characters really match the couple, then send ONLY that '
-  + `one with qqbot_send_file (put the source link in the caption). Only the image you send is marked as posted; `
-  + 'the rest can be drawn again later. If none is good enough, call this tool once more instead of sending a weak one.';
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
-
-interface PickArgs {
+interface FanartToolArgs {
+  action?: 'pick' | 'booru';
   count?: number;
   cp?: string;
   source?: string;
   cp_only?: boolean;
+  tags?: string;
+  mode?: string;
+  min_edge?: number;
 }
+
+type FanartResult =
+  | ({ action: 'pick'; sheetImage?: ImageBlock } & PickResult)
+  | ({ action: 'booru'; image?: ImageBlock } & BooruFetchResult);
 
 export interface FanartToolDeps {
   get: HttpGet;
@@ -79,33 +75,36 @@ export function renderPickText(v: PickResult, sheetAttached: boolean): string {
   return lines.join('\n');
 }
 
-interface FanartToolArgs extends PickArgs {
-  action?: 'pick' | 'booru';
-  tags?: string;
-  mode?: string;
-  min_edge?: number;
+function renderBooruFetchText(result: BooruFetchResult, imageAttached: boolean): string {
+  if (!result.ok) return `没取到可发的图：${result.reason}。这一轮不要发任何消息。`;
+  const lines = [
+    `取到 post ${result.id}（${result.width}x${result.height}，${Math.round(result.bytes / 1024)}KB）`,
+    `path: ${result.path}`,
+    `出处: ${result.pageUrl}`,
+  ];
+  if (result.sourceUrl !== undefined) lines.push(`原帖: ${result.sourceUrl}`);
+  if (result.author !== undefined) lines.push(`画师: ${result.author}`);
+  if (result.tags.length > 0) lines.push(`tags: ${result.tags.slice(0, 24).join(' ')}`);
+  lines.push(imageAttached ? '图见下方，直接拿 path 调 qqbot_send_file，caption 一两句中文。' : '拿 path 调 qqbot_send_file，caption 一两句中文。');
+  return lines.join('\n');
 }
 
-const UNIFIED_DESCRIPTION =
+const DESCRIPTION =
   'Fan-art finder returning local path(s) for `qqbot_send_file` (auto-marked seen): "pick" fetches couple candidates + contact sheet; "booru" downloads 1 unseen safebooru image by `tags`.';
 
-/** L1 合并入口 `qqbot_fanart`：将候选挑图（pick）与按 tag 单抽（booru）按 action 收口 */
 export function registerFanartTool(
   ctx: Context,
-  config: ImQQBotConfig,
+  config: { vision: Pick<VisionConfig, 'native'> },
   deps: FanartToolDeps,
   logger: Logger,
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn(`im-qqbot: tools 服务不可用，${FANART_TOOL_NAME} 工具未注册`);
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, FANART_TOOL_NAME);
+  if (!tools) return;
   const attachments = ctx.get('attachments') as AttachmentStoreLike | undefined;
 
   tools.register({
     name: FANART_TOOL_NAME,
-    description: UNIFIED_DESCRIPTION,
+    description: DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
@@ -126,26 +125,20 @@ export function registerFanartTool(
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args: unknown, value: unknown): ContentBlock[] => {
-        const v = value as Record<string, unknown>;
-        if (v.action === 'booru') {
-          const b = v as unknown as BooruFetchResult & { image?: ImageBlock };
-          const blocks: ContentBlock[] = [{ type: 'text', text: renderBooruFetchText(b, b.image !== undefined) }];
-          if (b.image !== undefined) blocks.push(b.image);
-          return blocks;
-        }
-        const p = v as unknown as PickResult & { sheetImage?: ImageBlock };
-        const blocks: ContentBlock[] = [{ type: 'text', text: renderPickText(p, p.sheetImage !== undefined) }];
-        if (p.sheetImage !== undefined) blocks.push(p.sheetImage);
-        return blocks;
+      render: (_args: unknown, result: FanartResult): ContentBlock[] => {
+        const image = result.action === 'booru' ? result.image : result.sheetImage;
+        const text = result.action === 'booru'
+          ? renderBooruFetchText(result, image !== undefined)
+          : renderPickText(result, image !== undefined);
+        return image === undefined ? [{ type: 'text', text }] : [{ type: 'text', text }, image];
       },
     },
-    async execute(args: unknown): Promise<Record<string, unknown>> {
+    async execute(args: unknown): Promise<FanartResult> {
       const input = (args ?? {}) as FanartToolArgs;
       if (input.action === 'booru') {
         const tags = sanitizeTags(input.tags);
         if (tags === undefined) {
-          return { action: 'booru', ok: false, reason: 'tags 为空或过长' } satisfies Record<string, unknown>;
+          return { action: 'booru', ok: false, reason: 'tags 为空或过长' };
         }
         const mode: BooruFetchMode = input.mode === 'latest' ? 'latest' : 'random';
         const minEdge = typeof input.min_edge === 'number' && Number.isFinite(input.min_edge)
@@ -165,7 +158,7 @@ export function registerFanartTool(
         logger.info(
           `im-qqbot: qqbot_fanart(booru) ${mode} ${tags} → ${result.ok ? result.id : result.reason}（${Date.now() - started}ms）`,
         );
-        return { action: 'booru', ...result, ...(image === undefined ? {} : { image }) } as unknown as Record<string, unknown>;
+        return { action: 'booru', ...result, ...(image === undefined ? {} : { image }) };
       }
 
       if (input.action !== 'pick') {
@@ -195,76 +188,8 @@ export function registerFanartTool(
         `im-qqbot: qqbot_fanart(pick) ${result.candidates.length}/${n} 张，用时 ${Date.now() - started}ms`
         + (result.failures.length ? `，失败: ${result.failures.join('；')}` : ''),
       );
-      return { action: 'pick', ...result, ...(sheetImage !== undefined ? { sheetImage } : {}) } as unknown as Record<string, unknown>;
+      return { action: 'pick', ...result, ...(sheetImage !== undefined ? { sheetImage } : {}) };
     },
   });
   logger.info(`im-qqbot: ${FANART_TOOL_NAME} 工具已注册`);
-}
-
-export function registerFanartPickTool(
-  ctx: Context,
-  config: ImQQBotConfig,
-  deps: FanartToolDeps,
-  logger: Logger,
-): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_fanart_pick 工具未注册');
-    return;
-  }
-  const attachments = ctx.get('attachments') as AttachmentStoreLike | undefined;
-
-  tools.register({
-    name: FANART_PICK_TOOL_NAME,
-    description: DESCRIPTION,
-    parameters: {
-      type: 'object',
-      properties: {
-        count: { type: 'integer', description: `How many candidates to fetch (1-${MAX_COUNT}, default ${DEFAULT_COUNT}).` },
-        cp: { type: 'string', description: 'Optional couple name from the pool (e.g. "芙星"); omit to mix several couples.' },
-        source: { type: 'string', enum: ['mix', 'pixiv', 'booru'], description: 'Which site to search (default mix).' },
-        cp_only: { type: 'boolean', description: 'Booru: only search the couple pool, skip random yuri (default false).' },
-      },
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render: (_args: unknown, value: unknown): ContentBlock[] => {
-        const v = value as PickResult & { sheetImage?: ImageBlock };
-        const blocks: ContentBlock[] = [{ type: 'text', text: renderPickText(v, v.sheetImage !== undefined) }];
-        if (v.sheetImage !== undefined) blocks.push(v.sheetImage);
-        return blocks;
-      },
-    },
-    async execute(args: unknown): Promise<Record<string, unknown>> {
-      const { count, cp, source, cp_only } = (args ?? {}) as PickArgs;
-      const n = typeof count === 'number' && Number.isFinite(count)
-        ? Math.min(MAX_COUNT, Math.max(1, Math.floor(count)))
-        : DEFAULT_COUNT;
-      const mode: PickSourceMode = source === 'pixiv' || source === 'booru' ? source : 'mix';
-      const started = Date.now();
-
-      const result = await pickFanart(
-        { count: n, ...(typeof cp === 'string' && cp.trim() ? { cp: cp.trim() } : {}), source: mode, cpOnly: cp_only === true },
-        {
-          get: deps.get,
-          seen: deps.seen,
-          pixivPool: loadPool<PixivPoolEntry>(join(deps.poolDir, 'pixiv-tags.json'), (e) => !!e.name && !!e.words),
-          booruPool: loadPool<BooruPoolEntry>(join(deps.poolDir, 'fanart-tags.json'), (e) => !!e.name && !!e.tags),
-          candidatesDir: deps.candidatesDir,
-        },
-      );
-
-      let sheetImage: ImageBlock | undefined;
-      if (config.vision.native && attachments?.saveImage && result.sheetPath) {
-        sheetImage = await loadNativeImageBlock(attachments, result.sheetPath, SHEET_MAX_BYTES).catch(() => undefined);
-      }
-      logger.info(
-        `im-qqbot: qqbot_fanart_pick ${result.candidates.length}/${n} 张，用时 ${Date.now() - started}ms`
-        + (result.failures.length ? `，失败: ${result.failures.join('；')}` : ''),
-      );
-      return { ...result, ...(sheetImage !== undefined ? { sheetImage } : {}) } as unknown as Record<string, unknown>;
-    },
-  });
-  logger.info('im-qqbot: qqbot_fanart_pick 工具已注册');
 }

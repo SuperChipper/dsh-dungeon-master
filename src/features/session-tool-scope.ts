@@ -190,7 +190,8 @@ export class SessionToolScope {
     }
   }
 
-  private resyncAll(): void {
+  /** 子插件重载时，重新核对已存在会话的工具可见性。 */
+  public resyncAll(): void {
     for (const [agent, entry] of [...this.applied.entries()]) {
       if (entry.record !== undefined) this.sync(entry.record);
       else this.syncNonQq(agent as ScopedAgent);

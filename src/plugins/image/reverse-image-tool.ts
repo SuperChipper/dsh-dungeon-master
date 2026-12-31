@@ -16,8 +16,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { extname, basename } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
-import type { Logger } from '../types.ts';
-import { dshEnvPath } from '../shared/paths.ts';
+import type { Logger } from '../../types.ts';
+import { getToolRegistrar } from '../../shared/tool-registrar.ts';
+import { dshEnvPath } from '../../shared/paths.ts';
 
 export const REVERSE_IMAGE_TOOL_NAME = 'qqbot_reverse_image';
 
@@ -43,10 +44,6 @@ const MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
 };
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
-}
 
 interface ReverseArgs {
   image: string;
@@ -203,11 +200,8 @@ function formatHits(hits: Hit[]): string {
 }
 
 export function registerReverseImageTool(ctx: Context, logger: Logger): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_reverse_image 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, REVERSE_IMAGE_TOOL_NAME);
+  if (!tools) return;
 
   const definition = {
     name: REVERSE_IMAGE_TOOL_NAME,

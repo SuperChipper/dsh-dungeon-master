@@ -6,7 +6,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { writeJsonAtomic } from '../shared/atomic-fs.ts';
+import { writeJsonAtomic } from '../../../shared/atomic-fs.ts';
 import type { FanartSource } from './types.ts';
 
 /** 每个源最多保留多少条（与脚本一致） */

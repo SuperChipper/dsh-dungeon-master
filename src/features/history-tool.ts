@@ -12,6 +12,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { existsSync, readFileSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import type { Logger } from '../types.ts';
+import { getToolRegistrar } from '../shared/tool-registrar.ts';
 import type { DshAgent, DshAgentRegistry, SessionManager } from '../session/index.ts';
 import { getHostService, tryReadSessionEvents } from '../host-adapter/index.ts';
 import { isOwnerUserSource } from './learn-inbox.ts';
@@ -67,10 +68,6 @@ function snippet(text: string, index: number): string {
   const start = Math.max(0, Math.min(index - 48, text.length - SNIPPET_CHARS));
   const end = start + SNIPPET_CHARS;
   return (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
-}
-
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
 }
 
 interface SearchArgs {
@@ -210,11 +207,8 @@ export function registerHistorySearchTool(
   logger: Logger,
   options: { ownerOpenid?: string } = {},
 ): void {
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
-  if (!tools?.register) {
-    logger.warn('im-qqbot: tools 服务不可用，qqbot_history_search 工具未注册');
-    return;
-  }
+  const tools = getToolRegistrar(ctx, logger, HISTORY_SEARCH_TOOL_NAME);
+  if (!tools) return;
 
   tools.register({
     name: HISTORY_SEARCH_TOOL_NAME,

@@ -11,7 +11,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { HttpGet } from './http.ts';
-import { sniffImageExt as sniffAnyImageExt } from '../media/image-sniff.ts';
+import { sniffImageExt as sniffAnyImageExt } from '../../../media/image-sniff.ts';
 import { hasBlockedTag, isLargeEnough } from './types.ts';
 
 /** safebooru 的 JSON API（danbooru 1.x 的镜像，tag 语法与 danbooru 相同） */

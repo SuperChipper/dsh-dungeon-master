@@ -22,6 +22,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import type { VisionConfig } from '../config.ts';
+import type { ToolRegistrar } from '../shared/tool-registrar.ts';
 import type { Logger } from '../types.ts';
 import { fetchSafe } from '../transport/attachment.ts';
 import { QQBOT_MESSAGE_SOURCE } from '../shared/message-source.ts';
@@ -58,11 +59,6 @@ export interface ToolExecContextLike {
       requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined;
     };
   };
-}
-
-/** tools 服务最小接口 */
-interface ToolsRegistryLike {
-  register(definition: unknown): unknown;
 }
 
 /** qqbot_describe_image 的合法参数 */
@@ -316,7 +312,7 @@ export function registerDescribeImageTool(
     return;
   }
 
-  const tools = ctx.get('tools') as ToolsRegistryLike | undefined;
+  const tools = ctx.get('tools') as ToolRegistrar | undefined;
   const llm = ctx.get('llm') as Partial<LlmRuntimeLike> | undefined;
   const attachments = ctx.get('attachments') as AttachmentStoreLike | undefined;
   if (

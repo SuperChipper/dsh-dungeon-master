@@ -4,7 +4,7 @@
  *
  * sharp 是可选依赖：装不上时返回 undefined，调用方退化成让模型逐张看。
  */
-import { loadSharp } from '../shared/sharp.ts';
+import { loadSharp } from '../../../shared/sharp.ts';
 
 const CELL_W = 400;
 const CELL_H = 520;
